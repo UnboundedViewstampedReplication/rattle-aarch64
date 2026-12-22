@@ -1,0 +1,745 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns an instruction into its word, as `specs/Encoding.antt` defines it. An instruction whose
+//! numbers don't fit its fields has no word. `tests/encoding/check.sh` checks the spec against the GNU
+//! assembler, and the test at the end of this file checks this against the spec's cases.
+
+ghost { use Rattle.a64_assembler.specs.Encoding as spec };
+ghost { from Rattle.a64_assembler.specs.Assembler use InRange };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::instruction::Instruction::*;
+use crate::instruction::{
+    Address, AluOp, AtomicOp, BitsOp, Condition, FloatOp, Fp, Indexed, Instruction, MulOp, PairMode,
+    Precision, Register, RelativeOp, Rounding, ShiftOp, VectorOp, Width,
+};
+
+/// The number that a field of a word holds: 31 for the stack pointer and for the zero register.
+#[inline(always)]
+pub fn reg_field(r: Register) -> u32
+    ensures { result ≡ spec.reg_field r }
+    ensures range { result < 32 }
+{
+    match r {
+        Register::Zr => 31,
+        _ => r as u32,
+    }
+}
+
+#[inline(always)]
+fn fp_number(v: Fp) -> u32
+    ensures { result ≡ spec.fp_number v }
+    ensures range { result < 32 }
+{
+    v as u32
+}
+
+/// The log of the size in bytes.
+#[inline(always)]
+fn size_of(w: Width) -> u32
+    ensures { result ≡ spec.size_of w }
+    ensures range { result ≤ 3 }
+{
+    w as u32
+}
+
+#[inline(always)]
+pub fn condition_code(c: Condition) -> u32
+    ensures { result ≡ spec.condition_code c }
+    ensures range { result < 14 }
+{
+    c as u32
+}
+
+/// The code of the condition that holds when this one doesn't.
+#[inline(always)]
+pub fn inverse(code: u32) -> u32
+    ensures { result ≡ spec.inverse code }
+    requires { code < 16 }
+    ensures range { result < 16 }
+{
+    code ^ 1
+}
+
+#[inline(always)]
+fn float_type(p: Precision) -> u32
+    ensures { result ≡ spec.float_type p }
+    ensures range { result ≤ 0x400000 }
+{
+    match p {
+        Precision::Single => 0,
+        Precision::Double => 0x40_0000,
+    }
+}
+
+/// The destination, the first source and the second source.
+#[inline(always)]
+fn fields(d: u32, n: u32, m: u32) -> u32
+    ensures { result ≡ spec.fields d n m }
+    requires { (d < 32) × (n < 32) × (m < 32) }
+    ensures range { result < 0x200000 }
+{
+    d + n * 32 + m * 65536
+}
+
+/// An offset that a 12-bit field holds, once divided by the access's size.
+fn scaled(log: u32, offset: i32) -> Option<u32>
+    ensures { result ≡ spec.scaled log offset }
+    requires { log ≤ 4 }
+    ensures range { IfSome result λ field. field < 4096 }
+{
+    if offset < 0 {
+        return None;
+    }
+    let n = offset as u32;
+    let size = 1u32 << log;
+    if n % size == 0 && n / size < 4096 { Some(n / size) } else { None }
+}
+
+/// An offset from -256 to 255, in nine bits of two's complement.
+fn unscaled(offset: i32) -> Option<u32>
+    ensures { result ≡ spec.unscaled offset }
+    ensures range { IfSome result λ field. field < 512 }
+{
+    if offset >= -256 && offset < 256 { Some(((offset + 512) as u32) & 0x1FF) } else { None }
+}
+
+/// A load or store of `2 ^ log` bytes, with the opcodes of the scaled form and the unscaled one.
+fn access(scaled_opcode: u32, unscaled_opcode: u32, log: u32, t: u32, a: Address) -> Option<u32>
+    ensures { spec.words result ≡ spec.access scaled_opcode unscaled_opcode log t a }
+    requires { (scaled_opcode < 0xFE000000) × (unscaled_opcode < 0xFE000000) × (log ≤ 4) × (t < 32) }
+{
+    match scaled(log, a.offset) {
+        Some(field) => Some(scaled_opcode + field * 1024 + reg_field(a.base) * 32 + t),
+        None => match unscaled(a.offset) {
+            Some(field) => Some(unscaled_opcode + field * 4096 + reg_field(a.base) * 32 + t),
+            None => None,
+        },
+    }
+}
+
+/// A load or store with a register for the offset. The opcode has the size field of a byte access.
+fn indexed(opcode: u32, log: u32, t: u32, a: Indexed) -> u32
+    ensures { result ≡ spec.indexed opcode log t a }
+    requires { (opcode < 0x39000000) × (log ≤ 3) × (t < 32) }
+    ensures range { result < 0xF9400000 }
+{
+    opcode + log * (1 << 30) + if a.scaled { 0x1000 } else { 0 } + reg_field(a.index) * 65536
+        + reg_field(a.base) * 32 + t
+}
+
+/// A pair's offset: a multiple of 8 from -512 to 504, as seven bits of two's complement.
+fn pair_offset(offset: i32) -> Option<u32>
+    ensures { result ≡ spec.pair_offset offset }
+    ensures range { IfSome result λ field. field < 128 }
+{
+    if offset % 8 == 0 && offset >= -512 && offset < 512 {
+        Some(((offset / 8 + 128) as u32) & 0x7F)
+    } else {
+        None
+    }
+}
+
+fn pair_opcode(mode: PairMode) -> u32
+    ensures { result ≡ spec.pair_opcode mode }
+    ensures range { result ≤ 0xA9800000 }
+{
+    match mode {
+        PairMode::Offset => 0xA900_0000,
+        PairMode::PreIndex => 0xA980_0000,
+        PairMode::PostIndex => 0xA880_0000,
+    }
+}
+
+fn pair(opcode: u32, t: u32, t2: u32, a: Address) -> Option<u32>
+    ensures { spec.words result ≡ spec.pair opcode t t2 a }
+    requires { (opcode ≤ 0xA9C00000) × (t < 32) × (t2 < 32) }
+{
+    match pair_offset(a.offset) {
+        Some(field) => Some(opcode + field * 32768 + t2 * 1024 + reg_field(a.base) * 32 + t),
+        None => None,
+    }
+}
+
+/// A distance in two's complement that `bits` bits hold once divided by four.
+pub fn reaches(bits: u32, distance: u32) -> bool
+    ensures { result ≡ spec.reaches bits distance }
+    requires { (bits ≡ 19) ⊎ (bits ≡ 26) }
+{
+    let reach = 1u64 << (bits + 1);
+    let d = distance as u64;
+    d % 4 == 0 && (d < reach || d >= (1u64 << 32) - reach)
+}
+
+#[inline(always)]
+pub fn branch_field(bits: u32, distance: u32) -> u32
+    ensures { result ≡ spec.branch_field bits distance }
+    requires { (bits ≡ 19) ⊎ (bits ≡ 26) }
+    ensures range { result < 67108864 }
+{
+    (distance / 4) % (1u32 << bits)
+}
+
+#[inline(always)]
+fn if_fits(ok: bool, word: u32) -> Option<u32>
+    ensures { spec.words result ≡ spec.only_if ok word }
+{
+    if ok { Some(word) } else { None }
+}
+
+fn alu_opcode(op: AluOp) -> u32
+    ensures { result ≡ spec.alu_opcode op }
+    ensures range { (0x80000000 ≤ result) × (result ≤ 0xFA000000) }
+{
+    match op {
+        AluOp::Add => 0x8B00_0000,
+        AluOp::AddFlags => 0xAB00_0000,
+        AluOp::Sub => 0xCB00_0000,
+        AluOp::SubFlags => 0xEB00_0000,
+        AluOp::AddCarry => 0x9A00_0000,
+        AluOp::AddCarryFlags => 0xBA00_0000,
+        AluOp::SubBorrow => 0xDA00_0000,
+        AluOp::SubBorrowFlags => 0xFA00_0000,
+        AluOp::And => 0x8A00_0000,
+        AluOp::AndFlags => 0xEA00_0000,
+        AluOp::Or => 0xAA00_0000,
+        AluOp::Xor => 0xCA00_0000,
+    }
+}
+
+/// Only adds and subtracts take an immediate.
+fn immediate_opcode(op: AluOp) -> Option<u32>
+    ensures { result ≡ spec.immediate_opcode op }
+    ensures range { IfSome result λ code. (0x80000000 ≤ code) × (code ≤ 0xF1000000) }
+{
+    match op {
+        AluOp::Add => Some(0x9100_0000),
+        AluOp::AddFlags => Some(0xB100_0000),
+        AluOp::Sub => Some(0xD100_0000),
+        AluOp::SubFlags => Some(0xF100_0000),
+        _ => None,
+    }
+}
+
+/// The ones with no shifted form: bits 15:10 of their word are reserved.
+fn has_carry(op: AluOp) -> bool
+    ensures { result ≡ spec.has_carry op }
+{
+    match op {
+        AluOp::AddCarry | AluOp::AddCarryFlags | AluOp::SubBorrow | AluOp::SubBorrowFlags => true,
+        _ => false,
+    }
+}
+
+fn vector_opcode(op: VectorOp) -> u32
+    ensures { result ≡ spec.vector_opcode op }
+    ensures range { result ≤ 0x6E201C00 }
+{
+    match op {
+        VectorOp::VectorAnd => 0x4E20_1C00,
+        VectorOp::VectorAndNot => 0x4E60_1C00,
+        VectorOp::VectorOr => 0x4EA0_1C00,
+        VectorOp::VectorXor => 0x6E20_1C00,
+    }
+}
+
+/// The word of the 32-bit form: bit 31 is the 64-bit one's.
+fn word_of_32(word: u32) -> u32
+    requires { 2147483648 ≤ word }
+    ensures { result ≡ spec.in_32 word }
+{
+    word - 0x8000_0000
+}
+
+fn shift_opcode(op: ShiftOp) -> u32
+    ensures { result ≡ spec.shift_opcode op }
+    ensures range { (0x80000000 ≤ result) × (result ≤ 0x9AC02C00) }
+{
+    match op {
+        ShiftOp::Left => 0x9AC0_2000,
+        ShiftOp::Right => 0x9AC0_2400,
+        ShiftOp::RightSigned => 0x9AC0_2800,
+        ShiftOp::Rotate => 0x9AC0_2C00,
+    }
+}
+
+/// A shift by a constant is a bitfield move, or an extract for a rotation.
+fn shift_by(op: ShiftOp, d: u32, n: u32, s: u32) -> u32
+    ensures { result ≡ spec.shift_by op d n s }
+    requires { (d < 32) × (n < 32) × (s < 64) }
+{
+    match op {
+        ShiftOp::Left => 0xD340_0000 + ((64 - s) % 64) * 65536 + (63 - s) * 1024 + fields(d, n, 0),
+        ShiftOp::Right => 0xD340_FC00 + s * 65536 + fields(d, n, 0),
+        ShiftOp::RightSigned => 0x9340_FC00 + s * 65536 + fields(d, n, 0),
+        ShiftOp::Rotate => 0x93C0_0000 + s * 1024 + fields(d, n, n),
+    }
+}
+
+/// The shift by a constant, on 32 bits.
+fn shift_by_32(op: ShiftOp, d: u32, n: u32, s: u32) -> u32
+    ensures { result ≡ spec.shift_by_32 op d n s }
+    requires { (d < 32) × (n < 32) × (s < 32) }
+{
+    match op {
+        ShiftOp::Left => 0x5300_0000 + ((32 - s) % 32) * 65536 + (31 - s) * 1024 + fields(d, n, 0),
+        ShiftOp::Right => 0x5300_7C00 + s * 65536 + fields(d, n, 0),
+        ShiftOp::RightSigned => 0x1300_7C00 + s * 65536 + fields(d, n, 0),
+        ShiftOp::Rotate => 0x1380_0000 + s * 1024 + fields(d, n, n),
+    }
+}
+
+fn mul_32_opcode(op: MulOp) -> Option<u32>
+    ensures { result ≡ spec.mul_32_opcode op }
+    ensures range { IfSome result λ code. code ≤ 0x1B007C00 }
+{
+    match op {
+        MulOp::Multiply => Some(0x1B00_7C00),
+        MulOp::Divide => Some(0x1AC0_0800),
+        MulOp::DivideSigned => Some(0x1AC0_0C00),
+        _ => None,
+    }
+}
+
+fn mul_opcode(op: MulOp) -> u32
+    ensures { result ≡ spec.mul_opcode op }
+    ensures range { result ≤ 0x9BC07C00 }
+{
+    match op {
+        MulOp::Multiply => 0x9B00_7C00,
+        MulOp::MultiplyHigh => 0x9BC0_7C00,
+        MulOp::MultiplyHighSigned => 0x9B40_7C00,
+        MulOp::Divide => 0x9AC0_0800,
+        MulOp::DivideSigned => 0x9AC0_0C00,
+    }
+}
+
+fn bits_opcode(op: BitsOp) -> u32
+    ensures { result ≡ spec.bits_opcode op }
+    ensures range { result ≤ 0xDAC01000 }
+{
+    match op {
+        BitsOp::LeadingZeros => 0xDAC0_1000,
+        BitsOp::ReverseBits => 0xDAC0_0000,
+        BitsOp::ReverseBytes => 0xDAC0_0C00,
+    }
+}
+
+fn bits_32_opcode(op: BitsOp) -> u32
+    ensures { result ≡ spec.bits_32_opcode op }
+    ensures range { result ≤ 0x5AC01000 }
+{
+    match op {
+        BitsOp::LeadingZeros => 0x5AC0_1000,
+        BitsOp::ReverseBits => 0x5AC0_0000,
+        BitsOp::ReverseBytes => 0x5AC0_0800,
+    }
+}
+
+fn zero_extend(w: Width, d: u32, n: u32) -> u32
+    ensures { result ≡ spec.zero_extend w d n }
+    requires { (d < 32) × (n < 32) }
+{
+    match w {
+        Width::Bits8 => 0x5300_1C00 + fields(d, n, 0),
+        Width::Bits16 => 0x5300_3C00 + fields(d, n, 0),
+        Width::Bits32 => 0x2A00_03E0 + fields(d, 0, n),
+        Width::Bits64 => 0xAA00_03E0 + fields(d, 0, n),
+    }
+}
+
+fn sign_extend(w: Width, d: u32, n: u32) -> u32
+    ensures { result ≡ spec.sign_extend w d n }
+    requires { (d < 32) × (n < 32) }
+{
+    match w {
+        Width::Bits8 => 0x9340_1C00 + fields(d, n, 0),
+        Width::Bits16 => 0x9340_3C00 + fields(d, n, 0),
+        Width::Bits32 => 0x9340_7C00 + fields(d, n, 0),
+        Width::Bits64 => 0xAA00_03E0 + fields(d, 0, n),
+    }
+}
+
+/// Acquires and releases. The two registers are `Rs` and `Rt`.
+fn atomic_opcode(op: AtomicOp) -> u32
+    ensures { result ≡ spec.atomic_opcode op }
+    ensures range { result ≤ 0x38E08000 }
+{
+    match op {
+        AtomicOp::FetchAdd => 0x38E0_0000,
+        AtomicOp::FetchClear => 0x38E0_1000,
+        AtomicOp::FetchXor => 0x38E0_2000,
+        AtomicOp::FetchSet => 0x38E0_3000,
+        AtomicOp::Swap => 0x38E0_8000,
+        AtomicOp::CompareSwap => 0x08E0_FC00,
+    }
+}
+
+fn float_opcode(op: FloatOp) -> u32
+    ensures { result ≡ spec.float_opcode op }
+    ensures range { result ≤ 0x1E264000 }
+{
+    match op {
+        FloatOp::FAdd => 0x1E20_2800,
+        FloatOp::FSub => 0x1E20_3800,
+        FloatOp::FMul => 0x1E20_0800,
+        FloatOp::FDiv => 0x1E20_1800,
+        FloatOp::FMax => 0x1E20_4800,
+        FloatOp::FMin => 0x1E20_5800,
+        FloatOp::FSqrt => 0x1E21_C000,
+        FloatOp::FAbs => 0x1E20_C000,
+        FloatOp::FNegate => 0x1E21_4000,
+        FloatOp::FRound(Rounding::TiesEven) => 0x1E24_4000,
+        FloatOp::FRound(Rounding::TowardPositive) => 0x1E24_C000,
+        FloatOp::FRound(Rounding::TowardNegative) => 0x1E25_4000,
+        FloatOp::FRound(Rounding::TowardZero) => 0x1E25_C000,
+        FloatOp::FRound(Rounding::TiesAway) => 0x1E26_4000,
+    }
+}
+
+fn reads_one(op: FloatOp) -> bool
+    ensures { result ≡ spec.reads_one op }
+{
+    match op {
+        FloatOp::FSqrt | FloatOp::FAbs | FloatOp::FNegate | FloatOp::FRound(_) => true,
+        _ => false,
+    }
+}
+
+/// To a single from a double, or to a double from a single.
+fn convert_opcode(p: Precision) -> u32
+    ensures { result ≡ spec.convert_opcode p }
+    ensures range { result ≤ 0x1E624000 }
+{
+    match p {
+        Precision::Single => 0x1E62_4000,
+        Precision::Double => 0x1E22_C000,
+    }
+}
+
+pub fn relative(op: RelativeOp, d: u32) -> Option<u32>
+    ensures { spec.words result ≡ spec.relative op d }
+{
+    match op {
+        RelativeOp::Branch => if_fits(reaches(26, d), 0x1400_0000 + branch_field(26, d)),
+        RelativeOp::BranchLink => if_fits(reaches(26, d), 0x9400_0000 + branch_field(26, d)),
+        RelativeOp::BranchIf(c) => {
+            if_fits(reaches(19, d), 0x5400_0000 + branch_field(19, d) * 32 + condition_code(c))
+        }
+        RelativeOp::BranchIfZero(r) => {
+            if_fits(reaches(19, d), 0xB400_0000 + branch_field(19, d) * 32 + reg_field(r))
+        }
+        RelativeOp::BranchIfNonzero(r) => {
+            if_fits(reaches(19, d), 0xB500_0000 + branch_field(19, d) * 32 + reg_field(r))
+        }
+        RelativeOp::LoadAddress(r) => if_fits(
+            d < (1 << 20) || d >= 0u32.wrapping_sub(1 << 20),
+            0x1000_0000 + (d % 4) * (1 << 29) + ((d / 4) % (1 << 19)) * 32 + reg_field(r),
+        ),
+        RelativeOp::LoadPage(r) => if_fits(
+            d < (1 << 20) || d >= 0u32.wrapping_sub(1 << 20),
+            0x9000_0000 + (d % 4) * (1 << 29) + ((d / 4) % (1 << 19)) * 32 + reg_field(r),
+        ),
+    }
+}
+
+/// A register in a place where register 31 is the stack pointer.
+fn sp_fits(r: Register) -> bool
+    ensures { result ≡ spec.sp_fits r }
+{
+    match r {
+        Register::Zr => false,
+        _ => true,
+    }
+}
+
+/// A register in a place where register 31 is the zero register.
+fn zero_fits(r: Register) -> bool
+    ensures { result ≡ spec.zero_fits r }
+{
+    match r {
+        Register::Sp => false,
+        _ => true,
+    }
+}
+
+fn sets_flags(op: AluOp) -> bool
+    ensures { result ≡ spec.sets_flags op }
+{
+    match op {
+        AluOp::AddFlags | AluOp::SubFlags => true,
+        _ => false,
+    }
+}
+
+fn relative_fits(op: RelativeOp) -> bool
+    ensures { result ≡ spec.relative_fits op }
+{
+    match op {
+        RelativeOp::BranchIfZero(r) => zero_fits(r),
+        RelativeOp::BranchIfNonzero(r) => zero_fits(r),
+        RelativeOp::LoadAddress(r) => zero_fits(r),
+        RelativeOp::LoadPage(r) => zero_fits(r),
+        _ => true,
+    }
+}
+
+/// Whether each register of the instruction is one that its place takes. Register 31 is the stack
+/// pointer in a base address, in `Mov`, in the source of an add or subtract of a number, and in its
+/// destination when it sets no flags, and the zero register in every other place.
+fn registers_fit(instruction: Instruction) -> bool
+    ensures { result ≡ spec.registers_fit instruction }
+{
+    match instruction {
+        MovZero(r, _, _) => zero_fits(r),
+        MovKeep(r, _, _) => zero_fits(r),
+        MovNot(r, _, _) => zero_fits(r),
+        Mov(d, n) => sp_fits(d) && sp_fits(n),
+        Alu(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        AluImm(op, d, n, _, _) => sp_fits(n) && if sets_flags(op) { zero_fits(d) } else { sp_fits(d) },
+        Shift(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        ShiftImm(_, d, n, _) => zero_fits(d) && zero_fits(n),
+        Mul(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        MulAdd(d, n, m, a) => zero_fits(d) && zero_fits(n) && zero_fits(m) && zero_fits(a),
+        MulSub(d, n, m, a) => zero_fits(d) && zero_fits(n) && zero_fits(m) && zero_fits(a),
+        Bits(_, d, n) => zero_fits(d) && zero_fits(n),
+        Alu32(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        AluImm32(op, d, n, _, _) => sp_fits(n) && if sets_flags(op) { zero_fits(d) } else { sp_fits(d) },
+        Shift32(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        ShiftImm32(_, d, n, _) => zero_fits(d) && zero_fits(n),
+        Mul32(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        MulAdd32(d, n, m, a) => zero_fits(d) && zero_fits(n) && zero_fits(m) && zero_fits(a),
+        MulSub32(d, n, m, a) => zero_fits(d) && zero_fits(n) && zero_fits(m) && zero_fits(a),
+        BitsOn32(_, d, n) => zero_fits(d) && zero_fits(n),
+        AluShifted(_, d, n, m, _) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        LoadSigned(_, t, a) => zero_fits(t) && sp_fits(a.base),
+        LoadIndexed(_, t, a) => zero_fits(t) && sp_fits(a.base) && zero_fits(a.index),
+        StoreIndexed(_, a, t) => zero_fits(t) && sp_fits(a.base) && zero_fits(a.index),
+        LoadFpIndexed(_, _, a) => sp_fits(a.base) && zero_fits(a.index),
+        StoreFpIndexed(_, a, _) => sp_fits(a.base) && zero_fits(a.index),
+        StoreRelease(_, a, t) => zero_fits(t) && sp_fits(a.base),
+        BitfieldInsert(d, n, _, _) => zero_fits(d) && zero_fits(n),
+        BitfieldExtract(d, n, _, _, _) => zero_fits(d) && zero_fits(n),
+        IntToFloat32(_, _, r) => zero_fits(r),
+        FloatToInt32(_, r, _) => zero_fits(r),
+        ZeroExtend(d, n, _) => zero_fits(d) && zero_fits(n),
+        SignExtend(d, n, _) => zero_fits(d) && zero_fits(n),
+        Set(_, d) => zero_fits(d),
+        Select(_, d, n, m) => zero_fits(d) && zero_fits(n) && zero_fits(m),
+        Load(_, t, a) => zero_fits(t) && sp_fits(a.base),
+        Store(_, a, t) => zero_fits(t) && sp_fits(a.base),
+        Atomic(_, _, s, t, a) => zero_fits(s) && zero_fits(t) && sp_fits(a.base),
+        LoadAcquire(_, t, a) => zero_fits(t) && sp_fits(a.base),
+        StorePair(_, t, t2, a) => zero_fits(t) && zero_fits(t2) && sp_fits(a.base),
+        LoadPair(_, t, t2, a) => zero_fits(t) && zero_fits(t2) && sp_fits(a.base),
+        ToFp(_, _, r) => zero_fits(r),
+        FromFp(_, r, _) => zero_fits(r),
+        IntToFloat(_, _, r) => zero_fits(r),
+        FloatToInt(_, r, _) => zero_fits(r),
+        LoadVector(_, a) => sp_fits(a.base),
+        StoreVector(a, _) => sp_fits(a.base),
+        LoadFp(_, _, a) => sp_fits(a.base),
+        StoreFp(_, a, _) => sp_fits(a.base),
+        Relative(op, _) => relative_fits(op),
+        CallIndirect(r) => zero_fits(r),
+        JumpIndirect(r) => zero_fits(r),
+        ReadThreadPointer(r) => zero_fits(r),
+        WriteThreadPointer(r) => zero_fits(r),
+        _ => true,
+    }
+}
+
+/// The word of the instruction, or none if its numbers don't fit its fields or a register is not one that
+/// its place takes.
+pub fn encode(instruction: Instruction) -> Option<u32>
+    ensures { spec.words result ≡ spec.encode instruction }
+{
+    if registers_fit(instruction) { encode_word(instruction) } else { None }
+}
+
+fn encode_word(instruction: Instruction) -> Option<u32>
+    ensures { spec.words result ≡ spec.encode_word instruction }
+{
+    match instruction {
+        MovZero(r, n, shift) => {
+            if_fits(shift < 4, 0xD280_0000 + (shift as u32) * (1 << 21) + (n as u32) * 32 + reg_field(r))
+        }
+        MovKeep(r, n, shift) => {
+            if_fits(shift < 4, 0xF280_0000 + (shift as u32 % 4) * (1 << 21) + (n as u32) * 32 + reg_field(r))
+        }
+        MovNot(r, n, shift) => {
+            if_fits(shift < 4, 0x9280_0000 + (shift as u32) * (1 << 21) + (n as u32) * 32 + reg_field(r))
+        }
+        Mov(d, n) => {
+            if reg_field(d) == 31 || reg_field(n) == 31 {
+                Some(0x9100_0000 + fields(reg_field(d), reg_field(n), 0))
+            } else {
+                Some(0xAA00_03E0 + fields(reg_field(d), 0, reg_field(n)))
+            }
+        }
+        Alu(op, d, n, m) => Some(alu_opcode(op) + fields(reg_field(d), reg_field(n), reg_field(m))),
+        AluImm(op, d, n, k, shifted) => match immediate_opcode(op) {
+            Some(opcode) => if_fits(
+                k < 4096,
+                opcode + (if shifted { 0x40_0000 } else { 0 }) + (k as u32) * 1024
+                    + fields(reg_field(d), reg_field(n), 0),
+            ),
+            None => None,
+        },
+        Shift(op, d, n, m) => Some(shift_opcode(op) + fields(reg_field(d), reg_field(n), reg_field(m))),
+        ShiftImm(op, d, n, s) => if_fits(s < 64, shift_by(op, reg_field(d), reg_field(n), s as u32 % 64)),
+        Mul(op, d, n, m) => Some(mul_opcode(op) + fields(reg_field(d), reg_field(n), reg_field(m))),
+        MulAdd(d, n, m, a) => {
+            Some(0x9B00_0000 + reg_field(a) * 1024 + fields(reg_field(d), reg_field(n), reg_field(m)))
+        }
+        MulSub(d, n, m, a) => {
+            Some(0x9B00_8000 + reg_field(a) * 1024 + fields(reg_field(d), reg_field(n), reg_field(m)))
+        }
+        Bits(op, d, n) => Some(bits_opcode(op) + fields(reg_field(d), reg_field(n), 0)),
+        Alu32(op, d, n, m) => Some(word_of_32(alu_opcode(op)) + fields(reg_field(d), reg_field(n), reg_field(m))),
+        AluImm32(op, d, n, k, shifted) => match immediate_opcode(op) {
+            Some(opcode) => if_fits(
+                k < 4096,
+                word_of_32(opcode) + (if shifted { 0x40_0000 } else { 0 }) + (k as u32) * 1024
+                    + fields(reg_field(d), reg_field(n), 0),
+            ),
+            None => None,
+        },
+        Shift32(op, d, n, m) => Some(word_of_32(shift_opcode(op)) + fields(reg_field(d), reg_field(n), reg_field(m))),
+        ShiftImm32(op, d, n, s) => {
+            if s < 32 { Some(shift_by_32(op, reg_field(d), reg_field(n), s as u32)) } else { None }
+        }
+        Mul32(op, d, n, m) => match mul_32_opcode(op) {
+            Some(opcode) => Some(opcode + fields(reg_field(d), reg_field(n), reg_field(m))),
+            None => None,
+        },
+        MulAdd32(d, n, m, a) => {
+            Some(0x1B00_0000 + reg_field(a) * 1024 + fields(reg_field(d), reg_field(n), reg_field(m)))
+        }
+        MulSub32(d, n, m, a) => {
+            Some(0x1B00_8000 + reg_field(a) * 1024 + fields(reg_field(d), reg_field(n), reg_field(m)))
+        }
+        BitsOn32(op, d, n) => Some(bits_32_opcode(op) + fields(reg_field(d), reg_field(n), 0)),
+        AluShifted(op, d, n, m, amount) => if_fits(
+            amount < 64 && (amount == 0 || !has_carry(op)),
+            alu_opcode(op) + (amount as u32) * 1024 + fields(reg_field(d), reg_field(n), reg_field(m)),
+        ),
+        LoadSigned(Width::Bits64, t, a) => access(0xF940_0000, 0xF840_0000, 3, reg_field(t), a),
+        LoadSigned(w, t, a) => access(
+            0x3980_0000 + size_of(w) * (1 << 30),
+            0x3880_0000 + size_of(w) * (1 << 30),
+            size_of(w),
+            reg_field(t),
+            a,
+        ),
+        LoadIndexed(w, t, a) => Some(indexed(0x3860_6800, size_of(w), reg_field(t), a)),
+        StoreIndexed(w, a, t) => Some(indexed(0x3820_6800, size_of(w), reg_field(t), a)),
+        LoadFpIndexed(Precision::Single, v, a) => Some(indexed(0x3860_6800, 2, fp_number(v), a) + 0x0400_0000),
+        LoadFpIndexed(Precision::Double, v, a) => Some(indexed(0x3860_6800, 3, fp_number(v), a) + 0x0400_0000),
+        StoreFpIndexed(Precision::Single, a, v) => Some(indexed(0x3820_6800, 2, fp_number(v), a) + 0x0400_0000),
+        StoreFpIndexed(Precision::Double, a, v) => Some(indexed(0x3820_6800, 3, fp_number(v), a) + 0x0400_0000),
+        StoreRelease(w, a, t) => if_fits(
+            a.offset == 0,
+            0x089F_FC00 + size_of(w) * (1 << 30) + reg_field(a.base) * 32 + reg_field(t),
+        ),
+        BitfieldInsert(d, n, lsb, width) => {
+            let (lsb, width) = (lsb as u32, width as u32);
+            if width >= 1 && lsb < 64 && lsb + width <= 64 {
+                Some(0xB340_0000 + ((64 - lsb) % 64) * 65536 + (width - 1) * 1024 + fields(reg_field(d), reg_field(n), 0))
+            } else {
+                None
+            }
+        }
+        BitfieldExtract(d, n, lsb, width, signed) => {
+            let (lsb, width) = (lsb as u32, width as u32);
+            if width >= 1 && lsb < 64 && lsb + width <= 64 {
+                let opcode = if signed { 0x9340_0000 } else { 0xD340_0000 };
+                Some(opcode + lsb * 65536 + (lsb + width - 1) * 1024 + fields(reg_field(d), reg_field(n), 0))
+            } else {
+                None
+            }
+        }
+        IntToFloat32(Precision::Single, v, r) => Some(0x1E22_0000 + fields(fp_number(v), reg_field(r), 0)),
+        IntToFloat32(Precision::Double, v, r) => Some(0x1E62_0000 + fields(fp_number(v), reg_field(r), 0)),
+        FloatToInt32(Precision::Single, r, v) => Some(0x1E38_0000 + fields(reg_field(r), fp_number(v), 0)),
+        FloatToInt32(Precision::Double, r, v) => Some(0x1E78_0000 + fields(reg_field(r), fp_number(v), 0)),
+        ZeroExtend(d, n, w) => Some(zero_extend(w, reg_field(d), reg_field(n))),
+        SignExtend(d, n, w) => Some(sign_extend(w, reg_field(d), reg_field(n))),
+        Set(c, d) => Some(0x9A9F_07E0 + inverse(condition_code(c)) * 4096 + reg_field(d)),
+        Select(c, d, n, m) => {
+            Some(0x9A80_0000 + condition_code(c) * 4096 + fields(reg_field(d), reg_field(n), reg_field(m)))
+        }
+        Load(w, t, a) => access(
+            0x3940_0000 + size_of(w) * (1 << 30),
+            0x3840_0000 + size_of(w) * (1 << 30),
+            size_of(w),
+            reg_field(t),
+            a,
+        ),
+        Store(w, a, t) => access(
+            0x3900_0000 + size_of(w) * (1 << 30),
+            0x3800_0000 + size_of(w) * (1 << 30),
+            size_of(w),
+            reg_field(t),
+            a,
+        ),
+        Atomic(op, w, s, t, a) => if_fits(
+            a.offset == 0,
+            atomic_opcode(op) + size_of(w) * (1 << 30) + reg_field(s) * 65536 + reg_field(a.base) * 32
+                + reg_field(t),
+        ),
+        LoadAcquire(w, t, a) => if_fits(
+            a.offset == 0,
+            0x08DF_FC00 + size_of(w) * (1 << 30) + reg_field(a.base) * 32 + reg_field(t),
+        ),
+        StorePair(mode, t, t2, a) => pair(pair_opcode(mode), reg_field(t), reg_field(t2), a),
+        LoadPair(mode, t, t2, a) => pair(pair_opcode(mode) + 0x40_0000, reg_field(t), reg_field(t2), a),
+        Barrier => Some(0xD503_3BBF),
+        ToFp(Precision::Single, v, r) => Some(0x1E27_0000 + fields(fp_number(v), reg_field(r), 0)),
+        ToFp(Precision::Double, v, r) => Some(0x9E67_0000 + fields(fp_number(v), reg_field(r), 0)),
+        FromFp(Precision::Single, r, v) => Some(0x1E26_0000 + fields(reg_field(r), fp_number(v), 0)),
+        FromFp(Precision::Double, r, v) => Some(0x9E66_0000 + fields(reg_field(r), fp_number(v), 0)),
+        Float(op, p, d, n, m) => Some(
+            float_opcode(op) + float_type(p)
+                + fields(fp_number(d), fp_number(n), if reads_one(op) { 0 } else { fp_number(m) }),
+        ),
+        FloatMulAdd(p, d, n, m, a) => Some(
+            0x1F00_0000 + float_type(p) + fp_number(a) * 1024
+                + fields(fp_number(d), fp_number(n), fp_number(m)),
+        ),
+        FloatCompare(p, n, m) => {
+            Some(0x1E20_2000 + float_type(p) + fields(0, fp_number(n), fp_number(m)))
+        }
+        IntToFloat(Precision::Single, v, r) => Some(0x9E22_0000 + fields(fp_number(v), reg_field(r), 0)),
+        IntToFloat(Precision::Double, v, r) => Some(0x9E62_0000 + fields(fp_number(v), reg_field(r), 0)),
+        FloatToInt(Precision::Single, r, v) => Some(0x9E38_0000 + fields(reg_field(r), fp_number(v), 0)),
+        FloatToInt(Precision::Double, r, v) => Some(0x9E78_0000 + fields(reg_field(r), fp_number(v), 0)),
+        FloatToFloat(p, d, n) => Some(convert_opcode(p) + fields(fp_number(d), fp_number(n), 0)),
+        LoadVector(v, a) => access(0x3DC0_0000, 0x3CC0_0000, 4, fp_number(v), a),
+        StoreVector(a, v) => access(0x3D80_0000, 0x3C80_0000, 4, fp_number(v), a),
+        MoveVector(d, n) => Some(0x4EA0_1C00 + fields(fp_number(d), fp_number(n), fp_number(n))),
+        VectorBits(op, d, n, m) => {
+            Some(vector_opcode(op) + fields(fp_number(d), fp_number(n), fp_number(m)))
+        }
+        FloatMove(p, d, n) => Some(0x1E20_4000 + float_type(p) + fields(fp_number(d), fp_number(n), 0)),
+        LoadFp(Precision::Single, v, a) => access(0xBD40_0000, 0xBC40_0000, 2, fp_number(v), a),
+        LoadFp(Precision::Double, v, a) => access(0xFD40_0000, 0xFC40_0000, 3, fp_number(v), a),
+        StoreFp(Precision::Single, a, v) => access(0xBD00_0000, 0xBC00_0000, 2, fp_number(v), a),
+        StoreFp(Precision::Double, a, v) => access(0xFD00_0000, 0xFC00_0000, 3, fp_number(v), a),
+        CountBytes(d, n) => Some(0x0E20_5800 + fields(fp_number(d), fp_number(n), 0)),
+        AddBytes(d, n) => Some(0x0E31_B800 + fields(fp_number(d), fp_number(n), 0)),
+        Relative(op, d) => relative(op, d),
+        CallIndirect(r) => Some(0xD63F_0000 + reg_field(r) * 32),
+        JumpIndirect(r) => Some(0xD61F_0000 + reg_field(r) * 32),
+        Ret => Some(0xD65F_03C0),
+        Undefined => Some(0),
+        Breakpoint => Some(0xD420_0000),
+        Syscall => Some(0xD400_0001),
+        SyscallNamed(n) => if_fits(n != 0, 0xD400_0001 + u32::from(n) * 32),
+        Pause => Some(0xD503_203F),
+        Nop => Some(0xD503_201F),
+        ReadThreadPointer(r) => Some(0xD53B_D040 + reg_field(r)),
+        WriteThreadPointer(r) => Some(0xD51B_D040 + reg_field(r)),
+    }
+}

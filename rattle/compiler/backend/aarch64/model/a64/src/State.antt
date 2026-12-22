@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction reads and writes, and what it can come to. A state is a thread's registers and
+-- the memory that it sees. Memory is flat and has no rights: what an instruction may touch is told by
+-- `access_of`, and the layer above says whether it may.
+--
+-- Registers hold numbers below 2 ^ 64, the vector registers numbers below 2 ^ 128, and a byte a number
+-- below 256. Nothing here checks that: an instruction keeps it.
+
+from A64.Base use load, stored, update, wrap
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+
+-- The condition flags, negative, zero, carry and overflow.
+pub record Nzcv : Type 0 where
+  pub negative : Bool
+  pub zero : Bool
+  pub carry : Bool
+  pub overflow : Bool
+
+pub record State : Type 0 where
+  pub x : ℕ → ℕ  -- x0 to x30. Number 31 is not a register: use `gpr_zr` or `gpr_sp`.
+  pub sp : ℕ
+  pub pc : ℕ  -- the address of the instruction that is to run
+  pub nzcv : Nzcv
+  pub vec : ℕ → ℕ  -- v0 to v31, 128 bits each
+  pub tpidr : ℕ  -- `TPIDR_EL0`
+  pub fpcr : ℕ
+  pub fpsr : ℕ
+  pub bytes : ℕ → ℕ  -- memory
+
+-- A state whose numbers are of the sizes that the model assumes. An instruction keeps this (a lemma
+-- for each, which unit D2 needs), and the equalities between instructions that share a word need it.
+pub record Wf (s : State) : Type 0 where
+  pub x_words : (index : ℕ) → s.x index < 2 ^ 64
+  pub sp_word : s.sp < 2 ^ 64
+  pub pc_word : s.pc < 2 ^ 64
+  pub vec_words : (index : ℕ) → s.vec index < 2 ^ 128
+  pub tpidr_word : s.tpidr < 2 ^ 64
+  pub fpcr_word : s.fpcr < 2 ^ 64
+  pub fpsr_word : s.fpsr < 2 ^ 64
+  pub byte_values : (address : ℕ) → s.bytes address < 256
+
+-- ## What an instruction does to memory
+
+-- How an access orders others.
+pub data Order : Type 0 where
+  plain acquire release acquire_release : Order
+
+-- What one instruction does to memory: one access at an address of this many bytes, or a barrier.
+-- The bytes of an access are contiguous, so a pair of registers is one access of 16.
+pub data Access : Type 0 where
+  reads : Order → (address size : ℕ) → Access
+  writes : Order → (address size : ℕ) → Access
+  updates : Order → (address size : ℕ) → Access  -- one atomic read and write
+  fence : Access  -- `dmb ish`
+
+-- ## What an instruction comes to
+
+-- Control passes to the kernel or to a signal handler.
+pub data Trap : Type 0 where
+  syscall : Trap  -- `svc #0`. The state is at the next instruction, as the kernel sees it.
+  -- `svc #n`, n not 0: a system call, as `syscall`. The processor records n: the ISS of ESR_EL1 for an
+  -- SVC is the instruction's imm16 (Arm ARM, "ISS encoding for an exception from HVC or SVC instruction
+  -- execution"). Linux does not use it: `el0_svc` (arch/arm64/kernel/entry-common.c) calls `do_el0_svc`
+  -- (arch/arm64/kernel/syscall.c), which takes the number of the call from `regs[8]` alone.
+  named : ℕ → Trap
+  breakpoint : Trap  -- `brk #0`, `SIGTRAP`. The state is at the instruction.
+  undefined : Trap  -- `udf #0`, `SIGILL`. The state is at the instruction.
+
+-- The model says nothing. A proof has to show that none of these happens.
+pub data Fault : Type 0 where
+  misaligned_stack : Fault  -- an access that has `sp` as its base, while `sp` is not a multiple of 16
+  misaligned_access : Fault  -- an atomic, acquire or release access that is not naturally aligned
+  unmodelled : Fault  -- an instruction that no group of the model describes yet
+
+pub data Outcome : Type 0 where
+  stepped : State → Outcome  -- `pc` is the next instruction
+  trapped : Trap → State → Outcome
+  faulted : Fault → Outcome
+
+-- ## Registers
+
+-- Register 31 reads as zero.
+abbrev pub gpr_zr : State → ℕ → ℕ
+gpr_zr s index = cond (eqb index 31) 0 (s.x index)
+
+-- Register 31 is the stack pointer.
+abbrev pub gpr_sp : State → ℕ → ℕ
+gpr_sp s index = cond (eqb index 31) s.sp (s.x index)
+
+-- A write to register 31 is lost.
+abbrev pub set_gpr_zr : (index value : ℕ) → State → State
+set_gpr_zr index value s =
+    cond (eqb index 31) s (record s { x = update s.x index (wrap value) })
+
+-- A write to register 31 is to the stack pointer.
+abbrev pub set_gpr_sp : (index value : ℕ) → State → State
+set_gpr_sp index value s =
+    cond (eqb index 31) (record s { sp = wrap value }) (record s { x = update s.x index (wrap value) })
+
+abbrev pub set_vec : (index value : ℕ) → State → State
+set_vec index value s = record s { vec = update s.vec index (value % 2 ^ 128) }
+
+-- ## Control
+
+-- The next instruction is the one after.
+abbrev pub advance : State → State
+advance s = record s { pc = wrap (s.pc + 4) }
+
+abbrev pub jump : (target : ℕ) → State → State
+jump target s = record s { pc = wrap target }
+
+abbrev pub set_nzcv : Nzcv → State → State
+set_nzcv flags s = record s { nzcv = flags }
+
+-- ## Memory
+
+abbrev pub load_bytes : (count address : ℕ) → State → ℕ
+load_bytes count address s = load count address s.bytes
+
+abbrev pub store_bytes : (count address word : ℕ) → State → State
+store_bytes count address word s = record s { bytes = stored count address word s.bytes }
+
+-- ## Flags as a number, as `MRS` shows them: negative is bit 3, zero bit 2, carry bit 1, overflow bit 0.
+
+abbrev pub nzcv_number : Nzcv → ℕ
+nzcv_number f =
+    cond f.negative 8 0 + cond f.zero 4 0 + cond f.carry 2 0 + cond f.overflow 1 0
+
+abbrev pub nzcv_of : ℕ → Nzcv
+nzcv_of n = record {
+  negative = eqb (n / 8 % 2) 1;
+  zero = eqb (n / 4 % 2) 1;
+  carry = eqb (n / 2 % 2) 1;
+  overflow = eqb (n % 2) 1;
+}
+
+-- The all-zero state, which the harness fills in.
+abbrev pub blank : State
+blank = record {
+  x = λ _. 0;
+  sp = 0;
+  pc = 0;
+  nzcv = nzcv_of 0;
+  vec = λ _. 0;
+  tpidr = 0;
+  fpcr = 0;
+  fpsr = 0;
+  bytes = λ _. 0;
+}

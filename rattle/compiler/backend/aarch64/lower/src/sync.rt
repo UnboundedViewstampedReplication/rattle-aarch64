@@ -1,0 +1,88 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The instructions that threads synchronize by, in line: `Inst::Sync` (`xchg`, `xadd`, `cmpxchg` and
+//! the loads) as `ldar`, `swpal`, `ldaddal` and `casal`.
+//!
+//! x86-64 orders each of these against every other access, and AArch64 does so only where the
+//! instruction says so. A load is `ldar`, which holds back what follows and waits for the `stlr` and
+//! the `al` forms before it. The others acquire and release. All four are ordered with each other as
+//! `seq_cst` needs, and no more: a plain load or store near them can still move, which no atomic of
+//! Rattle's asks for. This is what the baseline does too (`baseline/README.md`).
+//!
+//! `swpal`, `ldaddal` and `casal` are of ARMv8.1, which the port requires.
+//!
+//! O3 has three uses of the exchange that need more than its own word. A `seq_cst` store is one, and the
+//! fence is one: the lowering of `Fence` swaps a byte of a local that nothing reads (`SwapAt { w: Width::W8 }`).
+//! An acquire and release exchange is taken as a full barrier, as the Linux kernel takes its fully ordered
+//! atomics (`ldaddal` and the like), so `swpalb` does for the fence what `xchg` does on x86-64. That
+//! rests on the kernel's reading of the architecture, and no test here can show it.
+//! The release store of `Target::ReleaseStore` is `stlr`, which `o3_emit` asks for by name, as it
+//! keeps the register that it stores.
+//!
+//! What each leaves, as x86-64's does:
+//!
+//! - `Load`: `reg` holds the word, zero-extended.
+//! - `Swap` and `Add`: `reg` holds the old word, zero-extended, where x86-64 writes only the low part. The
+//!   instruction before it cleared the rest.
+//! - `CompareSwap`: `rax` holds the old word, zero-extended, where `rax` held what was expected and `reg`
+//!   what to write.
+//!
+//! The flags are not left as x86-64's `lock xadd` and `cmpxchg` leave them, which the caller says by
+//! `Lower::forget` after it.
+
+use crate::memory::address_of;
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{ADDRESS, is_sp, real};
+use crate::state::State;
+use a64_assembler::{Address as Place, Assembler, AtomicOp, Instruction as A, Width as Access};
+use machine::{Reg, Width};
+use x64::{Mem, SyncOp};
+
+fn access(w: Width) -> Access {
+    match w {
+        Width::W8 => Access::Bits8,
+        Width::W16 => Access::Bits16,
+        Width::W32 => Access::Bits32,
+        Width::W64 => Access::Bits64,
+    }
+}
+
+fn is_named(m: Mem) -> bool {
+    match m {
+        Mem::Base { base, .. } => base.n < 16,
+        Mem::Indexed { base, index, .. } => base.n < 16 && index.n < 16,
+        Mem::Scaled { index, .. } => index.n < 16,
+    }
+}
+
+pub fn lower(asm: &mut Assembler, _st: State, op: SyncOp, w: Width, mem: Mem, reg: Reg) -> Result<(), Refusal> {
+    if reg.n >= 16 || !is_named(mem) {
+        return refuse(Why::Register);
+    }
+    let width = access(w);
+    let value = real(reg);
+    if is_sp(value) {
+        return refuse(Why::Operand);
+    }
+    // The instructions take a register that holds the address, and no offset.
+    let base = match mem {
+        Mem::Base { base, disp: 0 } => real(base),
+        _ => {
+            address_of(asm, ADDRESS, mem);
+            ADDRESS
+        }
+    };
+    let at = Place { base, offset: 0 };
+    match op {
+        SyncOp::Load => asm.emit(A::LoadAcquire(width, value, at)),
+        SyncOp::Swap => asm.emit(A::Atomic(AtomicOp::Swap, width, value, value, at)),
+        SyncOp::Add => asm.emit(A::Atomic(AtomicOp::FetchAdd, width, value, value, at)),
+        SyncOp::CompareSwap => {
+            // `rax` goes in as what is expected, and comes out as what was there.
+            let expected = real(Reg { n: 0 });
+            asm.emit(A::Atomic(AtomicOp::CompareSwap, width, expected, value, at));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the native assembler (`src/assembler.rt`) has written, in terms of where its code ends up.
+--
+-- It is the language of `x86/assembler/specs/Assembler.antt`, over AArch64's own instructions: every
+-- instruction is one word. A jump to a label is a word that `finish` fills in, and fails if the label
+-- is out of its reach. A conditional one has a word before it, which skips it when the condition is
+-- false. A reference to a symbol is a `b`, a `bl`, or an `adrp` and an `add`, whose fields the linker
+-- fills in (`Branch26`, `Page21` and `Low12`), and a branch that is too far goes to a veneer.
+--
+-- `aarch64/virtual/specs/Assembler.antt` is the same language over the virtual instructions. The two
+-- share `Loaded.antt`, so that they speak of the same `Linked` image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use encode, number, reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Branch, BranchIf, BranchIfNonzero, BranchIfZero,
+    BranchLink, Condition, Equal, Greater, GreaterOrEqual, Instruction, Less, LessOrEqual,
+    LoadAddress, LoadPage, Negative, NotEqual, NotNegative, Ordered, Register, Relative, RelativeOp,
+    Unordered
+from Rattle.a64_assembler.specs.Loaded use
+    ArePaged, HasText, IsLoaded, Linked, displace, veneer
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use AreInside, Code, distance, field_value, little_endian
+from Rattle.object.types use
+    Branch26, Low12, Page21, relocation-Field as Field, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol
+from RattleLemmas.Quantifiers use All
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Label : Type 0
+Label = ℕ
+
+-- A word that `finish` fills in, once it knows where the label is: the instruction that names it.
+pub record JumpWord : Type 0 where
+  pub offset : ℕ
+  pub op : RelativeOp
+  pub target : Label
+
+-- The jump that `jump` and `near_jump` note.
+abbrev pub jump_word : (offset : ℕ) → RelativeOp → Label → JumpWord
+jump_word offset op label = record { offset = offset; op = op; target = label }
+
+-- Code whose jumps are not yet filled in.
+pub record Draft : Type 0 where
+  pub code : Code
+  pub jumps : List JumpWord
+  pub labels : List (Option ℕ)  -- the offset of each label that is bound
+  pub failed : Bool  -- an instruction had no word, so finish refuses
+
+abbrev pub draft : Bytes → List (Relocation Symbol) → List JumpWord → List (Option ℕ) → Draft
+draft bytes relocations jumps labels = record {
+  code = record { bytes = bytes; relocations = relocations };
+  jumps = jumps;
+  labels = labels;
+  failed = false;
+}
+
+abbrev pub empty : Draft
+empty = draft [] [] [] []
+
+-- Every instruction is a word, unless its numbers don't fit it, and then it has no bytes.
+abbrev pub InRange : Instruction → Type 0
+InRange i = length (encode i) ≡ 4
+
+-- ## Filling in the jumps
+
+-- The word that a jump has once its label is `target` bytes from the start. It is empty if the label
+-- is too far, which `finish` refuses.
+abbrev pub jump_bytes : JumpWord → (target : ℕ) → Bytes
+jump_bytes j target = encode (Relative j.op (distance j.offset target))
+
+-- Writes the word of a jump over its placeholder.
+abbrev pub resolve_one : (Label → ℕ) → JumpWord → Bytes → Bytes
+resolve_one offset j bytes =
+    take j.offset bytes ++ jump_bytes j (offset j.target) ++ drop (j.offset + 4) bytes
+
+abbrev pub resolve : (Label → ℕ) → List JumpWord → Bytes → Bytes
+resolve offset [] bytes = bytes
+resolve offset (j ∷ rest) bytes = resolve offset rest (resolve_one offset j bytes)
+
+-- Each jump has a place for its word.
+abbrev pub JumpsInside : List JumpWord → (size : ℕ) → Type 0
+JumpsInside jumps size = All (λ j. j.offset + 4 ≤ size) jumps
+
+-- Each jump's label is near enough for the word.
+abbrev pub JumpsReach : (Label → ℕ) → List JumpWord → Type 0
+JumpsReach offset jumps = All (λ j. length (jump_bytes j (offset j.target)) ≡ 4) jumps
+
+pub record IsValid (draft : Draft) : Type 0 where
+  pub relocations : AreInside draft.code.relocations (length draft.code.bytes)
+  pub jumps : JumpsInside draft.jumps (length draft.code.bytes)
+  pub whole : length draft.code.bytes % 4 ≡ 0
+  pub labels : (label : Label) (offset : ℕ)
+      → get_elem? draft.labels label ≡ Some (Some offset)
+      → (offset ≤ length draft.code.bytes) × (offset < 2 ^ 31) × (offset % 4 ≡ 0)
+  -- A failure leaves a zero word, so that code that failed isn't empty.
+  pub marked : draft.failed ≡ true → 0 < length draft.code.bytes
+
+abbrev pub HasLabels : Linked → (base : ℕ) (offset : Label → ℕ) → Type 0
+HasLabels image base offset =
+    (label : Label)
+    → (base + offset label ≤ image.end) × (offset label < 2 ^ 31) × (offset label % 4 ≡ 0)
+
+-- Where the finished code is loaded, and where its labels are.
+pub record Placement : Type 0 where
+  pub image : Linked
+  pub base : ℕ
+  pub offset : Label → ℕ
+  pub has_label : HasLabels image base offset
+  pub is_aligned : base % 4 ≡ 0
+
+pub record IsPlaced (at : Placement) (draft : Draft) : Type 0 where
+  pub is_loaded :
+      IsLoaded at.image at.base
+        (record draft.code { bytes = resolve at.offset draft.jumps draft.code.bytes })
+  pub labels_agree : (label : Label) (offset : ℕ)
+      → get_elem? draft.labels label ≡ Some (Some offset)
+      → at.offset label ≡ offset
+  pub is_short : length draft.code.bytes < 2 ^ 31  -- longer code can't be finished
+  pub is_reached : JumpsReach at.offset draft.jumps  -- and nor can code with a jump that is too far
+  pub is_encoded : draft.failed ≡ false  -- nor code with an instruction that has no word
+
+-- ## Fragments
+
+-- A fact about the loaded code between two addresses.
+abbrev pub Fragment : Type 1
+Fragment = Placement → (from to : ℕ) → Type 0
+
+-- `new` is `old` followed by code that meets `fragment`, wherever it is placed.
+pub record Appends (old new : Draft) (fragment : Fragment) : Type 0 where
+  pub keeps : (at : Placement) → IsPlaced at new → IsPlaced at old
+  pub adds : (at : Placement)
+      → IsPlaced at new
+      → fragment at (at.base + length old.code.bytes) (at.base + length new.code.bytes)
+
+abbrev pub AddsAtMost : (old new : Draft) (bytes : ℕ) → Type 0
+AddsAtMost old new bytes = length new.code.bytes ≤ length old.code.bytes + bytes
+
+abbrev pub encode_all : List Instruction → Bytes
+encode_all [] = []
+encode_all (i ∷ rest) = encode i ++ encode_all rest
+
+-- `new` is `old` with the words of these instructions after its code, unless one of them has none.
+pub record Writes (old new : Draft) (words : List Instruction) : Type 0 where
+  pub jumps : new.jumps ≡ old.jumps
+  pub labels : new.labels ≡ old.labels
+  pub relocations : new.code.relocations ≡ old.code.relocations
+  pub stays_failed : old.failed ≡ true → new.failed ≡ true
+  pub words_of : new.failed ≡ false
+      → All InRange words × (new.code.bytes ≡ old.code.bytes ++ encode_all words)
+  pub size : length new.code.bytes ≡ length old.code.bytes + 4 * length words
+
+-- The code that starts at `base` meets `fragment`.
+pub record HasFragment (image : Linked) (base : ℕ) (fragment : Fragment) : Type 0 where
+  pub offset : Label → ℕ
+  pub has_label : HasLabels image base offset
+  pub is_aligned : base % 4 ≡ 0
+  pub to : ℕ
+  pub meets :
+      fragment
+        (record {
+          image = image;
+          base = base;
+          offset = offset;
+          has_label = has_label;
+          is_aligned = is_aligned;
+        })
+        base to
+
+abbrev pub Meets : Code → Fragment → Type 0
+Meets code fragment =
+    (image : Linked) (base : ℕ) → IsLoaded image base code → HasFragment image base fragment
+
+abbrev pub Nothing : Fragment
+Nothing at from to = to ≡ from
+
+infixr 20 ◌▹◌
+pub record ◌▹◌ (First Rest : Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub middle : ℕ
+  pub first : First at from middle
+  pub rest : Rest at middle to
+
+-- The bytes of the instruction, which are its word.
+pub record Is (i : Instruction) (at : Placement) (from to : ℕ) : Type 0 where
+  pub has_text : HasText at.image.text from (encode i)
+  pub ends : to ≡ from + length (encode i)
+  pub in_range : InRange i
+  pub is_aligned : from % 4 ≡ 0
+
+-- A branch or an address that names a place by its distance from the instruction's own start.
+abbrev pub RefersTo : RelativeOp → (address : ℕ) → Fragment
+RefersTo op address at from to =
+    (distance : ℕ) × Is (Relative op distance) at from to × (displace from distance ≡ address)
+
+-- The condition that holds when this one doesn't, which is what `inverse` does to its code.
+abbrev pub opposite : Condition → Condition
+opposite Equal = NotEqual
+opposite NotEqual = Equal
+opposite AboveOrEqual = Below
+opposite Below = AboveOrEqual
+opposite Negative = NotNegative
+opposite NotNegative = Negative
+opposite Unordered = Ordered
+opposite Ordered = Unordered
+opposite Above = BelowOrEqual
+opposite BelowOrEqual = Above
+opposite GreaterOrEqual = Less
+opposite Less = GreaterOrEqual
+opposite Greater = LessOrEqual
+opposite LessOrEqual = Greater
+
+-- The word that `jump` and `refer` write before a conditional branch, which steps over the branch
+-- itself (the `b` that follows, so 8 bytes on) when the condition is false. The others have none.
+abbrev pub Skips : RelativeOp → Fragment
+Skips (BranchIf c) = Is (Relative (BranchIf (opposite c)) 8)
+Skips (BranchIfZero r) = Is (Relative (BranchIfNonzero r) 8)
+Skips (BranchIfNonzero r) = Is (Relative (BranchIfZero r) 8)
+Skips _ = Nothing
+
+-- The word that `jump` writes before its own, which skips it when the condition is false.
+abbrev pub prefix : RelativeOp → List ℕ
+prefix (BranchIf c) = encode (Relative (BranchIf (opposite c)) 8)
+prefix (BranchIfZero r) = encode (Relative (BranchIfNonzero r) 8)
+prefix (BranchIfNonzero r) = encode (Relative (BranchIfZero r) 8)
+prefix _ = []
+
+-- That word is one. Only the registers of `cbz` and `cbnz` can deny it.
+abbrev pub Jumpable : RelativeOp → Type 0
+Jumpable (BranchIfZero r) = InRange (Relative (BranchIfNonzero r) 8)
+Jumpable (BranchIfNonzero r) = InRange (Relative (BranchIfZero r) 8)
+Jumpable _ = Unit
+
+-- The register whose address `refer` can load: `adrp` reads register 31 as zero and `add` as `sp`.
+abbrev pub Names : RelativeOp → Type 0
+Names (LoadAddress r) = number r < 31
+Names (LoadPage r) = number r < 31
+Names _ = Unit
+
+-- What the word that `finish` fills in is, for the operation that `jump` was given.
+abbrev pub jump_kind : RelativeOp → RelativeOp
+jump_kind BranchLink = BranchLink
+jump_kind (LoadAddress r) = LoadAddress r
+jump_kind (LoadPage r) = LoadAddress r
+jump_kind _ = Branch
+
+abbrev pub label_address : Placement → Label → ℕ
+label_address at label = at.base + at.offset label
+
+-- `jump`: any conditional branch is the skipping word and a `b`, so it reaches as far as a `b`.
+abbrev pub RefersToLabel : RelativeOp → Label → Fragment
+RefersToLabel op label at from to =
+    (Skips op ▹ RefersTo (jump_kind op) (label_address at label)) at from to
+
+-- `near_jump`: the one word, which reaches as far as its own field.
+abbrev pub RefersToLabelNear : RelativeOp → Label → Fragment
+RefersToLabelNear op label at = RefersTo op (label_address at label) at
+
+abbrev pub Binds : Label → Fragment
+Binds label at from to = (to ≡ from) × (label_address at label ≡ from)
+
+abbrev pub When : Bool → Fragment → Fragment
+When true fragment = fragment
+When false fragment = Nothing
+
+abbrev pub ForEach : (count : ℕ) → (ℕ → Fragment) → Fragment
+ForEach zero fragment = Nothing
+ForEach (suc i) fragment = ForEach i fragment ▹ fragment i
+
+pub record WithLabel (fragment : Label → Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub label : Label
+  pub code : fragment label at from to
+
+-- Code that is emitted only after checking a fact.
+pub record Given (Fact : Type 0) (fragment : Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub fact : Fact
+  pub code : fragment at from to
+
+-- ## Symbols
+
+-- The two words of `adrp r, address` and `add r, r, address`, at `from`, with the linker's fields.
+abbrev pub page_pair : Register → (from address : ℕ) → Bytes
+page_pair r from address =
+    little_endian 4 (0x9000_0000 + number r + field_value Page21 from address)
+    ++ little_endian 4 (0x9100_0000 + number r * 33 + field_value Low12 (from + 4) address)
+
+-- Nothing else changes: not another register, and not the flags.
+pub record LoadsPage (r : Register) (address : ℕ) (at : Placement) (from to : ℕ) : Type 0 where
+  pub has_text : HasText at.image.text from (page_pair r from address)
+  pub ends : to ≡ from + 8
+  pub is_paged : ArePaged from address
+  pub is_aligned : from % 4 ≡ 0
+
+-- The `adrp` alone: the address of the page of `address`, with the low 12 bits of `r` cleared.
+pub record LoadsPageOnly (r : Register) (address : ℕ) (at : Placement) (from to : ℕ) : Type 0 where
+  pub has_text :
+      HasText at.image.text from
+        (little_endian 4 (0x9000_0000 + number r + field_value Page21 from address))
+  pub ends : to ≡ from + 4
+  pub is_paged : ArePaged from address
+  pub is_aligned : from % 4 ≡ 0
+
+-- A veneer, which jumps to `address` and changes nothing but `x16`.
+pub record JumpsFar (address : ℕ) (at : Placement) (from to : ℕ) : Type 0 where
+  pub has_text : HasText at.image.text from (veneer from address)
+  pub ends : to ≡ from + 12
+  pub is_paged : ArePaged from address
+  pub is_aligned : from % 4 ≡ 0
+
+-- A call or a jump to a veneer.
+pub record GoesByVeneer (op : RelativeOp) (address : ℕ) (at : Placement) (from to : ℕ) : Type 0 where
+  pub veneer : ℕ
+  pub veneer_end : ℕ
+  pub leaves : RefersTo op veneer at from to
+  pub goes_on : JumpsFar address at veneer veneer_end
+
+-- Where the linker has no choice: the pair for an address, and a branch that reaches.
+abbrev pub RefersNear : RelativeOp → (address : ℕ) → Fragment
+RefersNear (LoadAddress r) address = LoadsPage r address
+RefersNear (LoadPage r) address = LoadsPageOnly r address
+RefersNear op address = RefersTo op address
+
+-- An address always has its page, which reaches 4 GiB, and has no veneer.
+abbrev pub RefersFar : RelativeOp → (address : ℕ) → Fragment
+RefersFar (LoadAddress _) address at from to = ⊥
+RefersFar (LoadPage _) address at from to = ⊥
+RefersFar op address at from to = GoesByVeneer op address at from to
+
+-- The linker picks one.
+pub data RefersToAddress (op : RelativeOp) (address : ℕ) (at : Placement) (from to : ℕ)
+    : Type 0 where
+  from_near : RefersNear op address at from to → RefersToAddress op address at from to
+  from_far : RefersFar op address at from to → RefersToAddress op address at from to
+
+-- What `refer` is given: the operation, with the same word before a conditional branch as `jump`.
+abbrev pub ref_kind : RelativeOp → RelativeOp
+ref_kind (LoadAddress r) = LoadAddress r
+ref_kind (LoadPage r) = LoadPage r
+ref_kind op = jump_kind op
+
+abbrev pub RefersToSymbol : RelativeOp → Symbol → Fragment
+RefersToSymbol op symbol at from to =
+    (Skips op ▹ RefersToAddress (ref_kind op) (at.image.address symbol)) at from to
+
+-- How far into what `refer` writes each field starts, and which it is.
+abbrev pub fields_for : RelativeOp → List (ℕ × Field)
+fields_for (LoadAddress _) = [ (0, Page21), (4, Low12) ]
+fields_for (LoadPage _) = [ (0, Page21) ]
+fields_for (BranchIf _) = [ (4, Branch26) ]
+fields_for (BranchIfZero _) = [ (4, Branch26) ]
+fields_for (BranchIfNonzero _) = [ (4, Branch26) ]
+fields_for _ = [ (0, Branch26) ]
+
+-- What `refer` writes: the bytes the linker fills in, and a relocation for each field.
+abbrev pub reference_bytes : RelativeOp → Bytes
+reference_bytes (LoadAddress r) =
+    little_endian 4 (0x90000000 + reg_field r) ++ little_endian 4 (0x91000000 + reg_field r * 33)
+reference_bytes (LoadPage r) = little_endian 4 (0x90000000 + reg_field r)
+reference_bytes BranchLink = little_endian 4 0x94000000
+reference_bytes op = prefix op ++ little_endian 4 0x14000000
+
+abbrev pub relocation_for : (start : ℕ) → Symbol → ℕ × Field → Relocation Symbol
+relocation_for start symbol entry =
+    record { offset = start + entry.0; field = entry.1; target = symbol }
+
+abbrev pub reference_relocations : (start : ℕ) → RelativeOp → Symbol → List (Relocation Symbol)
+reference_relocations start op symbol = map (relocation_for start symbol) (fields_for op)
+
+-- ## Joining two assemblers
+
+abbrev pub shifted : (start : ℕ) → Relocation Symbol → Relocation Symbol
+shifted start r = record r { offset = start + r.offset }
+
+abbrev pub Contains : Code → Fragment
+Contains code at from to = IsLoaded at.image from code
+
+-- Code with labels of its own. Nothing says where it ends, so it comes last.
+abbrev pub Separately : Fragment → Fragment
+Separately fragment at from to = HasFragment at.image from fragment
+
+abbrev pub offset_or_zero : Option (Option ℕ) → ℕ
+offset_or_zero (Some (Some offset)) = offset
+offset_or_zero _ = 0
+
+abbrev pub label_offset : List (Option ℕ) → Label → ℕ
+label_offset labels label = offset_or_zero (get_elem? labels label)

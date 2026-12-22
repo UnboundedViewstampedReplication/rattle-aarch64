@@ -1,0 +1,460 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Loads` for a linked image: what the linker writes for each definition of code, once mapped, is that
+-- code loaded at its symbol's address. The image is given in the shape of `link`'s `HasProgram`
+-- (`link/specs/Memory.antt`): a load address, an offset for each symbol, and the bytes of each
+-- definition as laid out. In an image that is not small, what is laid out is `with_veneers` of the
+-- code (`Code::with_stubs`), which `Veneered` takes back to the code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Detours use loaded_directly
+use Rattle.assembler.specs.Loaded as Loaded
+from Rattle.assembler.specs.Loaded use ArePaged, Arrives, HasText, IsLoaded, Linked
+from Rattle.link.specs.Link use is_code
+from Rattle.link.specs.Placement use Labels
+from Rattle.object.specs.Code use AreInside, Code, relocate, width
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Lemmas.Veneers use inside_veneered, length-veneered, start_of-is, stays_empty
+from Rattle.object.specs.Lemmas.Aarch64 use shifts_all_of_aligned
+from Rattle.object.specs.Lemmas.Relocate use relocate-shift
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.specs.Veneers use
+    branch_count, in_veneers, is_branch, kept, start_of, takes_veneers, veneer_size, veneered,
+    with_veneers
+from Rattle.object.types use
+    Address, AddressOrStub, Branch26, FarHigh, FarLow, Low12, Near, NearOrStub, Page21, WordHigh,
+    WordLow, contents-Contents as Kinds, relocation-Field as Field,
+    relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.x64_linking.specs.Lemmas.Functions use Loads
+from Rattle.x64_linking.specs.Lemmas.Veneered use is_loaded, split, unveneered, veneers_taken
+from Rattle.x64_linking.specs.Objects use AreAdjacent, Defines
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-head, All-nil, All-tail
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use IsTrue
+from RattleTables.Table use IsIn
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What is laid out
+
+-- How far the veneers of `link` may lie: AArch64's `DIRECT_REACH`, which is its `stubs-REACH`. The
+-- mounts of the native checks have x86-64's constants and `with_stubs`, so it is written out here, and
+-- `Relinked.laid_same` asks its caller that `with_stubs` uses it.
+abbrev pub veneer_reach : ℕ
+veneer_reach = 2 ^ 27 - 1
+
+pub reach_small : veneer_reach ≤ 2 ^ 27
+reach_small = omega
+
+-- The linker's stub pass, which it runs where the image is not small.
+abbrev pub laid_contents : (small : Bool) → Contents → Contents
+laid_contents false (Kinds.Code code) = Kinds.Code (with_veneers veneer_reach code)
+laid_contents _ contents = contents
+
+abbrev pub laid : (small : Bool) → Definition → Definition
+laid small it = record it { contents = laid_contents small it.contents }
+
+abbrev pub laid_code : (small : Bool) → Code → Code
+laid_code true code = code
+laid_code false code = with_veneers veneer_reach code
+
+pub laid_is : (small : Bool) (code : Code)
+    → laid_contents small (Kinds.Code code) ≡ Kinds.Code (laid_code small code)
+laid_is true _ = refl
+laid_is false _ = refl
+
+-- Empty code has no branch, so it stays empty.
+stays : (small : Bool) (code : Code) → length code.bytes ≡ 0
+    → length (laid_code small code).bytes ≡ 0
+stays true _ empty = empty
+stays false code empty = ap (λ (it : Code). length it.bytes) (stays_empty veneer_reach code empty) ∙ empty
+
+-- The relocations are branches, the two halves of an address in instructions, or the two halves of a
+-- distance in data, which the recipes have.
+abbrev pub IsAarch64 : Relocation Symbol → Type 0
+IsAarch64 r = (r.field ≡ Branch26)
+    ⊎ ((r.field ≡ Page21) ⊎ ((r.field ≡ Low12) ⊎ ((r.field ≡ WordLow) ⊎ (r.field ≡ WordHigh))))
+
+-- ## The fields that are not branches
+
+-- Two places within 2 GiB of the load address have their pages in an `adrp`'s reach.
+paged : (base place target : ℕ)
+    → base % 4096 ≡ 0
+    → place < 2 ^ 32
+    → target < 2 ^ 32
+    → ArePaged (base + place) (base + target)
+paged base place target aligned near far = omega only (aligned, near, far)
+
+width_positive : (field : Field) → 0 < width field
+width_positive (Address _) = omega
+width_positive (AddressOrStub _) = omega
+width_positive _ = omega
+
+-- A branch, at `start + r.offset`, that goes straight to its target.
+abbrev pub IsNear : (offset : Symbol → ℕ) → (start : ℕ) → Relocation Symbol → Type 0
+IsNear offset start r =
+    (r.offset % 4 ≡ 0) × (offset r.target % 4 ≡ 0)
+    × (offset r.target < start + r.offset + 2 ^ 27)
+    × (start + r.offset ≤ offset r.target + 2 ^ 27)
+
+mod _ (image : Linked) (base : ℕ) (offset : Symbol → ℕ) (page : base % 4096 ≡ 0)
+    (address_is : (symbol : Symbol) → image.address symbol ≡ base + offset symbol)
+    (start : ℕ) where
+  -- A field that is no branch arrives: a page's, since both are in the image; any other asks nothing.
+  plain_arrives : (r : Relocation Symbol) → IsAarch64 r
+      → is_branch r.field ≡ false
+      → start + r.offset < 2 ^ 32
+      → offset r.target < 2 ^ 32
+      → Arrives image (λ _. none) (base + start) r
+  plain_arrives r (inl is_branching) is_not _ _ =
+      absurd (cc only (is_not, ap is_branch is_branching))
+  plain_arrives r (inr (inl is_page)) _ near far =
+      λ _. subst⁻¹
+        (λ (field : Field).
+          Loaded.Reaches image none field (base + start + r.offset) (image.address r.target))
+        is_page
+        (subst⁻¹ (ArePaged (base + start + r.offset)) (address_is r.target)
+          (subst (λ place. ArePaged place (base + offset r.target))
+            (omega only)
+            (paged base (start + r.offset) (offset r.target) page near far)))
+  plain_arrives r (inr (inr (inl is_low))) _ _ _ =
+      λ limited. absurd (cc only (limited, ap Loaded.is_limited is_low))
+  plain_arrives r (inr (inr (inr (inl is_word)))) _ _ _ =
+      λ limited. absurd (cc only (limited, ap Loaded.is_limited is_word))
+  plain_arrives r (inr (inr (inr (inr is_word)))) _ _ _ =
+      λ limited. absurd (cc only (limited, ap Loaded.is_limited is_word))
+
+  -- Code as it is, with every branch in reach.
+  plain_all : (rs : List (Relocation Symbol)) (size : ℕ)
+      → start % 4 ≡ 0
+      → start + size ≤ 2 ^ 32
+      → All IsAarch64 rs
+      → All (λ (r : Relocation Symbol). r.offset + width r.field ≤ size) rs
+      → All (λ (r : Relocation Symbol). offset r.target < 2 ^ 32) rs
+      → All (λ (r : Relocation Symbol). is_branch r.field ≡ true → IsNear offset start r) rs
+      → All (Arrives image (λ _. none) (base + start)) rs
+  plain_all [] size _ _ _ _ _ _ = All-nil (Arrives image (λ _. none) (base + start))
+  plain_all (r ∷ rest) size word fits fields inside targets near =
+      let Inside : Relocation Symbol → Type 0 = λ r. r.offset + width r.field ≤ size in
+      let Target : Relocation Symbol → Type 0 = λ r. offset r.target < 2 ^ 32 in
+      let Close : Relocation Symbol → Type 0 = λ r. is_branch r.field ≡ true → IsNear offset start r in
+      let here = All-head Inside r rest inside in
+      let field = All-head IsAarch64 r rest fields in
+      let target = All-head Target r rest targets in
+      let first : Arrives image (λ _. none) (base + start) r =
+        split (is_branch r.field)
+          (λ is_it.
+            let reached = All-head Close r rest near is_it in
+            let is_field : r.field ≡ Branch26 = branch_field r field is_it in
+            λ _. subst⁻¹
+              (λ (it : Field).
+                Loaded.Reaches image none it (base + start + r.offset) (image.address r.target))
+              is_field
+              (subst⁻¹
+                (λ (to : ℕ).
+                  ((base + start + r.offset) % 4 ≡ 0) × (to % 4 ≡ 0)
+                  × (to < base + start + r.offset + 2 ^ 27)
+                  × (base + start + r.offset ≤ to + 2 ^ 27))
+                (address_is r.target)
+                (omega only (page, word, reached), omega only (page, reached), omega only reached,
+                  omega only reached)))
+          λ is_not.
+            plain_arrives r field is_not (omega only (here, fits, width_positive r.field)) target in
+      All-cons (Arrives image (λ _. none) (base + start)) r rest first
+        (plain_all rest size word fits (All-tail IsAarch64 r rest fields) (All-tail Inside r rest inside)
+          (All-tail Target r rest targets) (All-tail Close r rest near))
+    where
+      branch_field : (r : Relocation Symbol) → IsAarch64 r → is_branch r.field ≡ true
+          → r.field ≡ Branch26
+      branch_field _ (inl is_branching) _ = is_branching
+      branch_field r (inr (inl is_page)) is_it = absurd (cc only (is_it, ap is_branch is_page))
+      branch_field r (inr (inr (inl is_low))) is_it = absurd (cc only (is_it, ap is_branch is_low))
+      branch_field r (inr (inr (inr (inl is_word)))) is_it =
+          absurd (cc only (is_it, ap is_branch is_word))
+      branch_field r (inr (inr (inr (inr is_word)))) is_it =
+          absurd (cc only (is_it, ap is_branch is_word))
+
+  -- The relocations that stay.
+  kept_all : (rs : List (Relocation Symbol)) (size : ℕ)
+      → start + size ≤ 2 ^ 32
+      → All IsAarch64 rs
+      → All (λ (r : Relocation Symbol). r.offset + width r.field ≤ size) rs
+      → All (λ (r : Relocation Symbol). offset r.target < 2 ^ 32) rs
+      → All (Arrives image (λ _. none) (base + start)) (kept rs)
+  kept_all [] size _ _ _ _ = All-nil (Arrives image (λ _. none) (base + start))
+  kept_all (r ∷ rest) size fits fields inside targets =
+      let Inside : Relocation Symbol → Type 0 = λ r. r.offset + width r.field ≤ size in
+      let Target : Relocation Symbol → Type 0 = λ r. offset r.target < 2 ^ 32 in
+      let later =
+        kept_all rest size fits (All-tail IsAarch64 r rest fields) (All-tail Inside r rest inside)
+          (All-tail Target r rest targets) in
+      let here = All-head Inside r rest inside in
+      split (is_branch r.field)
+        (λ is_it.
+          subst⁻¹ (All (Arrives image (λ _. none) (base + start)))
+            (ap (λ (c : Bool). cond c (kept rest) (r ∷ kept rest)) is_it) later)
+        λ is_not.
+          subst⁻¹ (All (Arrives image (λ _. none) (base + start)))
+            (ap (λ (c : Bool). cond c (kept rest) (r ∷ kept rest)) is_not)
+            (All-cons (Arrives image (λ _. none) (base + start)) r (kept rest)
+              (plain_arrives r (All-head IsAarch64 r rest fields) is_not
+                (omega only (here, fits, width_positive r.field)) (All-head Target r rest targets))
+              later)
+
+  -- The two relocations of each veneer.
+  veneers_all : (at : ℕ) (rs : List (Relocation Symbol))
+      → start + at + veneer_size * branch_count rs ≤ 2 ^ 32
+      → All (λ (r : Relocation Symbol). offset r.target < 2 ^ 32) rs
+      → All (Arrives image (λ _. none) (base + start)) (in_veneers at rs)
+  veneers_all at [] _ _ = All-nil (Arrives image (λ _. none) (base + start))
+  veneers_all at (r ∷ rest) fits targets =
+      let Target : Relocation Symbol → Type 0 = λ r. offset r.target < 2 ^ 32 in
+      let others = All-tail Target r rest targets in
+      split (is_branch r.field)
+        (λ is_it.
+          let more : branch_count (r ∷ rest) ≡ suc (branch_count rest) =
+            ap (λ (c : Bool). cond c (suc (branch_count rest)) (branch_count rest)) is_it in
+          let room : start + at + veneer_size + veneer_size * branch_count rest ≤ 2 ^ 32 =
+            omega only (fits, more) in
+          let page_field : Relocation Symbol = record r { offset = at; field = Page21 } in
+          let low_field : Relocation Symbol = record r { offset = at + 4; field = Low12 } in
+          let first =
+            plain_arrives page_field (inr (inl refl)) refl (omega only room)
+              (All-head Target r rest targets) in
+          let second =
+            plain_arrives low_field (inr (inr (inl refl))) refl (omega only room)
+              (All-head Target r rest targets) in
+          subst⁻¹ (All (Arrives image (λ _. none) (base + start)))
+            (ap
+              (λ (c : Bool).
+                cond c
+                  (page_field ∷ low_field ∷ in_veneers (at + veneer_size) rest)
+                  (in_veneers at rest))
+              is_it)
+            (All-cons (Arrives image (λ _. none) (base + start)) page_field
+              (low_field ∷ in_veneers (at + veneer_size) rest) first
+              (All-cons (Arrives image (λ _. none) (base + start)) low_field
+                (in_veneers (at + veneer_size) rest) second
+                (veneers_all (at + veneer_size) rest (omega only room) others))))
+        λ is_not.
+          subst⁻¹ (All (Arrives image (λ _. none) (base + start)))
+            (ap
+              (λ (c : Bool).
+                cond c
+                  (record r { offset = at; field = Page21 }
+                    ∷ record r { offset = at + 4; field = Low12 }
+                    ∷ in_veneers (at + veneer_size) rest)
+                  (in_veneers at rest))
+              is_not)
+            (veneers_all at rest
+              (omega only
+                (fits,
+                  ap (λ (c : Bool). cond c (suc (branch_count rest)) (branch_count rest)) is_not))
+              others)
+
+all_join : {X : Type 0} (P : X → Type 0) (first rest : List X)
+    → All P first
+    → All P rest
+    → All P (first ++ rest)
+all_join P [] rest _ others = others
+all_join P (x ∷ first) rest these others =
+    All-cons P x (first ++ rest) (All-head P x first these)
+      (all_join P first rest (All-tail P x first these) others)
+
+-- ## What the image gives of each definition of code
+
+-- `code` is the compiler's, at `symbol`, and the linker laid out `laid_code small code` of it.
+pub record Written (image : Linked) (base : ℕ) (offset : Symbol → ℕ) (small : Bool) (symbol : Symbol)
+    (code : Code) : Type 0 where
+  pub has_text :
+      HasText image.text (base + offset symbol)
+        (relocate offset (offset symbol) (laid_code small code).relocations
+          (laid_code small code).bytes)
+  pub is_inside :
+      (image.start ≤ base + offset symbol)
+      × (base + offset symbol + length (laid_code small code).bytes ≤ image.end)
+  pub is_aligned : offset symbol % 4 ≡ 0
+  pub fits : offset symbol + length (laid_code small code).bytes ≤ 2 ^ 32
+  pub fields : All IsAarch64 code.relocations
+  pub has_room : AreInside code.relocations (length code.bytes)
+  pub targets : All (λ (r : Relocation Symbol). offset r.target < 2 ^ 32) code.relocations
+  pub branch_targets :
+      All (λ (r : Relocation Symbol). is_branch r.field ≡ true → offset r.target % 4 ≡ 0)
+        code.relocations
+  -- Where no veneer is made, each branch reaches.
+  pub direct : (small ≡ true) ⊎ (takes_veneers veneer_reach code ≡ false)
+      → All (λ (r : Relocation Symbol).
+          is_branch r.field ≡ true → IsNear offset (offset symbol) r) code.relocations
+
+mod _ (image : Linked) (base : ℕ) (offset : Symbol → ℕ) (page : base % 4096 ≡ 0)
+    (address_is : (symbol : Symbol) → image.address symbol ≡ base + offset symbol)
+    (small : Bool) (symbol : Symbol) (code : Code)
+    (written : Written image base offset small symbol code) where
+  -- The definition is loaded at its symbol's address.
+  pub written_is_loaded : IsLoaded image (image.address symbol) code
+  written_is_loaded =
+      subst⁻¹ (λ (at : ℕ). IsLoaded image at code) (address_is symbol) loaded
+    where
+      at_base : ℕ
+      at_base = base + offset symbol
+
+      -- The linker filled the code in for offsets; it is loaded at `base`.
+      shifted : (it : Code)
+          → HasText image.text at_base
+            (relocate offset (offset symbol) it.relocations it.bytes)
+          → HasText image.text at_base
+            (relocate image.address at_base it.relocations it.bytes)
+      shifted it text =
+          subst (HasText image.text at_base)
+            (sym (
+              ap (λ (address : Symbol → ℕ). relocate address at_base it.relocations it.bytes)
+                (fun_ext address_is)
+              ∙ relocate-shift base offset (offset symbol) it.relocations it.bytes
+                (shifts_all_of_aligned it.relocations base page)))
+            text
+
+      aligned : at_base % 4 ≡ 0
+      aligned = omega only (page, written.is_aligned)
+
+      as_is : (small ≡ true) ⊎ (takes_veneers veneer_reach code ≡ false)
+          → laid_code small code ≡ code
+          → IsLoaded image at_base code
+      as_is why same =
+          loaded_directly code
+            (subst (λ (it : Code). (image.start ≤ at_base) × (at_base + length it.bytes ≤ image.end))
+              same written.is_inside)
+            aligned
+            (shifted code
+              (subst
+                (λ (it : Code).
+                  HasText image.text at_base
+                    (relocate offset (offset symbol) it.relocations it.bytes))
+                same
+                written.has_text))
+            (plain_all image base offset page address_is (offset symbol) code.relocations
+              (length code.bytes)
+              written.is_aligned
+              (subst (λ (it : Code). offset symbol + length it.bytes ≤ 2 ^ 32) same written.fits)
+              written.fields
+              written.has_room
+              written.targets
+              (written.direct why))
+
+      veneered_is : takes_veneers veneer_reach code ≡ true
+          → laid_code small code ≡ with_veneers veneer_reach code
+          → IsLoaded image at_base code
+      veneered_is takes same =
+          let taken = veneers_taken veneer_reach code takes in
+          let rs = code.relocations in
+          let size = length code.bytes in
+          let start = start_of size in
+          let longer : length (veneered code).bytes ≡ start + veneer_size * branch_count rs =
+            length-veneered veneer_reach code takes in
+          let fits : offset symbol + length (veneered code).bytes ≤ 2 ^ 32 =
+            subst (λ (it : Code). offset symbol + length it.bytes ≤ 2 ^ 32) (same ∙ taken)
+              written.fits in
+          let word = start_of-is size in
+          let reached : All (Arrives image (λ _. none) at_base) (veneered code).relocations =
+            all_join (Arrives image (λ _. none) at_base) (kept rs) (in_veneers start rs)
+              (kept_all image base offset page address_is (offset symbol) rs size
+                (omega only (fits, longer, word)) written.fields written.has_room written.targets)
+              (veneers_all image base offset page address_is (offset symbol) start rs
+                (omega only (fits, longer)) written.targets) in
+          let branch_at : All (λ (r : Relocation Symbol).
+                is_branch r.field ≡ true → image.address r.target % 4 ≡ 0) rs =
+            λ k default is_index is_it.
+              omega only
+                (ap (λ (n : ℕ). n % 4) (address_is (get_or rs k default).target),
+                  page, written.branch_targets k default is_index is_it) in
+          is_loaded image at_base code veneer_reach reach_small
+            (subst (λ (it : Code). (image.start ≤ at_base) × (at_base + length it.bytes ≤ image.end))
+              same written.is_inside)
+            aligned
+            (shifted (with_veneers veneer_reach code)
+              (subst
+                (λ (it : Code).
+                  HasText image.text at_base
+                    (relocate offset (offset symbol) it.relocations it.bytes))
+                same
+                written.has_text))
+            (subst⁻¹ (λ (it : Code). All (Arrives image (λ _. none) at_base) it.relocations) taken
+              reached)
+            branch_at
+
+      by_size : (b : Bool) → small ≡ b → IsLoaded image at_base code
+      by_size true is_small = as_is (inl is_small) (ap (λ (b : Bool). laid_code b code) is_small)
+      by_size false is_big =
+          let same : laid_code small code ≡ with_veneers veneer_reach code =
+            ap (λ (b : Bool). laid_code b code) is_big in
+          split (takes_veneers veneer_reach code)
+            (λ takes. veneered_is takes same)
+            λ takes_none. as_is (inr takes_none) (same ∙ unveneered veneer_reach code takes_none)
+
+      loaded : IsLoaded image at_base code
+      loaded =
+          by_size small refl
+
+-- ## `Loads`
+
+-- Two definitions that are adjacent are so once laid out.
+adjacent_at : (small : Bool) (first next : Definition) (all : List Definition)
+    → AreAdjacent first next all
+    → (default : Definition)
+    → (k : ℕ) × (k + 1 < length (map (laid small) all))
+      × (get_or (map (laid small) all) k default ≡ laid small first)
+      × (get_or (map (laid small) all) (suc k) default ≡ laid small next)
+adjacent_at small _ _ (_ ∷ _ ∷ _) (inl same) _ =
+    (0, omega only, ap (laid small) same.0, ap (laid small) same.1)
+adjacent_at small first next (_ ∷ b ∷ rest) (inr later) default =
+    let (k, is_inside, is_first, is_next) =
+      adjacent_at small first next (b ∷ rest) later default in
+    (suc k, omega only is_inside, is_first, is_next)
+adjacent_at _ _ _ [] never _ = absurd never
+adjacent_at _ _ _ (_ ∷ []) never _ = absurd never
+
+mod _ (image : Linked) (base : ℕ) (offset : Symbol → ℕ) (page : base % 4096 ≡ 0)
+    (address_is : (symbol : Symbol) → image.address symbol ≡ base + offset symbol)
+    (small : Bool) (definitions : List Definition)
+    -- `HasItem` of each definition of code.
+    (written : (symbol : Symbol) (code : Code) → Defines definitions symbol (Kinds.Code code)
+      → Written image base offset small symbol code)
+    -- `HasProgram.has_labels`, of what was laid out.
+    (has_labels : (k : ℕ) (default : Definition)
+      → k + 1 < length (map (laid small) definitions)
+      → Labels offset
+          (get_or (map (laid small) definitions) k default)
+          (get_or (map (laid small) definitions) (k + 1) default)) where
+  pub loads : Loads image definitions
+  loads = record {
+    code = λ {symbol} {code} defines.
+        written_is_loaded image base offset page address_is small symbol code
+          (written symbol code defines);
+    empty = λ first next code adjacent first_is empty following next_is.
+        let (k, is_inside, is_first, is_next) =
+          adjacent_at small first next definitions adjacent first in
+        let after : get_or (map (laid small) definitions) (k + 1) first
+            ≡ get_or (map (laid small) definitions) (suc k) first =
+          ap (λ (n : ℕ). get_or (map (laid small) definitions) n first) (omega only) in
+        let labels : Labels offset (laid small first) (laid small next) =
+          subst (λ (it : Definition × Definition). Labels offset it.0 it.1)
+            (λ i. (is_first i, (after ∙ is_next) i))
+            (has_labels k first is_inside) in
+        let first_laid : (laid small first).contents ≡ Kinds.Code (laid_code small code) =
+          ap (laid_contents small) first_is ∙ laid_is small code in
+        let next_laid : (laid small next).contents ≡ Kinds.Code (laid_code small following) =
+          ap (laid_contents small) next_is ∙ laid_is small following in
+        let same =
+          labels
+            (rw first_laid)
+            (ap size_of first_laid ∙ stays small code empty)
+            (rw next_laid) in
+        address_is (symbol_of next)
+        ∙ ap (λ (n : ℕ). base + n) (sym same)
+        ∙ sym (address_is (symbol_of first));
+  }

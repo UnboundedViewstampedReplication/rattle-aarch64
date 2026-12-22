@@ -1,0 +1,312 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each line of standard input is a case: a number, and then items of a function, each ended by `;`. The
+//! output has the same number and the words that `assemble` writes, in hex, or `refused` and the number of
+//! the item that it could not write. `cases.py` makes the lines and runs the words.
+//!
+//! An item is a name and its tokens. `r3` is a register, `v2` a vector register, `b6,16` is `[rsi + 16]`,
+//! `x6,7,4,16` is `[rsi + rdi * 4 + 16]`, `s7,8,16` is `[rdi * 8 + 16]`, `i32,5` a number of 32 bits.
+//! `here N`, `jmp N`, `jcc C N`, `entry T N` and `addrof R N` name the label N, and `ret` and `jmpto R` end
+//! a block. The instructions are named as `cases.py` says.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![dialect(Rust)]
+
+use ids::{FnId, Label};
+use image::Image;
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
+use refusal::Outcome;
+use std::io::Read;
+use x64::{
+    AluOp, Coding, Cond, FloatOp, Inst, Mem, Op, PackedOp, Rm, SyncOp, Whole, Xm,
+};
+use x64_asm::{Code, Item};
+use x64_assemble::assemble;
+use x64_assemble::places::Places;
+
+fn fields(t: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for part in t[1..].split(',') {
+        out.push(part.parse::<i64>().unwrap());
+    }
+    out
+}
+
+fn reg(t: &str) -> Reg {
+    Reg { n: t[1..].parse::<u32>().unwrap() }
+}
+
+fn vreg(t: &str) -> Vreg {
+    Vreg { n: t[1..].parse::<u32>().unwrap() }
+}
+
+fn scale(n: i64) -> Scale {
+    match n {
+        1 => Scale::X1,
+        2 => Scale::X2,
+        4 => Scale::X4,
+        _ => Scale::X8,
+    }
+}
+
+fn mem(t: &str) -> Mem {
+    let f = fields(t);
+    match t.as_bytes()[0] {
+        b'b' => Mem::Base { base: Reg { n: f[0] as u32 }, disp: f[1] as i32 },
+        b'x' => Mem::Indexed {
+            base: Reg { n: f[0] as u32 },
+            index: Reg { n: f[1] as u32 },
+            scale: scale(f[2]),
+            disp: f[3] as i32,
+        },
+        _ => Mem::Scaled { index: Reg { n: f[0] as u32 }, scale: scale(f[1]), disp: f[2] as i32 },
+    }
+}
+
+fn rm(t: &str) -> Rm {
+    if t.as_bytes()[0] == b'r' {
+        Rm::Reg { reg: reg(t) }
+    } else {
+        Rm::Mem { mem: mem(t) }
+    }
+}
+
+fn xm(t: &str) -> Xm {
+    if t.as_bytes()[0] == b'v' {
+        Xm::Xmm { xmm: vreg(t) }
+    } else {
+        Xm::Mem { mem: mem(t) }
+    }
+}
+
+fn width(t: &str) -> Width {
+    match t {
+        "w8" => Width::W8,
+        "w16" => Width::W16,
+        "w32" => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+fn size(t: &str) -> Size {
+    if t == "s32" { Size::S32 } else { Size::S64 }
+}
+
+fn float(t: &str) -> Float {
+    if t == "f32" { Float::F32 } else { Float::F64 }
+}
+
+fn cond(t: &str) -> Cond {
+    match t {
+        "o" => Cond::O,
+        "no" => Cond::No,
+        "b" => Cond::B,
+        "ae" => Cond::Ae,
+        "e" => Cond::E,
+        "ne" => Cond::Ne,
+        "be" => Cond::Be,
+        "a" => Cond::A,
+        "s" => Cond::S,
+        "ns" => Cond::Ns,
+        "p" => Cond::P,
+        "np" => Cond::Np,
+        "l" => Cond::L,
+        "ge" => Cond::Ge,
+        "le" => Cond::Le,
+        _ => Cond::G,
+    }
+}
+
+fn alu_op(t: &str) -> AluOp {
+    match t {
+        "add" => AluOp::Add,
+        "or" => AluOp::Or,
+        "and" => AluOp::And,
+        "sub" => AluOp::Sub,
+        "xor" => AluOp::Xor,
+        "cmp" => AluOp::Cmp,
+        "adc" => AluOp::Adc,
+        _ => AluOp::Sbb,
+    }
+}
+
+fn label(t: &str) -> Label {
+    Label { id: t.parse::<u32>().unwrap() }
+}
+
+fn op_item(op: Op) -> Item {
+    Item::Inst { inst: Inst::Op { coding: Coding::Vex, op } }
+}
+
+fn arith(name: &str) -> FloatOp {
+    match name {
+        "add" => FloatOp::Add,
+        "sub" => FloatOp::Sub,
+        "mul" => FloatOp::Mul,
+        "div" => FloatOp::Div,
+        "sqrt" => FloatOp::Of { op: FloatUn::Sqrt },
+        "trunc" => FloatOp::Of { op: FloatUn::Trunc },
+        "floor" => FloatOp::Of { op: FloatUn::Floor },
+        "ceil" => FloatOp::Of { op: FloatUn::Ceil },
+        "round" => FloatOp::Of { op: FloatUn::Round },
+        _ => FloatOp::Of { op: FloatUn::RoundEven },
+    }
+}
+
+/// The item that the tokens spell.
+fn item_of(t: &[&str]) -> Option<Item> {
+    let item = match t[0] {
+        "here" => Item::Here { label: label(t[1]) },
+        "jmp" => Item::Jmp { to: label(t[1]) },
+        "jcc" => Item::Jcc { cond: cond(t[1]), to: label(t[2]) },
+        "entry" => Item::Entry { table: label(t[1]), to: label(t[2]) },
+        "addrof" => Item::AddrOf { dst: reg(t[1]), label: label(t[2]) },
+        "enter" => Item::Enter { size: t[1].parse::<u32>().unwrap(), link: t[2] == "1" },
+        "leave" => Item::Leave { size: t[1].parse::<u32>().unwrap(), link: t[2] == "1" },
+        "lea" => op_item(Op::Lea { s: size(t[1]), dst: reg(t[2]), src: mem(t[3]) }),
+        "ret" => Item::Inst { inst: Inst::Ret },
+        "jmpto" => Item::Inst { inst: Inst::JmpTo { target: reg(t[1]) } },
+        "pause" => Item::Inst { inst: Inst::Pause },
+        "sync" => Item::Inst {
+            inst: Inst::Sync {
+                op: match t[1] {
+                    "load" => SyncOp::Load,
+                    "swap" => SyncOp::Swap,
+                    "add" => SyncOp::Add,
+                    _ => SyncOp::CompareSwap,
+                },
+                w: width(t[2]),
+                mem: mem(t[3]),
+                reg: reg(t[4]),
+            },
+        },
+        // The scalar steps that tests of the flags need.
+        "const" => op_item(Op::Const { dst: reg(t[1]), value: t[2].parse::<i64>().unwrap() as u64 }),
+        "mov" => op_item(Op::Mov { s: size(t[1]), dst: reg(t[2]), src: rm(t[3]) }),
+        "movsxd" => op_item(Op::Movsxd { dst: reg(t[1]), src: rm(t[2]) }),
+        "alu" => op_item(Op::Alu { op: alu_op(t[1]), w: width(t[2]), dst: reg(t[3]), src: rm(t[4]) }),
+        "set" => op_item(Op::Set { cond: cond(t[1]), dst: rm(t[2]) }),
+        "cmov" => op_item(Op::Cmov { cond: cond(t[1]), s: size(t[2]), dst: reg(t[3]), src: rm(t[4]) }),
+        "store" => op_item(Op::Store { w: width(t[1]), dst: mem(t[2]), src: reg(t[3]) }),
+        // Floats.
+        "fload" => op_item(Op::FloatLoad { f: float(t[1]), dst: vreg(t[2]), src: mem(t[3]) }),
+        "fstore" => op_item(Op::FloatStore { f: float(t[1]), dst: mem(t[2]), src: vreg(t[3]) }),
+        "movaps" => op_item(Op::Movaps { dst: vreg(t[1]), src: vreg(t[2]) }),
+        "vload" => op_item(Op::VecLoad { dst: vreg(t[1]), src: mem(t[2]) }),
+        "vstore" => op_item(Op::VecStore { dst: mem(t[1]), src: vreg(t[2]) }),
+        "toxmm" => op_item(Op::ToXmm { s: size(t[1]), dst: vreg(t[2]), src: reg(t[3]) }),
+        "fromxmm" => op_item(Op::FromXmm { s: size(t[1]), dst: reg(t[2]), src: vreg(t[3]) }),
+        "farith" => op_item(Op::FloatArith {
+            op: arith(t[1]),
+            f: float(t[2]),
+            dst: vreg(t[3]),
+            first: vreg(t[4]),
+            src: xm(t[5]),
+        }),
+        "fma" => op_item(Op::Fma { f: float(t[1]), dst: vreg(t[2]), first: vreg(t[3]), src: xm(t[4]) }),
+        "ucomis" => op_item(Op::Ucomis { f: float(t[1]), a: vreg(t[2]), b: xm(t[3]) }),
+        "i2f" => op_item(Op::IntToFloat {
+            f: float(t[1]),
+            s: size(t[2]),
+            dst: vreg(t[3]),
+            first: vreg(t[3]),
+            src: rm(t[4]),
+        }),
+        "f2i" => op_item(Op::FloatToInt { f: float(t[1]), s: size(t[2]), dst: reg(t[3]), src: xm(t[4]) }),
+        "f2f" => op_item(Op::FloatToFloat { to: float(t[1]), dst: vreg(t[2]), first: vreg(t[2]), src: xm(t[3]) }),
+        "xorps" | "andps" | "andnps" | "orps" => op_item(Op::Vector {
+            by: Whole::Packed {
+                op: match t[0] {
+                    "xorps" => PackedOp::Xorps,
+                    "andps" => PackedOp::Andps,
+                    "andnps" => PackedOp::Andnps,
+                    _ => PackedOp::Orps,
+                },
+            },
+            dst: vreg(t[1]),
+            first: vreg(t[2]),
+            src: xm(t[3]),
+        }),
+        _ => return None,
+    };
+    Some(item)
+}
+
+/// The tables that `assemble` works in, which are large, and zeros are valid values for their fields.
+struct Tables {
+    code: Vec<Code>,
+    places: Vec<Places>,
+    image: Vec<Image>,
+}
+
+fn run(line: &str, tables: &mut Tables) -> String {
+    let mut tokens = line.split_whitespace();
+    let id = tokens.next().unwrap();
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for t in tokens {
+        if t == ";" {
+            groups.push(current);
+            current = Vec::new();
+        } else {
+            current.push(t);
+        }
+    }
+    let code = &mut tables.code[0];
+    let mut labels = 0;
+    for (k, g) in groups.iter().enumerate() {
+        let item = match item_of(g) {
+            Some(item) => item,
+            None => return format!("{id} unknown {}", g[0]),
+        };
+        match item {
+            Item::Here { label } => labels = labels.max(label.id + 1),
+            Item::Jmp { to } | Item::Jcc { to, .. } => labels = labels.max(to.id + 1),
+            Item::Entry { table, to } => labels = labels.max(table.id.max(to.id) + 1),
+            Item::AddrOf { label, .. } => labels = labels.max(label.id + 1),
+            _ => {}
+        }
+        code.items[k] = item;
+    }
+    code.nitems = groups.len();
+    code.nlabels = labels as usize;
+    code.frame = 16;
+    let image = &mut tables.image[0];
+    image.len = 0;
+    let mut bytes: Vec<u8> = vec![0; (groups.len() + 1) * 255 + 64];
+    let outcome = assemble(code, FnId { id: 0 }, &mut tables.places[0], &mut bytes, image);
+    if let Outcome::Refused { detail, .. } = outcome {
+        return format!("{id} refused {detail}");
+    }
+    let at = image.placed[0].at as usize;
+    let len = image.placed[0].len as usize;
+    let mut s = format!("{id} ok");
+    let mut k = 0;
+    while k < len {
+        let w = (bytes[at + k] as u32)
+            | ((bytes[at + k + 1] as u32) << 8)
+            | ((bytes[at + k + 2] as u32) << 16)
+            | ((bytes[at + k + 3] as u32) << 24);
+        s.push_str(&format!(" {w:08x}"));
+        k += 4;
+    }
+    s
+}
+
+#[unconfined]
+fn main() {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap();
+    let mut tables = Tables {
+        code: unsafe { Vec::one_zeroed() },
+        places: unsafe { Vec::one_zeroed() },
+        image: unsafe { Vec::one_zeroed() },
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        println!("{}", run(line, &mut tables));
+    }
+}

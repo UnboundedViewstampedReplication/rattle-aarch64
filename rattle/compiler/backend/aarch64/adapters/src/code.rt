@@ -1,0 +1,682 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An adapter's code. It saves the registers that it was given, and then fills its callee's slots.
+//!
+//! A call to C has one frame. From `x29` down, it has the return address, a word, the saved registers
+//! (`x0` to `x7`, `d0` to `d7`, and a word more), and then the room for a large result, for copies of
+//! what C takes by address, and for C's stack arguments, at `sp`.
+//!
+//! A call from C is in two parts. The first runs on C's stack. It saves the registers there, in the
+//! same order, and goes to `_enter`, with `x16` at the second part. `_enter` calls that part with `x6`
+//! at the saved registers, on this stack or on another. The second part has a frame of the same kind,
+//! but for the saved registers, which it reaches through `x6`, kept in the word above its `x29`.
+
+use crate::classes::Value;
+use crate::plan::{Part, Piece, Plan, Slot, aligned};
+use a64_assembler::AluOp::{Add, Or, Sub, SubFlags};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{
+    Alu, AluImm, CallIndirect, FromFp, Load, LoadFp, LoadPair, Mov, MovKeep, MovNot, MovZero, Nop,
+    Relative, Ret, Select, ShiftImm, SignExtend, Store, StoreFp, StorePair, ToFp, ZeroExtend,
+};
+use a64_assembler::Register::{
+    Sp, Zr, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X15, X16, X17, X27, X29, X30,
+};
+use a64_assembler::RelativeOp::{Branch, BranchIf, BranchLink, LoadAddress};
+use a64_assembler::{
+    Address, Assembler, Fp, Instruction, PairMode, Precision, Register, RelativeOp, ShiftOp, Width,
+};
+use base::ItemId;
+use limits::MAX_TYPE_BYTES;
+use object::{Code, Runtime, Symbol};
+
+/// What the first part of an adapter that C calls saves on C's stack, below its arguments: `x0` to
+/// `x7`, then `d0` to `d7`, then `x8`, and a word of padding.
+pub const RED_ZONE_BYTES: i32 = 144;
+
+/// Where in those bytes the floats are, and `x8`, which has the address for a large result.
+const SAVED_FLOATS: i32 = 64;
+
+const SAVED_RESULT_ADDRESS: i32 = 128;
+
+/// In a call to C, the saved registers start this far from `x29`.
+const SAVED: i32 = -160;
+
+/// The word that keeps where the saved registers are, in a call from C.
+const SAVED_ADDRESS: i32 = -8;
+
+/// What a frame has between its saved registers and its `x29`, and the registers' room.
+const TO_C_TAIL: u64 = 160;
+
+const FROM_C_TAIL: u64 = 16;
+
+/// Rattle gives a result of up to 56 bytes back in these registers.
+const RESULT_WORDS: [Register; 7] = [X9, X2, X3, X1, X0, X4, X5];
+
+/// The distance from the instruction that loads the second part's address to that part.
+const SECOND_PART_BYTES: u32 = 8;
+
+/// An address for an empty slice of any type.
+const DANGLING: u16 = 4096;
+
+/// AAPCS64 has no count of float registers for a variadic function, so this does nothing. It is for a
+/// stub or a call through a pointer, where the x86-64 convention needs one.
+pub fn bound_floats() -> Instruction {
+    Nop
+}
+
+/// Rattle calls this, and it calls a C function, or else its own first argument.
+pub fn call(plan: &Plan, callee: Option<ItemId>) -> Option<Code> {
+    let mut adapter = Adapter::new(plan, Direction::ToC);
+    adapter.open_frame()?;
+    adapter.save_arguments();
+    adapter.pass_arguments();
+
+    if let Some(id) = callee {
+        adapter.call(Symbol::Function(id));
+    } else {
+        adapter.read(X16, Slot::Word(0));
+        adapter.emit(CallIndirect(X16));
+    }
+    adapter.finish()
+}
+
+/// C calls this, and it calls a Rattle function.
+pub fn entry(plan: &Plan, function: ItemId) -> Option<Code> {
+    let mut adapter = Adapter::new(plan, Direction::FromC);
+    adapter.save_on_c_stack();
+    adapter.emit(Relative(LoadAddress(X16), SECOND_PART_BYTES));
+    adapter.steps.push(Step::Jump(crate::enter().symbol()));
+
+    adapter.open_frame()?;
+    adapter.pass_arguments();
+    adapter.call(Symbol::Function(function));
+    adapter.finish()
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    ToC,
+    FromC,
+}
+
+#[derive(Drop)]
+struct Adapter<'a> {
+    steps: Vec<Step>,
+    plan: &'a Plan,
+    direction: Direction,
+    /// Where from `sp` the frame has room for copies, or for what C's floats make, and for a result.
+    copies: u64,
+    result: u64,
+}
+
+impl<'a> Adapter<'a> {
+    fn new(plan: &'a Plan, direction: Direction) -> Self {
+        Adapter {
+            steps: Vec::new(),
+            plan,
+            direction,
+            copies: 0,
+            result: 0,
+        }
+    }
+
+    fn emit(&mut self, instruction: Instruction) {
+        self.steps.push(Step::Emit(instruction));
+    }
+
+    fn call(&mut self, symbol: Symbol) {
+        self.steps.push(Step::Call(symbol));
+    }
+
+    /// The sizes of the frame's parts, and of the whole. A frame is a multiple of 16 bytes.
+    fn layout(&self) -> Option<(u64, u64, u64)> {
+        let plan = self.plan;
+        let ((ours, theirs), (copies, buffers)) =
+            (plan.arguments.stack_bytes(), plan.arguments.room_bytes());
+        let (outgoing, room, tail) = match self.direction {
+            Direction::ToC => (theirs, copies, TO_C_TAIL),
+            Direction::FromC => (ours, buffers, FROM_C_TAIL),
+        };
+        let results_in_memory = if plan.in_memory {
+            aligned(plan.returned.size)
+        } else {
+            0
+        };
+
+        let copies_at = aligned(outgoing);
+        let result_at = copies_at.saturating_add(aligned(room));
+        let size = result_at.saturating_add(results_in_memory).saturating_add(tail);
+        if size > MAX_TYPE_BYTES || outgoing > MAX_TYPE_BYTES {
+            return None;
+        }
+        Some((copies_at, result_at, size))
+    }
+
+    fn open_frame(&mut self) -> Option<()> {
+        let (copies, result, size) = self.layout()?;
+        self.copies = copies;
+        self.result = result;
+
+        self.emit(StorePair(PairMode::PreIndex, X29, X30, at(Sp, -16)));
+        self.emit(Mov(X29, Sp));
+        if size < 4096 {
+            self.emit(AluImm(Sub, X17, Sp, size as u16, false));
+        } else {
+            constant(&mut self.steps, X16, size);
+            self.emit(Mov(X17, Sp));
+            self.emit(Alu(Sub, X17, X17, X16));
+        }
+
+        // This is signed, so it also catches a frame that would start below address 0.
+        self.emit(Alu(SubFlags, Zr, X17, X27));
+        self.steps.push(Step::Overflow);
+        self.emit(Mov(Sp, X17));
+        if let Direction::FromC = self.direction {
+            self.emit(Store(Width::Bits64, at(X29, SAVED_ADDRESS), X6));
+        }
+        Some(())
+    }
+
+    /// In a call to C, these are all in the frame, so the arguments' registers are free.
+    fn save_arguments(&mut self) {
+        for pair in 0..4u8 {
+            let (first, second) = (word_register(2 * pair), word_register(2 * pair + 1));
+            self.emit(StorePair(PairMode::Offset, first, second, at(X29, SAVED + 16 * pair as i32)));
+        }
+        for index in 0..8u8 {
+            let place = at(X29, SAVED + SAVED_FLOATS + 8 * index as i32);
+            self.emit(StoreFp(Precision::Double, place, float_register(index)));
+        }
+    }
+
+    /// The first part of an adapter that C calls.
+    fn save_on_c_stack(&mut self) {
+        self.emit(AluImm(Sub, Sp, Sp, RED_ZONE_BYTES as u16, false));
+        for pair in 0..4u8 {
+            let (first, second) = (word_register(2 * pair), word_register(2 * pair + 1));
+            self.emit(StorePair(PairMode::Offset, first, second, at(Sp, 16 * pair as i32)));
+        }
+        for index in 0..8u8 {
+            let place = at(Sp, SAVED_FLOATS + 8 * index as i32);
+            self.emit(StoreFp(Precision::Double, place, float_register(index)));
+        }
+        self.emit(Store(Width::Bits64, at(Sp, SAVED_RESULT_ADDRESS), X8));
+    }
+
+    fn pass_arguments(&mut self) {
+        let plan = self.plan;
+        // A copy takes argument registers, so these come before any is filled.
+        if let Direction::ToC = self.direction {
+            'copy: for &piece in plan.arguments.as_slice() {
+                self.copy_if_large(piece);
+            }
+        }
+        'pass: for &piece in plan.arguments.as_slice() {
+            self.pass(piece);
+        }
+
+        match self.direction {
+            Direction::ToC if plan.in_memory => point(&mut self.steps, X8, Sp, self.result),
+            Direction::FromC if plan.in_our_memory => point(&mut self.steps, X7, Sp, self.result),
+            _ => {}
+        }
+    }
+
+    /// Makes what C is to take by address, or on its stack, from the value that ours points to.
+    fn copy_if_large(&mut self, piece: Piece) {
+        match (piece.part, piece.theirs) {
+            (Part::Copy, _) => {
+                self.read(X1, piece.ours);
+                point(&mut self.steps, X0, Sp, self.copies.saturating_add(piece.copy));
+                self.copy(piece.value.size);
+            }
+            (Part::Memory, Slot::Stack(offset)) => {
+                self.read(X1, piece.ours);
+                point(&mut self.steps, X0, Sp, offset);
+                self.copy(piece.value.size);
+            }
+            _ => {}
+        }
+    }
+
+    fn pass(&mut self, piece: Piece) {
+        match self.direction {
+            Direction::ToC => self.pass_to_c(piece),
+            Direction::FromC => self.pass_from_c(piece),
+        }
+    }
+
+    fn pass_to_c(&mut self, piece: Piece) {
+        let carrier = argument_register(piece.theirs);
+        match piece.part {
+            Part::Whole => {
+                self.read(carrier, piece.ours);
+                self.extend(carrier, carrier, piece.value);
+                self.deliver(piece.theirs, carrier);
+            }
+            Part::Single => {
+                self.read(X16, piece.ours);
+                self.emit(ToFp(Precision::Single, float_register(float_index(piece.theirs)), X16));
+            }
+            Part::Pair => {
+                let first = float_index(piece.theirs);
+                self.read(X16, piece.ours);
+                self.emit(ToFp(Precision::Single, float_register(first), X16));
+                self.emit(ShiftImm(ShiftOp::Right, X16, X16, 32));
+                self.emit(ToFp(Precision::Single, float_register(first.saturating_add(1)), X16));
+            }
+            Part::Member(index) => {
+                self.read(X16, piece.ours);
+                let member = at(X16, 8 * index as i32);
+                self.emit(LoadFp(Precision::Double, float_register(float_index(piece.theirs)), member));
+            }
+            Part::Copy => {
+                point(&mut self.steps, carrier, Sp, self.copies.saturating_add(piece.copy));
+                self.deliver(piece.theirs, carrier);
+            }
+            Part::Memory => {}
+        }
+    }
+
+    fn pass_from_c(&mut self, piece: Piece) {
+        let carrier = argument_register(piece.ours);
+        match piece.part {
+            Part::Whole | Part::Copy => {
+                self.read(carrier, piece.theirs);
+                if let Part::Whole = piece.part {
+                    self.extend(carrier, carrier, piece.value);
+                }
+                if piece.value.starts_slice {
+                    self.emit(MovZero(X17, DANGLING, 0));
+                    self.emit(AluImm(SubFlags, Zr, carrier, 0, false));
+                    self.emit(Select(Condition::Equal, carrier, X17, carrier));
+                }
+                self.deliver(piece.ours, carrier);
+            }
+            Part::Single => {
+                let low = self.home(piece.theirs, X15);
+                self.emit(Load(Width::Bits32, carrier, low));
+                self.deliver(piece.ours, carrier);
+            }
+            Part::Pair => {
+                let low = self.home(piece.theirs, X15);
+                self.emit(Load(Width::Bits32, carrier, low));
+                let high = self.home(next_float(piece.theirs), X15);
+                self.emit(Load(Width::Bits32, X17, high));
+                self.emit(ShiftImm(ShiftOp::Left, X17, X17, 32));
+                self.emit(Alu(Or, carrier, carrier, X17));
+                self.deliver(piece.ours, carrier);
+            }
+            Part::Member(index) => {
+                let from = self.home(piece.theirs, X15);
+                self.emit(LoadFp(Precision::Double, Fp::V16, from));
+                let place = address(&mut self.steps, Sp, self.copies.saturating_add(piece.copy).saturating_add(8 * index as u64), X15);
+                self.emit(StoreFp(Precision::Double, place, Fp::V16));
+                point(&mut self.steps, carrier, Sp, self.copies.saturating_add(piece.copy));
+                self.deliver(piece.ours, carrier);
+            }
+            Part::Memory => {
+                if let Slot::Stack(offset) = piece.theirs {
+                    self.emit(Load(Width::Bits64, X15, at(X29, SAVED_ADDRESS)));
+                    point(&mut self.steps, carrier, X15, (RED_ZONE_BYTES as u64).saturating_add(offset));
+                }
+                self.deliver(piece.ours, carrier);
+            }
+        }
+    }
+
+    /// Where a word that the adapter was given lies, once it is saved. This may set `scratch`, which
+    /// isn't `x17`.
+    fn home(&mut self, slot: Slot, scratch: Register) -> Address {
+        match slot {
+            Slot::Word(index) => self.saved(8 * index as i32, scratch),
+            Slot::Float(index) => self.saved(SAVED_FLOATS + 8 * index as i32, scratch),
+            Slot::Stack(offset) => match self.direction {
+                Direction::ToC => address(&mut self.steps, X29, offset.saturating_add(16), scratch),
+                Direction::FromC => {
+                    self.emit(Load(Width::Bits64, scratch, at(X29, SAVED_ADDRESS)));
+                    address(&mut self.steps, scratch, (RED_ZONE_BYTES as u64).saturating_add(offset), scratch)
+                }
+            },
+        }
+    }
+
+    fn saved(&mut self, offset: i32, scratch: Register) -> Address {
+        match self.direction {
+            Direction::ToC => at(X29, SAVED.saturating_add(offset)),
+            Direction::FromC => {
+                self.emit(Load(Width::Bits64, scratch, at(X29, SAVED_ADDRESS)));
+                at(scratch, offset)
+            }
+        }
+    }
+
+    /// `to` isn't `x17`.
+    fn read(&mut self, to: Register, slot: Slot) {
+        let word = self.home(slot, to);
+        self.emit(Load(Width::Bits64, to, word));
+    }
+
+    /// Some compilers expect a narrow number to be extended, and others leave any bits above it. So
+    /// each side gets a number that is extended, and a bool that is 0 or 1.
+    fn extend(&mut self, to: Register, from: Register, value: Value) {
+        if value.is_bool {
+            self.emit(ShiftImm(ShiftOp::Left, to, from, 63));
+            self.emit(ShiftImm(ShiftOp::Right, to, to, 63));
+            return;
+        }
+        let width = match value.size {
+            1 => Width::Bits8,
+            2 => Width::Bits16,
+            4 => Width::Bits32,
+            _ => {
+                if from as u32 != to as u32 {
+                    self.emit(Mov(to, from));
+                }
+                return;
+            }
+        };
+        self.emit(if value.is_signed {
+            SignExtend(to, from, width)
+        } else {
+            ZeroExtend(to, from, width)
+        });
+    }
+
+    /// `carrier` carries a word that goes to the slot. A float slot or a stack slot isn't a register
+    /// that carries.
+    fn deliver(&mut self, slot: Slot, carrier: Register) {
+        match slot {
+            Slot::Word(_) => {}
+            Slot::Float(index) => {
+                self.emit(ToFp(Precision::Double, float_register(index), carrier));
+            }
+            Slot::Stack(offset) => {
+                let word = address(&mut self.steps, Sp, offset, X15);
+                self.emit(Store(Width::Bits64, word, carrier));
+            }
+        }
+    }
+
+    /// From `x1` to `x0`.
+    fn copy(&mut self, size: u64) {
+        constant(&mut self.steps, X2, size);
+        self.call(Symbol::Runtime(Runtime::Copy));
+    }
+
+    fn finish(mut self) -> Option<Code> {
+        self.return_results();
+        self.emit(Mov(Sp, X29));
+        self.emit(LoadPair(PairMode::PostIndex, X29, X30, at(Sp, 16)));
+        self.emit(Ret);
+        assemble(&self.steps)
+    }
+
+    fn return_results(&mut self) {
+        let plan = self.plan;
+        match self.direction {
+            Direction::ToC if plan.in_memory => self.take_result_from_memory(),
+            Direction::FromC if plan.in_memory => self.give_result_in_memory(),
+            _ => {}
+        }
+        'results: for &piece in plan.results.as_slice() {
+            match self.direction {
+                Direction::ToC => self.result_to_ours(piece),
+                Direction::FromC => self.result_to_c(piece),
+            }
+        }
+    }
+
+    /// C has put its result in the frame. It goes to ours, in registers or in memory.
+    fn take_result_from_memory(&mut self) {
+        let plan = self.plan;
+        if plan.in_our_memory {
+            self.read(X0, Slot::Word(7));
+            point(&mut self.steps, X1, Sp, self.result);
+            self.copy(plan.returned.size);
+            return;
+        }
+        for index in 0..7usize {
+            if plan.returned.size <= 8 * index as u64 {
+                continue;
+            }
+            let word = address(&mut self.steps, Sp, self.result.saturating_add(8 * index as u64), X15);
+            self.emit(Load(Width::Bits64, RESULT_WORDS[index], word));
+        }
+    }
+
+    /// Ours is in registers, or has been put in the frame. It goes to the address that C gave.
+    fn give_result_in_memory(&mut self) {
+        let plan = self.plan;
+        if !plan.in_our_memory {
+            for index in 0..7usize {
+                if plan.returned.size <= 8 * index as u64 {
+                    continue;
+                }
+                let word = address(&mut self.steps, Sp, self.result.saturating_add(8 * index as u64), X15);
+                self.emit(Store(Width::Bits64, word, RESULT_WORDS[index]));
+            }
+        }
+        self.emit(Load(Width::Bits64, X0, at(X29, SAVED_ADDRESS)));
+        self.emit(Load(Width::Bits64, X0, at(X0, SAVED_RESULT_ADDRESS)));
+        point(&mut self.steps, X1, Sp, self.result);
+        self.copy(plan.returned.size);
+    }
+
+    /// C returned this in registers, and Rattle takes it in its own.
+    fn result_to_ours(&mut self, piece: Piece) {
+        let to = result_register(piece.ours);
+        match (piece.theirs, piece.part) {
+            (Slot::Word(index), _) => self.extend(to, word_register(index), piece.value),
+            (Slot::Float(index), Part::Whole) => {
+                if let Slot::Word(_) = piece.ours {
+                    self.emit(FromFp(Precision::Double, to, float_register(index)));
+                }
+            }
+            (Slot::Float(index), Part::Single) => {
+                self.emit(FromFp(Precision::Single, to, float_register(index)));
+            }
+            (Slot::Float(index), Part::Pair) => {
+                self.emit(FromFp(Precision::Single, to, float_register(index)));
+                self.emit(FromFp(Precision::Single, X17, float_register(index.saturating_add(1))));
+                self.emit(ShiftImm(ShiftOp::Left, X17, X17, 32));
+                self.emit(Alu(Or, to, to, X17));
+            }
+            _ => {}
+        }
+    }
+
+    /// Rattle returned this in registers, and C takes it in its own.
+    fn result_to_c(&mut self, piece: Piece) {
+        let from = result_register(piece.ours);
+        match (piece.theirs, piece.part) {
+            (Slot::Word(index), _) => self.extend(word_register(index), from, piece.value),
+            (Slot::Float(index), Part::Whole) => {
+                if let Slot::Word(_) = piece.ours {
+                    self.emit(ToFp(Precision::Double, float_register(index), from));
+                }
+            }
+            (Slot::Float(index), Part::Single) => {
+                self.emit(ToFp(Precision::Single, float_register(index), from));
+            }
+            (Slot::Float(index), Part::Pair) => {
+                self.emit(ToFp(Precision::Single, float_register(index), from));
+                self.emit(ShiftImm(ShiftOp::Right, X17, from, 32));
+                self.emit(ToFp(Precision::Single, float_register(index.saturating_add(1)), X17));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What an adapter's code is made of. It is assembled once it is all here.
+#[derive(Clone, Copy)]
+enum Step {
+    Emit(Instruction),
+    /// `bl`, `b`, and the branch to what a frame that is too large does.
+    Call(Symbol),
+    Jump(Symbol),
+    Overflow,
+}
+
+fn assemble(steps: &[Step]) -> Option<Code> {
+    let mut asm = Assembler::new();
+    for &step in steps {
+        match step {
+            Step::Emit(instruction) => asm.emit(instruction),
+            Step::Call(symbol) => asm.refer(BranchLink, symbol),
+            Step::Jump(symbol) => asm.refer(Branch, symbol),
+            Step::Overflow => {
+                asm.refer(BranchIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+            }
+        }
+    }
+    asm.finish().ok()
+}
+
+/// The slot's own register, or one that carries its word.
+fn argument_register(slot: Slot) -> Register {
+    match slot {
+        Slot::Word(index) => word_register(index),
+        Slot::Float(_) | Slot::Stack(_) => X16,
+    }
+}
+
+/// Where Rattle returns this word. A float is where C has it, so it needs no register.
+fn result_register(slot: Slot) -> Register {
+    match slot {
+        Slot::Word(index) if index < 7 => RESULT_WORDS[index as usize],
+        Slot::Word(_) | Slot::Float(_) | Slot::Stack(_) => X17,
+    }
+}
+
+fn float_index(slot: Slot) -> u8 {
+    match slot {
+        Slot::Float(index) => index,
+        Slot::Word(_) | Slot::Stack(_) => 0,
+    }
+}
+
+fn next_float(slot: Slot) -> Slot {
+    match slot {
+        Slot::Float(index) => Slot::Float(index.saturating_add(1)),
+        Slot::Word(_) | Slot::Stack(_) => slot,
+    }
+}
+
+/// C's word registers, which are Rattle's but for two more.
+fn word_register(index: u8) -> Register {
+    match index {
+        0 => X0,
+        1 => X1,
+        2 => X2,
+        3 => X3,
+        4 => X4,
+        5 => X5,
+        6 => X6,
+        _ => X7,
+    }
+}
+
+fn float_register(index: u8) -> Fp {
+    match index {
+        0 => Fp::V0,
+        1 => Fp::V1,
+        2 => Fp::V2,
+        3 => Fp::V3,
+        4 => Fp::V4,
+        5 => Fp::V5,
+        6 => Fp::V6,
+        _ => Fp::V7,
+    }
+}
+
+fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}
+
+fn is_stack_pointer(register: Register) -> bool {
+    register as u32 == 31
+}
+
+/// The part of 16 bits at this index, from the lowest.
+fn part(value: u64, index: u32) -> u64
+    ensures { result < 65536 }
+{
+    (value >> (16 * (index % 4))) & 0xFFFF
+}
+
+/// Puts a number in a register with a `movz` or a `movn`, and a `movk` for each more part that it needs.
+fn constant(steps: &mut Vec<Step>, to: Register, value: u64) {
+    let (mut zeros, mut ones, mut index) = (0u32, 0u32, 0u32);
+    while index < 4 {
+        if part(value, index) == 0 {
+            zeros += 1;
+        }
+        if part(value, index) == 0xFFFF {
+            ones += 1;
+        }
+        index += 1;
+    }
+
+    // The parts that the first instruction leaves as they are, which are ones for a `movn`.
+    let background = if ones > zeros { 0xFFFF } else { 0 };
+    let mut first = 0u32;
+    index = 4;
+    while index > 0 {
+        index -= 1;
+        if part(value, index) != background {
+            first = index;
+        }
+    }
+    if background == 0 {
+        steps.push(Step::Emit(MovZero(to, part(value, first) as u16, first as u8)));
+    } else {
+        steps.push(Step::Emit(MovNot(to, (part(value, first) ^ 0xFFFF) as u16, first as u8)));
+    }
+    index = first + 1;
+    while index < 4 {
+        if part(value, index) != background {
+            steps.push(Step::Emit(MovKeep(to, part(value, index) as u16, index as u8)));
+        }
+        index += 1;
+    }
+}
+
+/// Puts `base + offset` in `to`, which isn't `x17`. Either may be the stack pointer.
+fn point(steps: &mut Vec<Step>, to: Register, base: Register, offset: u64) {
+    if offset < 4096 {
+        steps.push(Step::Emit(AluImm(Add, to, base, offset as u16, false)));
+    } else if offset < 4096 * 4096 {
+        steps.push(Step::Emit(AluImm(Add, to, base, (offset / 4096) as u16, true)));
+        if offset % 4096 != 0 {
+            steps.push(Step::Emit(AluImm(Add, to, to, (offset % 4096) as u16, false)));
+        }
+    } else {
+        constant(steps, X17, offset);
+        if is_stack_pointer(base) {
+            steps.push(Step::Emit(Mov(to, base)));
+            steps.push(Step::Emit(Alu(Add, to, to, X17)));
+        } else {
+            steps.push(Step::Emit(Alu(Add, to, base, X17)));
+        }
+    }
+}
+
+/// The address `offset` bytes past `base`, which goes in `scratch` if an instruction can't reach it.
+/// That takes `x17` too, and `scratch` isn't `x17`.
+fn address(steps: &mut Vec<Step>, base: Register, offset: u64, scratch: Register) -> Address {
+    if offset <= 32760 && offset % 8 == 0 {
+        return at(base, offset as i32);
+    }
+    constant(steps, X17, offset);
+    if is_stack_pointer(base) {
+        steps.push(Step::Emit(Mov(scratch, base)));
+        steps.push(Step::Emit(Alu(Add, scratch, scratch, X17)));
+    } else {
+        steps.push(Step::Emit(Alu(Add, scratch, base, X17)));
+    }
+    at(scratch, 0)
+}

@@ -1,0 +1,819 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit E1. Data movement: what the lowered code of `Mov`, `MovAbs`, `Lea`, `Load`, `Store`, `ZeroExtend`,
+-- `SignExtend` and `LoadAcquire` does on the small machine, against what `Machine.antt` says.
+--
+-- A virtual state `s` and a native one `n` match if the native register of each virtual register has its
+-- value and memory is the same (`Matches`). What a lowered instruction does is stated as that: from states
+-- that match, the native code leaves a state that matches the one that `Machine.antt` gives, and changes
+-- no register but the destination, `x16` and `x17` (`Outside`), nor the vector registers, `TPIDR_EL0` or
+-- the flags.
+
+from A64.Base use load as base_load, sign_extend as base_sign_extend, stored as base_stored
+from A64Small.Core64 use Core64, StackOk, read_sp, read_zr, set_register, wrap
+use A64Small.Core64 as C
+from A64Small.Machine64 use CanExecute64, access_of64, execute64
+from A64Native.Chip64 use Allows, Suits
+from RattleFunction.Processor use Rights, atomic, plain, reads, writes
+from RattleLanguage.Bytes use range
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.specs.Instructions use
+    Address, Bits64, Imm, Lea, Load, LoadAcquire, Mem, Mov, MovAbs, Reg, Register, SignExtend, Store, Width, ZeroExtend
+use Rattle.assembler.specs.Lowering as L
+from Rattle.assembler.specs.Lowering use add_offset, base_code, base_only, is_sp, load_const, magnitude, place, real, reach, reach_code
+use Rattle.assembler.specs.Loaded as Loaded
+use Rattle.assembler.specs.Machine as V
+from VirtualTheory.Addressing use
+    AllPlain, Plain, add_offset_plain, add_offset_straight, base_code_plain, base_code_straight, base_only_far, base_only_near, load_word_plain,
+    plain_append, plain_facts, reach_code_plain, reach_code_straight, ready_of_plain, straight_append,
+    Keeps, Leaves, add_offset_runs, keeps_set, keeps_widen, leaves_after, leaves_pass,
+    base_code_runs, base_only_ordinary, leaves_value, leaves_widen, load_word_runs, mov_leaves, on_register, on_bool, reach_code_runs, read_sp_is, Ordinary, real_field, real_is_not_scratch,
+    real_is_ordinary, run_cons, run_nil, same_register, touch
+from A64Chip.Basics use stored_small
+from VirtualTheory.Skeleton use AllStraight, Ready, Straight, makes_access, run_append, run_code
+from VirtualTheory.Straight use straight_load_acquire, straight_mov
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Logic use inl, inr
+from std.Path use fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Small facts for the steps
+
+pub plain_none : AllPlain []
+unfolding AllPlain
+plain_none = tt
+
+pub plain_one : (j : A.Instruction) → Plain j → AllPlain (j ∷ [])
+unfolding AllPlain
+plain_one j h = (h, tt)
+
+pub stack_kept : (base : A.Register) (n n2 : Core64) → n2.register A.Sp ≡ n.register A.Sp → StackOk base n
+    → StackOk base n2
+stack_kept base n n2 e ok = grind_qf
+
+-- ## The states that match
+
+pub record Matches (s : V.Core) (n : Core64) : Type 0 where
+  pub registers : (r : Register) → n.register (real r) ≡ s.register r
+  pub bytes : n.bytes ≡ s.bytes
+
+-- A native state and what the native code did to it: nothing but these registers, and no memory.
+pub record Outside (touched : ℕ → Bool) (n n' : Core64) : Type 0 where
+  pub registers : (r : A.Register) → touched (number r) ≡ false → n'.register r ≡ n.register r
+  pub vector : n'.vector ≡ n.vector
+  pub tpidr : n'.tpidr ≡ n.tpidr
+  pub flags : n'.flags ≡ n.flags
+
+pub outside_of_keeps : {touched : ℕ → Bool} {n n' : Core64} → Keeps touched n n' → Outside touched n n'
+outside_of_keeps k = record {
+  registers = k.registers;
+  vector = k.vector;
+  tpidr = k.tpidr;
+  flags = k.flags;
+}
+
+-- What a lowered instruction leaves: the state that matches, and nothing else changed.
+pub record Lowered (touched : ℕ → Bool) (s' : V.Core) (n n' : Core64) : Type 0 where
+  pub matches : Matches s' n'
+  pub outside : Outside touched n n'
+
+pub real_eq : (a b : Register) → eqb (number (real a)) (number (real b)) ≡ eqb (V.register_number a) (V.register_number b)
+real_eq a b = grind_qf
+
+pub real_is_not_address : (r : Register) → eqb (number (real r)) 17 ≡ false
+real_is_not_address r = grind_qf
+
+-- A register that is not the one that was written is as it was, and the one that was is the value.
+pub matches_after : {s : V.Core} {n n' : Core64} (r : Register) (v : ℕ)
+    → Matches s n → Leaves (real r) v (touch (real r)) n n' → Matches (V.set_register r v s) n'
+matches_after {s} {n} {n'} r v m l = record {
+  registers = λ r2.
+    elim (on_bool (eqb (V.register_number r2) (V.register_number r))) [
+      | inl e ↦
+          rw (e, same_register (real r2) (real r) (rw (real_eq r2 r) e)) l.has_value
+      | inr e ↦
+          rw e
+            (l.keeps.registers (real r2)
+              (rw (real_eq r2 r, real_is_not_scratch r2, real_is_not_address r2) grind_qf)
+             ∙ m.registers r2)
+    ];
+  bytes = l.keeps.bytes ∙ m.bytes;
+}
+
+-- ## Numbers that both machines read alike
+
+-- The native registers hold words.
+abbrev pub Words : Core64 → Type 0
+Words n = (r : A.Register) → n.register r < 2 ^ 64
+
+-- An offset or a number that 63 bits hold.
+abbrev pub Small : ℤ → Type 0
+Small (pos n) = n < 2 ^ 63
+Small (negsuc n) = n < 2 ^ 63
+
+-- A register that a virtual one names holds a word, as `read_sp` reads it.
+pub words_read : {n : Core64} → Words n → (r : Register) → read_sp (real r) n < 2 ^ 64
+words_read ws r = rw (read_sp_is (real r) (real_is_ordinary r) _) (ws (real r))
+
+pub immediate_agrees : (d : ℤ) → Small d → V.immediate_word d ≡ C.immediate_word d
+immediate_agrees (pos n) h = grind_qf
+immediate_agrees (negsuc n) h = grind_qf
+
+-- Where an address is, on each machine.
+pub address_agrees : {s : V.Core} {n : Core64} (a : Address) → Matches s n → Small a.offset
+    → C.effective (place a) n ≡ V.effective a s
+address_agrees a m h =
+    rw (read_sp_is (real a.base) (real_is_ordinary a.base) _, m.registers a.base, immediate_agrees a.offset h) refl
+
+-- ## `Lea`
+
+pub lea_lowered : (to : Register) (a : Address) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → Small a.offset
+    → Lowered (touch (real to)) (V.set_register to (V.effective a s) s) n
+        (run_code (add_offset (real to) (real a.base) a.offset) n)
+lea_lowered to a s n m w h =
+    let l = add_offset_runs (real to) (real a.base) a.offset n (real_is_not_scratch to) (real_is_not_scratch a.base) (real_is_ordinary to) (real_is_ordinary a.base) (words_read {n = n} w a.base) in
+    record {
+      matches = matches_after to _ m (leaves_value (address_agrees a m h) l);
+      outside = outside_of_keeps l.keeps;
+    }
+
+pub byte_count_agrees : (w : Width) → C.byte_count (L.width_of w) ≡ V.byte_count w
+byte_count_agrees w = grind_qf
+
+pub bit_count_agrees : (w : Width) → C.bit_count (L.width_of w) ≡ V.bit_count w
+bit_count_agrees w = grind_qf
+
+-- A word in memory is read alike.
+pub load_agrees : (count address : ℕ) (bytes : ℕ → ℕ) → V.load count address bytes ≡ base_load count address bytes
+unfolding V.load base_load
+load_agrees zero address bytes = refl
+load_agrees (suc count) address bytes = rw (load_agrees count (address + 1) bytes) refl
+
+-- ## `Load`
+
+pub load_step : (wd : A.Width) (t : A.Register) (at : A.Address) (n : Core64) → eqb (reg_field t) 31 ≡ false
+    → execute64 (A.Load wd t at) 0 0 n ≡ set_register t (base_load (C.byte_count wd) (C.effective at n) n.bytes) n
+load_step wd t at n h = rw h refl
+
+-- The address is reached, and the register `t` has the word that is there.
+pub load_leaves : (wd : A.Width) (at : A.Address) (t u : A.Register) (n : Core64)
+    → eqb (number at.base) 16 ≡ false → Ordinary at.base → read_sp at.base n < 2 ^ 64
+    → eqb (reg_field t) 31 ≡ false → touch u (number t) ≡ true
+    → Leaves t (base_load (C.byte_count wd) (C.effective at n) n.bytes) (touch u) n
+        (execute64 (A.Load wd t (reach wd at)) 0 0 (run_code (reach_code wd at) n))
+load_leaves wd at t u n hb ob hw ht htt =
+    let r = reach_code_runs wd at n hb ob hw in
+    let n1 = run_code (reach_code wd at) n in
+    rw (load_step wd t (reach wd at) n1 ht)
+      (leaves_after (keeps_widen (λ m h. grind_qf) r.keeps)
+        (leaves_value
+          {v = base_load (C.byte_count wd) (C.effective (reach wd at) n1) n1.bytes}
+          (rw (r.same_address, r.keeps.bytes) refl)
+          (record { has_value = grind_qf; keeps = keeps_set (touch u) t _ n1 htt })))
+
+-- A register gets a value, and nothing else changes.
+pub lowered_of_leaves : {s : V.Core} {n n' : Core64} {v : ℕ} (to : Register) (w : ℕ)
+    → Matches s n → Leaves (real to) v (touch (real to)) n n' → v ≡ w
+    → Lowered (touch (real to)) (V.set_register to w s) n n'
+lowered_of_leaves {s} {n} {n'} {v} to w m l e =
+    record { matches = matches_after to w m (leaves_value e l); outside = outside_of_keeps l.keeps }
+
+-- The word that a load reads, on each machine.
+pub loaded_agrees : {s : V.Core} {n : Core64} (w : Width) (a : Address) → Matches s n → Small a.offset
+    → base_load (C.byte_count (L.width_of w)) (C.effective (place a) n) n.bytes
+      ≡ V.load (V.byte_count w) (V.effective a s) s.bytes
+loaded_agrees w a m h =
+    rw (byte_count_agrees w, address_agrees a m h, m.bytes, load_agrees (V.byte_count w) (V.effective a _) _) refl
+
+pub load_lowered : (to : Register) (w : Width) (a : Address) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch (real to)) (V.set_register to (V.load (V.byte_count w) (V.effective a s) s.bytes) s) n
+        (run_code (L.load to w a) n)
+load_lowered to w a s n m ws h =
+    elim (on_bool (is_sp (real to))) [
+      | inl e ↦
+          rw (e, run_append _ _ n, run_cons _ _ _, run_cons _ _ _, run_nil)
+            (let l = load_leaves (L.width_of w) (place a) A.X16 (real to) n
+                       (real_is_not_scratch a.base) (real_is_ordinary a.base) (words_read {n = n} ws a.base) refl grind_qf in
+             lowered_of_leaves to _ m
+               (leaves_pass l (mov_leaves (real to) A.X16 _ (touch (real to)) (real_is_ordinary to) grind_qf))
+               (loaded_agrees w a m h))
+      | inr e ↦
+          rw (e, run_append _ _ n, run_cons _ _ _, run_nil)
+            (let l = load_leaves (L.width_of w) (place a) (real to) (real to) n
+                       (real_is_not_scratch a.base) (real_is_ordinary a.base) (words_read {n = n} ws a.base) (grind_qf (real_field to)) grind_qf in
+             lowered_of_leaves to _ m l (loaded_agrees w a m h))
+    ]
+
+-- ## `Store`
+
+pub stored_agrees : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → V.stored count address word bytes a ≡ base_stored count address word bytes a
+unfolding V.stored base_stored
+stored_agrees zero address word bytes a = refl
+stored_agrees (suc count) address word bytes a =
+    rw (stored_agrees count (address + 1) (word / 256) bytes a) refl
+
+pub real_is_free : (r : Register) → touch A.X17 (number (real r)) ≡ false
+real_is_free r = rw (real_is_not_scratch r, real_is_not_address r) grind_qf
+
+pub read_zr_of_real : (r : Register) (n : Core64) → is_sp (real r) ≡ false → read_zr (real r) n ≡ n.register (real r)
+read_zr_of_real r n h = rw (real_field r, h) refl
+
+pub stored_alike : (c1 c2 a1 a2 w1 w2 : ℕ) (b1 b2 : ℕ → ℕ) → c1 ≡ c2 → a1 ≡ a2 → w1 ≡ w2 → b1 ≡ b2 → (x : ℕ)
+    → base_stored c1 a1 w1 b1 x ≡ V.stored c2 a2 w2 b2 x
+stored_alike c1 c2 a1 a2 w1 w2 b1 b2 ec ea ew eb x =
+    rw (ec, ea, ew, eb) (sym (stored_agrees c2 a2 w2 b2 x))
+
+-- A store of a register that is not the stack pointer.
+pub store_lowered_plain : (w : Width) (a : Address) (from : Register) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → is_sp (real from) ≡ false
+    → Lowered (touch A.X17) (V.set_bytes (V.byte_count w) (V.effective a s) (s.register from) s) n
+        (execute64 (A.Store (L.width_of w) (reach (L.width_of w) (place a)) (real from)) 0 0
+          (run_code (reach_code (L.width_of w) (place a)) n))
+store_lowered_plain w a from s n m ws h e =
+    let r = reach_code_runs (L.width_of w) (place a) n (real_is_not_scratch a.base) (real_is_ordinary a.base) (words_read {n = n} ws a.base) in
+    let n1 = run_code (reach_code (L.width_of w) (place a)) n in
+    record {
+      matches = record {
+        registers = λ x. r.keeps.registers (real x) (real_is_free x) ∙ m.registers x;
+        bytes = fun_ext
+          (stored_alike _ _ _ _ _ _ _ _ (byte_count_agrees w)
+            (r.same_address ∙ address_agrees a m h)
+            (read_zr_of_real from n1 e ∙ r.keeps.registers (real from) (real_is_free from) ∙ m.registers from)
+            (r.keeps.bytes ∙ m.bytes))
+      };
+      outside = record {
+        registers = λ x hx. r.keeps.registers x hx;
+        vector = r.keeps.vector;
+        tpidr = r.keeps.tpidr;
+        flags = r.keeps.flags
+      }
+    }
+
+pub read_zr_of_register : (r : A.Register) (n : Core64) → eqb (reg_field r) 31 ≡ false → read_zr r n ≡ n.register r
+read_zr_of_register r n h = rw h refl
+
+pub effective_same : (at : A.Address) (n n2 : Core64) → Ordinary at.base → n2.register at.base ≡ n.register at.base
+    → C.effective at n2 ≡ C.effective at n
+effective_same at n n2 ob e = rw (read_sp_is at.base ob n2, read_sp_is at.base ob n, e) refl
+
+-- A store of the stack pointer, which goes through x16.
+pub store_lowered_sp : (w : Width) (a : Address) (from : Register) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch A.X17) (V.set_bytes (V.byte_count w) (V.effective a s) (s.register from) s) n
+        (execute64 (A.Store (L.width_of w) (reach (L.width_of w) (place a)) A.X16) 0 0
+          (execute64 (A.Mov A.X16 (real from)) 0 0 (run_code (reach_code (L.width_of w) (place a)) n)))
+store_lowered_sp w a from s n m ws h =
+    let r = reach_code_runs (L.width_of w) (place a) n (real_is_not_scratch a.base) (real_is_ordinary a.base) (words_read {n = n} ws a.base) in
+    let n1 = run_code (reach_code (L.width_of w) (place a)) n in
+    let mv = mov_leaves A.X16 (real from) n1 (on_register A.X16) refl grind_qf in
+    let n2 = execute64 (A.Mov A.X16 (real from)) 0 0 n1 in
+    let after_mov = λ (x : A.Register) (hx : touch A.X17 (number x) ≡ false).
+        mv.keeps.registers x grind_qf ∙ r.keeps.registers x hx in
+    record {
+      matches = record {
+        registers = λ x. after_mov (real x) (real_is_free x) ∙ m.registers x;
+        bytes = fun_ext
+          (stored_alike _ _ _ _ _ _ _ _ (byte_count_agrees w)
+            (effective_same (reach (L.width_of w) (place a)) n1 n2 r.base_ordinary
+               (mv.keeps.registers (reach (L.width_of w) (place a)).base r.base_free)
+             ∙ r.same_address ∙ address_agrees a m h)
+            (read_zr_of_register A.X16 n2 refl ∙ mv.has_value
+             ∙ read_sp_is (real from) (real_is_ordinary from) n1
+             ∙ r.keeps.registers (real from) (real_is_free from) ∙ m.registers from)
+            (mv.keeps.bytes ∙ r.keeps.bytes ∙ m.bytes))
+      };
+      outside = record {
+        registers = λ x hx. after_mov x hx;
+        vector = mv.keeps.vector ∙ r.keeps.vector;
+        tpidr = mv.keeps.tpidr ∙ r.keeps.tpidr;
+        flags = mv.keeps.flags ∙ r.keeps.flags
+      }
+    }
+
+pub store_lowered : (w : Width) (a : Address) (from : Register) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch A.X17) (V.set_bytes (V.byte_count w) (V.effective a s) (s.register from) s) n
+        (run_code (L.store w a from) n)
+store_lowered w a from s n m ws h =
+    elim (on_bool (is_sp (real from))) [
+      | inl e ↦
+          rw (e, run_append _ _ n, run_cons _ _ _, run_cons _ _ _, run_nil)
+            (store_lowered_sp w a from s n m ws h)
+      | inr e ↦
+          rw (e, run_append _ _ n, run_cons _ _ _, run_nil)
+            (store_lowered_plain w a from s n m ws h e)
+    ]
+
+-- ## `ZeroExtend` and `SignExtend`
+
+pub zero_extend_lowered : (r : Register) (w : Width) (s : V.Core) (n : Core64)
+    → Matches s n → is_sp (real r) ≡ false
+    → Lowered (touch (real r)) (V.set_register r (s.register r % 2 ^ V.bit_count w) s) n
+        (run_code (A.ZeroExtend (real r) (real r) (L.width_of w) ∷ []) n)
+zero_extend_lowered r w s n m e =
+    rw (run_cons _ _ n, run_nil, real_field r, e)
+      (lowered_of_leaves {v = n.register (real r) % 2 ^ C.bit_count (L.width_of w)} r _ m
+        (record {
+          has_value = grind_qf;
+          keeps = keeps_set (touch (real r)) (real r) _ n grind_qf
+        })
+        (rw (bit_count_agrees w, m.registers r) refl))
+
+pub sign_extend_agrees : (w : Width) (a : ℕ) → Loaded.sign_extend (V.bit_count w) a ≡ base_sign_extend (V.bit_count w) a
+unfolding Loaded.sign_extend
+sign_extend_agrees w a = grind_qf
+
+pub sign_extend_lowered : (r : Register) (w : Width) (s : V.Core) (n : Core64)
+    → Matches s n → is_sp (real r) ≡ false
+    → Lowered (touch (real r)) (V.set_register r (Loaded.sign_extend (V.bit_count w) (s.register r)) s) n
+        (run_code (A.SignExtend (real r) (real r) (L.width_of w) ∷ []) n)
+sign_extend_lowered r w s n m e =
+    rw (run_cons _ _ n, run_nil, real_field r, e)
+      (lowered_of_leaves {v = base_sign_extend (C.bit_count (L.width_of w)) (n.register (real r))} r _ m
+        (record {
+          has_value = grind_qf;
+          keeps = keeps_set (touch (real r)) (real r) _ n grind_qf
+        })
+        (rw (bit_count_agrees w, m.registers r, sign_extend_agrees w (s.register r)) refl))
+
+-- ## `MovAbs`
+
+pub mov_abs_lowered : (to : Register) (word : ℕ) (s : V.Core) (n : Core64) → Matches s n → word < 2 ^ 64
+    → Lowered (touch (real to)) (V.set_register to word s) n (run_code (load_const (real to) word) n)
+mov_abs_lowered to word s n m h =
+    elim (on_bool (is_sp (real to))) [
+      | inl e ↦
+          let l = load_word_runs A.X16 word n refl in
+          rw (e, run_append _ _ n, run_cons _ _ _, run_nil)
+            (lowered_of_leaves to word m
+              (leaves_pass (leaves_widen (λ x hx. grind_qf) l) (mov_leaves (real to) A.X16 _ (touch (real to)) (real_is_ordinary to) grind_qf))
+              grind_qf)
+      | inr e ↦
+          rw e
+            (lowered_of_leaves to word m
+              (leaves_widen (λ x hx. grind_qf) (load_word_runs (real to) word n (grind_qf (real_field to))))
+              grind_qf)
+    ]
+
+-- ## `Mov` of a register
+
+abbrev pub same_native : A.Register → A.Register → Type 0
+same_native a b = eqb (number a) (number b) ≡ true
+
+-- When the two registers are one, there is nothing to do, and nothing changes.
+pub matches_same_register : {s : V.Core} {n : Core64} (to r : Register) → Matches s n → same_native (real to) (real r)
+    → Matches (V.set_register to (s.register r) s) n
+matches_same_register to r m e = record {
+  registers = λ x.
+    elim (on_bool (eqb (V.register_number x) (V.register_number to))) [
+      | inl ex ↦
+          rw (ex, same_register (real x) (real to) (rw (real_eq x to) ex))
+            (rw (same_register (real to) (real r) e) (m.registers r))
+      | inr ex ↦ rw ex (m.registers x)
+    ];
+  bytes = m.bytes;
+}
+
+pub mov_reg_lowered : (to r : Register) (s : V.Core) (n : Core64) → Matches s n
+    → Lowered (touch (real to)) (V.set_register to (s.register r) s) n (run_code (L.mov to (Reg r)) n)
+mov_reg_lowered to r s n m =
+    elim (on_bool (L.same (real to) (real r))) [
+      | inl e ↦
+          rw (e, run_cons _ _ n, run_nil)
+            (record {
+              matches = matches_same_register to r m e;
+              outside = record { registers = λ x hx. refl; vector = refl; tpidr = refl; flags = refl }
+            })
+      | inr e ↦
+          rw (e, run_cons _ _ n, run_nil)
+            (lowered_of_leaves to _ m (mov_leaves (real to) (real r) n (touch (real to)) (real_is_ordinary to) grind_qf)
+              (read_sp_is (real r) (real_is_ordinary r) n ∙ m.registers r))
+    ]
+
+-- ## `Mov` of memory and of a number
+
+pub mov_mem_lowered : (to : Register) (a : Address) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → Small a.offset
+    → Lowered (touch (real to)) (V.set_register to (V.load 8 (V.effective a s) s.bytes) s) n
+        (run_code (L.mov to (Mem a)) n)
+mov_mem_lowered to a s n m ws h = load_lowered to Bits64 a s n m ws h
+
+pub word_of_agrees : (d : ℤ) → L.word_of d ≡ V.immediate_word d
+word_of_agrees d = grind_qf
+
+pub immediate_small : (d : ℤ) → Small d → V.immediate_word d < 2 ^ 64
+immediate_small d h = grind_qf
+
+pub mov_imm_lowered : (to : Register) (d : ℤ) (s : V.Core) (n : Core64) → Matches s n → Small d
+    → Lowered (touch (real to)) (V.set_register to (V.immediate_word d) s) n (run_code (L.mov to (Imm d)) n)
+mov_imm_lowered to d s n m h =
+    rw (word_of_agrees d) (mov_abs_lowered to (V.immediate_word d) s n m (immediate_small d h))
+
+-- ## `LoadAcquire`
+
+pub acquire_step : (wd : A.Width) (t : A.Register) (at : A.Address) (n : Core64) → eqb (reg_field t) 31 ≡ false
+    → execute64 (A.LoadAcquire wd t at) 0 0 n ≡ set_register t (base_load (C.byte_count wd) (C.effective at n) n.bytes) n
+acquire_step wd t at n h = rw h refl
+
+pub loaded_alike : (c1 c2 a1 a2 : ℕ) (b1 b2 : ℕ → ℕ) → c1 ≡ c2 → a1 ≡ a2 → b1 ≡ b2
+    → base_load c1 a1 b1 ≡ V.load c2 a2 b2
+loaded_alike c1 c2 a1 a2 b1 b2 ec ea eb = rw (ec, ea, eb) (sym (load_agrees c2 a2 b2))
+
+-- The register that `base_code` leaves holds the address, and an access through it with no offset is there.
+pub acquire_address : (a : Address) (n n1 : Core64)
+    → n1.register (base_only a) ≡ wrap (read_sp (real a.base) n + C.immediate_word a.offset)
+    → C.effective (record { base = base_only a; offset = pos 0 }) n1 ≡ C.effective (place a) n
+acquire_address a n n1 e = rw (read_sp_is (base_only a) (base_only_ordinary a) n1, e) grind_qf
+
+pub load_acquire_lowered : (to : Register) (w : Width) (a : Address) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → is_sp (real to) ≡ false
+    → Lowered (touch (real to)) (V.set_register to (V.load (V.byte_count w) (V.effective a s) s.bytes) s) n
+        (run_code (base_code a ++ (A.LoadAcquire (L.width_of w) (real to) (record { base = base_only a; offset = pos 0 }) ∷ [])) n)
+load_acquire_lowered to w a s n m ws h e =
+    let bc = base_code_runs a n (words_read {n = n} ws a.base) in
+    let n1 = run_code (base_code a) n in
+    rw (run_append _ _ n, run_cons _ _ _, run_nil,
+        acquire_step (L.width_of w) (real to) (record { base = base_only a; offset = pos 0 }) n1 (grind_qf (real_field to)))
+      (lowered_of_leaves to _ m
+        (leaves_after (keeps_widen (λ x hx. grind_qf) bc.keeps)
+          (record { has_value = grind_qf; keeps = keeps_set (touch (real to)) (real to) _ n1 grind_qf }))
+        (loaded_alike _ _ _ _ _ _ (byte_count_agrees w)
+          (acquire_address a n n1 bc.has_value ∙ address_agrees a m h)
+          (bc.keeps.bytes ∙ m.bytes)))
+
+-- ## The native instructions of these lowerings go straight on
+
+pub straight_load : (w : A.Width) (t : A.Register) (a : A.Address) → Straight (A.Load w t a)
+straight_load w t a = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_sign_extend : (d n : A.Register) (w : A.Width) → Straight (A.SignExtend d n w)
+straight_sign_extend d n w = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_store : (w : A.Width) (a : A.Address) (t : A.Register) → Straight (A.Store w a t)
+unfolding base_stored
+straight_store w a t = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address, stored_small);
+}
+
+-- ## What `Machine.antt` says
+
+-- Each of the lemmas above, for the instruction itself: from states that match, the lowered code of
+-- `lower_spec i` leaves the state that matches `execute i`, whatever the end and the result.
+
+-- An offset of 0 from the register itself is a `nop`, and `add_offset` of it writes nothing either.
+pub run_add_or_nop : (to base : A.Register) (delta : ℤ) (n : Core64)
+    → run_code (L.add_or_nop to base delta) n ≡ run_code (add_offset to base delta) n
+unfolding run_code
+run_add_or_nop to base delta n =
+    elim (on_bool (eqb (magnitude delta) 0)) [
+      | inl e ↦
+          elim (on_bool (L.same to base)) [
+            | inl es ↦ rw (e, es, run_cons _ _ n, run_nil) refl
+            | inr es ↦ rw (e, es) refl
+          ]
+      | inr e ↦ rw e refl
+    ]
+
+pub lea_executes : (to : Register) (a : Address) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch (real to)) (V.execute (Lea to a) next result s) n (run_code (L.lower_spec (Lea to a)) n)
+unfolding L.lower_spec
+lea_executes to a next result s n m ws h =
+    rw (run_add_or_nop (real to) (real a.base) a.offset n) (lea_lowered to a s n m ws h)
+
+pub mov_abs_executes : (to : Register) (word next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → word < 2 ^ 64
+    → Lowered (touch (real to)) (V.execute (MovAbs to word) next result s) n
+        (run_code (L.lower_spec (MovAbs to word)) n)
+unfolding L.lower_spec
+mov_abs_executes to word next result s n m h = mov_abs_lowered to word s n m h
+
+pub mov_reg_executes : (to r : Register) (next result : ℕ) (s : V.Core) (n : Core64) → Matches s n
+    → Lowered (touch (real to)) (V.execute (Mov to (Reg r)) next result s) n
+        (run_code (L.lower_spec (Mov to (Reg r))) n)
+unfolding L.lower_spec
+mov_reg_executes to r next result s n m = mov_reg_lowered to r s n m
+
+pub mov_mem_executes : (to : Register) (a : Address) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch (real to)) (V.execute (Mov to (Mem a)) next result s) n
+        (run_code (L.lower_spec (Mov to (Mem a))) n)
+unfolding L.lower_spec
+mov_mem_executes to a next result s n m ws h = mov_mem_lowered to a s n m ws h
+
+pub mov_imm_executes : (to : Register) (d : ℤ) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Small d
+    → Lowered (touch (real to)) (V.execute (Mov to (Imm d)) next result s) n
+        (run_code (L.lower_spec (Mov to (Imm d))) n)
+unfolding L.lower_spec
+mov_imm_executes to d next result s n m h = mov_imm_lowered to d s n m h
+
+pub load_executes : (to : Register) (w : Width) (a : Address) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch (real to)) (V.execute (Load to w a) next result s) n
+        (run_code (L.lower_spec (Load to w a)) n)
+unfolding L.lower_spec
+load_executes to w a next result s n m ws h = load_lowered to w a s n m ws h
+
+pub store_executes : (w : Width) (a : Address) (from : Register) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset
+    → Lowered (touch A.X17) (V.execute (Store w a from) next result s) n
+        (run_code (L.lower_spec (Store w a from)) n)
+unfolding L.lower_spec
+store_executes w a from next result s n m ws h = store_lowered w a from s n m ws h
+
+pub zero_extend_executes : (r : Register) (w : Width) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → is_sp (real r) ≡ false
+    → Lowered (touch (real r)) (V.execute (ZeroExtend r w) next result s) n
+        (run_code (L.lower_spec (ZeroExtend r w)) n)
+unfolding L.lower_spec
+zero_extend_executes r w next result s n m e = zero_extend_lowered r w s n m e
+
+pub sign_extend_executes : (r : Register) (w : Width) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → is_sp (real r) ≡ false
+    → Lowered (touch (real r)) (V.execute (SignExtend r w) next result s) n
+        (run_code (L.lower_spec (SignExtend r w)) n)
+unfolding L.lower_spec
+sign_extend_executes r w next result s n m e = sign_extend_lowered r w s n m e
+
+pub load_acquire_executes : (to : Register) (w : Width) (a : Address) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → is_sp (real to) ≡ false
+    → Lowered (touch (real to)) (V.execute (LoadAcquire w to a) next result s) n
+        (run_code (L.lower_spec (LoadAcquire w to a)) n)
+unfolding L.lower_spec
+load_acquire_executes to w a next result s n m ws h e = load_acquire_lowered to w a s n m ws h e
+
+-- ## Each step can run
+
+-- What `walk_runs` asks of each of these lowerings beside `Lowered`: that its steps are straight
+-- (`AllStraight`) and ready (`Ready`). The step that makes the access has the virtual instruction's
+-- rights, and its access is the virtual one's (`access_of`), so it is allowed where the virtual one is.
+-- Two things that `Machine.antt`'s `CanExecute` does not say are asked here: an access from the stack
+-- pointer needs it to be a multiple of 16 (`BaseOk`), and an acquiring load needs its address to be a
+-- multiple of its size.
+
+-- The base of the address, if it is the stack pointer, is a multiple of 16.
+abbrev pub BaseOk : Address → Core64 → Type 0
+BaseOk a n = StackOk (real a.base) n
+
+-- The code that goes before runs from anywhere, so what follows it has to be ready from anywhere.
+pub ready_after_plain : (virtual : Rights) (xs : List A.Instruction) → AllPlain xs
+    → {ys : List A.Instruction} (from : ℕ) (s : Core64)
+    → ((later : ℕ) → Ready virtual ys later (run_code xs s))
+    → Ready virtual (xs ++ ys) from s
+unfolding AllPlain Ready run_code
+ready_after_plain virtual [] h from s k = k from
+ready_after_plain virtual (x ∷ xs) h from s k =
+    let f = plain_facts x h.0 in
+    (f.can (from + 4) s,
+     rw (f.no_access, f.none_access s) tt,
+     rw f.no_access tt,
+     ready_after_plain virtual xs h.1 (from + 4) (execute64 x 0 0 s) k)
+
+pub suits_load : (rights : Rights) (w : A.Width) (t : A.Register) (at : A.Address) → Suits rights (A.Load w t at)
+suits_load (plain _ _) w t at = tt
+suits_load (atomic _) w t at = tt
+
+pub suits_store : (rights : Rights) (w : A.Width) (at : A.Address) (t : A.Register) → Suits rights (A.Store w at t)
+suits_store (plain _ _) w at t = tt
+suits_store (atomic _) w at t = tt
+
+pub suits_acquire : (rights : Rights) (w : A.Width) (t : A.Register) (at : A.Address)
+    → Suits rights (A.LoadAcquire w t at)
+suits_acquire (plain _ _) w t at = tt
+suits_acquire (atomic _) w t at = tt
+
+-- A load, and what follows it.
+pub ready_load : (virtual : Rights) (w : A.Width) (t : A.Register) (at : A.Address) {rest : List A.Instruction}
+    (from : ℕ) (n : Core64)
+    → StackOk at.base n
+    → Allows virtual (some (reads (range (C.effective at n) (C.byte_count w))))
+    → ((later : ℕ) → Ready virtual rest later (execute64 (A.Load w t at) 0 0 n))
+    → Ready virtual (A.Load w t at ∷ rest) from n
+unfolding Ready
+ready_load virtual w t at from n ok allows k = (ok, allows, suits_load virtual w t at, k (from + 4))
+
+pub ready_store : (virtual : Rights) (w : A.Width) (at : A.Address) (t : A.Register) (from : ℕ) (n : Core64)
+    → StackOk at.base n
+    → Allows virtual (some (writes (range (C.effective at n) (C.byte_count w))))
+    → Ready virtual (A.Store w at t ∷ []) from n
+unfolding Ready
+ready_store virtual w at t from n ok allows = (ok, allows, suits_store virtual w at t, tt)
+
+pub straight_one : (j : A.Instruction) → Straight j → AllStraight (j ∷ [])
+unfolding AllStraight
+straight_one j h = (h, tt)
+
+pub straight_two : (i j : A.Instruction) → Straight i → Straight j → AllStraight (i ∷ j ∷ [])
+unfolding AllStraight
+straight_two i j g h = (g, (h, tt))
+
+pub load_straight : (to : Register) (w : Width) (a : Address) → AllStraight (L.load to w a)
+load_straight to w a =
+    elim (on_bool (is_sp (real to))) [
+      | inl e ↦
+          rw e (straight_append _ (reach_code_straight _ _)
+                  (straight_two _ _ (straight_load _ _ _) (straight_mov _ _)))
+      | inr e ↦
+          rw e (straight_append _ (reach_code_straight _ _) (straight_one _ (straight_load _ _ _)))
+    ]
+
+pub load_ready : (virtual : Rights) (to : Register) (w : Width) (a : Address) (from : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → BaseOk a n
+    → Allows virtual (some (reads (range (V.effective a s) (V.byte_count w))))
+    → Ready virtual (L.load to w a) from n
+load_ready virtual to w a from s n m ws h ok allows =
+    let r = reach_code_runs (L.width_of w) (place a) n (real_is_not_scratch a.base) (real_is_ordinary a.base)
+              (words_read {n = n} ws a.base) in
+    let n1 = run_code (reach_code (L.width_of w) (place a)) n in
+    let here : Allows virtual (some (reads (range (C.effective (reach (L.width_of w) (place a)) n1)
+                                            (C.byte_count (L.width_of w)))))
+             = rw (r.same_address, address_agrees a m h, byte_count_agrees w) allows in
+    elim (on_bool (is_sp (real to))) [
+      | inl e ↦
+          rw e (ready_after_plain virtual _ (reach_code_plain _ _) from n
+            (λ later. ready_load virtual _ _ _ later n1 (r.stack_ok ok) here
+              (λ after. ready_of_plain virtual (A.Mov (real to) A.X16 ∷ []) (plain_one _ tt) after _)))
+      | inr e ↦
+          rw e (ready_after_plain virtual _ (reach_code_plain _ _) from n
+            (λ later. ready_load virtual _ _ _ later n1 (r.stack_ok ok) here
+              (λ after. ready_of_plain virtual [] plain_none after _)))
+    ]
+
+pub store_straight : (w : Width) (a : Address) (from : Register) → AllStraight (L.store w a from)
+store_straight w a from =
+    elim (on_bool (is_sp (real from))) [
+      | inl e ↦
+          rw e (straight_append _ (reach_code_straight _ _)
+                  (straight_two _ _ (straight_mov _ _) (straight_store _ _ _)))
+      | inr e ↦
+          rw e (straight_append _ (reach_code_straight _ _) (straight_one _ (straight_store _ _ _)))
+    ]
+
+pub store_ready : (virtual : Rights) (w : Width) (a : Address) (reg : Register) (from : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → BaseOk a n
+    → Allows virtual (some (writes (range (V.effective a s) (V.byte_count w))))
+    → Ready virtual (L.store w a reg) from n
+store_ready virtual w a reg from s n m ws h ok allows =
+    let r = reach_code_runs (L.width_of w) (place a) n (real_is_not_scratch a.base) (real_is_ordinary a.base)
+              (words_read {n = n} ws a.base) in
+    let n1 = run_code (reach_code (L.width_of w) (place a)) n in
+    let at = reach (L.width_of w) (place a) in
+    let here : Allows virtual (some (writes (range (C.effective at n1) (C.byte_count (L.width_of w)))))
+             = rw (r.same_address, address_agrees a m h, byte_count_agrees w) allows in
+    elim (on_bool (is_sp (real reg))) [
+      | inl e ↦
+          let mv = mov_leaves A.X16 (real reg) n1 (on_register A.X16) refl grind_qf in
+          let n2 = execute64 (A.Mov A.X16 (real reg)) 0 0 n1 in
+          let ok2 : StackOk at.base n2 = stack_kept at.base n1 n2 (mv.keeps.registers A.Sp grind_qf) (r.stack_ok ok) in
+          let here2 : Allows virtual (some (writes (range (C.effective at n2) (C.byte_count (L.width_of w)))))
+                    = rw (effective_same at n1 n2 r.base_ordinary (mv.keeps.registers at.base r.base_free)) here in
+          rw e (ready_after_plain virtual _ (reach_code_plain _ _) from n
+            (λ later. ready_after_plain virtual (A.Mov A.X16 (real reg) ∷ []) (plain_one _ tt) later n1
+              (λ after. rw (run_cons _ _ n1, run_nil) (ready_store virtual _ at A.X16 after n2 ok2 here2))))
+      | inr e ↦
+          rw e (ready_after_plain virtual _ (reach_code_plain _ _) from n
+            (λ later. ready_store virtual _ at (real reg) later n1 (r.stack_ok ok) here))
+    ]
+
+-- ### `Mov`, `MovAbs` and `Lea`
+
+-- One instruction that makes no access and cannot fault.
+pub ready_quiet : (virtual : Rights) (j : A.Instruction) (from : ℕ) (n : Core64)
+    → makes_access j ≡ false → access_of64 j n ≡ none → CanExecute64 j (from + 4) n
+    → Ready virtual (j ∷ []) from n
+unfolding Ready
+ready_quiet virtual j from n quiet none_made can = (can, rw (quiet, none_made) tt, rw quiet tt, tt)
+
+pub straight_nop : Straight A.Nop
+straight_nop = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. small address;
+}
+
+pub nop_ready : (virtual : Rights) (from : ℕ) (n : Core64) → Ready virtual (A.Nop ∷ []) from n
+nop_ready virtual from n = ready_quiet virtual A.Nop from n refl refl tt
+
+pub lea_straight : (to : Register) (a : Address) → AllStraight (L.lower_spec (Lea to a))
+unfolding L.lower_spec
+lea_straight to a =
+    elim (on_bool (eqb (magnitude a.offset) 0 && L.same (real to) (real a.base))) [
+      | inl e ↦ rw e (straight_one _ straight_nop)
+      | inr e ↦ rw e (add_offset_straight (real to) (real a.base) a.offset)
+    ]
+
+pub lea_ready : (virtual : Rights) (to : Register) (a : Address) (from : ℕ) (n : Core64)
+    → Ready virtual (L.lower_spec (Lea to a)) from n
+unfolding L.lower_spec
+lea_ready virtual to a from n =
+    elim (on_bool (eqb (magnitude a.offset) 0 && L.same (real to) (real a.base))) [
+      | inl e ↦ rw e (nop_ready virtual from n)
+      | inr e ↦ rw e (ready_of_plain virtual _ (add_offset_plain (real to) (real a.base) a.offset) from n)
+    ]
+
+pub mov_reg_straight : (to r : Register) → AllStraight (L.mov to (Reg r))
+mov_reg_straight to r =
+    elim (on_bool (L.same (real to) (real r))) [
+      | inl e ↦ rw e (straight_one _ straight_nop)
+      | inr e ↦ rw e (straight_one _ (straight_mov _ _))
+    ]
+
+pub mov_reg_ready : (virtual : Rights) (to r : Register) (from : ℕ) (n : Core64)
+    → Ready virtual (L.mov to (Reg r)) from n
+mov_reg_ready virtual to r from n =
+    elim (on_bool (L.same (real to) (real r))) [
+      | inl e ↦ rw e (nop_ready virtual from n)
+      | inr e ↦ rw e (ready_of_plain virtual _ (plain_one (A.Mov (real to) (real r)) tt) from n)
+    ]
+
+pub load_const_plain : (to : A.Register) (word : ℕ) → AllPlain (load_const to word)
+load_const_plain to word =
+    elim (on_bool (is_sp to)) [
+      | inl e ↦ rw e (plain_append _ (load_word_plain _ _) (plain_one _ tt))
+      | inr e ↦ rw e (load_word_plain _ _)
+    ]
+
+pub mov_imm_plain : (to : Register) (d : ℤ) → AllPlain (L.mov to (Imm d))
+mov_imm_plain to d = load_const_plain (real to) (L.word_of d)
+
+pub mov_mem_is_load : (to : Register) (a : Address) → L.mov to (Mem a) ≡ L.load to Bits64 a
+mov_mem_is_load to a = refl
+
+-- ### `ZeroExtend`, `SignExtend`, `Cqo` and `LoadAcquire`
+
+pub straight_shift_imm : (op : A.ShiftOp) (d n : A.Register) (amount : ℕ) → Straight (A.ShiftImm op d n amount)
+straight_shift_imm op d n amount = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub zero_extend_ready : (virtual : Rights) (d r : A.Register) (w : A.Width) (from : ℕ) (n : Core64)
+    → Ready virtual (A.ZeroExtend d r w ∷ []) from n
+zero_extend_ready virtual d r w from n = ready_quiet virtual _ from n refl refl tt
+
+pub sign_extend_ready : (virtual : Rights) (d r : A.Register) (w : A.Width) (from : ℕ) (n : Core64)
+    → Ready virtual (A.SignExtend d r w ∷ []) from n
+sign_extend_ready virtual d r w from n = ready_quiet virtual _ from n refl refl tt
+
+pub shift_imm_ready : (virtual : Rights) (op : A.ShiftOp) (d r : A.Register) (amount from : ℕ) (n : Core64)
+    → Ready virtual (A.ShiftImm op d r amount ∷ []) from n
+shift_imm_ready virtual op d r amount from n = ready_quiet virtual _ from n refl refl tt
+
+pub load_acquire_straight : (to : Register) (w : Width) (a : Address)
+    → AllStraight (base_code a ++ (A.LoadAcquire (L.width_of w) (real to) (record { base = base_only a; offset = pos 0 }) ∷ []))
+load_acquire_straight to w a =
+    straight_append _ (base_code_straight a) (straight_one _ (straight_load_acquire _ _ _))
+
+-- The base that `base_code` leaves is the address's own, or x17.
+pub base_only_stack : (a : Address) (n n1 : Core64) → BaseOk a n → n1.register A.Sp ≡ n.register A.Sp
+    → StackOk (base_only a) n1
+base_only_stack a n n1 ok same_sp =
+    elim (on_bool (eqb (magnitude a.offset) 0)) [
+      | inl e ↦ rw (base_only_near a e) (stack_kept (real a.base) n n1 same_sp ok)
+      | inr e ↦ rw (base_only_far a e) tt
+    ]
+
+pub ready_acquire : (virtual : Rights) (w : A.Width) (t : A.Register) (at : A.Address) (from : ℕ) (n : Core64)
+    → StackOk at.base n → C.effective at n % C.byte_count w ≡ 0
+    → Allows virtual (some (reads (range (C.effective at n) (C.byte_count w))))
+    → Ready virtual (A.LoadAcquire w t at ∷ []) from n
+unfolding Ready
+ready_acquire virtual w t at from n ok aligned allows =
+    ((ok, aligned), allows, suits_acquire virtual w t at, tt)
+
+pub load_acquire_ready : (virtual : Rights) (to : Register) (w : Width) (a : Address) (from : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → BaseOk a n
+    → V.effective a s % V.byte_count w ≡ 0
+    → Allows virtual (some (reads (range (V.effective a s) (V.byte_count w))))
+    → Ready virtual (base_code a ++ (A.LoadAcquire (L.width_of w) (real to) (record { base = base_only a; offset = pos 0 }) ∷ [])) from n
+load_acquire_ready virtual to w a from s n m ws h ok aligned allows =
+    let bc = base_code_runs a n (words_read {n = n} ws a.base) in
+    let n1 = run_code (base_code a) n in
+    let at : A.Address = record { base = base_only a; offset = pos 0 } in
+    let same : C.effective at n1 ≡ V.effective a s = acquire_address a n n1 bc.has_value ∙ address_agrees a m h in
+    ready_after_plain virtual _ (base_code_plain a) from n
+      (λ later. ready_acquire virtual _ _ at later n1
+        (base_only_stack a n n1 ok (bc.keeps.registers A.Sp grind_qf))
+        (rw (same, byte_count_agrees w) aligned)
+        (rw (same, byte_count_agrees w) allows))

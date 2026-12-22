@@ -1,0 +1,873 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routine that finds the first byte that differs, for any caller.
+--
+-- The AArch64 variant of x86-64's file: the routine is native code, so it runs on the native machine.
+-- `x0`, `x1` and `x2` are `rdi`, `rsi` and `rdx`, and `x9` and `x3` are `rax` and `rcx`. It uses no
+-- stack: it is called with `bl` and returns to `x30`. `CanLoad` and `run_load` are those of the
+-- routines that copy.
+
+from A64Native.Running use From, Goal, Runner, World, may_read
+from A64Native.Steps use
+    assume_words, forget_instruction, label_is_target, run, run_any, run_branch,
+    run_branch_nonzero, run_jump, run_ret, same_address
+from A64Native.Kept64 use Kept64, kept
+from A64Native.Chip64 use AllPass
+from A64Small.Core64 use
+    Core64, StackOk, byte_count, effective, wrap, write_zr
+from A64.Base use load
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.x64_refinement.specs.Lemmas.Routines.Few use
+    CanLoad, byte_range, run_load, same_load
+from A64Small.Machine64 use LoadPairOk, IsTarget
+from A64Small.Flags64 use compared
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use
+    Binds, Is, Placement, RefersToLabel, label_address, ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Branch, Load, LoadPair, Offset, Register, Ret, Width,
+    AboveOrEqual, AluImm, Below, NotEqual, SubFlags, Zr, X0, X1, X16, X17, X2, X3, X30, X9
+from Rattle.a64_assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    CompareRoutine, CompareWith, DifferingBytes, IfBlockFits, LastWord, OnceEqual, OrderWords, PassBlock,
+    PassEqual, PassFour, PassMany, UnlessEqual, UnlessSame, WhileEqual, above, below
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Bulk.Differing use
+    DifferFirstAt, first_to_differ, shifted_byte
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+use Rattle.assembler.specs.Machine as Virtual
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+from RattleLemmas.Bits use count_leading_zeros, count_trailing_zeros
+from VirtualTheory.ShiftNumbers use reverse_clz
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- -1, 0 or 1, as a word.
+abbrev pub order_word : (a b : ℕ) → ℕ
+order_word a b = cond (ltb a b) (2 ^ 64 - 1) (cond (eqb a b) 0 1)
+
+word_of_load : (count address i : ℕ) (bytes : ℕ → ℕ)
+    → i < count
+    → word_bytes (load count address bytes) i ≡ bytes (address + i) % 256
+word_of_load count address i bytes inside =
+    ap (λ n. word_bytes n i) (same_load count address bytes)
+    ∙ word_bytes-load count address i bytes inside
+
+load_small : (count address : ℕ) (bytes : ℕ → ℕ) → load count address bytes < 256 ^ count
+load_small count address bytes =
+    subst⁻¹ (λ n. n < 256 ^ count) (same_load count address bytes) (load-lt count address bytes)
+
+-- The differences of four words are all zero only if the words are equal.
+all_same : (a b c d e f g h : ℕ)
+    → bit_or (bit_or (bit_or (bit_xor a e) (bit_xor b f)) (bit_xor c g)) (bit_xor d h) ≡ 0
+    → (a ≡ e) × (b ≡ f) × (c ≡ g) × (d ≡ h)
+all_same a b c d e f g h none =
+    let three = (bit_or-eq-zero_iff _ _).0 none in
+    let two = (bit_or-eq-zero_iff _ _).0 three.0 in
+    let one = (bit_or-eq-zero_iff _ _).0 two.0 in
+    ((bit_xor-eq-zero_iff a e).0 one.0, (bit_xor-eq-zero_iff b f).0 one.1,
+     (bit_xor-eq-zero_iff c g).0 two.1, (bit_xor-eq-zero_iff d h).0 three.1)
+
+-- A width's bytes fit the instruction.
+compare_is : (width : Width) {at : Placement} {from to : ℕ}
+    → CompareWith X2 (byte_count width) at from to
+    → Is (AluImm SubFlags Zr X2 (byte_count width) false) at from to
+compare_is Bits8 code = code
+compare_is Bits16 code = code
+compare_is Bits32 code = code
+compare_is Bits64 code = code
+
+-- What `OrderWords` leaves.
+order_selected : (less same : Bool)
+    → cond less (2 ^ 64 - 1) (cond (not same) 1 0) ≡ cond less (2 ^ 64 - 1) (cond same 0 1)
+order_selected true true = refl
+order_selected true false = refl
+order_selected false true = refl
+order_selected false false = refl
+
+-- The registers move on by `more` bytes of a range at `base`, and `x2` counts down.
+mod _ (size more count done : ℕ) (fits : (count + more ≡ done) × (done ≤ size) × (0 < size))
+    (base : ℕ) (is_low : 0 < size → (base + size ≤ 2 ^ 48)) where
+  moves_to : (x : ℕ) → x ≡ base + count → wrap (x + wrap more) ≡ base + done
+  moves_to x is_at = omega only (is_at, fits, is_low fits.2)
+
+  moves_on : (x : ℕ) → x ≡ base + count → (x + more) % 2 ^ 64 ≡ base + done
+  moves_on x is_at = omega only (is_at, fits, is_low fits.2)
+
+  counts_down : (x : ℕ) → x + count ≡ size → (x + (2 ^ 64 - more % 2 ^ 64)) % 2 ^ 64 + done ≡ size
+  counts_down x left = omega only (left, fits, is_low fits.2)
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {source size from to : ℕ} where
+  run_pair : {t t2 : Register} {out_of : Address} (start : ℕ) (s : Core64)
+      → Is (LoadPair Offset t t2 out_of) at from to
+      → StackOk out_of.base s × LoadPairOk Offset t t2 out_of.base
+      → CanLoad w source size
+      → start + 16 ≤ size
+      → effective out_of s ≡ source + start
+      → From goal w to
+          (write_zr t2 (load 8 (source + start + 8) s.bytes)
+            (write_zr t (load 8 (source + start) s.bytes) s))
+      → From goal w from s
+  run_pair {t} {t2} start s code can can_load fits is_source rest =
+      let is_low = can_load.is_low (omega only fits) in
+      run code can
+        (subst⁻¹ (λ a. AllPass (may_read w) (range a 16)) is_source
+          (record {
+            each =
+                λ a after before. can_load.can_read a (omega only after) (omega only (before, fits));
+            is_low = omega only (is_low, fits);
+          }))
+        refl
+        (subst⁻¹
+          (λ a. From goal w to
+            (write_zr t2 (load 8 (a + 8) s.bytes) (write_zr t (load 8 a s.bytes) s)))
+          is_source rest)
+
+load_is_word : (width : Width) (a b : ℕ)
+    → (a < 256 ^ byte_count width) × (b < 256 ^ byte_count width)
+    → (a < 2 ^ 64) × (b < 2 ^ 64)
+load_is_word Bits8 _ _ small = omega only small
+load_is_word Bits16 _ _ small = omega only small
+load_is_word Bits32 _ _ small = omega only small
+load_is_word Bits64 _ _ small = omega only small
+
+mod _ (left right : ℕ) (bytes : ℕ → ℕ) where
+  abbrev pub AreSameBelow : (count : ℕ) → Type 0
+  AreSameBelow count = (i : ℕ) → i < count → bytes (left + i) ≡ bytes (right + i)
+
+  -- The numbers are equal if all the bytes are, and else they are the first bytes that differ.
+  abbrev pub Decide : (size a b : ℕ) → Type 0
+  Decide size a b =
+      (AreSameBelow size × (a ≡ b))
+      ⊎ ((i : ℕ) × (i < size)
+          × AreSameBelow i
+          × (a ≡ bytes (left + i))
+          × (b ≡ bytes (right + i))
+          × ¬ (a ≡ b))
+
+  same_up_to : (count more upto : ℕ)
+      → ((a : ℕ) → bytes a < 256)
+      → AreSameBelow count
+      → upto ≤ more
+      → ((i : ℕ)
+          → i < upto
+          → word_bytes (load more (left + count) bytes) i
+            ≡ word_bytes (load more (right + count) bytes) i)
+      → AreSameBelow (count + upto)
+  same_up_to count more _ are_bytes same fits equal i inside =
+      by_test (ltb i count) (λ is_old. same i (grind_qf only is_old))
+        λ is_new.
+          let is_after : count ≤ i = grind_qf only is_new in
+          let is_within : i - count < more = omega only (inside, is_after, fits) in
+          let at_left : left + count + (i - count) ≡ left + i = omega only is_after in
+          let at_right : right + count + (i - count) ≡ right + i = omega only is_after in
+          omega only (are_bytes (left + i), are_bytes (right + i),
+            sym (ap (λ a. bytes a % 256) at_left)
+              ∙ sym (word_of_load more (left + count) (i - count) bytes is_within)
+              ∙ equal (i - count) (omega only (inside, is_after))
+              ∙ word_of_load more (right + count) (i - count) bytes is_within
+              ∙ ap (λ a. bytes a % 256) at_right)
+
+  same_further : (count more : ℕ)
+      → ((a : ℕ) → bytes a < 256)
+      → AreSameBelow count
+      → load more (left + count) bytes ≡ load more (right + count) bytes
+      → AreSameBelow (count + more)
+  same_further count more are_bytes same equal =
+      same_up_to count more more are_bytes same (omega only)
+        λ i _. ap (λ word. word_bytes word i) equal
+
+-- The bytes of the two ranges alone decide.
+pub decide_moves : (left right size a b : ℕ) (old new : ℕ → ℕ)
+    → ((i : ℕ) → i < size → (old (left + i) ≡ new (left + i)) × (old (right + i) ≡ new (right + i)))
+    → Decide left right old size a b
+    → Decide left right new size a b
+decide_moves _ _ _ _ _ _ _ agree (inl (same, equal)) =
+    inl (λ i inside. omega only (same i inside, agree i inside), equal)
+decide_moves _ _ _ _ _ _ _ agree (inr (i, inside, same, is_a, is_b, differ)) = inr (i, inside,
+    λ k before. omega only (same k before, agree k (omega only (before, inside))),
+    is_a ∙ (agree i inside).0, is_b ∙ (agree i inside).1, differ)
+
+mod _ (at : Placement) {runner : Runner at.image} (goal : Goal runner) (w : World runner)
+    (first : Core64) (left right size back : ℕ) where
+  pub record IsAsked : Type 0 where
+    pub has_ranges :
+        (first.register X0 ≡ left) × (first.register X1 ≡ right) × (first.register X2 ≡ size)
+    pub can_load : CanLoad w left size × CanLoad w right size
+    pub are_bytes : (a : ℕ) → first.bytes a < 256
+    pub returns : (first.register X30 ≡ back) × IsTarget back
+
+  -- It has returned with the order of two numbers that decide.
+  abbrev pub Answers : Type 0
+  Answers =
+      (t : Core64) (a b : ℕ)
+      → kept t ≡ kept first
+      → Decide left right first.bytes size a b
+      → t.register X9 ≡ order_word a b
+      → From goal w back t
+
+  record HasPassed (count : ℕ) (t : Core64) : Type 0 where
+    registers :
+        (t.register X0 ≡ left + count)
+        × (t.register X1 ≡ right + count)
+        × (t.register X2 + count ≡ size)
+    keeps : kept t ≡ kept first
+    same : AreSameBelow left right first.bytes count
+
+  abbrev Differs : Width → (count : ℕ) → Core64 → Type 0
+  Differs width count t =
+      ((kept t ≡ kept first) × AreSameBelow left right first.bytes count)
+      × (count + byte_count width ≤ size)
+      × (t.register X9 ≡ load (byte_count width) (left + count) first.bytes)
+      × (t.register X3 ≡ load (byte_count width) (right + count) first.bytes)
+      × ¬ (t.register X9 ≡ t.register X3)
+
+  run_order_words : (from to : ℕ) (s : Core64)
+      → OrderWords at from to
+      → ((t : Core64)
+          → kept t ≡ kept s
+          → t.register X9 ≡ order_word (s.register X9) (s.register X3)
+          → From goal w to t)
+      → From goal w from s
+  run_order_words from to s code rest = run code.first tt tt refl (
+      run code.rest.first refl tt refl (
+        run code.rest.rest.first tt tt refl (
+          run code.rest.rest.rest refl tt refl (
+            rest _ refl
+              (order_selected (ltb (s.register X9) (s.register X3))
+                (eqb (s.register X9) (s.register X3)))))))
+
+  run_unless_equal :
+      IsAsked
+      → (ahead count label from to : ℕ) (s : Core64) → UnlessEqual ahead label at from to
+      → HasPassed count s
+      → count + ahead + 8 ≤ size
+      → AreSameBelow left right first.bytes (count + ahead)
+      → ((t : Core64) → HasPassed count t → From goal w (label_address at label) t)
+      → ((t : Core64)
+          → HasPassed count t
+          → AreSameBelow left right first.bytes (count + ahead + 8)
+          → From goal w to t)
+      → From goal w from s
+  run_unless_equal asked ahead count label from to s code passed fits same differs agrees =
+      let start = count + ahead in
+      let (left_range, right_range) = asked.can_load in
+      let inside : (count + ahead ≡ start) × (start ≤ size) × (0 < size) = omega only fits in
+      let is_left =
+        moves_to size ahead count start inside left left_range.is_low _ passed.registers.0 in
+      let is_right =
+        moves_to size ahead count start inside right right_range.is_low _ passed.registers.1 in
+      let unchanged = ap (λ (k : Kept64). k.bytes) passed.keeps in
+      run_load start s code.first left_range fits is_left tt
+        (run_load start _ code.rest.first right_range fits is_right tt
+          (run code.rest.rest.first tt tt refl (
+            run_branch {c = NotEqual} code.rest.rest.rest (label_is_target at label) refl
+              (λ _.
+                differs _
+                  (record { registers = passed.registers; keeps = passed.keeps; same = passed.same }))
+              λ agree.
+                let equal : load 8 (left + start) s.bytes ≡ load 8 (right + start) s.bytes =
+                  grind_qf only agree in
+                agrees _
+                  (record { registers = passed.registers; keeps = passed.keeps; same = passed.same })
+                  (same_further left right first.bytes start 8 asked.are_bytes same (
+                    sym (ap (load 8 (left + start)) unchanged)
+                    ∙ equal
+                    ∙ ap (load 8 (right + start)) unchanged)))))
+
+  -- The four words of each side that `UnlessSame` compares.
+  same_four :
+      IsAsked
+      → (start : ℕ) (s : Core64)
+      → kept s ≡ kept first
+      → AreSameBelow left right first.bytes start
+      → (load 8 (left + start) s.bytes ≡ load 8 (right + start) s.bytes)
+        × (load 8 (left + start + 8) s.bytes ≡ load 8 (right + start + 8) s.bytes)
+        × (load 8 (left + (start + 16)) s.bytes ≡ load 8 (right + (start + 16)) s.bytes)
+        × (load 8 (left + (start + 16) + 8) s.bytes ≡ load 8 (right + (start + 24)) s.bytes)
+      → AreSameBelow left right first.bytes (start + 32)
+  same_four asked start s keeps known (one, two, three, four) =
+      let unchanged = ap (λ (k : Kept64). k.bytes) keeps in
+      let further = λ (from : ℕ) (known : AreSameBelow left right first.bytes from)
+          (equal : load 8 (left + from) s.bytes ≡ load 8 (right + from) s.bytes).
+        same_further left right first.bytes from 8 asked.are_bytes known (
+          sym (ap (load 8 (left + from)) unchanged)
+          ∙ equal
+          ∙ ap (load 8 (right + from)) unchanged) in
+      let at_8 : (base : ℕ) → base + start + 8 ≡ base + (start + 8) = λ base. omega only in
+      let at_24 : left + (start + 16) + 8 ≡ left + (start + 24) = omega only in
+      let k8 = further start known one in
+      let k16 = further (start + 8) k8
+        (sym (ap (λ n. load 8 n s.bytes) (at_8 left)) ∙ two
+         ∙ ap (λ n. load 8 n s.bytes) (at_8 right)) in
+      let k16' : AreSameBelow left right first.bytes (start + 16) =
+        λ i inside. k16 i (omega only inside) in
+      let k24 = further (start + 16) k16' three in
+      let k24' : AreSameBelow left right first.bytes (start + 24) =
+        λ i inside. k24 i (omega only inside) in
+      let k32 = further (start + 24) k24'
+        (sym (ap (λ n. load 8 n s.bytes) at_24) ∙ four) in
+      λ i inside. k32 i (omega only inside)
+
+  run_unless_same :
+      IsAsked
+      → (ahead count label from to : ℕ) (s : Core64) → UnlessSame ahead label at from to
+      → HasPassed count s
+      → count + ahead + 32 ≤ size
+      → AreSameBelow left right first.bytes (count + ahead)
+      → ((t : Core64) → HasPassed count t → From goal w (label_address at label) t)
+      → ((t : Core64)
+          → HasPassed count t
+          → AreSameBelow left right first.bytes (count + ahead + 32)
+          → From goal w to t)
+      → From goal w from s
+  run_unless_same asked ahead count label from to s code passed fits same differs agrees =
+      let start = count + ahead in
+      let (left_range, right_range) = asked.can_load in
+      let ours : (k : ℕ) → k ≤ 24 → (x : ℕ) → x ≡ left + count
+          → wrap (x + wrap (ahead + k)) ≡ left + (start + k) =
+        λ k near x is_at.
+          omega only (is_at, fits, near, left_range.is_low (omega only fits)) in
+      let theirs : (k : ℕ) → k ≤ 24 → (x : ℕ) → x ≡ right + count
+          → wrap (x + wrap (ahead + k)) ≡ right + (start + k) =
+        λ k near x is_at.
+          omega only (is_at, fits, near, right_range.is_low (omega only fits)) in
+      let our_start =
+        moves_to size ahead count start (omega only fits) left left_range.is_low _
+          passed.registers.0 in
+      let their_start =
+        moves_to size ahead count start (omega only fits) right right_range.is_low _
+          passed.registers.1 in
+      let a = code.rest in
+      let b = a.rest.rest.rest.rest in
+      let c = b.rest.rest.rest.rest in
+      let d = c.rest.rest.rest in
+      let apart3 : ¬ (9 ≡ 3) = λ e. absurd (omega only e) in
+      let apart17 : ¬ (16 ≡ 17) = λ e. absurd (omega only e) in
+      let apart16 : ¬ (3 ≡ 16) = λ e. absurd (omega only e) in
+      run_pair start s code.first (tt, (apart3, tt)) left_range (omega only fits) our_start (
+        run_pair start _ a.first (tt, (apart17, tt)) right_range (omega only fits) their_start (
+          run a.rest.first tt tt refl (
+            run a.rest.rest.first tt tt refl (
+              run a.rest.rest.rest.first tt tt refl (
+                run_pair (start + 16) _ b.first (tt, (apart16, tt)) left_range (omega only fits)
+                  (ours 16 (omega only) _ passed.registers.0) (
+                  run_load (start + 16) _ b.rest.first right_range (omega only fits)
+                    (theirs 16 (omega only) _ passed.registers.1) tt (
+                    run b.rest.rest.first tt tt refl (
+                      run b.rest.rest.rest.first tt tt refl (
+                        run_load (start + 24) _ c.first right_range (omega only fits)
+                          (theirs 24 (omega only) _ passed.registers.1) tt (
+                          run c.rest.first tt tt refl (
+                            run c.rest.rest.first tt tt refl (
+                              run_branch_nonzero d (label_is_target at label)
+                                (λ _. differs _ (record {
+                                  registers = passed.registers;
+                                  keeps = passed.keeps;
+                                  same = passed.same;
+                                }))
+                                λ agree.
+                                  agrees _
+                                    (record {
+                                      registers = passed.registers;
+                                      keeps = passed.keeps;
+                                      same = passed.same;
+                                    })
+                                    (same_four asked start s passed.keeps same
+                                      (all_same _ _ _ _ _ _ _ _
+                                        ((eqb-eq-true_iff _ 0).0 agree)))))))))))))))
+
+  run_pass_four :
+      IsAsked
+      → (count label from to : ℕ) (s : Core64) → PassFour label at from to
+      → HasPassed count s
+      → count + 128 ≤ size
+      → ((t : Core64) → HasPassed count t → From goal w (label_address at label) t)
+      → ((t : Core64) → HasPassed (count + 128) t → From goal w to t)
+      → From goal w from s
+  run_pass_four asked count label _ _ s code passed has_room differs rest =
+      let fits : (count + 128 ≡ count + 128) × (count + 128 ≤ size) × (0 < size) =
+        omega only has_room in
+      let (left_range, right_range) = asked.can_load in
+      let moves = code.rest.rest.rest.rest in
+      let step = λ (ahead : ℕ). run_unless_same asked ahead count label in
+      step 0 _ _ s code.first passed (omega only fits)
+        (λ i inside. passed.same i (omega only inside)) differs
+        λ a at_a one.
+          step 32 _ _ a code.rest.first at_a (omega only fits)
+            (λ i inside. one i (omega only inside)) differs
+            λ b at_b two.
+              step 64 _ _ b code.rest.rest.first at_b (omega only fits)
+                (λ i inside. two i (omega only inside)) differs
+                λ c at_c three.
+                  step 96 _ _ c code.rest.rest.rest.first at_c (omega only fits)
+                    (λ i inside. three i (omega only inside)) differs
+                    λ d at_d four.
+                      let registers = at_d.registers in
+                      run moves.first.first tt tt refl (
+                        run moves.first.rest tt tt refl (
+                          run moves.rest tt tt refl (
+                            rest _ (record {
+                              registers =
+                                  (moves_on size 128 count _ fits left left_range.is_low _ registers.0,
+                                   moves_on size 128 count _ fits right right_range.is_low _
+                                     registers.1,
+                                   counts_down size 128 count _ fits left left_range.is_low _
+                                     registers.2);
+                              keeps = at_d.keeps;
+                              same = λ i inside. four i (omega only inside);
+                            }))))
+
+  mod _ (asked : IsAsked) (from to : ℕ) (code : PassMany at from to)
+      (rest : (count : ℕ) (t : Core64)
+        → HasPassed count t
+        → count + 32 ≤ size
+        → From goal w to t) where
+    run_cleared : (count : ℕ) (s : Core64)
+        → HasPassed count s
+        → count + 32 ≤ size
+        → From goal w (label_address at code.code.code.label) s
+    run_cleared count s passed fits =
+        let ending = code.code.code.code.rest.rest.rest.rest in
+        same_address (ending.first.0 ∙ sym ending.first.1) (
+          same_address ending.rest.0 (
+            rest count _
+              (record { registers = passed.registers; keeps = passed.keeps; same = passed.same })
+              fits))
+
+    run_fours : (turns count : ℕ) (s : Core64)
+        → size < count + turns
+        → count + 160 ≤ size
+        → HasPassed count s
+        → From goal w (label_address at code.code.label) s
+    run_fours zero _ _ has_turns fits _ = absurd (omega only (has_turns, fits))
+    run_fours (suc turns) count s has_turns fits passed =
+        let turn = code.code.code.code.rest in
+        let test = turn.rest.rest.first in
+        let ending = turn.rest.rest.rest in
+        same_address (turn.first.0 ∙ sym turn.first.1) (
+          run_pass_four asked count code.code.code.label _ _ s turn.rest.first passed
+            (omega only fits) (λ t still. run_cleared count t still (omega only fits))
+            λ t further. run test.first tt tt refl (
+              run_branch {c = AboveOrEqual} test.rest (label_is_target at code.code.label) refl
+                (λ does_fit.
+                  let has_room : 160 ≤ t.register X2 = grind_qf only does_fit in
+                  run_fours turns (count + 128) _ (omega only has_turns)
+                    (omega only (has_room, further.registers))
+                    (record {
+                      registers = further.registers;
+                      keeps = further.keeps;
+                      same = further.same;
+                    }))
+                λ _. same_address ending.first.1 (
+                  run_cleared (count + 128) _
+                    (record {
+                      registers = further.registers;
+                      keeps = further.keeps;
+                      same = further.same;
+                    })
+                    (omega only fits))))
+
+    run_pass_many :
+        (count : ℕ) (s : Core64) → HasPassed count s → count + 32 ≤ size → From goal w from s
+    run_pass_many count s passed fits =
+        let parts = code.code.code.code in
+        let last = parts.rest.rest.rest.rest.rest in
+        run parts.first.first tt tt refl (
+          run_branch {c = Below} parts.first.rest (label_is_target at code.label) refl
+            (λ _. same_address (last.0 ∙ sym last.1) (
+              rest count _
+                (record { registers = passed.registers; keeps = passed.keeps; same = passed.same })
+                fits))
+            λ is_long.
+              let has_room : 160 ≤ s.register X2 = grind_qf only is_long in
+              same_address parts.rest.first.1 (
+                run_fours (suc size) count _ (omega only) (omega only (has_room, passed.registers))
+                  (record {
+                    registers = passed.registers;
+                    keeps = passed.keeps;
+                    same = passed.same;
+                  })))
+
+  run_if_block_fits : (count label from to : ℕ) (s : Core64)
+      → IfBlockFits label at from to
+      → HasPassed count s
+      → ((t : Core64)
+          → HasPassed count t
+          → count + 32 ≤ size
+          → From goal w (label_address at label) t)
+      → ((t : Core64) → HasPassed count t → From goal w to t)
+      → From goal w from s
+  run_if_block_fits count label _ _ s code passed fits is_short = run code.first tt tt refl (
+      run_branch {c = AboveOrEqual} code.rest (label_is_target at label) refl
+        (λ does_fit.
+          fits _ (record { registers = passed.registers; keeps = passed.keeps; same = passed.same })
+            let has_room : 32 ≤ s.register X2 = grind_qf only does_fit in
+              omega only (has_room, passed.registers))
+        λ _.
+          is_short _
+            (record { registers = passed.registers; keeps = passed.keeps; same = passed.same }))
+
+  run_pass_block :
+      IsAsked
+      → (count label from to : ℕ) (s : Core64) → PassBlock label at from to
+      → HasPassed count s
+      → count + 32 ≤ size
+      → ((t : Core64) → HasPassed count t → From goal w (label_address at label) t)
+      → ((t : Core64) → HasPassed (count + 32) t → From goal w to t)
+      → From goal w from s
+  run_pass_block asked count label _ _ s code passed has_room differs rest =
+      let fits : (count + 32 ≡ count + 32) × (count + 32 ≤ size) × (0 < size) =
+        omega only has_room in
+      let (left_range, right_range) = asked.can_load in
+      let moves = code.rest.rest.rest.rest in
+      let step = λ (ahead : ℕ). run_unless_equal asked ahead count label in
+      step 0 _ _ s code.first passed (omega only fits)
+        (λ i inside. passed.same i (omega only inside)) differs
+        λ a at_a one.
+          step 8 _ _ a code.rest.first at_a (omega only fits)
+            (λ i inside. one i (omega only inside)) differs
+            λ b at_b two.
+              step 16 _ _ b code.rest.rest.first at_b (omega only fits)
+                (λ i inside. two i (omega only inside)) differs
+                λ c at_c three.
+                  step 24 _ _ c code.rest.rest.rest.first at_c (omega only fits)
+                    (λ i inside. three i (omega only inside)) differs
+                    λ d at_d four.
+                      let registers = at_d.registers in
+                      run moves.first.first tt tt refl (
+                        run moves.first.rest tt tt refl (
+                          run moves.rest tt tt refl (
+                            rest _ (record {
+                              registers =
+                                  (moves_on size 32 count _ fits left left_range.is_low _ registers.0,
+                                   moves_on size 32 count _ fits right right_range.is_low _
+                                     registers.1,
+                                   counts_down size 32 count _ fits left left_range.is_low _
+                                     registers.2);
+                              keeps = at_d.keeps;
+                              same = λ i inside. four i (omega only inside);
+                            }))))
+
+  mod _ (asked : IsAsked) (blocks words from to : ℕ)
+      (code : (Binds blocks ▹ PassBlock words ▹ IfBlockFits blocks ▹ RefersToLabel Branch words) at
+        from to)
+      (rest : (count : ℕ) (t : Core64)
+        → HasPassed count t
+        → From goal w (label_address at words) t) where
+    run_blocks : (turns count : ℕ) (s : Core64)
+        → size < count + turns
+        → count + 32 ≤ size
+        → HasPassed count s
+        → From goal w (label_address at blocks) s
+    run_blocks zero _ _ has_turns fits _ = absurd (omega only (has_turns, fits))
+    run_blocks (suc turns) count s has_turns fits passed =
+        same_address (code.first.0 ∙ sym code.first.1) (
+          run_pass_block asked count words _ _ s code.rest.first passed fits (rest count)
+            λ t further.
+              run_if_block_fits (count + 32) blocks _ _ t code.rest.rest.first further
+                (λ u still again.
+                  run_blocks turns (count + 32) u (omega only has_turns) again still)
+                λ u still.
+                  let jump = code.rest.rest.rest in
+                  same_address jump.first (
+                    run_jump jump.rest (label_is_target at words)
+                      (forget_instruction (rest (count + 32) u still))))
+
+  mod _ (asked : IsAsked) (differ : ℕ)
+      (differs : (width : Width) (count : ℕ) (t : Core64)
+        → Differs width count t
+        → From goal w (label_address at differ) t) where
+    run_pass_equal : (width : Width) (count short from to : ℕ) (s : Core64)
+        → PassEqual width short differ at from to
+        → HasPassed count s
+        → ((t : Core64)
+            → HasPassed count t
+            → size < count + byte_count width
+            → From goal w (label_address at short) t)
+        → ((t : Core64) → HasPassed (count + byte_count width) t → From goal w to t)
+        → From goal w from s
+    run_pass_equal width count short _ _ s code passed is_over rest =
+        let more = byte_count width in
+        let loads = code.rest in
+        let choice = loads.rest.rest in
+        let moves = choice.rest.rest in
+        let registers = passed.registers in
+        let unchanged = ap (λ (k : Kept64). k.bytes) passed.keeps in
+        let has_left = ap (load more (left + count)) unchanged in
+        let has_right = ap (load more (right + count)) unchanged in
+        run (compare_is width code.first.first) tt tt refl (
+          run_branch {c = Below} code.first.rest (label_is_target at short) refl
+            (λ is_short.
+              is_over _ (record { registers = registers; keeps = passed.keeps; same = passed.same })
+                (omega only ((ltb-eq-true_iff (s.register X2) more).0 is_short, registers)))
+            λ does_fit.
+              let fits : (count + more ≡ count + more) × (count + more ≤ size) × (0 < size) =
+                omega only ((ltb-eq-false_iff (s.register X2) more).0 does_fit, registers,
+                  byte_range width) in
+              let (left_range, right_range) = asked.can_load in
+              run_load count _ loads.first left_range fits.1
+                (omega only (registers, fits, left_range.is_low fits.2)) tt
+                (run_load count _ loads.rest.first right_range fits.1
+                  (omega only (registers, fits, right_range.is_low fits.2)) tt
+                  (run choice.first tt tt refl (
+                    run_branch {c = NotEqual} choice.rest.first (label_is_target at differ) refl
+                      (λ other.
+                        differs width count _
+                          ((passed.keeps, passed.same), fits.1, has_left, has_right,
+                            grind_qf only other))
+                      λ agree.
+                        let equal : load more (left + count) s.bytes
+                            ≡ load more (right + count) s.bytes =
+                          grind_qf only agree in
+                        run moves.first.first tt tt refl (
+                          run moves.first.rest tt tt refl (
+                            run moves.rest tt tt refl (
+                              rest _ (record {
+                                registers =
+                                    (moves_on size more count _ fits left left_range.is_low _
+                                       registers.0,
+                                     moves_on size more count _ fits right right_range.is_low _
+                                       registers.1,
+                                     counts_down size more count _ fits left left_range.is_low _
+                                       registers.2);
+                                keeps = passed.keeps;
+                                same =
+                                    same_further left right first.bytes count more asked.are_bytes
+                                      passed.same (sym has_left ∙ equal ∙ has_right);
+                              }))))))))
+
+    run_last_word : (count from to : ℕ) (s : Core64)
+        → LastWord differ at from to
+        → HasPassed count s
+        → (8 ≤ size) × (size ≤ count + 8)
+        → ((t : Core64)
+            → kept t ≡ kept first
+            → AreSameBelow left right first.bytes size
+            → From goal w to t)
+        → From goal w from s
+    run_last_word count _ _ s code passed near rest =
+        let start = size - 8 in
+        let fits : (start + 8 ≤ size) × (0 < size) × (start ≤ count) × (start + 8 ≡ size) =
+          omega only near in
+        let (left_range, right_range) = asked.can_load in
+        let loads = code.rest.rest in
+        let choice = loads.rest.rest in
+        let registers = passed.registers in
+        let same : AreSameBelow left right first.bytes start =
+          λ i inside. passed.same i (omega only (inside, fits)) in
+        let left_low = left_range.is_low fits.1 in
+        let right_low = right_range.is_low fits.1 in
+        let at_ends : (t : Core64)
+            → kept t ≡ kept first
+            → (t.register X0 ≡ left + size) × (t.register X1 ≡ right + size)
+            → From goal w code.rest.middle t =
+          λ t keeps ends.
+          let unchanged = ap (λ (k : Kept64). k.bytes) keeps in
+          let has_left = ap (load 8 (left + start)) unchanged in
+          let has_right = ap (load 8 (right + start)) unchanged in
+          run_load start t loads.first left_range fits.0
+            (omega only (ends.0, near.0, left_low)) tt
+            (run_load start _ loads.rest.first right_range fits.0
+              (omega only (ends.1, near.0, right_low)) tt
+              (run choice.first tt tt refl (
+                run_branch {c = NotEqual} choice.rest (label_is_target at differ) refl
+                  (λ other.
+                    differs Bits64 start _
+                      ((keeps, same), fits.0, has_left, has_right, grind_qf only other))
+                  λ agree.
+                    let equal : load 8 (left + start) t.bytes ≡ load 8 (right + start) t.bytes =
+                      grind_qf only agree in
+                    rest _ keeps (
+                      rw fits.3 at
+                        (same_further left right first.bytes start 8 asked.are_bytes same
+                          (sym has_left ∙ equal ∙ has_right)))))) in
+        run code.first tt tt refl (
+          run code.rest.first tt tt refl (
+            at_ends _ passed.keeps (omega only (registers, left_low, right_low))))
+
+    run_while_equal : (from to : ℕ)
+        → WhileEqual differ at from to
+        → ((here next : ℕ)
+            → Is Ret at here next
+            → (t : Core64) → kept t ≡ kept first
+            → AreSameBelow left right first.bytes size
+            → t.register X9 ≡ 0
+            → From goal w here t)
+        → ((count : ℕ) (t : Core64) → HasPassed count t → size < count + 8 → From goal w to t)
+        → (turns count : ℕ) (s : Core64) → size < count + turns
+        → HasPassed count s
+        → From goal w from s
+    run_while_equal _ _ _ _ _ zero _ _ has_turns passed =
+        absurd (omega only (has_turns, passed.registers))
+    run_while_equal from to code returns is_over (suc turns) count s has_turns passed =
+        let parts = code.code.code in
+        let test = parts.rest.rest.first in
+        let last = parts.rest.rest.rest in
+        let ending = last.rest.rest.rest in
+        same_address parts.first.0 (
+          run_pass_equal Bits64 count code.code.label _ _ s parts.rest.first passed
+            (λ t still over. same_address (ending.0 ∙ sym ending.1) (is_over count t still over))
+            λ t further. run test.first tt tt refl (
+              run_branch {c = AboveOrEqual} test.rest (label_is_target at code.label) refl
+                (λ _.
+                  same_address (sym parts.first.1) (
+                    run_while_equal from to code returns is_over turns (count + 8) _
+                      (omega only has_turns)
+                      (record {
+                        registers = further.registers;
+                        keeps = further.keeps;
+                        same = further.same;
+                      })))
+                λ is_near.
+                  let few : t.register X2 < 9 = grind_qf only is_near in
+                  run_last_word (count + 8) _ _ _ last.first
+                    (record {
+                      registers = further.registers;
+                      keeps = further.keeps;
+                      same = further.same;
+                    })
+                    (omega only (few, further.registers))
+                    λ u keeps all. run last.rest.first tt tt refl
+                      (returns _ _ last.rest.rest.first _ keeps all refl)))
+
+    run_once_equal : (width : Width) (from to : ℕ)
+        → OnceEqual width differ at from to
+        → ((count : ℕ) (t : Core64)
+            → HasPassed count t
+            → size < count + byte_count width
+            → From goal w to t)
+        → (count : ℕ) (s : Core64) → HasPassed count s
+        → size < count + 2 * byte_count width
+        → From goal w from s
+    run_once_equal width _ _ code rest count s passed few =
+        let ending = code.code.rest in
+        run_pass_equal width count code.label _ _ s code.code.first passed
+          (λ t still over. same_address (ending.0 ∙ sym ending.1) (rest count t still over))
+          λ t further. same_address ending.0 (rest _ t further (omega only few))
+
+  run_differing_bytes :
+      IsAsked
+      → (width : Width) (count from to : ℕ) (s : Core64) → DifferingBytes at from to
+      → Differs width count s
+      → ((t : Core64)
+          → kept t ≡ kept first
+          → Decide left right first.bytes size (t.register X9) (t.register X3)
+          → From goal w to t)
+      → From goal w from s
+  run_differing_bytes asked width count _ _ s code
+        ((keeps, earlier), fits, has_left, has_right, other) rest =
+      let more = byte_count width in
+      let a = s.register X9 in
+      let b = s.register X3 in
+      let difference = (b + (2 ^ 64 - a % 2 ^ 64)) % 2 ^ 64 in
+      let bytes : (more + (8 - more) ≡ 8) × (more ≤ 8) = omega only (byte_range width) in
+      let small : (a < 256 ^ more) × (b < 256 ^ more) =
+        (rw has_left (load_small more _ first.bytes),
+          rw has_right (load_small more _ first.bytes)) in
+      let words : (a < 2 ^ 64) × (b < 2 ^ 64) = omega only (load_is_word width a b small) in
+      let index = count_trailing_zeros 64 difference / 8 in
+      let found : DifferFirstAt a b more index =
+        subst (λ n. DifferFirstAt a b more (count_trailing_zeros (8 * n) difference / 8)) bytes.0
+          (first_to_differ more (8 - more) a b difference (small.0, small.1, other)
+            (rw bytes.0 (omega only words))) in
+      let (inside, same, differs) = found in
+      let byte_of = λ (start : ℕ).
+        word_of_load more (start + count) index first.bytes inside
+        ∙ ap (λ n. first.bytes n % 256) {x = start + count + index} {y = start + (count + index)}
+            (omega only)
+        ∙ mod-eq_of_lt (asked.are_bytes (start + (count + index))) in
+      let is_left : word_bytes a index ≡ first.bytes (left + (count + index)) =
+        ap (λ word. word_bytes word index) has_left ∙ byte_of left in
+      let is_right : word_bytes b index ≡ first.bytes (right + (count + index)) =
+        ap (λ word. word_bytes word index) has_right ∙ byte_of right in
+      let c3 = code.rest.rest in
+      let c6 = c3.rest.rest.rest in
+      let c9 = c6.rest.rest.rest in
+      run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          run_any c3.first tt tt λ reversed is_reversed.
+            run_any c3.rest.first tt tt λ zeros is_count.
+              let trailing : zeros ≡ count_trailing_zeros 64 difference =
+                is_count ∙ ap (count_leading_zeros 64) is_reversed
+                ∙ reverse_clz 64 difference (omega only) in
+              let moved : (zeros / 2 ^ (3 % 64) * 2 ^ (3 % 64)) % 2 ^ 64 ≡ 8 * index =
+                rw trailing (omega only (inside, bytes)) in
+              let picks = λ (word : ℕ).
+                ap (λ n. word / 2 ^ (n % 64) % 2 ^ 8) moved
+                ∙ shifted_byte word index (omega only (inside, bytes)) in
+              run c3.rest.rest.first tt tt refl (
+                run c6.first tt tt refl (
+                  run c6.rest.first tt tt refl (
+                    run c6.rest.rest.first tt tt refl (
+                      run c9.first tt tt refl (
+                        run c9.rest.first tt tt refl (
+                          run c9.rest.rest tt tt refl (
+                            rest _ keeps (
+                              inr (count + index, omega only (inside, fits),
+                                same_up_to left right first.bytes count more index asked.are_bytes
+                                  earlier (omega only inside)
+                                  λ i early.
+                                    sym (ap (λ word. word_bytes word i) has_left)
+                                    ∙ same i early
+                                    ∙ ap (λ word. word_bytes word i) has_right,
+                                picks a ∙ is_left, picks b ∙ is_right,
+                                λ equal. differs (sym (picks a) ∙ equal ∙ picks b))))))))))))
+
+  pub run_compare_routine :
+      (from to : ℕ) → CompareRoutine at from to → IsAsked → Answers → From goal w from first
+  run_compare_routine from to code asked rest =
+      let parts = code.code.code.code.code in
+      let words = parts.rest.rest in
+      let halves = words.rest in
+      let equal = halves.rest.rest.rest in
+      let other = equal.rest.rest in
+      let ending = other.rest.rest in
+      let returning =
+        λ (here next : ℕ) (ret : Is Ret at here next) (t : Core64) (a b : ℕ)
+            (keeps : kept t ≡ kept first) (decide : Decide left right first.bytes size a b)
+            (gives : t.register X9 ≡ order_word a b).
+          let goes_back = ap (λ (k : Kept64). k.x30) keeps ∙ asked.returns.0 in
+          run_ret {s = t} ret (subst⁻¹ IsTarget goes_back asked.returns.1)
+            (forget_instruction (
+              same_address (sym goes_back) (rest _ a b keeps decide gives))) in
+      let differ = code.code.code.label in
+      let differs = λ (width : Width) (count : ℕ) (t : Core64) (found : Differs width count t).
+        same_address (other.first.0 ∙ sym other.first.1) (
+          run_differing_bytes asked width count _ _ t other.rest.first found λ u keeps decide.
+            run_order_words _ _ u ending.first
+              λ v same. returning _ _ ending.rest.first v _ _ (same ∙ keeps) decide) in
+      let by_words = λ (count : ℕ) (t : Core64) (passed : HasPassed count t).
+        same_address parts.rest.first.0 (
+          run_while_equal asked differ differs _ _ words.first
+            (λ here next ret u keeps all. returning here next ret u 0 0 keeps (inl (all, refl)))
+            (run_once_equal asked differ differs Bits32 _ _ halves.first (
+              run_once_equal asked differ differs Bits16 _ _ halves.rest.first (
+                run_once_equal asked differ differs Bits8 _ _ halves.rest.rest.first
+                  λ _ u last is_over. run equal.first tt tt refl (
+                    returning _ _ equal.rest.first (write_zr X9 0 u) 0 0 last.keeps
+                      (inl (λ i inside. last.same i (omega only (inside, is_over)), refl)) refl))))
+            (suc size) count t (omega only) passed) in
+      let long = ending.rest.rest in
+      run_if_block_fits 0 code.code.code.code.label _ _ first parts.first
+        (record {
+          registers = omega only asked.has_ranges;
+          keeps = refl;
+          same = λ _ never. absurd (omega only never);
+        })
+        (λ t passed fits. same_address (long.first.0 ∙ sym long.first.1) (
+          run_pass_many asked _ _ long.rest.first
+            (λ count u still has_block. same_address long.rest.rest.first.1 (
+              run_blocks asked code.label code.code.label _ _ long.rest.rest
+                (λ count v still. same_address (sym parts.rest.first.1) (by_words count v still))
+                (suc size) count u (omega only) has_block still))
+            0 t passed fits))
+        (by_words 0)
+

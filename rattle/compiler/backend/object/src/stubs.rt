@@ -1,14 +1,21 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 //! Code after a function's end, through which its references reach any address.
+//!
+//! On x86-64 a near reference gets a stub that loads the distance to its target. On AArch64 a `b` or
+//! `bl` that may not reach, a `Branch26`, gets a veneer: three words that load the target's address
+//! into `x16` and jump to it. Those references reach 4 GiB.
 
 ghost { from Rattle.object.specs.Code use little_endian, width };
 ghost { use Rattle.object.specs.Stubs as spec };
+ghost { use Rattle.object.specs.Veneers as veneer_spec };
+ghost { from Rattle.object.specs.TheConstants use stubs-REACH as REACH };
 ghost { from RattleLemmas.Tests use IsTrue };
 
-use crate::{Code, Field, Relocation, Symbol, has_near};
+use crate::{Code, Field, Relocation, Runtime, Symbol, has_near};
 use limits::MAX_OFFSET;
+use machine_constants::{DIRECT_REACH, IS_AARCH64};
 
 const RAX: u8 = 0;
 
@@ -19,10 +26,16 @@ const LARGEST_STUB: usize = 32;
 impl Code {
     /// Gives each near relocation a stub. Code stays as it is if the stubs would make it too long,
     /// if it loads an address into `rsp`, or if its relocations overlap or are out of order.
+    ///
+    /// On AArch64 it gives each `Branch26` a veneer instead. Code stays as it is if it has none, if
+    /// its veneers would put a branch out of reach, or if a branch isn't at a word. The contract
+    /// covers only x86-64.
     pub fn with_stubs(&self) -> Code
         ensures { result ≡ spec.with_stubs self.now }
     {
-        if takes_stubs(self) {
+        if IS_AARCH64 {
+            with_veneers(self)
+        } else if takes_stubs(self) {
             extended(self)
         } else {
             self.clone()
@@ -165,4 +178,144 @@ fn push_four(out: &mut Vec<u8>, word: u32)
     ensures { out.new ≡ out.old ++ little_endian 4 word }
 {
     out.extend_from_slice(&word.to_le_bytes());
+}
+
+// ## AArch64
+//
+// Only AArch64 calls `with_veneers`, and x86-64's contract of `with_stubs` doesn't cover it. Its own
+// contract says what it gives. The loops that make it carry their invariants in `proofs/Invariants/Stubs.antt`.
+
+/// How far a `b` or a `bl` reaches, so how long code may be, with its veneers, for them to reach.
+const REACH: u64 = DIRECT_REACH;
+
+/// An AArch64 veneer: `adrp x16, target`, `add x16, x16, target` and `br x16`, with the target's
+/// parts left to two relocations.
+const VENEER_PAGE: u32 = 0x9000_0010;
+
+const VENEER_ADD: u32 = 0x9100_0210;
+
+const VENEER_JUMP: u32 = 0xD61F_0200;
+
+const VENEER_BYTES: usize = 12;
+
+/// The code with its `Branch26`s sent through veneers, which follow it. A branch keeps its opcode, and
+/// has the distance to its veneer, which is a word-aligned place after the code. Code stays as it is
+/// if it has no `Branch26`, if its veneers would be out of the branches' reach, or if a branch isn't
+/// at a word.
+fn with_veneers(code: &Code) -> Code
+    ensures { result ≡ veneer_spec.with_veneers REACH code.now }
+{
+    if takes_veneers(code) {
+        veneered(code)
+    } else {
+        code.clone()
+    }
+}
+
+fn takes_veneers(code: &Code) -> bool
+    ensures { result ≡ veneer_spec.takes_veneers REACH code.now }
+{
+    let (size, relocations) = (code.bytes().len(), code.relocations());
+    let start = (size as u128 + 3) / 4 * 4;
+    let most = start + VENEER_BYTES as u128 * branches(relocations);
+
+    has_branch(relocations) && most <= REACH as u128 && suit_veneers(relocations, size as u64)
+}
+
+fn is_branch(field: Field) -> bool
+    ensures { result ≡ veneer_spec.is_branch field }
+{
+    matches!(field, Field::Branch26)
+}
+
+fn has_branch(relocations: &[Relocation<Symbol>]) -> bool
+    ensures { result ≡ veneer_spec.has_branch relocations.now }
+{
+    let mut found = false;
+    for relocation in relocations {
+        found |= is_branch(relocation.field());
+    }
+    found
+}
+
+fn branches(relocations: &[Relocation<Symbol>]) -> u128
+    ensures { result ≡ veneer_spec.branch_count relocations.now }
+{
+    let mut count = 0;
+    for relocation in relocations {
+        if is_branch(relocation.field()) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn suit_veneers(relocations: &[Relocation<Symbol>], size: u64) -> bool
+    ensures { result ≡ veneer_spec.suit_veneers 0 relocations.now size }
+{
+    let mut from = 0;
+    for relocation in relocations {
+        if from > relocation.offset() as u64 || !at_word(relocation) {
+            return false;
+        }
+        from = relocation.end();
+    }
+    from <= size
+}
+
+fn at_word(relocation: &Relocation<Symbol>) -> bool
+    ensures { result ≡ veneer_spec.at_word relocation.now }
+{
+    !is_branch(relocation.field())
+        || (relocation.offset() % 4 == 0 && is_code_symbol(relocation.target()))
+}
+
+/// What is always code, so what a branch may name. Table 253 is the tables' built-in bytes.
+pub fn is_code_symbol(symbol: Symbol) -> bool
+    ensures { result ≡ veneer_spec.is_code_symbol symbol }
+{
+    match symbol {
+        Symbol::Function(_) | Symbol::Thunk(_) => true,
+        Symbol::Runtime(Runtime::Settings | Runtime::IgnoreAction) => false,
+        Symbol::Runtime(Runtime::Table(index)) => index != 253,
+        Symbol::Runtime(_) => true,
+        _ => false,
+    }
+}
+
+fn veneered(code: &Code) -> Code
+    requires { IsTrue (veneer_spec.takes_veneers REACH code.now) }
+    ensures { result ≡ veneer_spec.veneered code.now }
+{
+    let (size, relocations) = (code.bytes().len(), code.relocations());
+    let count = branches(relocations) as usize;
+    let start = (size + 3) / 4 * 4;
+    let mut bytes = Vec::with_capacity(start + VENEER_BYTES * count);
+    let mut kept = Vec::with_capacity(relocations.len());
+    let mut in_veneers = Vec::with_capacity(2 * count);
+
+    bytes.extend_from_slice(code.bytes());
+    bytes.resize(start, 0);
+    for relocation in relocations {
+        if !is_branch(relocation.field()) {
+            kept.push(*relocation);
+            continue;
+        }
+        let veneer = bytes.len();
+        relocation.apply(&mut bytes, 0, veneer as u64);
+        push_veneer(&mut bytes);
+        in_veneers.push(Relocation::new(veneer as u32, Field::Page21, relocation.target()));
+        in_veneers.push(Relocation::new(veneer as u32 + 4, Field::Low12, relocation.target()));
+    }
+
+    kept.append(&mut in_veneers);
+    Code::new(bytes, kept)
+}
+
+fn push_veneer(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ veneer_spec.veneer }
+{
+    push_four(out, VENEER_PAGE);
+    push_four(out, VENEER_ADD);
+    push_four(out, VENEER_JUMP);
 }

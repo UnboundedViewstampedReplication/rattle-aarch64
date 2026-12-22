@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls, and the two ends of a function, as `RattleMini.Statements.Calls` has them. Every value takes
+-- one word: itself, or its address.
+--
+-- The first six words go in `x0` to `x5`, the rest on the stack at `sp`, and the address for a
+-- result in `x7`. A word comes back in `x9`. `x29` and `x30` are saved as a pair below the incoming
+-- stack, so the frame looks as it does on x86-64: the old frame at `[x29]`, the return address at
+-- `[x29 + 8]`, and the seventh word on at `[x29 + 16]`. Stack overflow and code that isn't compiled
+-- end in `brk`, which is the `SIGTRAP` that x86-64 gets from `Overflow`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.a64_assembler.specs.Instructions use
+    Bits64, Breakpoint, CallIndirect, GreaterOrEqual, JumpIndirect, Load, LoadPair, Mov, PostIndex,
+    PreIndex, Register, Ret, Sp, Store, StorePair, Sub, SubFlags, Alu, X0, X1, X2, X27, X29, X3, X30,
+    X4, X5, X7, X9
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use Operand, Ty, constant, copy, i128, u128
+from RattleLanguage.Types use Concrete, scalar
+from RattleMiniA64.A64 use word_code
+from RattleMiniA64.Code use
+    Code, above as over, address_at as address_from, at_address, below as under, constant as number_in, emit, given,
+    invalid, near_if, nothing, plus, size_of, ◌++◌
+from RattleMiniA64.Commands use command_code
+from RattleMini.Frames use Home, Plan, image_depth, result_depth, spare_depth
+from RattleMini.Item use Item, Places, routine_item
+from RattleMini.Objects use object, size
+use RattleMini.Operands
+use RattleMini.Words as Words
+use Rattle.assembler.specs.Instructions as X86
+from RattleMini.Words use Command, Word, above, address_of, below, load, skip, ◌⨾◌
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub or_invalid : Option Code → Code
+or_invalid (some code) = code
+or_invalid none = invalid
+
+abbrev pub is_word : Concrete → Bool
+is_word (scalar (Ty.int u128)) = false
+is_word (scalar (Ty.int i128)) = false
+is_word (scalar _) = true
+is_word _ = false
+
+abbrev pub word_register : ℕ → Register
+word_register zero = X0
+word_register (suc zero) = X1
+word_register (suc (suc zero)) = X2
+word_register (suc (suc (suc zero))) = X3
+word_register (suc (suc (suc (suc zero)))) = X4
+word_register _ = X5
+
+-- ---- Words that one step finds
+
+pub data Passed : Type 0 where
+  word_at address_at : (depth : ℕ) → Passed
+  a_number : ℕ → Passed
+
+unfoldable pub put : Register → Passed → Code
+put r (word_at depth) = at_address (Load Bits64 r) (under X29 depth)
+put r (address_at depth) = plus Sub r X29 depth
+put r (a_number n) = number_in r n
+
+-- A home is padded, so it has a whole word unless it is empty.
+unfoldable pub word_in : Home → Passed
+word_in home = elim home.size [ zero ↦ a_number 0 | suc _ ↦ word_at home.depth ]
+
+unfoldable pub keep_result : Home → Code
+keep_result home = elim home.size [
+  | zero ↦ nothing
+  | suc _ ↦ at_address (λ a. Store Bits64 a X9) (under X29 home.depth)
+]
+
+unfoldable pub pass : (index : ℕ) → Passed → Code
+pass index it = elim (ltb index 6) [
+  | true ↦ put (word_register index) it
+  | false ↦ put X7 it ++ at_address (λ a. Store Bits64 a X7) (over Sp (8 * (index - 6)))
+]
+
+unfoldable pub pass_all : (index : ℕ) → List Passed → Code
+pass_all _ [] = nothing
+pass_all index (first ∷ rest) = pass index first ++ pass_all (suc index) rest
+
+unfoldable pub leave : Code
+leave = emit (Mov Sp X29) ++ emit (LoadPair PostIndex X29 X30 (over Sp 16)) ++ emit Ret
+
+mod _ (places : Places) where
+  unfoldable pub go_to : Item → Code
+  go_to item = word_code places (address_of item) 0 ++ emit (JumpIndirect X9)
+
+  -- All the code of a function that isn't compiled.
+  unfoldable pub stub : (start : ℕ) → Code
+  stub _ = emit Breakpoint
+
+  unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
+  call_code plan target passed result =
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (word_code places target 0)
+      ++ pass_all 0 passed
+      ++ plus Sub X7 X29 result.depth
+      ++ emit (CallIndirect X9)
+
+-- ---- Entering
+
+abbrev pub incoming : (index : ℕ) → Word
+incoming index = elim (ltb index 6) [
+  | true ↦ below (spare_depth index)
+  | false ↦ above (16 + 8 * (index - 6))
+]
+
+unfoldable pub spill_registers : (count : ℕ) → Code
+spill_registers zero = nothing
+spill_registers (suc index) = spill_registers index ++ elim (ltb index 6) [
+  | true ↦ at_address (λ a. Store Bits64 a (word_register index)) (under X29 (spare_depth index))
+  | false ↦ nothing
+]
+
+unfoldable pub receive : (index : ℕ) → Home → Command
+receive index home = elim (is_word home.type) [
+  | true ↦ Words.copy home.size (below home.depth) (incoming index)
+  | false ↦ Words.copy home.size (below home.depth) (load X86.Bits64 (incoming index))
+]
+
+unfoldable pub receive_all : Plan → (count : ℕ) → Option Command
+receive_all _ zero = some skip
+receive_all plan (suc index) = do
+  earlier ← receive_all plan index
+  home ← plan.home index
+  some (earlier ⨾ receive index home)
+
+-- Checks the stack against `x27`, saves the frame record, and sets `x29` and `sp`. `start` is where
+-- the function begins in the executable.
+unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
+prologue places plan parameters start =
+    let test = emit (Mov X9 Sp) ++ plus Sub X9 X9 (plan.size + 16) ++ emit (Alu SubFlags Sp X9 X27) in
+    let check = test ++ near_if GreaterOrEqual 4 ++ emit Breakpoint in
+    let link =
+      emit (StorePair PreIndex X29 X30 (under Sp 16)) ++ emit (Mov X29 Sp) ++ emit (Mov Sp X9) in
+    check
+    ++ link
+    ++ address_from X9 (start + size_of check + size_of link) 0
+    ++ at_address (λ a. Store Bits64 a X9) (under X29 image_depth)
+    ++ at_address (λ a. Store Bits64 a X7) (under X29 result_depth)
+    ++ spill_registers parameters
+    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
+
+pub record Laid : Type 0 where
+  pub command : Command
+  pub passed : List Passed
+
+mod _ (context : Context) (plan : Plan) where
+  -- An operand that goes in a word.
+  unfoldable pub as_word : Operand → Option Passed
+  as_word (copy local) = bind (plan.home local) λ home. only_if (is_word home.type) (word_in home)
+  as_word (constant ty bits) =
+      bind (concrete context ty) λ own. only_if (is_word own) (a_number bits)
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  -- A constant that goes by address is written below `top`.
+  unfoldable pub lay : List Operand → (top : ℕ) → Option Laid
+  lay [] _ = some (record { command = skip; passed = [] })
+  lay (first ∷ rest) top = elim (as_word context plan first) [
+    | some it ↦ bind (lay rest top) λ later. some (record later { passed = it ∷ later.passed })
+    | none ↦ elim first [
+      | copy local ↦ do
+        home ← plan.home local
+        later ← lay rest top
+        some (record later { passed = address_at home.depth ∷ later.passed })
+      | constant ty bits ↦ do
+        own ← concrete context ty
+        bytes ← size context.declarations own
+        depth ← only_if (leb (top + padded bytes) plan.limit) (top + padded bytes)
+        writes ← Operands.write context plan places (constant ty bits) (object (below depth) own)
+        later ← lay rest depth
+        some (record { command = writes ⨾ later.command; passed = address_at depth ∷ later.passed })
+    ]
+  ]
+
+  unfoldable pub function_call :
+      (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
+  function_call target arguments result top = bind (lay arguments top) λ laid. some (
+      command_code places laid.command
+      ++ call_code places plan target laid.passed result
+      ++ elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ])
+
+  unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
+  routine_call routine passed result =
+      call_code places plan (address_of (routine_item routine)) passed result ++ keep_result result
+
+  -- `result` is the function's result type.
+  unfoldable pub return_code : (result : Concrete) → Operand → Option Code
+  return_code result a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ it. some (put X9 it ++ leave)
+    | false ↦
+        bind
+          (Operands.write context plan places a (object (load X86.Bits64 (below result_depth)) result))
+          λ writes. some (command_code places writes ++ leave)
+  ]

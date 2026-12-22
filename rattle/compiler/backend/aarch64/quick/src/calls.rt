@@ -1,0 +1,461 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls and returns, by the convention of `compiler/backend/codegen/baseline`.
+
+pub mod lookups;
+mod renewing;
+mod wide;
+
+use crate::builder::Builder;
+use crate::data::doubles::Doubles;
+use crate::data::{Datum, Form, Lowerer, Type, halves, memory, padded};
+use crate::fold::address;
+use crate::scalars;
+use crate::table::Table;
+use base::ItemId;
+use flat_ir::*;
+use limits::MAX_OFFSET;
+use mir::AbortKind;
+use object::{Runtime, Symbol};
+use renewing::{on_side, second_word};
+use x64_backend::Passing;
+
+/// Hands out a call's registers and stack slots in order.
+#[derive(Clone, Copy)]
+struct Slots {
+    words: u8,
+    floats: u8,
+    stack: u32,
+}
+
+const NO_SLOTS: Slots = Slots {
+    words: 0,
+    floats: 0,
+    stack: 0,
+};
+
+impl Slots {
+    #[inline]
+    fn next(&mut self, kind: Kind, is_float: bool) -> Op {
+        if is_float && self.floats < 8 {
+            self.floats += 1;
+            return op(kind, 8, XMM0 + self.floats - 1, FLOAT, ANY, ANY);
+        } else if self.words < 6 {
+            self.words += 1;
+            return op(kind, 8, word_register(self.words - 1), 8, ANY, ANY);
+        }
+        self.stack += 1;
+        Op {
+            x: ON_STACK,
+            ..marker(kind, 0, self.stack - 1)
+        }
+    }
+}
+
+/// `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`.
+#[inline(always)]
+fn word_register(index: u8) -> u8 {
+    (shifted_down(0x98_1267, index.wrapping_mul(4)) % 16) as u8
+}
+
+#[inline(always)]
+pub fn passing(ty: Type) -> Passing {
+    match ty.size {
+        0 => Passing::Nothing,
+        _ if ty.form == Form::Float => Passing::Float,
+        1..=8 => Passing::Word,
+        9..=16 => Passing::TwoWords,
+        _ => Passing::Address,
+    }
+}
+
+#[inline(always)]
+pub fn returning(ty: Type) -> Passing {
+    if ty.size > 0 && ty.form == Form::Float {
+        Passing::Float
+    } else {
+        by_size(ty)
+    }
+}
+
+/// Whether a generic function's signature has a way to pass this type.
+#[inline(always)]
+pub fn suits(way: Passing, ty: Type) -> bool {
+    way == Passing::Address || way == passing(ty)
+}
+
+#[inline(always)]
+pub fn suits_result(way: Passing, ty: Type) -> bool {
+    way == Passing::Address || way == returning(ty)
+}
+
+/// Whom to call. A generic function also takes its descriptor.
+#[derive(Clone, Copy)]
+pub enum Callee {
+    Function(ItemId, Value),
+    Code(Value),
+    Descriptor(Value),
+}
+
+/// How a call through a descriptor passes an argument.
+#[inline(always)]
+fn as_one_word(ty: Type) -> Passing {
+    if ty.is_scalar() {
+        Passing::Word
+    } else {
+        Passing::Address
+    }
+}
+
+/// How it gives a result back.
+#[inline(always)]
+pub fn by_size(ty: Type) -> Passing {
+    match ty.size {
+        0 => Passing::Nothing,
+        1..=8 => Passing::Word,
+        9..=16 => Passing::TwoWords,
+        17..=56 => Passing::ManyWords(ty.size.div_ceil(8) as u8),
+        _ => Passing::Address,
+    }
+}
+
+/// Where the caller wants the result, or `ANY` if it isn't memory.
+#[inline(always)]
+pub fn result_room(l: &Lowerer) -> Value {
+    if returning(l.result) == Passing::Address && l.result.form == Form::Memory {
+        l.result_address
+    } else {
+        ANY
+    }
+}
+
+/// Fills in the `arguments`, which have the parameters' types. Memory isn't copied.
+/// `doubles` has a byte for each of the first eight.
+pub fn receive_parameters(l: &mut Lowerer, returned: Type, doubles: u64) {
+    l.result = returned;
+    take_result_address(l);
+    let first = l.b.position();
+    let stack = take_words(l);
+    l.b.stack_parameters = stack;
+    l.is_supported &= stack <= MAX_OFFSET / 8;
+    receive_each(l, first, doubles);
+}
+
+#[inline(always)]
+fn take_result_address(l: &mut Lowerer) {
+    if returning(l.result) == Passing::Address {
+        l.result_address = l.b.push(op(Kind::Incoming, 8, R11, 8, ANY, ANY));
+    }
+}
+
+/// Gives how many are on the stack.
+#[inline(always)]
+fn take_words(l: &mut Lowerer) -> u32 {
+    let mut slots = NO_SLOTS;
+    for index in 0..l.arguments.len() {
+        let way = l.arguments.item(index).1;
+        take_in(&mut l.b, &mut slots, way);
+    }
+    slots.stack
+}
+
+#[inline(always)]
+fn take_in(b: &mut Builder, slots: &mut Slots, way: Passing) {
+    match way {
+        Passing::Nothing => {}
+        Passing::TwoWords => {
+            b.push(slots.next(Kind::Incoming, false));
+            b.push(slots.next(Kind::Incoming, false));
+        }
+        _ => {
+            b.push(slots.next(Kind::Incoming, way == Passing::Float));
+        }
+    }
+}
+
+#[inline(always)]
+fn word_count(way: Passing) -> u32 {
+    match way {
+        Passing::Nothing => 0,
+        Passing::TwoWords => 2,
+        _ => 1,
+    }
+}
+
+#[inline(always)]
+fn receive_each(l: &mut Lowerer, mut first: Value, mut doubles: u64) {
+    for index in 0..l.arguments.len() {
+        let (parameter, way) = l.arguments.item(index);
+        let value = receive(l, parameter.ty, way, first, byte(low(doubles)));
+        doubles /= 256;
+        l.arguments.put(index, (value, way));
+        first = l.b.ops.after(first, word_count(way));
+    }
+}
+
+/// A second word is the next value.
+fn receive(l: &mut Lowerer, ty: Type, way: Passing, word: Value, doubles: Doubles) -> Datum {
+    if way == Passing::Address {
+        if ty.form == Form::Memory {
+            return ty.at(word);
+        }
+        let from = address::address(&l.b, word);
+        return memory::load(l, ty, from, doubles);
+    } else if ty.is_scalar() {
+        return ty.at(scalars::from_word(l, ty, word));
+    }
+    ty.at(list_words(l, ty, way, word))
+}
+
+fn list_words(l: &mut Lowerer, ty: Type, way: Passing, word: Value) -> u32 {
+    let first = l.words.len();
+    for index in 0..ty.size.div_ceil(8) {
+        l.words.push(l.b.ops.after(word, index));
+    }
+    first
+}
+
+/// A value that is kept in memory goes there from its registers.
+fn receive_result(
+    l: &mut Lowerer,
+    ty: Type,
+    way: Passing,
+    answer: Value,
+    room: Value,
+    doubles: Doubles,
+) -> Datum {
+    if way == Passing::Address || ty.form != Form::Memory {
+        return receive(l, ty, way, answer, doubles);
+    }
+    let in_words = ty.in_words();
+    let words = in_words.at(list_words(l, in_words, way, answer));
+    wide::settle(l, ty, words, room)
+}
+
+pub fn return_value(l: &mut Lowerer, value: Datum) {
+    if value.ty != l.result || !l.is_supported {
+        l.is_supported = false;
+        return l.b.stop(marker(Kind::Return, 0, 0));
+    }
+    send_result(l, value);
+    l.b.stop(marker(Kind::Return, 0, 0));
+}
+
+#[inline(always)]
+fn send_result(l: &mut Lowerer, value: Datum) {
+    match returning(value.ty) {
+        Passing::Nothing => {}
+        Passing::Address => {
+            let to = address::address(&l.b, l.result_address);
+            halves::store(l, to, value);
+        }
+        Passing::Float => {
+            l.b.push(op(Kind::Outgoing, 8, XMM0, 8, value.at, ANY));
+        }
+        Passing::Word if value.ty.is_scalar() => {
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, value.at, ANY));
+        }
+        Passing::Word => {
+            let word = l.word(value, 0);
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, word, ANY));
+        }
+        Passing::TwoWords => {
+            let (first, second) = (l.word(value, 0), l.word(value, 1));
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, first, ANY));
+            l.b.push(op(Kind::Outgoing, 8, RDX, 8, second, ANY));
+        }
+        Passing::ManyWords(count) => {
+            let words = wide::as_words(l, value);
+            wide::send(l, words, count as u32);
+        }
+    }
+}
+
+fn trap_for(kind: AbortKind) -> Runtime {
+    match kind {
+        AbortKind::UserAbort => Runtime::Panic,
+        _ => Runtime::Overflow,
+    }
+}
+
+pub fn abort(l: &mut Lowerer, kind: AbortKind) {
+    let routine = l.b.name(Symbol::Runtime(trap_for(kind)));
+    l.b.stop(Op {
+        x: FOR_GOOD,
+        ..marker(Kind::Call, routine, 0)
+    });
+}
+
+/// Takes the `arguments`. No pointer of the program's may reach one that is in memory, or `room`.
+pub fn call(
+    l: &mut Lowerer,
+    callee: Callee,
+    ty: Type,
+    way: Passing,
+    room: Value,
+    doubles: Doubles,
+) -> Datum {
+    let scope = pass_all(l, matches!(callee, Callee::Descriptor(_)));
+    let place = result_place(l, scope, ty, way, room);
+    let answer = send(l, callee, way, place);
+    receive_result(l, ty, way, answer, room, doubles)
+}
+
+/// Gives the scope of the last object that it makes.
+fn pass_all(l: &mut Lowerer, by_descriptor: bool) -> u32 {
+    let (mut scope, mut slots) = (l.b.scope, NO_SLOTS);
+    let mut arguments = std::mem::replace(&mut l.arguments, Table::new());
+    l.outgoing.clear();
+    for index in 0..arguments.len() {
+        let (argument, way) = arguments.item(index);
+        let way = if by_descriptor {
+            as_one_word(argument.ty)
+        } else {
+            way
+        };
+        pass(l, &mut slots, &mut scope, way, argument);
+    }
+    arguments.clear();
+    l.arguments = arguments;
+    scope
+}
+
+#[inline(always)]
+fn pass(l: &mut Lowerer, slots: &mut Slots, scope: &mut u32, way: Passing, argument: Datum) {
+    if way == Passing::Nothing {
+        return;
+    }
+    let value = first_word(l, scope, way, argument);
+    let slot = slots.next(Kind::Outgoing, way == Passing::Float);
+    let value = on_side(l, value, argument.ty, takes_as_is(slot, way));
+    let second = second_word(l, way, argument);
+    l.outgoing.push(Op { a: value, ..slot });
+    pass_second(l, slots, way, second);
+    l.is_supported &= slots.stack <= MAX_OFFSET / 8;
+}
+
+#[inline(always)]
+fn takes_as_is(slot: Op, way: Passing) -> bool {
+    slot.class == FLOAT || way == Passing::Address
+}
+
+#[inline(always)]
+fn pass_second(l: &mut Lowerer, slots: &mut Slots, way: Passing, second: Value) {
+    if way == Passing::TwoWords {
+        l.outgoing.push(Op {
+            a: second,
+            ..slots.next(Kind::Outgoing, false)
+        });
+    }
+}
+
+#[inline(always)]
+fn first_word(l: &mut Lowerer, scope: &mut u32, way: Passing, argument: Datum) -> Value {
+    let ty = argument.ty;
+    if way != Passing::Address {
+        return if ty.form == Form::Words {
+            l.word(argument, 0)
+        } else {
+            argument.at
+        };
+    } else if ty.form == Form::Memory && argument.at != NONE {
+        return argument.at;
+    }
+    let start = temporary(l, scope, ty.size);
+    let to = address::address(&l.b, start);
+    halves::store(l, to, argument);
+    start
+}
+
+/// An object inside `scope`, which becomes its own.
+fn temporary(l: &mut Lowerer, scope: &mut u32, size: u32) -> Value {
+    let outer = std::mem::replace(&mut l.b.scope, *scope);
+    let start = l.b.object(padded(size), 8);
+    *scope = std::mem::replace(&mut l.b.scope, outer);
+    start
+}
+
+fn result_place(
+    l: &mut Lowerer,
+    mut scope: u32,
+    ty: Type,
+    way: Passing,
+    room: Value,
+) -> Value {
+    if way != Passing::Address {
+        room
+    } else if ty.form != Form::Memory {
+        temporary(l, &mut scope, ty.size)
+    } else if room == ANY {
+        l.room(ty.size)
+    } else {
+        room
+    }
+}
+
+/// Gives the first word that comes back, or else the place.
+fn send(l: &mut Lowerer, callee: Callee, way: Passing, place: Value) -> Value {
+    let (x, symbol, pointer) = target(l, callee);
+    send_front(l, way, place, pointer);
+    send_staged(l);
+    l.b.push(Op {
+        x,
+        ..marker(Kind::Call, symbol, 0)
+    });
+    take_results(l, way, place)
+}
+
+/// How the call finds it: the kind of call, a symbol, and the word for `r10`.
+fn target(l: &mut Lowerer, callee: Callee) -> (u8, u32, Value) {
+    match callee {
+        Callee::Function(id, descriptor) => (0, l.b.name(Symbol::Function(id)), descriptor),
+        Callee::Code(code) => (BY_POINTER, 0, code),
+        Callee::Descriptor(descriptor) => (BY_DESCRIPTOR, 0, descriptor),
+    }
+}
+
+fn send_front(l: &mut Lowerer, way: Passing, place: Value, pointer: Value) {
+    if way == Passing::Address {
+        l.b.push(op(Kind::Outgoing, 8, R11, 8, place, ANY));
+    }
+    if pointer != ANY {
+        l.b.push(op(Kind::Outgoing, 8, R10, 8, pointer, ANY));
+    }
+}
+
+fn send_staged(l: &mut Lowerer) {
+    for index in 0..l.outgoing.len() {
+        l.b.push(l.outgoing.item(index));
+    }
+}
+
+fn take_results(l: &mut Lowerer, way: Passing, place: Value) -> Value {
+    match way {
+        Passing::Float => l.b.push(op(Kind::Incoming, 8, XMM0, FLOAT, ANY, ANY)),
+        Passing::Word => l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY)),
+        Passing::TwoWords => {
+            let first = l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY));
+            l.b.push(op(Kind::Incoming, 8, RDX, 8, ANY, ANY));
+            first
+        }
+        Passing::ManyWords(count) => wide::take(l, count as u32),
+        _ => place,
+    }
+}
+
+pub fn routine(l: &mut Lowerer, symbol: Symbol, arguments: &[Value], rarity: u32) -> Value {
+    for index in 0..arguments.len() {
+        l.b.push(op(
+            Kind::Outgoing,
+            8,
+            word_register(byte(low(index as u64))),
+            8,
+            arguments[index],
+            ANY,
+        ));
+    }
+    let index = l.b.name(symbol);
+    l.b.push(marker(Kind::Call, index, rarity));
+    l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY))
+}

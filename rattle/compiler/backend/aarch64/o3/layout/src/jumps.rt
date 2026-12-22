@@ -1,0 +1,236 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A block as code: its instructions, and the jumps that take the place of its edges.
+
+use crate::emit::{push, push_inst, push_op};
+use crate::frame::Frame;
+use crate::{lower_inst, steps};
+use block_order::graph;
+use block_order::graph::jump_target;
+use block_order::order::Link;
+use ids::{FnId, Label, Run, Signatures};
+use ids_func::stack_words;
+use machine::{Reg, Scale, Width};
+use wide_low::BLOCKS;
+use wide_x64_low::{Func, Term};
+use x64::{AluOp, Cond, Inst, Mem, Op, Rm};
+use x64_asm::{Code, Item};
+use x64_support::negated;
+
+/// What emitting a block needs.
+#[derive(Drop)]
+pub struct LayoutCx<'a> {
+    pub f: &'a Func,
+    pub sigs: &'a Signatures,
+    pub frame: Frame,
+    /// How hot each block is, by `order::rank`.
+    pub ranks: &'a [u32; BLOCKS],
+    /// For a block that ends in a table, the table's label.
+    pub tables: &'a [Label; BLOCKS],
+}
+
+/// How many blocks may be copied, one after another, in place of a jump.
+const MAX_DUPLICATION_DEPTH: u32 = 2;
+
+/// The same on the way to a jump through a table, which is predicted better where it has copies.
+const DEPTH_TO_TABLE: u32 = 4;
+
+/// How many blocks may be copied after this one. A branch leaves its colder way to be reached.
+fn duplication_depth(cx: &LayoutCx, block: Label) -> u32 {
+    let mut at = block;
+    for step in 0..DEPTH_TO_TABLE + 2 {
+        at = match cx.f.blocks[at.id as usize % BLOCKS].term {
+            Term::Jmp { to } => to,
+            Term::Jcc { yes, no, .. } => {
+                let rank = |b: Label| cx.ranks[b.id as usize % BLOCKS];
+                if rank(yes) < rank(no) { yes } else { no }
+            }
+            Term::Table { .. } => return DEPTH_TO_TABLE,
+            _ => break,
+        };
+    }
+    MAX_DUPLICATION_DEPTH
+}
+
+fn falls_into(next: Link, to: Label) -> bool {
+    match next {
+        Link::End => false,
+        Link::To { block } => block.id == to.id,
+    }
+}
+
+/// Writes a conditional jump if the targets differ, and gives the target that is still to reach.
+/// Where neither falls through, that is the colder one.
+fn branch(cx: &LayoutCx, cond: Cond, yes: Label, no: Label, next: Link, out: &mut Code) -> Label {
+    let yes_is_colder = cx.ranks[yes.id as usize] < cx.ranks[no.id as usize];
+    if yes.id == no.id {
+        yes
+    } else if falls_into(next, yes) || (!falls_into(next, no) && yes_is_colder) {
+        let cond = negated(cond);
+        push(out, Item::Jcc { cond, to: no });
+        yes
+    } else {
+        push(out, Item::Jcc { cond, to: yes });
+        no
+    }
+}
+
+fn dispatch(label: Label, index: Reg, base: Reg, target: Reg, out: &mut Code) {
+    let mem = Mem::Indexed {
+        base,
+        index,
+        scale: Scale::X4,
+        disp: 0,
+    };
+    push(out, Item::AddrOf { dst: base, label });
+    push_op(
+        out,
+        Op::Movsxd {
+            dst: target,
+            src: Rm::Mem { mem },
+        },
+    );
+    push_op(
+        out,
+        Op::Alu {
+            op: AluOp::Add,
+            w: Width::W64,
+            dst: target,
+            src: Rm::Reg { reg: base },
+        },
+    );
+    push_inst(out, Inst::JmpTo { target });
+}
+
+/// The callee of a call that ends the block and the function, if it needs nothing of the frame.
+fn tail_call(cx: &LayoutCx, block: Label) -> Option<FnId> {
+    let row = cx.f.blocks[block.id as usize];
+    let Term::Ret = row.term else {
+        return None;
+    };
+    if row.insts.len == 0 {
+        return None;
+    }
+    let last = cx.f.insts[(row.insts.first + row.insts.len - 1) as usize];
+    let wide_low::Inst::Call { callee } = last else {
+        return None;
+    };
+    if cx.f.area > 0 && !cx.sigs.leaves[callee.id as usize] {
+        return None;
+    }
+    // What stands in line has no function to jump to.
+    let sig = cx.sigs.of[callee.id as usize];
+    if sig.in_line || steps::suits(cx.sigs, sig) {
+        return None;
+    }
+    let words = stack_words(cx.sigs, sig.params);
+    if words == 0 { Some(callee) } else { None }
+}
+
+/// Writes the block, and reaches its last target by falling through, a jump or a copy.
+fn body_and_copies(cx: &LayoutCx, block: Label, next: Link, out: &mut Code) {
+    let (mut at, mut copies) = (block, duplication_depth(cx, block));
+    while let Some(to) = body(cx, at, next, out) {
+        if falls_into(next, to) {
+            return;
+        }
+        if copies == 0 || !graph::can_duplicate(cx.f, to) {
+            push(out, Item::Jmp { to });
+            return;
+        }
+        at = to;
+        copies -= 1;
+    }
+}
+
+/// Writes the kth line of the run, perhaps with the next, and returns how many it wrote.
+fn lines_at(cx: &LayoutCx, insts: Run, k: u32, before: u32, out: &mut Code) -> u32 {
+    let row = (insts.first + k) as usize;
+    let inst = &cx.f.insts[row];
+    if k + 1 < before && steps::aimed(cx.sigs, inst, &cx.f.insts[row + 1], out) {
+        return 2;
+    }
+    lower_inst::inst(cx.frame, cx.sigs, inst, out);
+    1
+}
+
+/// Writes the block, and gives the target that is still to reach.
+fn body(cx: &LayoutCx, block: Label, next: Link, out: &mut Code) -> Option<Label> {
+    let insts = cx.f.blocks[block.id as usize].insts;
+    let tail = tail_call(cx, block);
+    let before = if tail.is_some() {
+        insts.len - 1
+    } else {
+        insts.len
+    };
+    let mut k = 0;
+    while k < before {
+        k += lines_at(cx, insts, k, before, out);
+    }
+    let Some(callee) = tail else {
+        return end(cx, block, next, out);
+    };
+    cx.frame.leave_for(callee, out);
+    None
+}
+
+fn end(cx: &LayoutCx, block: Label, next: Link, out: &mut Code) -> Option<Label> {
+    let f = cx.f;
+    match f.blocks[block.id as usize].term {
+        Term::Jmp { to } => Some(jump_target(f, to)),
+        Term::Jcc { cond, yes, no } => {
+            let (yes, no) = (jump_target(f, yes), jump_target(f, no));
+            Some(branch(cx, cond, yes, no, next, out))
+        }
+        Term::JccEither {
+            first,
+            second,
+            yes,
+            no,
+        } => {
+            let to = jump_target(f, yes);
+            push(out, Item::Jcc { cond: first, to });
+            Some(branch(cx, second, to, jump_target(f, no), next, out))
+        }
+        Term::Table {
+            index,
+            base,
+            target,
+            ..
+        } => {
+            dispatch(cx.tables[block.id as usize], index, base, target, out);
+            None
+        }
+        Term::Ret => {
+            cx.frame.leave(out);
+            None
+        }
+        // The theorem asks nothing of what runs here.
+        Term::Trap => {
+            push_inst(out, Inst::Ud2);
+            None
+        }
+    }
+}
+
+impl LayoutCx<'_> {
+    pub fn block(&self, block: Label, next: Link, out: &mut Code) {
+        push(out, Item::Here { label: block });
+        body_and_copies(self, block, next, out);
+    }
+
+    /// The block's table, where it ends in one.
+    pub fn table(&self, block: Label, out: &mut Code) {
+        let term = &self.f.blocks[block.id as usize].term;
+        let Term::Table { cases, .. } = *term else {
+            return;
+        };
+        let table = self.tables[block.id as usize];
+        push(out, Item::Here { label: table });
+        for k in 0..cases.len {
+            let to = graph::edge(self.f, term, k);
+            push(out, Item::Entry { table, to });
+        }
+    }
+}

@@ -1,0 +1,275 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compiles the runtime's language to assembly.
+--
+-- Every frame has the same size, and each procedure's lies at `sp` when it runs. Its first word holds
+-- the return address, and the variables follow. A caller lowers `sp` by a frame, writes its callee's
+-- arguments into the new frame, and raises `sp` again after the call. AArch64 has no red zone, so
+-- nothing is ever kept below `sp`. The scratch words lie above the frames, `x7` holds their address,
+-- and the result is in `x9`.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
+from RattleLanguage.Options use only_if
+from RattleAarch64TableAssembly.Assembly use
+    Arithmetic, Code, Label, Line, Offset, Register, Source, add, arithmetic, call_procedure,
+    compare_swap, divide_by, down, emit, handler, immediate, jump, jump_to_abort, jump_unless,
+    keep_larger, keep_low, label, leave, load_built_in, load_cache, load_cache_size, load_entry,
+    load_limit, load_overflow, load_shared, load_target, mask, memory_at, move, move_large, multiply,
+    nothing, out_of_room, register, ret, scramble, shift_right, sp, store, subtract, take_remainder,
+    temporary, up, x0, x1, x2, x3, x30, x7, x9, ◌▸◌
+from RattleAarch64TableAssembly.Machine use exponent_below
+from RattleTableRuntime.Language use
+    Condition, Direction, Expression, Name, Operator, Statement, Variable, assign, atomic_exchange,
+    atomic_read, attempt, below, built_in, cache_size, cache_start, compare, configured, count_to,
+    entry, equal, fixed, if_else, invoke, literal, masked, maximum, minus, mixed, no_room, no_value,
+    operation, overflow, past, plus, quotient, remainder, return, scratch, set_scratch, skip, slots,
+    target, times, variable, words, ◌⨾◌
+from RattleTableRuntime.Scratch use scratch_words
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub max_variables : ℕ
+max_variables = 13
+
+-- With the return address.
+abbrev pub frame_bytes : ℕ
+frame_bytes = 8 * (max_variables + 1)
+
+abbrev pub scratch_bytes : ℕ
+scratch_bytes = 8 * scratch_words
+
+abbrev pub home : Variable → Offset
+home number = up (8 * (number + 1))
+
+-- ## Expressions
+
+abbrev pub small_literal : Expression → Option ℕ
+small_literal (literal n) = only_if (ltb n (2 ^ 27)) n
+small_literal _ = none
+
+-- An operand that a line can read directly.
+abbrev pub simple : Expression → Option Source
+simple (variable number) = some (memory_at sp (home number))
+simple (literal n) = only_if (ltb n (2 ^ 31)) (immediate n)
+simple _ = none
+
+unfoldable pub power_of_two : (limit : ℕ) → Expression → Option ℕ
+power_of_two limit (literal n) = exponent_below limit n
+power_of_two _ _ = none
+
+-- Gives a line its second operand, which `code` computes at `depth` unless it is simple.
+abbrev pub with_source : Option Source → (depth : ℕ) (code : Code) → (Source → Line) → Code
+with_source (some source) _ _ line = emit (line source)
+with_source none depth code line = code ▸ emit (line (register (temporary depth)))
+
+-- A shift if the right operand is a power of two, and otherwise a division by the register.
+abbrev pub division :
+    (bits : Option ℕ) (by_bits : ℕ → Line) (by_register : Register → Register → Line) (depth : ℕ)
+    (right : Code) → Code
+division (some bits) by_bits _ _ _ = emit (by_bits bits)
+division none _ by_register depth right = right ▸ emit (by_register (temporary depth) (temporary (suc depth)))
+
+-- The left operand is already computed.
+abbrev pub operate : Operator → (right : Expression) (depth : ℕ) (code : Code) → Code
+operate plus right depth code =
+    with_source (simple right) (suc depth) code (arithmetic add (temporary depth))
+operate minus right depth code =
+    with_source (simple right) (suc depth) code (arithmetic subtract (temporary depth))
+operate times right depth code =
+    with_source (simple right) (suc depth) code (arithmetic multiply (temporary depth))
+operate masked right depth code =
+    with_source (simple right) (suc depth) code (arithmetic mask (temporary depth))
+operate quotient right depth code =
+    division (power_of_two 64 right) (shift_right (temporary depth)) divide_by depth code
+operate remainder right depth code =
+    division (power_of_two 31 right) (keep_low (temporary depth)) take_remainder depth code
+operate maximum _ depth code = code ▸ emit (keep_larger (temporary depth) (temporary (suc depth)))
+operate mixed right depth code =
+    with_source (simple right) (suc depth) code (arithmetic add (temporary depth))
+    ▸ emit (scramble (temporary depth))
+
+-- An address is its base plus a stride for each step, plus a constant.
+pub data Stride : Type 0 where
+  by_words by_slots by_entries : Stride
+
+abbrev pub stride_of : Direction → Stride
+stride_of words = by_words
+stride_of slots = by_slots
+
+abbrev pub step_of : Stride → ℕ
+step_of by_entries = 2
+step_of _ = 8
+
+abbrev pub sign_of : Stride → Arithmetic
+sign_of by_slots = subtract
+sign_of _ = add
+
+abbrev pub offset_of : Stride → (index : ℕ) → Offset
+offset_of by_words index = up (8 * index)
+offset_of by_slots index = down (8 * (index + 1))
+offset_of by_entries index = up (2 * index)
+
+-- The base is already computed. These give the code that adds the index, and the offset that's
+-- left.
+abbrev pub add_index : (known : Option ℕ) → Stride → (depth : ℕ) (code : Code) → Code
+add_index (some _) _ _ _ = nothing
+add_index none stride depth code =
+    code
+    ▸ emit (arithmetic multiply (temporary (suc depth)) (immediate (step_of stride)))
+    ▸ emit (arithmetic (sign_of stride) (temporary depth) (register (temporary (suc depth))))
+
+abbrev pub left_over : (known : Option ℕ) → Stride → Offset
+left_over (some index) stride = offset_of stride index
+left_over none stride = offset_of stride 0
+
+-- It leaves the value in the temporary for that depth, and may use the deeper ones.
+abbrev pub compute : Expression → (depth : ℕ) → Code
+compute (variable number) depth = emit (move (temporary depth) (memory_at sp (home number)))
+compute (literal n) depth =
+    emit (
+      cond (ltb n (2 ^ 31)) (move (temporary depth) (immediate n)) (move_large (temporary depth) n))
+compute (operation operator left right) depth =
+    compute left depth ▸ operate operator right depth (compute right (suc depth))
+compute (fixed direction base index) depth =
+    compute base depth
+    ▸ add_index (small_literal index) (stride_of direction) depth (compute index (suc depth))
+    ▸ emit (
+        move (temporary depth)
+          (memory_at (temporary depth) (left_over (small_literal index) (stride_of direction))))
+compute (entry base index) depth =
+    compute base depth
+    ▸ add_index (small_literal index) by_entries depth (compute index (suc depth))
+    ▸ emit (load_entry (temporary depth) (left_over (small_literal index) by_entries))
+compute (target base index) depth =
+    compute base depth
+    ▸ add_index (small_literal index) by_entries depth (compute index (suc depth))
+    ▸ emit (load_target (temporary depth) (left_over (small_literal index) by_entries))
+compute (past base index) depth =
+    compute base depth ▸ add_index none by_entries depth (compute index (suc depth))
+compute built_in depth = emit (load_built_in (temporary depth))
+compute overflow depth = emit (load_overflow (temporary depth))
+compute scratch depth = emit (move (temporary depth) (register x7))
+compute cache_start depth = emit (load_cache (temporary depth))
+compute cache_size depth = emit (load_cache_size (temporary depth))
+compute (configured which) depth = emit (load_limit (temporary depth) which)
+
+abbrev pub locate : Direction → (base index : Expression) → Code
+locate direction base index =
+    compute base 0 ▸ add_index (small_literal index) (stride_of direction) 0 (compute index 1)
+
+-- ## Statements
+
+abbrev pub test : Condition → (otherwise : Label) → Code
+test (compare comparison left right) otherwise =
+    compute left 0
+    ▸ with_source (simple right) 1 (compute right 1)
+        λ source. jump_unless comparison x3 source otherwise
+
+-- It holds the arguments in temporaries, and leaves `sp` at the callee's frame, which holds them.
+abbrev pub pass : List Expression → (first : Variable) → Code
+pass [] _ = emit (arithmetic subtract sp (immediate frame_bytes))
+pass (argument ∷ rest) first =
+    compute argument first
+    ▸ pass rest (suc first)
+    ▸ emit (store sp (home first) (temporary first))
+
+abbrev pub label_count : Statement → ℕ
+label_count (first ⨾ rest) = label_count first + label_count rest
+label_count (if_else _ on_true on_false) = 2 + label_count on_true + label_count on_false
+label_count (count_to _ _ body) = 2 + label_count body
+label_count no_value = 1
+label_count _ = 0
+
+abbrev pub is_skip : Statement → Bool
+is_skip skip = true
+is_skip _ = false
+
+-- Returns 0 from the call that an `attempt` made.
+abbrev pub unwind : Code
+unwind = emit (move sp (register handler)) ▸ emit (move x9 (immediate 0)) ▸ emit leave
+
+-- It uses the labels from `next` on.
+abbrev pub compile : Statement → (next : Label) → Code
+compile skip _ = nothing
+compile (first ⨾ rest) next = compile first next ▸ compile rest (next + label_count first)
+compile (assign to value) _ = compute value 0 ▸ emit (store sp (home to) x3)
+compile (set_scratch index value) _ =
+    locate words scratch index
+    ▸ compute value 1
+    ▸ emit (store x3 (left_over (small_literal index) by_words) x1)
+compile (atomic_read to direction base index) _ =
+    locate direction base index
+    ▸ emit (load_shared x3 (left_over (small_literal index) (stride_of direction)))
+    ▸ emit (store sp (home to) x3)
+compile (atomic_exchange to direction base index expected new) _ =
+    locate direction base index
+    ▸ compute expected 1
+    ▸ compute new 2
+    ▸ emit (move x9 (register x1))
+    ▸ emit (compare_swap x3 (left_over (small_literal index) (stride_of direction)) x0)
+    ▸ emit (store sp (home to) x9)
+compile (if_else condition on_true on_false) next =
+    test condition next
+    ▸ compile on_true (next + 2)
+    ▸ cond (is_skip on_false) (emit (label next)) (
+        emit (jump (next + 1))
+        ▸ emit (label next)
+        ▸ compile on_false (next + 2 + label_count on_true)
+        ▸ emit (label (next + 1)))
+compile (count_to counter limit body) next =
+    emit (move x3 (immediate 0))
+    ▸ emit (label next)
+    ▸ emit (store sp (home counter) x3)
+    ▸ with_source (simple limit) 1 (compute limit 1)
+        (λ source. jump_unless below x3 source (next + 1))
+    ▸ compile body (next + 2)
+    ▸ emit (move x3 (memory_at sp (home counter)))
+    ▸ emit (arithmetic add x3 (immediate 1))
+    ▸ emit (jump next)
+    ▸ emit (label (next + 1))
+compile (invoke to name arguments) _ =
+    pass arguments 0
+    ▸ emit (call_procedure name)
+    ▸ emit (arithmetic add sp (immediate frame_bytes))
+    ▸ emit (store sp (home to) x9)
+compile (attempt to name arguments) _ =
+    pass arguments 0
+    ▸ emit (store sp (up (frame_bytes + 8 * (to + 1))) handler)
+    ▸ emit (move handler (register sp))
+    ▸ emit (call_procedure name)
+    ▸ emit (arithmetic add sp (immediate frame_bytes))
+    ▸ emit (move handler (memory_at sp (home to)))
+    ▸ emit (store sp (home to) x9)
+compile (return value) _ = compute value 0 ▸ emit (move x9 (register x3)) ▸ emit leave
+compile no_value next =
+    emit (jump_unless equal handler (immediate 0) next)
+    ▸ emit jump_to_abort
+    ▸ emit (label next)
+    ▸ unwind
+compile no_room _ = emit out_of_room
+
+-- A procedure's code: it saves the return address in its frame.
+abbrev pub procedure_code : Statement → Code
+procedure_code body = emit (store sp (up 0) x30) ▸ compile body 0
+
+-- Where compiled code enters a procedure, with up to four arguments in x0 to x3. It keeps the return
+-- address above the scratch words, and passes the arguments in the callee's frame.
+abbrev pub entrance : Name → Code
+entrance name =
+    emit (arithmetic subtract sp (immediate (scratch_bytes + 16)))
+    ▸ emit (store sp (up scratch_bytes) x30)
+    ▸ emit (move x7 (register sp))
+    ▸ emit (arithmetic subtract sp (immediate frame_bytes))
+    ▸ emit (store sp (home 0) x0)
+    ▸ emit (store sp (home 1) x1)
+    ▸ emit (store sp (home 2) x2)
+    ▸ emit (store sp (home 3) x3)
+    ▸ emit (move handler (immediate 0))
+    ▸ emit (call_procedure name)
+    ▸ emit (arithmetic add sp (immediate frame_bytes))
+    ▸ emit (move x30 (memory_at sp (up scratch_bytes)))
+    ▸ emit (arithmetic add sp (immediate (scratch_bytes + 16)))
+    ▸ emit ret

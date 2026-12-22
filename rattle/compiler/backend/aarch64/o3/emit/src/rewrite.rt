@@ -1,0 +1,167 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Copies a function's items, and spells out its stack check, symbols and calls.
+//!
+//! The frame stands from the first item to the last, so no item changes. Unlike on x86-64, nothing
+//! is pushed or popped, and the stack pointer is never moved to let an access reach under it.
+
+use crate::convention::row;
+use crate::line::{Line, Referent};
+use ids::FnId;
+use machine::{Reg, Size, Width};
+use o3_graph::{Graph, Target};
+use object::{Runtime, Symbol};
+use x64::{AluOp, Coding, Cond, Inst, Mem, Op, R10, R14, R15, RAX, RDI, RSI, RSP, Rm};
+use x64_asm::Item;
+
+/// The largest frame that the check can name: its distance is an `i32`.
+const LARGEST_SIZE: u32 = 1 << 31;
+
+/// Returns the lines for the items. It returns `None` if the frame is too large to check, or an item
+/// calls a row that the graph lacks or that has to be in line.
+pub fn rewrite(graph: &Graph, items: &[Item], size: u32, is_checked: bool) -> Option<Vec<Line>> {
+    if size >= LARGEST_SIZE {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(items.len() + 8);
+    if is_checked {
+        check_stack(&mut lines, size);
+    }
+    for item in items {
+        if !spell(&mut lines, graph, item) {
+            return None;
+        }
+    }
+    Some(lines)
+}
+
+/// Aborts if the frame would end below the stack's limit, which `r15` holds.
+fn check_stack(lines: &mut Vec<Line>, size: u32) {
+    lines.push(operation(Op::Lea {
+        s: Size::S64,
+        dst: RAX,
+        src: above(RSP, -(size as i32)),
+    }));
+    abort_below_limit(lines, RAX);
+}
+
+fn abort_below_limit(lines: &mut Vec<Line>, register: Reg) {
+    lines.push(operation(Op::Alu {
+        op: AluOp::Cmp,
+        w: Width::W64,
+        dst: register,
+        src: Rm::Reg { reg: R15 },
+    }));
+    lines.push(Line::BranchTo(
+        Cond::L,
+        Referent::Symbol(Symbol::Runtime(Runtime::Overflow)),
+    ));
+}
+
+/// Returns whether the item could be spelled. A call that needs room below the stack's limit makes the
+/// function check as it starts, so there is no check to put before it.
+fn spell(lines: &mut Vec<Line>, graph: &Graph, item: &Item) -> bool {
+    match item {
+        Item::Call { callee } | Item::CallVia { callee } => call(lines, graph, *callee, false),
+        Item::Tail { callee } => call(lines, graph, *callee, true),
+        Item::Address { dst, at } => match referent_at(graph, *at) {
+            Some(referent) => {
+                lines.push(Line::AddressOf(*dst, referent));
+                true
+            }
+            None => false,
+        },
+        _ => {
+            lines.push(Line::Item(*item));
+            true
+        }
+    }
+}
+
+fn call(lines: &mut Vec<Line>, graph: &Graph, id: FnId, is_tail: bool) -> bool {
+    match row(graph, id) {
+        Some(callee) => transfer(lines, callee.target, is_tail),
+        None => false,
+    }
+}
+
+/// Returns false for an atomic, which layout writes in line.
+fn transfer(lines: &mut Vec<Line>, target: Target, is_tail: bool) -> bool {
+    match target {
+        Target::Symbol(symbol) => lines.push(if is_tail {
+            Line::JumpTo(Referent::Symbol(symbol))
+        } else {
+            Line::CallTo(Referent::Symbol(symbol))
+        }),
+        Target::Code => lines.push(through(R10, is_tail)),
+        Target::Descriptor => {
+            lines.push(load(RAX, above(R10, DESCRIPTOR_CODE)));
+            lines.push(through(RAX, is_tail));
+        }
+
+        // x86-64 orders a store as a release. Here it is `stlr`, which keeps `rsi`.
+        Target::ReleaseStore(width) => lines.push(Line::Item(Item::StoreRelease {
+            w: width,
+            base: RDI,
+            value: RSI,
+        })),
+        Target::ThreadOffset => lines.push(copy(RAX, R14)),
+        Target::Opaque => {}
+        Target::Pause => lines.push(instruction(Inst::Pause)),
+        Target::Atomic(_) => return false,
+    }
+    true
+}
+
+fn referent_at(graph: &Graph, number: u32) -> Option<Referent> {
+    if number == 0 {
+        return Some(Referent::Pool);
+    }
+    match graph.symbols.get(number as usize - 1) {
+        Some(symbol) => Some(Referent::Symbol(*symbol)),
+        None => None,
+    }
+}
+
+fn through(target: Reg, is_tail: bool) -> Line {
+    instruction(if is_tail {
+        Inst::JmpTo { target }
+    } else {
+        Inst::CallTo { target }
+    })
+}
+
+fn copy(dst: Reg, reg: Reg) -> Line {
+    operation(Op::Mov {
+        s: Size::S64,
+        dst,
+        src: Rm::Reg { reg },
+    })
+}
+
+fn load(dst: Reg, mem: Mem) -> Line {
+    operation(Op::Mov {
+        s: Size::S64,
+        dst,
+        src: Rm::Mem { mem },
+    })
+}
+
+fn operation(op: Op) -> Line {
+    instruction(Inst::Op {
+        coding: Coding::Plain,
+        op,
+    })
+}
+
+fn instruction(inst: Inst) -> Line {
+    Line::Item(Item::Inst { inst })
+}
+
+/// Where a descriptor has its code, as in `tables::CODE`.
+const DESCRIPTOR_CODE: i32 = -8;
+
+fn above(base: Reg, disp: i32) -> Mem {
+    Mem::Base { base, disp }
+}

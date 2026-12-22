@@ -1,0 +1,280 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls that wait for events, and take a time or give events in another form. A time is two
+//! words on the stack, as `ppoll` and `pselect6` take it.
+//!
+//! x86-64 packs `struct epoll_event` in 12 bytes, a `u32` of events and then a `u64` of data. AArch64
+//! lets the data begin at 8, for 16 bytes. Linux writes events into a place on the stack, which holds
+//! at most `MOST_EVENTS` of them, and the routine then packs them into the program's buffer. A
+//! program that asks for more than that gets that many.
+
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Events as spec_events };
+use crate::linux;
+use crate::ops;
+use a64_assembler::Instruction::{
+    Alu, AluImm, Load, LoadPair, Mov, Mul, MulSub, Ret, Select, ShiftImm, SignExtend, Store,
+    StorePair,
+};
+use a64_assembler::Register::{
+    Sp, Zr, X0, X1, X2, X3, X4, X5, X9, X10, X11, X12, X13, X14, X15, X30,
+};
+use a64_assembler::{
+    AluOp, Assembler, Condition, MulOp, PairMode, RelativeOp, ShiftOp, Width,
+};
+use object::{Runtime, Symbol};
+
+/// What the stack holds of events, in the AArch64 form.
+const MOST_EVENTS: i32 = 128;
+
+const EVENT_BYTES: i32 = 16;
+
+/// What the routine keeps while a mapping is made: its arguments, the link, the mapping's address,
+/// the count and the result.
+const FRAME_BYTES: i32 = 80;
+
+const MILLISECONDS_PER_SECOND: u64 = 1000;
+
+const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
+
+const NANOSECONDS_PER_MICROSECOND: u64 = 1000;
+
+const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+
+/// What x86-64 allows: `INT_MAX / sizeof(struct epoll_event)`, with 12 bytes an event. A count above
+/// it is refused by Linux with `EINVAL`, after it has found the descriptor.
+const MOST_EVENTS_X86: i32 = 178_956_970;
+
+/// The same on AArch64, where an event has 16 bytes. A count above it, up to x86-64's, is lowered.
+const MOST_EVENTS_AARCH64: u64 = 134_217_727;
+
+/// `fn(fds: *mut u8, count: u32, timeout: u32) -> isize`, as `ppoll` with no mask. The timeout is
+/// in milliseconds, and an `int`: a negative one waits for ever.
+pub fn poll(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_events.PollCode number) }
+{
+    let call = asm.new_label();
+    let to_call = call.label();
+
+    ops::add(asm, Sp, Sp, -16);
+    asm.emit(SignExtend(X10, X2, Width::Bits32));
+    ops::constant(asm, X2, 0);
+    ops::compare(asm, X10, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::Less), to_call);
+
+    ops::constant(asm, X11, MILLISECONDS_PER_SECOND);
+    asm.emit(Mul(MulOp::Divide, X12, X10, X11));
+    asm.emit(MulSub(X13, X12, X11, X10));
+    ops::constant(asm, X14, NANOSECONDS_PER_MILLISECOND);
+    asm.emit(Mul(MulOp::Multiply, X13, X13, X14));
+    asm.emit(StorePair(PairMode::Offset, X12, X13, ops::at(Sp, 0)));
+    asm.emit(Mov(X2, Sp));
+
+    asm.bind(call);
+    ops::constant(asm, X3, 0);
+    ops::constant(asm, X4, 0);
+    linux::call(asm, number);
+    ops::add(asm, Sp, Sp, 16);
+    asm.emit(Ret);
+}
+
+/// `fn(count: u32, read: *mut u8, write: *mut u8, error: *mut u8, timeout: *mut u8) -> isize`, as
+/// `pselect6` with no mask. The timeout is a `struct timeval`, which the call updates with the time
+/// left, as `select` does on x86-64.
+///
+/// x86-64 turns the timeval into a timespec of `tv_sec + tv_usec / 10^6` seconds and
+/// `(tv_usec % 10^6) * 1000` nanoseconds, in signed 64 bits with C's division, so that microseconds
+/// of a second or more carry into the seconds (`kern_select` of `fs/select.c`). Linux then refuses a
+/// time with a negative part, with `EINVAL` and before it touches the descriptors, and leaves the
+/// timeval as it was. This does the same sum, so the time is the same, and writes nothing back for a
+/// time that Linux refuses.
+pub fn select(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_events.SelectCode number) }
+{
+    let call = asm.new_label();
+    let to_call = call.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    ops::add(asm, Sp, Sp, -16);
+    asm.emit(Mov(X10, X4));
+    asm.jump(RelativeOp::BranchIfZero(X4), to_call);
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(X4, 0)));
+    ops::constant(asm, X13, MICROSECONDS_PER_SECOND);
+    asm.emit(Mul(MulOp::DivideSigned, X14, X12, X13));
+    asm.emit(MulSub(X15, X14, X13, X12));
+    asm.emit(Alu(AluOp::Add, X11, X11, X14));
+    ops::constant(asm, X13, NANOSECONDS_PER_MICROSECOND);
+    asm.emit(Mul(MulOp::Multiply, X12, X15, X13));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(Sp, 0)));
+    asm.emit(Mov(X4, Sp));
+
+    // A negative second or nanosecond is a time that Linux refuses, so nothing is written back.
+    asm.emit(Alu(AluOp::Or, X13, X11, X12));
+    ops::compare(asm, X13, 0);
+    asm.emit(Select(Condition::Less, X10, Zr, X10));
+
+    asm.bind(call);
+    ops::constant(asm, X5, 0);
+    linux::call(asm, number);
+    asm.jump(RelativeOp::BranchIfZero(X10), to_done);
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 0)));
+    ops::constant(asm, X13, NANOSECONDS_PER_MICROSECOND);
+    asm.emit(Mul(MulOp::DivideSigned, X12, X12, X13));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 0)));
+
+    asm.bind(done);
+    ops::add(asm, Sp, Sp, 16);
+    asm.emit(Ret);
+}
+
+/// `fn(epoll: u32, events: *mut u8, count: u32, timeout: u32) -> isize`, for `epoll_wait`, and the
+/// same with a mask for `epoll_pwait` and with a mask and a time for `epoll_pwait2`. `epoll_wait` has
+/// no mask, and the call that stands in for it takes one, so it gets none.
+///
+/// Linux writes 16 bytes an event, where the program's buffer has 12, so the events go through a
+/// buffer of the routine's own. For a count of up to 128 that is 2 KiB of stack. For a larger one it
+/// is a mapping of `16 * count` bytes, which `map_pages` makes and `unmap_pages` ends, so that Linux
+/// is asked for as many events as the program asked and may give them all, as on x86-64. If there is
+/// no room for that mapping the count is lowered to 128, and the program gets at most that many. A
+/// count above x86-64's largest is left as it is, and Linux refuses it, after it has found the
+/// descriptor, as it does there. One between that and AArch64's largest is lowered to that.
+pub fn epoll_events(asm: &mut Assembler, number: u16, has_mask: bool)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_events.EpollEventsCode number has_mask) }
+{
+    let plain = asm.new_label();
+    let to_plain = plain.label();
+    let capped = asm.new_label();
+    let to_capped = capped.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let unmap = asm.new_label();
+    let to_unmap = unmap.label();
+
+    // The program's buffer is kept. A count of 0 or below is left to Linux to refuse.
+    asm.emit(Mov(X10, X1));
+    asm.emit(SignExtend(X11, X2, Width::Bits32));
+    ops::compare(asm, X11, MOST_EVENTS);
+    asm.jump(RelativeOp::BranchIf(Condition::LessOrEqual), to_plain);
+    ops::compare(asm, X11, MOST_EVENTS_X86);
+    asm.jump(RelativeOp::BranchIf(Condition::Greater), to_plain);
+
+    // The count that Linux gets, and a frame for what has to wait.
+    ops::constant(asm, X12, MOST_EVENTS_AARCH64);
+    ops::compare_registers(asm, X11, X12);
+    asm.emit(Select(Condition::Greater, X11, X12, X11));
+    ops::add(asm, Sp, Sp, -FRAME_BYTES);
+    asm.emit(StorePair(PairMode::Offset, X0, X10, ops::at(Sp, 0)));
+    asm.emit(StorePair(PairMode::Offset, X2, X3, ops::at(Sp, 16)));
+    asm.emit(StorePair(PairMode::Offset, X4, X5, ops::at(Sp, 32)));
+    asm.emit(Store(Width::Bits64, ops::at(Sp, 48), X30));
+    asm.emit(Store(Width::Bits64, ops::at(Sp, 64), X11));
+
+    // The buffer of the routine's own, whose address comes in `x9`, or 0.
+    asm.emit(ShiftImm(ShiftOp::Left, X0, X11, 4));
+    asm.refer(RelativeOp::BranchLink, Symbol::Runtime(Runtime::MapPages));
+    asm.jump(RelativeOp::BranchIfZero(X9), to_capped);
+    asm.emit(Store(Width::Bits64, ops::at(Sp, 56), X9));
+
+    asm.emit(Load(Width::Bits64, X0, ops::at(Sp, 0)));
+    asm.emit(Mov(X1, X9));
+    asm.emit(Load(Width::Bits64, X2, ops::at(Sp, 64)));
+    asm.emit(Load(Width::Bits64, X3, ops::at(Sp, 24)));
+    if has_mask {
+        asm.emit(LoadPair(PairMode::Offset, X4, X5, ops::at(Sp, 32)));
+    } else {
+        ops::constant(asm, X4, 0);
+        ops::constant(asm, X5, 0);
+    }
+    linux::call(asm, number);
+    ops::compare(asm, X9, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::LessOrEqual), to_unmap);
+    asm.emit(Load(Width::Bits64, X11, ops::at(Sp, 56)));
+    asm.emit(Load(Width::Bits64, X12, ops::at(Sp, 8)));
+    asm.emit(Mov(X13, X9));
+    pack_events(asm);
+
+    asm.bind(unmap);
+    asm.emit(Store(Width::Bits64, ops::at(Sp, 72), X9));
+    asm.emit(Load(Width::Bits64, X0, ops::at(Sp, 56)));
+    asm.emit(Load(Width::Bits64, X1, ops::at(Sp, 64)));
+    asm.emit(ShiftImm(ShiftOp::Left, X1, X1, 4));
+    asm.refer(RelativeOp::BranchLink, Symbol::Runtime(Runtime::UnmapPages));
+    asm.emit(Load(Width::Bits64, X9, ops::at(Sp, 72)));
+    asm.emit(Load(Width::Bits64, X30, ops::at(Sp, 48)));
+    ops::add(asm, Sp, Sp, FRAME_BYTES);
+    asm.emit(Ret);
+
+    // There was no room, so what the program asked for is lowered to what the stack holds.
+    asm.bind(capped);
+    asm.emit(LoadPair(PairMode::Offset, X0, X10, ops::at(Sp, 0)));
+    asm.emit(LoadPair(PairMode::Offset, X2, X3, ops::at(Sp, 16)));
+    asm.emit(LoadPair(PairMode::Offset, X4, X5, ops::at(Sp, 32)));
+    asm.emit(Load(Width::Bits64, X30, ops::at(Sp, 48)));
+    ops::add(asm, Sp, Sp, FRAME_BYTES);
+    ops::constant(asm, X2, MOST_EVENTS as u64);
+
+    asm.bind(plain);
+    ops::add(asm, Sp, Sp, 0 - MOST_EVENTS * EVENT_BYTES);
+    asm.emit(Mov(X1, Sp));
+    if !has_mask {
+        ops::constant(asm, X4, 0);
+        ops::constant(asm, X5, 0);
+    }
+    linux::call(asm, number);
+    ops::compare(asm, X9, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::LessOrEqual), to_done);
+
+    // x11 reads an event, x12 writes it, and x13 counts down. The writes stay behind the reads.
+    asm.emit(Mov(X11, Sp));
+    asm.emit(Mov(X12, X10));
+    asm.emit(Mov(X13, X9));
+    pack_events(asm);
+
+    asm.bind(done);
+    ops::add(asm, Sp, Sp, MOST_EVENTS * EVENT_BYTES);
+    asm.emit(Ret);
+}
+
+/// Packs the events that `x13` counts, from the 16 bytes an event at `x11`, to the 12 an event at `x12`.
+fn pack_events(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_events.PacksEvents) }
+{
+    let next = asm.label_here();
+    asm.emit(Load(Width::Bits32, X14, ops::at(X11, 0)));
+    asm.emit(Load(Width::Bits64, X15, ops::at(X11, 8)));
+    asm.emit(Store(Width::Bits32, ops::at(X12, 0), X14));
+    asm.emit(Store(Width::Bits64, ops::at(X12, 4), X15));
+    asm.emit(AluImm(AluOp::Add, X11, X11, EVENT_BYTES as u16, false));
+    asm.emit(AluImm(AluOp::Add, X12, X12, 12, false));
+    asm.emit(AluImm(AluOp::SubFlags, X13, X13, 1, false));
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), next);
+}
+
+/// `fn(epoll: u32, operation: u32, fd: u32, event: *const u8) -> isize`, to add or change, with the
+/// event in AArch64's form.
+pub fn epoll_ctl(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_events.EpollCtlCode number) }
+{
+    ops::add(asm, Sp, Sp, -EVENT_BYTES);
+    asm.emit(Load(Width::Bits32, X10, ops::at(X3, 0)));
+    asm.emit(Load(Width::Bits64, X11, ops::at(X3, 4)));
+    asm.emit(StorePair(PairMode::Offset, X10, X11, ops::at(Sp, 0)));
+    asm.emit(Mov(X3, Sp));
+    linux::call(asm, number);
+    ops::add(asm, Sp, Sp, EVENT_BYTES);
+    asm.emit(Ret);
+}

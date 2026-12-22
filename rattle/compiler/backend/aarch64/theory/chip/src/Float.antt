@@ -1,0 +1,406 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The scalar floats on the model and on the small machine: the arithmetic, the fused multiply-add, the
+-- compare, the conversions, and the moves between the register files.
+--
+-- For an instruction that can run the model steps to a state that shows what `execute64` gives for a
+-- result that `MayGive64` allows, and does not fault. Every instruction but the moves has the model read
+-- `FPCR`, and answer `unmodelled` where it is not the default, so each takes `default_fpcr st ≡ true`:
+-- the core has no `FPCR`, and the state relation that the layer above states has to carry it.
+--
+-- How `Runs` states what a NaN is. The small machine lets any NaN stand where the result is one
+-- (`HasFloat`: the bits of a NaN pattern, and exactly the float's bits otherwise), and `result` is the
+-- bits that the model makes. So `may_give` says that the model's NaN is a NaN of the small machine's
+-- float, which is what `FloatSpells` proves, and `shows` is about `execute64` for that result. No other
+-- NaN is promised: a processor that gave another one would not be the model, and the layer above is
+-- free to take any NaN.
+
+use A64.Insn.Float as G
+use A64.Insn.FloatLib as FL
+use A64.Registers as R
+use A64.State as M
+from A64.State use State
+from A64Chip.Basics use
+    read_zr_eq, shows_advance, shows_set_vec, shows_write_zr, wf_advance, wf_set_vec, wf_write_zr
+from A64Chip.FloatSpells use
+    compare_flags_lt, compare_nzcv, convert_flags_lt, convert_has, fadd_has, fdiv_has, ffused_has, fused_flags_lt, fmax_has, fmin_has, fmul_has,
+    fround_has, from_integer_flags_lt, fsqrt_has, fsub_has, from_integer_has, operate_flags_lt,
+    to_integer_flags_lt, word_of_integer_lt
+from A64Chip.Shows use Runs, Shows, Wf
+from A64Small.Core64 use Core64, float_bits
+use A64Small.Core64 as C
+use A64Small.Machine64 as Small
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use fp_number
+from Rattle.a64_assembler.specs.Instructions use
+    Double, FAbs, FAdd, FDiv, FMax, FMin, FMul, FNegate, FRound, FSqrt, FSub, Float, FloatCompare,
+    FloatMove, FloatMulAdd, FloatOp, FloatToFloat, FloatToInt, FloatToInt32, Fp, FromFp, IntToFloat,
+    IntToFloat32, Precision, Register, Single, ToFp
+use RattleIeee.Bits as FloatBits
+use RattleIeee.Float as Ieee
+use RattleIeee.Convert as Convert
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from native.Nat use mod-lt
+from native.Bits use bit_or-lt-two-pow, two-pow-pos
+from std.Bool use Bool, true
+from std.Path use ap, refl, ◌≡◌
+
+-- ## What the core holds of a vector register
+
+-- The float's bits that the core holds are the model's, taken to the width of the precision.
+pub vector_part : (p : Precision) (n : Fp) {st : State} {core : Core64} → Shows st core
+    → Small.float_part p (core.vector n) ≡ R.read_scalar (FL.width_of p) n st
+vector_part Single n {st = st} {core = core} sh =
+    let e : core.vector n ≡ st.vec (fp_number n) % 2 ^ 64 = sh.vector n in omega
+vector_part Double n {st = st} {core = core} sh =
+    let e : core.vector n ≡ st.vec (fp_number n) % 2 ^ 64 = sh.vector n in omega
+
+-- So the float that the core holds is the model's.
+pub vector_in : (p : Precision) (n : Fp) {st : State} {core : Core64} → Shows st core
+    → Small.float_in p (core.vector n) ≡ FL.unpack p (R.read_scalar (FL.width_of p) n st)
+vector_in Single n {st = st} {core = core} sh =
+    let e : core.vector n % 2 ^ 32 ≡ R.read_scalar 32 n st % 2 ^ 32 = omega (vector_part Single n sh) in
+    ap (FloatBits.of_bits Ieee.binary32) e
+vector_in Double n {st = st} {core = core} sh =
+    let e : core.vector n % 2 ^ 64 ≡ R.read_scalar 64 n st % 2 ^ 64 = omega (vector_part Double n sh) in
+    ap (FloatBits.of_bits Ieee.binary64) e
+
+pub read_scalar_lt : (p : Precision) (n : Fp) (st : State) → R.read_scalar (FL.width_of p) n st < 2 ^ FL.width_of p
+read_scalar_lt p n st = mod-lt (R.read_vec n st) (two-pow-pos (FL.width_of p))
+
+-- ## Writing a float register, and the flags in FPSR
+
+pub shows_raise : (flags : ℕ) {st : State} {core : Core64} → Shows st core → Shows (G.raise flags st) core
+shows_raise flags sh = record {
+  register = sh.register;
+  vector = sh.vector;
+  upper = sh.upper;
+  tpidr = sh.tpidr;
+  bytes = sh.bytes;
+  flags = sh.flags;
+}
+
+pub wf_raise : (flags : ℕ) {st : State} → flags < 32 → Wf st → Wf (G.raise flags st)
+wf_raise flags {st = st} small wf = record {
+  x_words = wf.x_words;
+  sp_word = wf.sp_word;
+  pc_word = wf.pc_word;
+  vec_words = wf.vec_words;
+  tpidr_word = wf.tpidr_word;
+  fpcr_word = wf.fpcr_word;
+  fpsr_word = bit_or-lt-two-pow 64 st.fpsr flags wf.fpsr_word (omega small);
+  byte_values = wf.byte_values;
+}
+
+-- The model writes the bits of a float, below the width, and the core writes them.
+pub write_float_shows : (p : Precision) (d : Fp) (r : FL.Done) {st : State} {core : Core64}
+    → Shows st core → r.bits < 2 ^ FL.width_of p
+    → Shows (G.write_float p d r st) (C.set_vector d r.bits core)
+write_float_shows Single d r sh small =
+    shows_advance (shows_set_vec d _ _ omega omega (shows_raise r.flags sh))
+write_float_shows Double d r sh small =
+    shows_advance (shows_set_vec d _ _ omega omega (shows_raise r.flags sh))
+
+pub write_float_wf : (p : Precision) (d : Fp) (r : FL.Done) {st : State} → r.flags < 32 → Wf st
+    → Wf (G.write_float p d r st)
+write_float_wf p d r small wf = wf_advance (wf_set_vec _ _ (wf_raise r.flags small wf))
+
+pub write_float_pc : (p : Precision) (d : Fp) (r : FL.Done) (st : State)
+    → (G.write_float p d r st).pc ≡ (M.advance st).pc
+write_float_pc p d r st = refl
+
+-- ## The moves
+
+-- The 64 or 32 bits of a register are what a float register of the precision holds, whatever it was.
+pub width_le : (p : Precision) → 2 ^ FL.width_of p ≤ 2 ^ 64
+width_le Single = omega
+width_le Double = omega
+
+-- What the core writes for a number that the model writes as is.
+pub scalar_word : (p : Precision) (x : ℕ) → x < 2 ^ FL.width_of p → x ≡ x % 2 ^ FL.width_of p % 2 ^ 128 % 2 ^ 64
+scalar_word Single x h = omega
+scalar_word Double x h = omega
+
+-- and it is a scalar, so the rest of the register is zero.
+pub scalar_low : (p : Precision) (x : ℕ) → x % 2 ^ FL.width_of p % 2 ^ 128 < 2 ^ 64
+scalar_low Single x = omega
+scalar_low Double x = omega
+
+pub to_fp_word : (p : Precision) (x : ℕ)
+    → Small.float_part p x ≡ x % 2 ^ FL.width_of p % 2 ^ FL.width_of p % 2 ^ 128 % 2 ^ 64
+to_fp_word Single x = omega
+to_fp_word Double x = omega
+
+pub float_move_runs : (p : Precision) (d n : Fp) (to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64 → Runs (FloatMove p d n) to st core
+float_move_runs p d n to st core wf sh pc room = record {
+  after = M.advance (R.write_scalar d (R.read_scalar (FL.width_of p) n st) (FL.width_of p) st);
+  exec_is = refl;
+  wf = wf_advance (wf_set_vec _ _ wf);
+  pc_is = omega;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (
+      shows_set_vec d _ _
+        (rw (vector_part p n sh) (scalar_word p _ (read_scalar_lt p n st)))
+        (scalar_low p _) sh);
+  access = tt;
+}
+
+pub to_fp_runs : (p : Precision) (d : Fp) (r : Register) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64 → Runs (ToFp p d r) to st core
+to_fp_runs p d r to st core wf sh pc room = record {
+  after = M.advance (R.write_scalar d (R.read_zr r st % 2 ^ FL.width_of p) (FL.width_of p) st);
+  exec_is = refl;
+  wf = wf_advance (wf_set_vec _ _ wf);
+  pc_is = omega;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (
+      shows_set_vec d _ _
+        (rw (read_zr_eq r sh) (to_fp_word p (C.read_zr r core))) (scalar_low p _) sh);
+  access = tt;
+}
+
+pub from_fp_runs : (p : Precision) (r : Register) (d : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64 → Runs (FromFp p r d) to st core
+from_fp_runs p r d to st core wf sh pc room = record {
+  after = M.advance (R.write_zr r (R.read_scalar (FL.width_of p) d st) st);
+  exec_is = refl;
+  wf = wf_advance (wf_write_zr r _ wf);
+  pc_is = grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (
+      rw (vector_part p d sh) (
+        shows_write_zr r _ (omega (read_scalar_lt p d st, width_le p)) sh));
+  access = tt;
+}
+
+-- ## The arithmetic
+
+-- The bits of a result are below the width of the precision.
+pub operate_lt : (op : FloatOp) (p : Precision) (a b : ℕ) → (FL.operate op p a b).bits < 2 ^ FL.width_of p
+operate_lt FAbs Single a b = omega
+operate_lt FAbs Double a b = omega
+operate_lt FNegate p a b = mod-lt _ (two-pow-pos (FL.width_of p))
+operate_lt FAdd p a b = (fadd_has p a b).0
+operate_lt FSub p a b = (fsub_has p a b).0
+operate_lt FMul p a b = (fmul_has p a b).0
+operate_lt FDiv p a b = (fdiv_has p a b).0
+operate_lt FMin p a b = (fmin_has p a b).0
+operate_lt FMax p a b = (fmax_has p a b).0
+operate_lt FSqrt p a b = (fsqrt_has p a).0
+operate_lt (FRound way) p a b = (fround_has way p a).0
+
+-- `fabs` and `fneg` are done on the bits, in the model and in the small machine.
+pub abs_bits : (p : Precision) (n : Fp) (b : ℕ) {st : State} {core : Core64} → Shows st core
+    → Small.float_part p (core.vector n) % 2 ^ (float_bits p - 1)
+      ≡ (FL.operate FAbs p (R.read_scalar (FL.width_of p) n st) b).bits
+abs_bits p n b sh = rw (vector_part p n sh) refl
+
+pub neg_bits : (p : Precision) (n : Fp) (b : ℕ) {st : State} {core : Core64} → Shows st core
+    → (Small.float_part p (core.vector n) + 2 ^ (float_bits p - 1)) % 2 ^ float_bits p
+      ≡ (FL.operate FNegate p (R.read_scalar (FL.width_of p) n st) b).bits
+neg_bits Single n b sh = rw (vector_part Single n sh) omega
+neg_bits Double n b sh = rw (vector_part Double n sh) omega
+
+pub float_may_give : (op : FloatOp) (p : Precision) (d n m : Fp) {st : State} {core : Core64}
+    → Shows st core
+    → Small.MayGive64 (Float op p d n m) core
+        (FL.operate op p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)).bits
+float_may_give FAbs p d n m sh = tt
+float_may_give FNegate p d n m sh = tt
+float_may_give FAdd p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fadd_has p _ _)
+float_may_give FSub p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fsub_has p _ _)
+float_may_give FMul p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fmul_has p _ _)
+float_may_give FDiv p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fdiv_has p _ _)
+float_may_give FMin p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fmin_has p _ _)
+float_may_give FMax p d n m sh = rw (vector_in p n sh, vector_in p m sh) (fmax_has p _ _)
+float_may_give FSqrt p d n m sh = rw (vector_in p n sh) (fsqrt_has p _)
+float_may_give (FRound way) p d n m sh = rw (vector_in p n sh) (fround_has way p _)
+
+pub float_shows : (op : FloatOp) (p : Precision) (d n m : Fp) (to : ℕ) {st : State} {core : Core64}
+    → Shows st core
+    → Shows
+        (G.write_float p d
+          (FL.operate op p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)) st)
+        (Small.execute64 (Float op p d n m) to
+          (FL.operate op p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)).bits
+          core)
+float_shows FAbs p d n m to {st = st} sh =
+    rw (abs_bits p n (R.read_scalar (FL.width_of p) m st) sh) (write_float_shows p d _ sh (operate_lt FAbs p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)))
+float_shows FNegate p d n m to {st = st} sh =
+    rw (neg_bits p n (R.read_scalar (FL.width_of p) m st) sh) (write_float_shows p d _ sh (operate_lt FNegate p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)))
+float_shows FAdd p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FAdd p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FSub p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FSub p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FMul p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FMul p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FDiv p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FDiv p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FMin p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FMin p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FMax p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FMax p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows FSqrt p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt FSqrt p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+float_shows (FRound way) p d n m to {st = st} sh = write_float_shows p d _ sh (operate_lt (FRound way) p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st))
+
+pub float_runs : (op : FloatOp) (p : Precision) (d n m : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (Float op p d n m) to st core
+float_runs op p d n m to st core wf sh fpcr pc room = record {
+  after =
+      G.write_float p d
+        (FL.operate op p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)) st;
+  exec_is = rw fpcr refl;
+  wf = write_float_wf p d _ (operate_flags_lt op p _ _) wf;
+  pc_is = omega;
+  result =
+      (FL.operate op p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)).bits;
+  may_give = float_may_give op p d n m sh;
+  shows = float_shows op p d n m to sh;
+  access = tt;
+}
+
+-- ## Fused multiply-add
+
+pub float_mul_add_runs : (p : Precision) (d n m a : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (FloatMulAdd p d n m a) to st core
+float_mul_add_runs p d n m a to st core wf sh fpcr pc room = record {
+  after =
+      G.write_float p d
+        (FL.fused p (R.read_scalar (FL.width_of p) a st) (R.read_scalar (FL.width_of p) n st)
+          (R.read_scalar (FL.width_of p) m st)) st;
+  exec_is = rw fpcr refl;
+  wf = write_float_wf p d _ (fused_flags_lt p _ _ _) wf;
+  pc_is = omega;
+  result =
+      (FL.fused p (R.read_scalar (FL.width_of p) a st) (R.read_scalar (FL.width_of p) n st)
+        (R.read_scalar (FL.width_of p) m st)).bits;
+  may_give = rw (vector_in p n sh, vector_in p m sh, vector_in p a sh) (ffused_has p _ _ _);
+  shows = write_float_shows p d _ sh (ffused_has p _ _ _).0;
+  access = tt;
+}
+
+-- ## The compare
+
+pub wf_set_nzcv : (f : M.Nzcv) {st : State} → Wf st → Wf (M.set_nzcv f st)
+wf_set_nzcv f wf = record {
+  x_words = wf.x_words;
+  sp_word = wf.sp_word;
+  pc_word = wf.pc_word;
+  vec_words = wf.vec_words;
+  tpidr_word = wf.tpidr_word;
+  fpcr_word = wf.fpcr_word;
+  fpsr_word = wf.fpsr_word;
+  byte_values = wf.byte_values;
+}
+
+pub float_compare_runs : (p : Precision) (n m : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (FloatCompare p n m) to st core
+float_compare_runs p n m to st core wf sh fpcr pc room = record {
+  after =
+      M.advance (
+        M.set_nzcv
+          (M.nzcv_of (FL.compare p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)).bits)
+          (G.raise (FL.compare p (R.read_scalar (FL.width_of p) n st) (R.read_scalar (FL.width_of p) m st)).flags st));
+  exec_is = rw fpcr refl;
+  wf = wf_advance (wf_set_nzcv _ (wf_raise _ (compare_flags_lt p _ _) wf));
+  pc_is = omega;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (record {
+    register = sh.register;
+    vector = sh.vector;
+    upper = sh.upper;
+    tpidr = sh.tpidr;
+    bytes = sh.bytes;
+    flags = (rw (vector_in p n sh, vector_in p m sh) (compare_nzcv p _ _), tt);
+  });
+  access = tt;
+}
+
+-- ## The conversions
+
+pub int_to_float_runs : (p : Precision) (d : Fp) (r : Register) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (IntToFloat p d r) to st core
+int_to_float_runs p d r to st core wf sh fpcr pc room = record {
+  after = G.write_float p d (FL.from_integer p (FL.signed_of 64 (R.read_zr r st))) st;
+  exec_is = rw fpcr refl;
+  wf = write_float_wf p d _ (from_integer_flags_lt p _) wf;
+  pc_is = omega;
+  result = (FL.from_integer p (FL.signed_of 64 (R.read_zr r st))).bits;
+  may_give = rw (read_zr_eq r sh) (from_integer_has p _);
+  shows = write_float_shows p d _ sh (from_integer_has p _).0;
+  access = tt;
+}
+
+pub int_to_float32_runs : (p : Precision) (d : Fp) (r : Register) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (IntToFloat32 p d r) to st core
+int_to_float32_runs p d r to st core wf sh fpcr pc room = record {
+  after = G.write_float p d (FL.from_integer p (FL.signed_of 32 (R.read_zr r st))) st;
+  exec_is = rw fpcr refl;
+  wf = write_float_wf p d _ (from_integer_flags_lt p _) wf;
+  pc_is = omega;
+  result = (FL.from_integer p (FL.signed_of 32 (R.read_zr r st))).bits;
+  may_give = rw (read_zr_eq r sh) (from_integer_has p _);
+  shows = write_float_shows p d _ sh (from_integer_has p _).0;
+  access = tt;
+}
+
+pub float_to_int_runs : (p : Precision) (r : Register) (d : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (FloatToInt p r d) to st core
+float_to_int_runs p r d to st core wf sh fpcr pc room = record {
+  after = G.write_integer r (FL.to_integer 64 p (R.read_scalar (FL.width_of p) d st)) st;
+  exec_is = rw fpcr refl;
+  wf = wf_advance (wf_write_zr r _ (wf_raise _ (to_integer_flags_lt 64 p _) wf));
+  pc_is = grind;
+  result = (FL.to_integer 64 p (R.read_scalar (FL.width_of p) d st)).bits;
+  may_give = tt;
+  shows = shows_advance (
+      rw (vector_in p d sh) (
+        shows_write_zr r _ (word_of_integer_lt 64 _ omega) (shows_raise _ sh)));
+  access = tt;
+}
+
+pub float_to_int32_runs : (p : Precision) (r : Register) (d : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (FloatToInt32 p r d) to st core
+float_to_int32_runs p r d to st core wf sh fpcr pc room = record {
+  after = G.write_integer r (FL.to_integer 32 p (R.read_scalar (FL.width_of p) d st)) st;
+  exec_is = rw fpcr refl;
+  wf = wf_advance (wf_write_zr r _ (wf_raise _ (to_integer_flags_lt 32 p _) wf));
+  pc_is = grind;
+  result = (FL.to_integer 32 p (R.read_scalar (FL.width_of p) d st)).bits;
+  may_give = tt;
+  shows = shows_advance (
+      rw (vector_in p d sh) (
+        shows_write_zr r _ (omega (word_of_integer_lt 32 (Convert.to_signed 31 (FL.unpack p (R.read_scalar (FL.width_of p) d st))) omega)) (shows_raise _ sh)));
+  access = tt;
+}
+
+pub float_to_float_runs : (p : Precision) (d n : Fp) (to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → FL.default_fpcr st ≡ true → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Runs (FloatToFloat p d n) to st core
+float_to_float_runs p d n to st core wf sh fpcr pc room = record {
+  after =
+      G.write_float p d
+        (FL.convert_to p
+          (FL.unpack (FL.other_precision p)
+            (R.read_scalar (FL.width_of (FL.other_precision p)) n st))) st;
+  exec_is = rw fpcr refl;
+  wf = write_float_wf p d _ (convert_flags_lt p _) wf;
+  pc_is = omega;
+  result =
+      (FL.convert_to p
+        (FL.unpack (FL.other_precision p)
+          (R.read_scalar (FL.width_of (FL.other_precision p)) n st))).bits;
+  may_give =
+      rw (vector_in (FL.other_precision p) n sh) (
+        convert_has p _ (of_bits-fits (Small.format_of (FL.other_precision p)) _));
+  shows = write_float_shows p d _ sh
+      (convert_has p _ (of_bits-fits (Small.format_of (FL.other_precision p)) _)).0;
+  access = tt;
+}

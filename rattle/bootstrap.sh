@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 # Builds the compiler, as build/rattle.
 #
 #   Stage 0 is antt, which Cargo builds.
@@ -13,6 +13,11 @@
 #
 # Given a compiler, as in `./bootstrap.sh build/rattle`, it has that build stage 1, which is much faster.
 # That compiler is then trusted, and no stage has a theorem.
+#
+# On an AArch64 host everything is for AArch64: steps.sh picks the backend of compiler/backend/aarch64 and the
+# musl of that machine, and stage 1 uses the AArch64 stage-0 backend. That backend has only the baseline
+# generator, so stages 3 to 5 are baseline builds too. `-O3` and the profile are accepted and unused, so
+# no stage is faster than the one before.
 
 set -euo pipefail
 

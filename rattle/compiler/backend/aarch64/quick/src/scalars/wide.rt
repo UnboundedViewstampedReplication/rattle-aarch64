@@ -1,0 +1,243 @@
+//===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Modified by Anthropic, 2026-12-14
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+//! The operators on integers that have two results.
+
+use super::steps::Step::{Again, Apply, Bits, Number, Test, Wrap};
+use super::steps::{Step, run};
+use super::{answer_type, is_in_word, long};
+use crate::data::{Datum, EMPTY, Form, Lowerer, Type, WORD, parts};
+use flat_ir::*;
+use layout::{Layouts, Shape, ShapeId};
+use mid::BinOp::{Add, Mul, MulHigh, MulHighSigned, Sar, Shr, Sub};
+use mir::WideOp;
+
+/// For at most 32 bits, the exact result fits in a word.
+const NARROW_SUM: [Step; 3] = [Apply(Add, 0, 1), Wrap(2), Test(NOT_EQUAL, 2, 3)];
+
+const NARROW_DIFFERENCE: [Step; 3] = [Apply(Sub, 0, 1), Wrap(2), Test(NOT_EQUAL, 2, 3)];
+
+const UNSIGNED_SUM: [Step; 2] = [Apply(Add, 0, 1), Test(BELOW, 2, 0)];
+
+const UNSIGNED_DIFFERENCE: [Step; 2] = [Apply(Sub, 0, 1), Test(BELOW, 0, 1)];
+
+/// The sum fits if it is less than the first operand just when the second is negative.
+const SIGNED_SUM: [Step; 6] = [
+    Apply(Add, 0, 1),
+    Test(LESS, 2, 0),
+    Number(0),
+    Test(LESS, 1, 4),
+    Again(2),
+    Test(NOT_EQUAL, 3, 5),
+];
+
+const SIGNED_DIFFERENCE: [Step; 6] = [
+    Apply(Sub, 0, 1),
+    Test(LESS, 0, 2),
+    Number(0),
+    Test(LESS, 1, 4),
+    Again(2),
+    Test(NOT_EQUAL, 3, 5),
+];
+
+/// At most one of the two steps carries.
+const CARRYING_SUM: [Step; 6] = [
+    Apply(Add, 0, 1),
+    Test(BELOW, 3, 0),
+    Apply(Add, 3, 2),
+    Test(BELOW, 5, 3),
+    Again(5),
+    Apply(Add, 4, 6),
+];
+
+const BORROWING_DIFFERENCE: [Step; 6] = [
+    Apply(Sub, 0, 1),
+    Test(BELOW, 0, 1),
+    Apply(Sub, 3, 2),
+    Test(BELOW, 3, 2),
+    Again(5),
+    Apply(Add, 4, 6),
+];
+
+const NARROW_HALVES: [Step; 6] = [
+    Apply(Mul, 0, 1),
+    Apply(Add, 4, 2),
+    Apply(Add, 5, 3),
+    Bits,
+    Wrap(6),
+    Apply(Shr, 6, 7),
+];
+
+/// Each sum may carry into the high word.
+const WHOLE_HALVES: [Step; 9] = [
+    Apply(MulHigh, 0, 1),
+    Apply(Mul, 0, 1),
+    Apply(Add, 5, 2),
+    Test(BELOW, 6, 2),
+    Apply(Add, 6, 3),
+    Test(BELOW, 8, 3),
+    Apply(Add, 4, 7),
+    Again(8),
+    Apply(Add, 10, 9),
+];
+
+const NARROW_PRODUCT: [Step; 3] = [Apply(Mul, 0, 1), Wrap(2), Test(NOT_EQUAL, 2, 3)];
+
+const UNSIGNED_PRODUCT: [Step; 4] = [
+    Apply(MulHigh, 0, 1),
+    Number(0),
+    Apply(Mul, 0, 1),
+    Test(NOT_EQUAL, 2, 3),
+];
+
+/// The product fits if its high word only repeats the sign of the low one.
+const SIGNED_PRODUCT: [Step; 6] = [
+    Apply(MulHighSigned, 0, 1),
+    Apply(Mul, 0, 1),
+    Number(63),
+    Apply(Sar, 3, 4),
+    Again(3),
+    Test(NOT_EQUAL, 2, 5),
+];
+
+/// Where the fields are in a struct that has two, and no tag.
+pub fn places(shape: &Shape) -> Option<(u32, u32)> {
+    if shape.tag().size() != 0 {
+        return None;
+    }
+    Some((low(shape.offset(0, 0)?), low(shape.offset(0, 1)?)))
+}
+
+/// Whether the first field is signed, if it is an integer of 128 bits.
+pub fn first_sign(layouts: &Layouts<'_>, shape: ShapeId) -> Option<bool> {
+    match layouts.kind(layouts.field(shape, 0, 0)?) {
+        layout::Kind::Scalar(ty) => long::sign_of(ty),
+        _ => None,
+    }
+}
+
+/// Takes the `arguments`, and puts the results at these offsets. The first has this sign, if it
+/// has 128 bits.
+pub fn pair(
+    l: &mut Lowerer,
+    operator: WideOp,
+    ty: Type,
+    places: (u32, u32),
+    sign: Option<bool>,
+) -> Datum {
+    let (first, second) = results(l, operator, sign);
+    l.is_supported &= ty.form == Form::Words;
+    if !l.is_supported {
+        return EMPTY.at(NONE);
+    }
+    parts::add_field(l, places.0, first);
+    parts::add_field(l, places.1, second);
+    parts::construct(l, ty, ANY)
+}
+
+fn results(l: &mut Lowerer, operator: WideOp, sign: Option<bool>) -> (Datum, Datum) {
+    if let Some(is_signed) = sign {
+        return long::overflowing(l, operator, is_signed);
+    }
+    let ty = operand_type(l);
+    let words = words(l);
+    match program(operator, ty, words.len()) {
+        Some(steps) if l.is_supported => {
+            let (first, second) = run(&mut l.b, ty, steps, &words);
+            (
+                first_type(operator, ty).at(first),
+                second_type(operator, ty).at(second),
+            )
+        }
+        _ => {
+            let nothing = WORD.at(l.decline());
+            (nothing, nothing)
+        }
+    }
+}
+
+fn operand_type(l: &Lowerer) -> Type {
+    if l.arguments.len() == 0 {
+        EMPTY
+    } else {
+        l.arguments.item(0).0.ty
+    }
+}
+
+/// Takes the `arguments`, which have to be words.
+fn words(l: &mut Lowerer) -> Vec<Value> {
+    let mut words = Vec::with_capacity(4);
+    for index in 0..l.arguments.len() {
+        let operand = l.arguments.item(index).0;
+        if !is_in_word(operand.ty) {
+            l.is_supported = false;
+            break;
+        }
+        words.push(operand.at);
+    }
+    l.arguments.clear();
+    words
+}
+
+fn program(operator: WideOp, ty: Type, count: usize) -> Option<&'static [Step]> {
+    match (operator, count) {
+        (WideOp::OverflowingAdd, 2) => by_type(ty, &NARROW_SUM, &UNSIGNED_SUM, &SIGNED_SUM),
+        (WideOp::OverflowingSub, 2) => by_type(
+            ty,
+            &NARROW_DIFFERENCE,
+            &UNSIGNED_DIFFERENCE,
+            &SIGNED_DIFFERENCE,
+        ),
+        (WideOp::OverflowingMul, 2) => {
+            by_type(ty, &NARROW_PRODUCT, &UNSIGNED_PRODUCT, &SIGNED_PRODUCT)
+        }
+        (WideOp::OverflowingAdd, 3) if ty.size == 8 => if_unsigned(ty, &CARRYING_SUM),
+        (WideOp::OverflowingSub, 3) if ty.size == 8 => if_unsigned(ty, &BORROWING_DIFFERENCE),
+        (WideOp::WideningMul, 4) if ty.size <= 4 => if_unsigned(ty, &NARROW_HALVES),
+        (WideOp::WideningMul, 4) => if_unsigned(ty, &WHOLE_HALVES),
+        _ => None,
+    }
+}
+
+fn by_type(
+    ty: Type,
+    narrow: &'static [Step],
+    unsigned: &'static [Step],
+    signed: &'static [Step],
+) -> Option<&'static [Step]> {
+    match ty.form {
+        Form::Unsigned => Some(if ty.size <= 4 { narrow } else { unsigned }),
+        Form::Signed => Some(if ty.size <= 4 { narrow } else { signed }),
+        _ => None,
+    }
+}
+
+fn if_unsigned(ty: Type, steps: &'static [Step]) -> Option<&'static [Step]> {
+    match ty.form {
+        Form::Unsigned => Some(steps),
+        _ => None,
+    }
+}
+
+fn first_type(operator: WideOp, ty: Type) -> Type {
+    match operator {
+        WideOp::WideningMul | WideOp::WideningCarrylessMul => Type {
+            form: Form::Unsigned,
+            size: ty.size,
+        },
+        _ => ty,
+    }
+}
+
+fn second_type(operator: WideOp, ty: Type) -> Type {
+    match operator {
+        WideOp::WideningMul | WideOp::WideningCarrylessMul => ty,
+        _ => answer_type(true, ty),
+    }
+}

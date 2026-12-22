@@ -1,0 +1,119 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The program's arguments and environment, which stay where Linux left them on the first stack.
+//! MIR finds them through a static.
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Inputs as spec };
+ghost { from Rattle.runtime.specs.Inputs use IsInputBounds };
+
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+use crate::{ops, pages};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{Alu, AluImm, Load, Mov, Select, Store};
+use a64_assembler::Register::{
+    X0, X1, X2, X3, X4, X5, X6, X7, X9, X19, X20, X21,
+};
+use a64_assembler::{AluOp, Assembler, RelativeOp, Width};
+use base::{ItemId, Name};
+use object::{Contents, Declaration, Definition, Runtime, Symbol};
+
+/// Pointers to the first argument, to the first variable and to the end of the strings. Then the same
+/// three for the list of their addresses.
+pub fn bounds() -> Definition
+    ensures { IsInputBounds result }
+{
+    let symbol = Symbol::Static(ItemId::input_bounds());
+    let declaration = Declaration::new(symbol, Name::new("_input_bounds"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(48, 8))
+}
+
+/// Fills those in from `x2`, `x3`, `x4`, `x5`, `x6` and `x0`. This changes `x9`.
+pub fn record_bounds(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.RecordsBounds }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.refer(RelativeOp::LoadAddress(X9), Symbol::Static(ItemId::input_bounds()));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 0), X2));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 8), X3));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 16), X4));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 24), X5));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 32), X6));
+    asm.emit(Store(Width::Bits64, ops::at(X9, 40), X0));
+}
+
+/// Copies the strings into a new mapping, after a list of their addresses, and leaves the bounds for
+/// [`record_bounds`]. That is for a hosted program, since libc may have replaced or removed some, and
+/// C may write to them. `x19` has the first stack pointer, and `x21` has the list of variables that
+/// libc gave `main`, which may be null.
+pub fn copy_strings(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::constant(asm, X1, 0);
+    ops::constant(asm, X7, 0);
+    asm.emit(Mov(X0, X19));
+    pass_list(asm, false);
+
+    // The null that ends the arguments serves as an empty list.
+    ops::compare(asm, X21, 0);
+    asm.emit(Select(Condition::Equal, X21, X0, X21));
+    ops::add(asm, X0, X21, -8);
+    pass_list(asm, false);
+    asm.emit(Mov(X20, X7));
+    asm.emit(Alu(AluOp::Add, X1, X1, X20));
+
+    pages::call_mmap(asm, pages::MAP_PRIVATE_ANONYMOUS);
+    ops::compare(asm, X9, 0);
+    asm.refer(RelativeOp::BranchIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+
+    asm.emit(Mov(X5, X9));
+    asm.emit(Mov(X7, X9));
+    asm.emit(Alu(AluOp::Add, X9, X9, X20));
+    asm.emit(Mov(X2, X9));
+    asm.emit(Mov(X1, X9));
+    asm.emit(Mov(X0, X19));
+
+    pass_list(asm, true);
+    asm.emit(Mov(X3, X1));
+    asm.emit(Mov(X6, X7));
+
+    ops::add(asm, X0, X21, -8);
+    pass_list(asm, true);
+    asm.emit(Mov(X4, X1));
+    asm.emit(Mov(X0, X7));
+}
+
+/// Moves `x0` to the null that ends the list after it. It adds to `x7` the size of the list, and
+/// to `x1` the size of its strings with their zeros. If it `copies`, it stores each byte at `x1`
+/// first, and makes a new list at `x7`, where memory is zero. This changes `x4` and `x9`.
+fn pass_list(asm: &mut Assembler, copies: bool)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    let next_string = asm.label_here();
+    asm.emit(AluImm(AluOp::Add, X0, X0, 8, false));
+    asm.emit(AluImm(AluOp::Add, X7, X7, 8, false));
+    asm.emit(Load(Width::Bits64, X4, ops::at(X0, 0)));
+    asm.jump(RelativeOp::BranchIfZero(X4), to_done);
+    if copies {
+        asm.emit(Store(Width::Bits64, ops::at(X7, -8), X1));
+    }
+
+    let next_byte = asm.label_here();
+    asm.emit(Load(Width::Bits8, X9, ops::at(X4, 0)));
+    if copies {
+        asm.emit(Store(Width::Bits8, ops::at(X1, 0), X9));
+    }
+    asm.emit(AluImm(AluOp::Add, X4, X4, 1, false));
+    asm.emit(AluImm(AluOp::Add, X1, X1, 1, false));
+    asm.jump(RelativeOp::BranchIfNonzero(X9), next_byte);
+    asm.jump(RelativeOp::Branch, next_string);
+
+    asm.bind(done);
+}

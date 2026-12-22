@@ -1,0 +1,120 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Asm to bytes, for AArch64.
+//!
+//! Each item is lowered to AArch64's instructions by `x64_lower`, except the jumps and calls, which
+//! `control.rt` writes. The rounds of `walk.rt` settle how long each jump is and what the flags mean at
+//! each label. Nothing here is proved.
+//!
+//! What `o3_emit` relies on:
+//!
+//! - Every item is a whole number of words, and `places.sizes[k].len` is its length.
+//! - A line that waits for a place has its words written with the distance or the address at zero, as
+//!   `o3_emit`'s `line.rt` says. Its last word, or last two for `adrp` and `add`, is the one to fill in.
+//! - An `Item::Address` is one `adr`, with its distance at zero.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod places;
+
+mod control;
+mod walk;
+
+#[cfg(test)]
+mod tests;
+
+use a64_assembler::Assembler;
+use ids::{FnId, Label};
+use image::{Image, Placed, put32};
+use machine_constants::PADDING;
+use places::Places;
+use refusal::{Outcome, Refusal, Table};
+use x64_asm::{Code, Item};
+
+/// A distance within the code or a frame has 31 bits.
+const MAX_CODE: usize = i32::MAX as usize;
+
+const FRAME_LIMIT: u32 = 0x8000_0000;
+
+/// What lies between functions, where nothing runs: words that no instruction has, and that stop the
+/// process if they run.
+const FILL: u8 = PADDING;
+
+const CODE_IS_FULL: Outcome = Outcome::Refused {
+    why: Refusal::Full { table: Table::Code },
+    detail: 0,
+};
+
+/// The most that an item may be, which `walk.rs` checks.
+const LONGEST_ITEM: usize = 255;
+
+fn wrong_item(k: usize) -> Outcome {
+    Outcome::Refused {
+        why: Refusal::Internal,
+        detail: k as u64,
+    }
+}
+
+/// Writes the distance of each entry of a jump table, from the table's label to its target's.
+fn write_entries(code: &Code, p: &Places, start: usize, bytes: &mut [u8]) -> Result<(), usize> {
+    let mut at = 0;
+    for k in 0..code.nitems {
+        if let Item::Entry { table, to } = code.items[k] {
+            if !p.is_placed(table) || !p.is_placed(to) {
+                return Err(k);
+            }
+            let distance = distance_between(p, table, to);
+            put32(bytes, start + at, (distance & 0xFFFF_FFFF) as u32);
+        }
+        at += p.sizes[k].len as usize;
+    }
+    Ok(())
+}
+
+fn distance_between(p: &Places, from: Label, to: Label) -> i64 {
+    p.labels[to.id as usize] as i64 - p.labels[from.id as usize] as i64
+}
+
+/// Adds one function's bytes after those written so far, at a multiple of 16. Every label that an
+/// item names is below `code.nlabels`.
+#[inline(always)]
+pub fn assemble(
+    code: &Code,
+    id: FnId,
+    p: &mut Places,
+    bytes: &mut [u8],
+    image: &mut Image,
+) -> Outcome {
+    let start = image.next_start();
+    let mut asm = Assembler::new();
+    if let Err(k) = walk::settle(code, p, &mut asm) {
+        return wrong_item(k);
+    }
+    let len = p.len as usize;
+    if len == 0 {
+        return wrong_item(0);
+    }
+    let end = start + len;
+    if end > MAX_CODE || code.frame >= FRAME_LIMIT || end + LONGEST_ITEM > bytes.len() {
+        return CODE_IS_FULL;
+    }
+    // Every label is bound, and a jump that does not reach is not made.
+    let Ok(finished) = asm.finish() else {
+        return wrong_item(code.nitems);
+    };
+    if finished.bytes().len() != len {
+        return wrong_item(code.nitems);
+    }
+    let row = Placed {
+        at: start as u32,
+        len: p.len,
+        frame: code.frame,
+    };
+    image.place(id, row, FILL, bytes);
+    bytes[start..end].copy_from_slice(finished.bytes());
+    match write_entries(code, p, start, bytes) {
+        Ok(()) => Outcome::Ok,
+        Err(k) => wrong_item(k),
+    }
+}

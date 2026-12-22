@@ -1,0 +1,246 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The frame, and the ways out of a function.
+//!
+//! The stack pointer is always a multiple of 16, and a call leaves the return address in `x30`. A function
+//! takes its room in the order that x86-64's does:
+//!
+//! - above: the words that the caller left for the arguments that come on the stack,
+//! - the kept registers that the function uses, then `x30` if it makes a call that returns, two to a
+//!   `push_pair`, so 16 bytes each,
+//! - the frame: locals, objects, and the words for the arguments that this function passes on the stack.
+//!
+//! The frame starts at `rsp`, as in the x86-64 twin, so every offset from `rsp` is as it is there.
+
+use crate::allocate::may_jump;
+use crate::builder::Builder;
+use crate::emit::moves::{before_call, make_moves};
+use crate::emit::{Emitter, symbol};
+use crate::encode::{Encoder, LINK, ZERO, control, direct, memory, words};
+use flat_ir::*;
+use limits::MAX_FRAME_TESTED_LATE;
+use object::{Runtime, Symbol};
+
+#[derive(Clone, Copy)]
+pub struct Frame {
+    /// Below the saved registers.
+    pub size: u32,
+    /// The bytes that the saved registers take, above the frame.
+    pub saved: u32,
+    /// The stack is tested before each call, and not at the start.
+    pub checks_late: bool,
+}
+
+pub const NO_FRAME: Frame = Frame {
+    size: 0,
+    saved: 0,
+    checks_late: false,
+};
+
+/// The bytes that the saved registers take.
+#[inline(always)]
+pub fn pushed(used: u32) -> u32 {
+    8 * (has(used, 3) as u32 + has(used, 5) as u32 + has(used, 12) as u32 + has(used, 13) as u32)
+}
+
+/// The registers that are saved, in the order that they are pushed: the kept ones, then `x30`.
+#[inline(always)]
+fn nth_saved(used: u32, links: bool, n: u32) -> u8 {
+    let mut left = n;
+    for candidate in 0..5u8 {
+        let own = match candidate {
+            0 => 3,
+            1 => 5,
+            2 => 12,
+            3 => 13,
+            _ => LINK,
+        };
+        let is_saved = if own == LINK { links } else { has(used, own as u32) };
+        if is_saved {
+            if left == 0 {
+                return own;
+            }
+            left -= 1;
+        }
+    }
+    ZERO
+}
+
+/// How many pairs the saved registers make.
+#[inline(always)]
+fn pairs_saved(used: u32, links: bool) -> u32 {
+    (pushed(used) / 8 + links as u32 + 1) / 2
+}
+
+/// The bytes that the saved registers take: 16 for each pair.
+#[inline(always)]
+fn saved_bytes(used: u32, links: bool) -> u32 {
+    16 * pairs_saved(used, links)
+}
+
+/// Only a call that returns needs `x30`. The calls that a function that has none makes end the process,
+/// or leave the way that its own caller would.
+#[inline(always)]
+fn saves_link(e: &Emitter<'_>) -> bool {
+    e.a.calls.len() > 0
+}
+
+pub fn prologue(e: &mut Emitter<'_>) {
+    let saved = saved_bytes(e.a.used, saves_link(e));
+    if !is_framed(e) {
+        e.frame = Frame {
+            size: 0,
+            saved,
+            checks_late: false,
+        };
+        save_all(e);
+        return;
+    }
+
+    let size = (e.a.frame_size + 15) / 16 * 16;
+    let checks_late = may_check_late(e, size);
+    e.frame = Frame {
+        size,
+        saved,
+        checks_late,
+    };
+    save_all(e);
+    make_frame(e.out, e.frame);
+}
+
+fn make_frame(out: &mut Encoder, frame: Frame) {
+    if frame.checks_late {
+        return move_rsp(out, SUB, frame.size);
+    }
+    take_frame(out, frame.size);
+}
+
+/// A small frame fits in what is reserved below the limit, so only a callee needs the test.
+fn may_check_late(e: &Emitter<'_>, size: u32) -> bool {
+    e.a.calls.is_empty() && size <= MAX_FRAME_TESTED_LATE && all_may_wait(e.b)
+}
+
+fn all_may_wait(b: &Builder) -> bool {
+    let mut all = true;
+    for position in 0..b.ops.len() {
+        all &= may_wait(b, position);
+    }
+    all
+}
+
+/// Whether a call here is the run's last, and the process may end at it for want of stack.
+#[inline(always)]
+fn may_wait(b: &Builder, position: u32) -> bool {
+    let op = b.ops.item(position);
+    if op.kind != Kind::Call {
+        return true;
+    }
+    let is_last = (op.x == FOR_GOOD) | may_jump(b, position);
+    if !is_last {
+        return false;
+    }
+    may_end_at(symbol(b, op.c))
+}
+
+fn may_end_at(symbol: Symbol) -> bool {
+    matches!(
+        symbol,
+        Symbol::Function(_) | Symbol::Runtime(Runtime::Panic | Runtime::Overflow)
+    )
+}
+
+fn take_frame(out: &mut Encoder, size: u32) {
+    if size <= MAX_FRAME_TESTED_LATE {
+        move_rsp(out, SUB, size);
+        return control::check_stack(out, RSP);
+    }
+    // No parameter comes in `rax`.
+    words::lea(out, 8, RAX, memory(RSP, size.wrapping_neg()));
+    control::check_stack(out, RAX);
+    move_rsp(out, SUB, size);
+}
+
+/// A call or a return.
+#[inline(always)]
+pub fn leave(e: &mut Emitter<'_>, op: Op, position: u32) {
+    before_call(e, op, position);
+    make_moves(e.out, e.moves);
+    if op.kind == Kind::Call {
+        call(e, op);
+    } else {
+        epilogue(e);
+    }
+}
+
+fn epilogue(e: &mut Emitter<'_>) {
+    move_rsp(e.out, ADD, e.frame.size);
+    restore_all(e);
+    control::ret(e.out);
+}
+
+/// The arguments are in place.
+#[inline(always)]
+fn call(e: &mut Emitter<'_>, op: Op) {
+    if op.x == BY_POINTER {
+        return control::call_pointer(e.out);
+    } else if op.x == BY_DESCRIPTOR {
+        return control::call_descriptor(e.out);
+    }
+    let symbol = symbol(e.b, op.c);
+    if is_framed(e) {
+        return call_from_frame(e.out, e.frame.checks_late, symbol);
+    }
+
+    // No run goes on after it. A function with no frame hasn't checked the stack, so it leaves that as
+    // it was, and `x30` is still its caller's. It gives the registers back first.
+    restore_all(e);
+    control::jump_to_symbol(e.out, symbol);
+}
+
+#[inline(always)]
+fn call_from_frame(out: &mut Encoder, checks_late: bool, symbol: Symbol) {
+    if !checks_late {
+        return control::call_symbol(out, symbol);
+    }
+    if !may_overflow(symbol) {
+        return control::jump_to_symbol(out, symbol);
+    }
+    control::check_stack(out, RSP);
+    control::call_symbol(out, symbol);
+}
+
+fn may_overflow(symbol: Symbol) -> bool {
+    matches!(symbol, Symbol::Function(_))
+}
+
+/// Saves the kept registers and `x30` two at a time. An odd one is paired with `ZERO`, which stores nothing.
+fn save_all(e: &mut Emitter<'_>) {
+    let (used, links) = (e.a.used, saves_link(e));
+    for pair in 0..pairs_saved(used, links) {
+        let (first, second) = (nth_saved(used, links, 2 * pair), nth_saved(used, links, 2 * pair + 1));
+        control::push_pair(e.out, first, second);
+    }
+}
+
+/// The last pair that was pushed is the first to come back.
+fn restore_all(e: &mut Emitter<'_>) {
+    let (used, links) = (e.a.used, saves_link(e));
+    let mut pair = pairs_saved(used, links);
+    while pair > 0 {
+        pair -= 1;
+        let (first, second) = (nth_saved(used, links, 2 * pair), nth_saved(used, links, 2 * pair + 1));
+        control::pop_pair(e.out, first, second);
+    }
+}
+
+fn move_rsp(out: &mut Encoder, operator: u8, bytes: u32) {
+    if bytes > 0 {
+        words::immediate(out, operator, 8, direct(RSP), bytes as u64);
+    }
+}
+
+#[inline(always)]
+fn is_framed(e: &Emitter<'_>) -> bool {
+    (e.a.frame_size != 0) | (e.a.calls.len() > 0)
+}

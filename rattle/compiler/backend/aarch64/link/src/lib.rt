@@ -1,0 +1,203 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The linker. It joins objects into a static, position-independent ELF executable.
+//!
+//! Only adding up the items' sizes is serial. An executable of 2 GiB or more is laid out a second
+//! time, with stubs for the references that may not reach. On AArch64 that is 128 MiB, the reach of a
+//! `bl`, and one of 2 GiB or more is too large, though x86-64 links it with stubs.
+//!
+//! After an edit, a [`Relinker`] can patch the executable instead. It is only tested.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![total]
+#![never_panics]
+
+ghost { from Rattle.link.specs.Internal.Layout use IsLayoutOf };
+ghost {
+  from Rattle.link.specs.Link use
+      CanLink, definitions_of, image_size, all_sound, all_suit, suits_code, suits_reference
+};
+ghost { from Rattle.object.specs.Object use symbol_of };
+ghost { from RattleLemmas.Lists use flat_map };
+ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };
+ghost { from Rattle.link.specs.Memory use HasProgram };
+ghost { from Rattle.link.specs.Stubs use as_linked };
+ghost { from RattleLemmas.Results use IfOk, IsOk };
+
+mod align;
+mod contents;
+mod elf;
+mod layout;
+mod locals;
+mod parts;
+mod reach;
+mod recent;
+mod references;
+mod relink;
+mod section;
+mod stubs;
+
+use base::Name;
+use layout::Layout;
+pub use locals::thread_locals;
+pub use object::Rope;
+use object::{
+    Contents, Definition, Field, Object, Relocation, Runtime, Symbol, is_code_symbol,
+};
+use parts::Parts;
+use pool::Pool;
+pub use relink::{Patch, Relinker, Update, share, unshare};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// This item is defined twice.
+    Duplicate(Name),
+    /// These two items have the same symbol.
+    Collision(Name, Name),
+    /// No object defines this import.
+    Undefined(Name),
+    /// This import is defined with another interface.
+    Stale(Name),
+    /// This item refers to a symbol that its object doesn't declare, or that the runtime lacks.
+    UnknownTarget(Name, Symbol),
+    /// This item's alignment isn't a power of two.
+    BadAlignment(Name),
+    /// This item's contents don't suit its symbol, or one of its pointers is out of range.
+    Malformed(Name),
+    /// No object defines `Runtime::Start`.
+    NoStart,
+    /// The executable might take more than `MAX_IMAGE_BYTES` of memory, counting the room to align it.
+    /// On AArch64 the limit is under 2 GiB.
+    TooLarge,
+    /// The executable might take more than `MAX_OFFSET` bytes, and this code can't have stubs.
+    TooFar(Name),
+    /// The items' names take `MAX_NAME_BYTES` bytes or more in the symbol table.
+    NamesTooLong,
+}
+
+/// Makes an executable that starts at `Runtime::Start`.
+#[partial]
+pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+    ensures succeeds { IsOk result ↔ CanLink (as_linked objects.now) }
+    ensures format { IfOk result IsStaticPie }
+    ensures size { IfOk result (FitsIn (image_size (as_linked objects.now))) }
+    ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram (as_linked objects.now))) }
+{
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        return write(objects, &layout, pool);
+    }
+
+    let larger = stubs::added(objects, pool);
+    write(&larger, &Layout::new_in(&larger, pool)?, pool)
+}
+
+#[partial]
+fn write(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, Error>
+    requires { IsLayoutOf layout.now (definitions_of objects.now) }
+    ensures succeeds { IsOk result ↔ CanLink objects.now }
+    ensures format { IfOk result IsStaticPie }
+    ensures size { IfOk result (FitsIn (image_size objects.now)) }
+    ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram objects.now)) }
+{
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, layout, pool)?;
+    reach::check(objects, layout)?;
+    check_code(objects)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let symbols = elf::SymbolTable::new(layout, pool)?;
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    Ok(elf::write(layout.sizes(), entry, body, symbols, pool))
+}
+
+/// Refuses code that the machine can't run as the proofs take it: a field that isn't AArch64's, a
+/// branch that isn't at a word or names no code, or a code's symbol with other contents. It fails only
+/// if a generator is wrong.
+#[partial]
+fn check_code(objects: &[Object]) -> Result<(), Error>
+    ensures {
+        IsOk result ↔
+          (all_sound (definitions_of objects.now) ≡ true)
+    }
+{
+    let batches = contents::batches(objects);
+    check_code_batches(batches.as_slice())
+}
+
+fn check_code_batches(batches: &[&[Definition]]) -> Result<(), Error>
+    ensures {
+        IsOk result ↔
+          (all_sound (flat_map (λ batch. batch.now) batches.now) ≡ true)
+    }
+{
+    for batch in batches {
+        check_code_batch(*batch)?;
+    }
+    Ok(())
+}
+
+fn check_code_batch(batch: &[Definition]) -> Result<(), Error>
+    ensures { IsOk result ↔ (all_sound batch.now ≡ true) }
+{
+    for definition in batch {
+        if !is_sound(definition) {
+            return Err(Error::Malformed(definition.declaration().name().clone()));
+        }
+    }
+    Ok(())
+}
+
+fn is_sound(definition: &Definition) -> bool
+    ensures { result ≡ suits_code (symbol_of definition.now) definition.now.contents }
+{
+    let contents = definition.contents();
+    if is_code_symbol(definition.symbol()) && !matches!(contents, Contents::Code(_)) {
+        return false;
+    }
+
+    let size = match contents {
+        Contents::Code(code) => code.bytes().len() as u64,
+        _ => 0,
+    };
+    are_suited(size, contents.relocations())
+}
+
+fn are_suited(size: u64, relocations: &[Relocation<Symbol>]) -> bool
+    ensures { result ≡ all_suit size relocations.now }
+{
+    let mut suited = true;
+    for relocation in relocations {
+        suited &= suits_reference(size, relocation);
+    }
+    suited
+}
+
+fn suits_reference(size: u64, relocation: &Relocation<Symbol>) -> bool
+    ensures { result ≡ suits_reference size relocation.now }
+{
+    if relocation.end() > size {
+        return false;
+    }
+
+    match relocation.field() {
+        Field::Branch26 =>
+            relocation.offset() % 4 == 0 && is_code_symbol(relocation.target()),
+        Field::Page21 | Field::Low12 | Field::WordLow | Field::WordHigh => true,
+        _ => false,
+    }
+}

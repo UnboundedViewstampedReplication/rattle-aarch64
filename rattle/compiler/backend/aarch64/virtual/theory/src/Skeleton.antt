@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A lowering as a run of native steps.
+--
+-- The virtual chip does one virtual instruction in a step, and the lowering of that instruction is
+-- several native ones. This file says what it is for the native chip to take those steps one at a
+-- time (`Walks`), and proves that the small machine's `run_code` is what they come to (`walk_runs`),
+-- from `Follows64`'s statement for one instruction. The families of the lowering (`Locked`,
+-- `Moves`, ...) show that `run_code` of their lowering shows the virtual instruction's `execute`.
+--
+-- Each native step has the rights of its own: those of the virtual instruction for the one step that
+-- makes an access, and none for the others, so that a lowering that has an atomic access among
+-- other instructions can still run under `atomic` rights (`Allows (atomic _) none` is `⊥`).
+
+use Rattle.a64_assembler.specs.Instructions as A
+-- Where the code is (`Placed`) is the specification's.
+unfoldable pub from Rattle.assembler.specs.Follows use Placed
+use Rattle.a64_assembler.specs.Assembler as N
+from A64Native.Chip64 use Allows, Chip64, Follows64, HasCode, Shows64, Suits
+from A64Small.Core64 use Core64
+from A64Small.Machine64 use CanExecute64, access_of64, destination64, execute64
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- ## What a native step is given
+
+-- Rights that allow nothing: those of an instruction that makes no access.
+abbrev pub no_rights : Rights
+no_rights = plain (λ _. false) (λ _. false)
+
+-- The instructions that `access_of64` gives an access.
+abbrev pub makes_access : A.Instruction → Bool
+makes_access (A.Load _ _ _) = true
+makes_access (A.LoadSigned _ _ _) = true
+makes_access (A.LoadIndexed _ _ _) = true
+makes_access (A.Store _ _ _) = true
+makes_access (A.StoreIndexed _ _ _) = true
+makes_access (A.StoreRelease _ _ _) = true
+makes_access (A.LoadAcquire _ _ _) = true
+makes_access (A.LoadPair _ _ _ _) = true
+makes_access (A.StorePair _ _ _ _) = true
+makes_access (A.Atomic _ _ _ _ _) = true
+makes_access (A.LoadFp _ _ _) = true
+makes_access (A.StoreFp _ _ _) = true
+makes_access (A.LoadFpIndexed _ _ _) = true
+makes_access (A.StoreFpIndexed _ _ _) = true
+makes_access _ = false
+
+-- The virtual instruction's rights for the step that makes its access, and none for the others.
+abbrev pub rights_for : Rights → A.Instruction → Rights
+rights_for virtual j = cond (makes_access j) virtual no_rights
+
+-- ## The steps
+
+-- The native chip takes the steps of `code` one at a time, from `before` to `after`.
+unfoldable pub Walks : (chip : Chip64) (image : Image) (virtual : Rights) → List A.Instruction
+    → (before after : Cpu chip.Registers) → Type 0
+Walks chip image virtual [] before after = after ≡ before
+Walks chip image virtual (j ∷ rest) before after =
+    (middle : Cpu chip.Registers)
+    × chip.Step image (rights_for virtual j) before middle
+    × Walks chip image virtual rest middle after
+
+-- The native chip may take each step, whatever the steps before it were.
+unfoldable pub MayWalk : (chip : Chip64) (image : Image) (virtual : Rights) → List A.Instruction
+    → Cpu chip.Registers → Type 0
+MayWalk chip image virtual [] before = Unit
+MayWalk chip image virtual (j ∷ rest) before =
+    chip.MayRun image (rights_for virtual j) before
+    × ((middle : Cpu chip.Registers) → chip.Step image (rights_for virtual j) before middle
+        → MayWalk chip image virtual rest middle)
+
+-- ## Instructions that go straight on
+
+-- An instruction that goes on to the next one, and whose result is not asked: `execute64` ignores
+-- where it ends and the result that it is given, and it keeps the bytes of memory below 256.
+pub record Straight (j : A.Instruction) : Type 0 where
+  pub ignores : (next result : ℕ) (s : Core64) → execute64 j next result s ≡ execute64 j 0 0 s
+  pub goes_on : (next : ℕ) (s : Core64) → destination64 j next s ≡ next
+  pub keeps_bytes : (s : Core64) → ((address : ℕ) → s.bytes address < 256)
+      → (address : ℕ) → (execute64 j 0 0 s).bytes address < 256
+
+unfoldable pub AllStraight : List A.Instruction → Type 0
+AllStraight [] = Unit
+AllStraight (j ∷ rest) = Straight j × AllStraight rest
+
+-- ## What the steps come to
+
+-- The state after the instructions, one at a time, with 0 for where each ends and for its result,
+-- which a straight instruction ignores.
+unfoldable pub run_code : List A.Instruction → Core64 → Core64
+run_code [] s = s
+run_code (j ∷ rest) s = run_code rest (execute64 j 0 0 s)
+
+pub run_append : (xs ys : List A.Instruction) (s : Core64)
+    → run_code (xs ++ ys) s ≡ run_code ys (run_code xs s)
+unfolding run_code
+run_append [] ys s = refl
+run_append (x ∷ xs) ys s = run_append xs ys (execute64 x 0 0 s)
+
+-- What each step needs to run: where it ends, the state before it, and the rights.
+unfoldable pub Ready : (virtual : Rights) → List A.Instruction → (from : ℕ) → Core64 → Type 0
+Ready virtual [] from s = Unit
+Ready virtual (j ∷ rest) from s =
+    CanExecute64 j (from + 4) s
+    × Allows (rights_for virtual j) (access_of64 j s)
+    × Suits (rights_for virtual j) j
+    × Ready virtual rest (from + 4) (execute64 j 0 0 s)
+
+pub cpu_is : {R : Type 0} (c : Cpu R) (b : ℕ → ℕ) → c.bytes ≡ b
+    → c ≡ record { registers = c.registers; bytes = b }
+cpu_is c b h = rw h refl
+
+-- ## The composition
+
+-- One straight step: the chip may take it, and after it the chip shows `execute64` with 0 for where it
+-- ends and for the result, one instruction on.
+pub one_step : (chip : Chip64) → Follows64 chip → (image : Image) (at : N.Placement) (rights : Rights)
+    (j : A.Instruction) (from : ℕ) (registers : chip.Registers) (s : Core64)
+    → HasCode image at.image
+    → N.Is j at from (from + 4)
+    → Shows64 chip registers from s
+    → ((address : ℕ) → s.bytes address < 256)
+    → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+    → Straight j
+    → CanExecute64 j (from + 4) s
+    → Allows rights (access_of64 j s)
+    → Suits rights j
+    → chip.MayRun image rights (record { registers = registers; bytes = s.bytes })
+      × ((middle : Cpu chip.Registers)
+          → chip.Step image rights (record { registers = registers; bytes = s.bytes }) middle
+          → Shows64 chip middle.registers (from + 4) (execute64 j 0 0 s)
+            × (middle.bytes ≡ (execute64 j 0 0 s).bytes))
+one_step chip follows image at rights j from registers s has_code is shows small image_small straight
+    can allows suits =
+    let ex = follows.executes image at rights j from (from + 4) registers s has_code is shows small
+      image_small can allows suits in
+    (ex.0, λ middle step.
+      let r = ex.1 middle step in
+      (rw (straight.ignores (from + 4) r.0 s, straight.goes_on (from + 4) s) at r.2,
+       rw (straight.ignores (from + 4) r.0 s) at r.3))
+
+-- If the native chip does as `Follows64` says, then taking the steps of a straight lowering one at a
+-- time is `run_code` of it: the chip may take each step, and after the last one it shows the state that
+-- `run_code` gives, at the end of the code, with the memory that it gives.
+pub walk_runs : (chip : Chip64) → Follows64 chip → (image : Image) (at : N.Placement)
+    (virtual : Rights) (code : List A.Instruction) (from to : ℕ) (registers : chip.Registers)
+    (s : Core64)
+    → HasCode image at.image
+    → Placed at code from to
+    → Shows64 chip registers from s
+    → ((address : ℕ) → s.bytes address < 256)
+    → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+    → AllStraight code
+    → Ready virtual code from s
+    → MayWalk chip image virtual code (record { registers = registers; bytes = s.bytes })
+      × ((after : Cpu chip.Registers)
+          → Walks chip image virtual code (record { registers = registers; bytes = s.bytes }) after
+          → Shows64 chip after.registers to (run_code code s) × (after.bytes ≡ (run_code code s).bytes))
+unfolding Placed AllStraight Ready MayWalk Walks run_code
+walk_runs chip follows image at virtual [] from to registers s has_code placed shows small image_small
+    straight ready =
+    (tt, λ after walk. rw (placed, walk) (shows, refl))
+walk_runs chip follows image at virtual (j ∷ rest) from to registers s has_code placed shows small
+    image_small straight ready =
+    let may = one_step chip follows image at (rights_for virtual j) j from registers s has_code
+      placed.0 shows small image_small straight.0 ready.0 ready.1 ready.2 in
+    ((may.0,
+      λ middle step.
+        rw (cpu_is middle (execute64 j 0 0 s).bytes (may.1 middle step).1)
+          (walk_runs chip follows image at virtual rest (from + 4) to middle.registers
+            (execute64 j 0 0 s) has_code placed.1 (may.1 middle step).0
+            (straight.0.keeps_bytes s small) image_small straight.1 ready.3).0),
+     λ after walk.
+        (walk_runs chip follows image at virtual rest (from + 4) to walk.0.registers
+          (execute64 j 0 0 s) has_code placed.1 (may.1 walk.0 walk.1).0
+          (straight.0.keeps_bytes s small) image_small straight.1 ready.3).1
+          after
+          (rw (cpu_is walk.0 (execute64 j 0 0 s).bytes (may.1 walk.0 walk.1).1) at walk.2))

@@ -1,0 +1,239 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shifts, rotations, counts of bits, `andn`, `bt` and its kin.
+
+use crate::alu::{fetch, put};
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{LEFT, SCRATCH, ZERO, is_sp, real};
+use crate::operands::{operand, settle, target};
+use a64_assembler::{
+    Assembler, AluOp as Machine, BitsOp as Count, Fp, Instruction as A, Precision, Register as Phys, ShiftOp as Shifting,
+};
+use machine::{Reg, Size, Width};
+use x64::{BitOp, BitsOp, Rm, ShiftOp, ThreeOp};
+
+fn width_of(s: Size) -> Width {
+    if s == Size::S32 { Width::W32 } else { Width::W64 }
+}
+
+fn bits_of(s: Size) -> u32 {
+    if s == Size::S32 { 32 } else { 64 }
+}
+
+fn shifting(op: ShiftOp) -> Shifting {
+    match op {
+        ShiftOp::Shl => Shifting::Left,
+        ShiftOp::Shr => Shifting::Right,
+        ShiftOp::Sar => Shifting::RightSigned,
+        ShiftOp::Rol => Shifting::Rotate,
+    }
+}
+
+/// `tst` of a register, so that `Z` and `N` say what its value is.
+fn test_value(asm: &mut Assembler, s: Size, r: Phys) {
+    if s == Size::S64 {
+        asm.emit(A::Alu(Machine::AndFlags, ZERO, r, r));
+    } else {
+        asm.emit(A::Alu32(Machine::AndFlags, ZERO, r, r));
+    }
+}
+
+/// A shift by a number. Where it is 0 it changes no flag, and a register of 32 bits still has its
+/// upper half cleared.
+pub fn shift(asm: &mut Assembler, op: ShiftOp, s: Size, dst: Rm, count: u8, wanted: bool) -> Result<(), Refusal> {
+    let bits = bits_of(s);
+    let n = (count as u32) % bits;
+    let w = width_of(s);
+    if n == 0 {
+        if s == Size::S32 {
+            if let Rm::Reg { reg } = dst {
+                let p = real(reg);
+                if !is_sp(p) {
+                    asm.emit(A::ZeroExtend(p, p, a64_assembler::Width::Bits32));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let (l, home) = fetch(asm, w, dst);
+    // A left rotation is a right one by the rest of the way round.
+    let (by, how) = if op == ShiftOp::Rol { ((bits - n) as u8, Shifting::Rotate) } else { (n as u8, shifting(op)) };
+    if s == Size::S64 {
+        asm.emit(A::ShiftImm(how, l, l, by));
+    } else {
+        asm.emit(A::ShiftImm32(how, l, l, by));
+    }
+    if wanted && op != ShiftOp::Rol {
+        test_value(asm, s, l);
+    }
+    put(asm, w, home, l);
+    Ok(())
+}
+
+/// A shift by `cl`, which is `x3`. AArch64 takes the count modulo the width, as x86-64 does.
+pub fn shift_cl(asm: &mut Assembler, op: ShiftOp, s: Size, dst: Rm) -> Result<(), Refusal> {
+    let w = width_of(s);
+    let count = real(Reg { n: 1 });
+    let (l, home) = fetch(asm, w, dst);
+    let mut by = count;
+    let mut how = shifting(op);
+    if op == ShiftOp::Rol {
+        // A left rotation by `cl` is a right one by its negative.
+        if s == Size::S64 {
+            asm.emit(A::Alu(Machine::Sub, SCRATCH, ZERO, count));
+        } else {
+            asm.emit(A::Alu32(Machine::Sub, SCRATCH, ZERO, count));
+        }
+        by = SCRATCH;
+        how = Shifting::Rotate;
+    }
+    if s == Size::S64 {
+        asm.emit(A::Shift(how, l, l, by));
+    } else {
+        asm.emit(A::Shift32(how, l, l, by));
+    }
+    put(asm, w, home, l);
+    Ok(())
+}
+
+pub fn rorx(asm: &mut Assembler, s: Size, dst: Reg, src: Rm, count: u8) {
+    let d = real(dst);
+    let t = target(d);
+    let v = operand(asm, width_of(s), src, LEFT);
+    let n = ((count as u32) % bits_of(s)) as u8;
+    if s == Size::S64 {
+        asm.emit(A::ShiftImm(Shifting::Rotate, t, v, n));
+    } else {
+        asm.emit(A::ShiftImm32(Shifting::Rotate, t, v, n));
+    }
+    settle(asm, d, t);
+}
+
+/// `popcnt`, `lzcnt`, `tzcnt`, `blsi` and `blsr`.
+pub fn bits(asm: &mut Assembler, op: BitsOp, s: Size, dst: Reg, src: Rm, wanted: bool) -> Result<(), Refusal> {
+    let d = real(dst);
+    if is_sp(d) {
+        return refuse(Why::Operand);
+    }
+    let v = operand(asm, width_of(s), src, LEFT);
+    let wide = s == Size::S64;
+    match op {
+        BitsOp::Lzcnt => {
+            if wide {
+                asm.emit(A::Bits(Count::LeadingZeros, d, v));
+            } else {
+                asm.emit(A::BitsOn32(Count::LeadingZeros, d, v));
+            }
+        }
+        BitsOp::Tzcnt => {
+            if wide {
+                asm.emit(A::Bits(Count::ReverseBits, SCRATCH, v));
+                asm.emit(A::Bits(Count::LeadingZeros, d, SCRATCH));
+            } else {
+                asm.emit(A::BitsOn32(Count::ReverseBits, SCRATCH, v));
+                asm.emit(A::BitsOn32(Count::LeadingZeros, d, SCRATCH));
+            }
+        }
+        BitsOp::Popcnt => {
+            let p = if wide { Precision::Double } else { Precision::Single };
+            asm.emit(A::ToFp(p, Fp::V16, v));
+            asm.emit(A::CountBytes(Fp::V16, Fp::V16));
+            asm.emit(A::AddBytes(Fp::V16, Fp::V16));
+            asm.emit(A::FromFp(p, d, Fp::V16));
+        }
+        BitsOp::Blsi => {
+            if wide {
+                asm.emit(A::Alu(Machine::Sub, SCRATCH, ZERO, v));
+                asm.emit(A::Alu(Machine::And, d, v, SCRATCH));
+            } else {
+                asm.emit(A::Alu32(Machine::Sub, SCRATCH, ZERO, v));
+                asm.emit(A::Alu32(Machine::And, d, v, SCRATCH));
+            }
+        }
+        BitsOp::Blsr => {
+            if wide {
+                asm.emit(A::AluImm(Machine::Sub, SCRATCH, v, 1, false));
+                asm.emit(A::Alu(Machine::And, d, v, SCRATCH));
+            } else {
+                asm.emit(A::AluImm32(Machine::Sub, SCRATCH, v, 1, false));
+                asm.emit(A::Alu32(Machine::And, d, v, SCRATCH));
+            }
+        }
+    }
+    if wanted {
+        test_value(asm, s, d);
+    }
+    Ok(())
+}
+
+/// `andn`, `shlx`, `shrx` and `sarx`. `by` is the register that VEX names.
+pub fn three(asm: &mut Assembler, op: ThreeOp, s: Size, dst: Reg, src: Rm, by: Reg) -> Result<(), Refusal> {
+    let d = real(dst);
+    let b = real(by);
+    if is_sp(d) || is_sp(b) {
+        return refuse(Why::Operand);
+    }
+    let wide = s == Size::S64;
+    let v = operand(asm, width_of(s), src, LEFT);
+    match op {
+        ThreeOp::Andn => {
+            // `by` is complemented in `x16`, and the flags are those of the `and`.
+            asm.emit(A::MovNot(SCRATCH, 0, 0));
+            if wide {
+                asm.emit(A::Alu(Machine::Xor, SCRATCH, SCRATCH, b));
+                asm.emit(A::Alu(Machine::AndFlags, d, v, SCRATCH));
+            } else {
+                asm.emit(A::Alu32(Machine::Xor, SCRATCH, SCRATCH, b));
+                asm.emit(A::Alu32(Machine::AndFlags, d, v, SCRATCH));
+            }
+            Ok(())
+        }
+        ThreeOp::Shlx | ThreeOp::Shrx | ThreeOp::Sarx => {
+            let how = match op {
+                ThreeOp::Shlx => Shifting::Left,
+                ThreeOp::Shrx => Shifting::Right,
+                _ => Shifting::RightSigned,
+            };
+            if wide {
+                asm.emit(A::Shift(how, d, v, b));
+            } else {
+                asm.emit(A::Shift32(how, d, v, b));
+            }
+            Ok(())
+        }
+        ThreeOp::Pdep | ThreeOp::Pext => refuse(Why::NoForm),
+    }
+}
+
+/// `bt`, `bts` and `btc` on a register: `CF` is the old bit, which goes into `C` as the carry out of
+/// the bit added to itself.
+pub fn bit(asm: &mut Assembler, op: BitOp, s: Size, dst: Reg, at: Reg) -> Result<(), Refusal> {
+    let d = real(dst);
+    let a = real(at);
+    if is_sp(d) || is_sp(a) {
+        return refuse(Why::Operand);
+    }
+    if s == Size::S64 {
+        asm.emit(A::Shift(Shifting::Right, LEFT, d, a));
+        asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, 63));
+        asm.emit(A::Alu(Machine::AddFlags, ZERO, LEFT, LEFT));
+    } else {
+        asm.emit(A::Shift32(Shifting::Right, LEFT, d, a));
+        asm.emit(A::ShiftImm32(Shifting::Left, LEFT, LEFT, 31));
+        asm.emit(A::Alu32(Machine::AddFlags, ZERO, LEFT, LEFT));
+    }
+    if op == BitOp::Test {
+        return Ok(());
+    }
+    let how = if op == BitOp::Set { Machine::Or } else { Machine::Xor };
+    asm.emit(A::MovZero(SCRATCH, 1, 0));
+    if s == Size::S64 {
+        asm.emit(A::Shift(Shifting::Left, SCRATCH, SCRATCH, a));
+        asm.emit(A::Alu(how, d, d, SCRATCH));
+    } else {
+        asm.emit(A::Shift32(Shifting::Left, SCRATCH, SCRATCH, a));
+        asm.emit(A::Alu32(how, d, d, SCRATCH));
+    }
+    Ok(())
+}

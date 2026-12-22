@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for the native chip to do as `Machine.antt` says.
+--
+-- The chip is the native one (`Chip64`, theory/native), and so is the processor that the theorem is
+-- about: a virtual instruction is run by taking the native steps of its lowering one at a time. A
+-- virtual state is shown by the chip when the chip shows a native state that `Represents` it.
+--
+-- `Follows` is `Follows64`, with what each lowering has to do for its instruction: `Lowers`, and for
+-- the instructions that can make an atomic access, `LowersOnce`. `virtual/theory` proves them, and
+-- nothing here depends on it.
+
+from A64Native.Chip64 use Chip64, Follows64, Shows64
+use A64Native.Chip64 as Native
+pub from A64Native.Chip64 use AllPass, Allows, HasCode, range_of
+from A64Small.Core64 use Core64
+use A64Small.Flags64 as F
+from A64Small.Machine64 use
+    CanExecute64, MayGive64, access_of64, destination64, execute64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+from Rattle.assembler.specs.Encoding use InRange
+from Rattle.assembler.specs.Instructions use
+    Condition, Instruction, Load, LoadAcquire, Locked, Mem, Mov, Register, Rsp, Store, Xmm
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Lowering use condition, float, lower_spec, real
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, destination, execute, is_known, test,
+    unknown_flags
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- Only these instructions make an atomic access.
+abbrev pub Suits : Rights → Instruction → Type 0
+Suits (plain _ _) _ = Unit
+Suits _ (Mov _ (Mem _)) = Unit
+Suits _ (Load _ _ _) = Unit
+Suits _ (LoadAcquire _ _ _) = Unit
+Suits _ (Store _ _ _) = Unit
+Suits _ (Locked _ _ _ _) = Unit
+Suits _ _ = ⊥
+
+-- A processor without its ABI: the native one.
+abbrev pub Chip : Type 1
+Chip = Chip64
+
+-- ## The states that match
+
+-- What the native flags say of each condition that the virtual flags say something of.
+pub record Agrees (f : Flags) (g : F.Flags64) : Type 0 where
+  pub tests : (c : Condition)
+      → is_known c f ≡ true
+      → (F.is_known (condition c) g ≡ true) × (F.test (condition c) g ≡ test c f)
+
+-- The native state has the virtual one in it. The other native registers (`x16`, `x17`, ...), the
+-- other vector registers and `TPIDR_EL0` are anything, and so is `wide`, which no instruction here
+-- writes.
+pub record Represents (s : Core) (n : Core64) : Type 0 where
+  pub registers : (r : Register) → n.register (real r) ≡ s.register r
+  pub xmm : (x : Xmm) → n.vector (float x) ≡ s.xmm x
+  pub link : n.register A.X30 ≡ s.link
+  pub flags : Agrees s.flags n.flags
+  pub bytes : n.bytes ≡ s.bytes
+
+mod _ (chip : Chip) where
+  abbrev pub core_of : Cpu chip.Registers → Core
+  core_of cpu = record {
+    register = λ r. chip.register cpu.registers (real r);
+    xmm = λ x. chip.vector cpu.registers (float x);
+    wide = 0;
+    flags = unknown_flags;
+    bytes = cpu.bytes;
+    link = chip.register cpu.registers A.X30;
+  }
+
+  pub record Shows (registers : chip.Registers) (pc : ℕ) (s : Core) : Type 0 where
+    pub native : Core64
+    pub is_shown : Shows64 chip registers pc native
+    pub represents : Represents s native
+    pub stack : s.register Rsp % 16 ≡ 0
+
+-- ## A lowering as native steps
+
+-- The image has the words of `code` from `from` to `to`.
+unfoldable pub Placed : (at : N.Placement) → List A.Instruction → (from to : ℕ) → Type 0
+Placed at [] from to = to ≡ from
+Placed at (j ∷ rest) from to = N.Is j at from (from + 4) × Placed at rest (from + 4) to
+
+-- What the native state has, whatever the virtual one is.
+pub record Starts (s : Core) (n : Core64) : Type 0 where
+  pub represents : Represents s n
+  pub stack : s.register Rsp % 16 ≡ 0
+  pub registers : (r : A.Register) → n.register r < 2 ^ 64
+  pub vector : (v : A.Fp) → n.vector v < 2 ^ 64
+  pub bytes : (address : ℕ) → n.bytes address < 256
+
+mod _ (at : N.Placement) (rights : Rights) where
+  -- The native chip, from `pc` with the state `n`, takes steps until `Then` holds, whatever each
+  -- step gives: each may run, under these rights, and has its word in the image. With `true`, at
+  -- least one step is taken. `bytes < 256` is known again before each step.
+  pub data Runs (Then : (pc : ℕ) → Core64 → Type 0)
+      : (moved : Bool) → (pc : ℕ) → Core64 → Type 0 where
+    arrived : {pc : ℕ} {n : Core64} → Then pc n → Runs Then false pc n
+    step : {moved : Bool} {pc mid : ℕ} {n : Core64} (j : A.Instruction)
+        → N.Is j at pc mid
+        → CanExecute64 j mid n
+        → Allows rights (access_of64 j n)
+        → Native.Suits rights j
+        → ((result : ℕ)
+            → MayGive64 j n result
+            → Runs Then false (destination64 j mid n) (execute64 j mid result n))
+        → Runs Then moved pc n
+
+abbrev pub no_rights : Rights
+no_rights = plain (λ _. false) (λ _. false)
+
+-- Where the lowering of `i` ends, and with what.
+abbrev pub After : Instruction → (next : ℕ) → Core → (pc : ℕ) → Core64 → Type 0
+After i next s pc n =
+    (result : ℕ) × MayGive i s result × (pc ≡ destination i next s)
+    × Represents (execute i next result s) n
+
+-- What the lowering of an instruction does, under plain rights.
+pub record Lowers (i : Instruction) : Type 0 where
+  pub runs : (at : N.Placement) (from to : ℕ) (readable writable : (address : ℕ) → Bool)
+      (s : Core) (n : Core64)
+      → InRange i
+      → Placed at (lower_spec i) from to
+      → IsUserAddress to  -- what a branch that isn't taken goes to
+      → Starts s n
+      → CanExecute i to s
+      → Allows (plain readable writable) (access_of i s)
+      → Runs at (plain readable writable) (After i to s) true from n
+
+-- An instruction that can make an atomic access makes it with one native step, under the rights for
+-- that access. The bytes of memory are those of the time of the access, which other threads may have
+-- written since the steps before it, and they may write them again before the steps after it. Those
+-- steps make no access.
+
+-- After the access, with the memory `later`.
+abbrev pub AfterOnce :
+    Instruction → (next result : ℕ) → Core → (later : ℕ → ℕ) → (pc : ℕ) → Core64 → Type 0
+AfterOnce i next result s later pc n =
+    (pc ≡ destination i next s)
+    × Represents (record (execute i next result s) { bytes = later }) n
+
+-- The step that makes the access, at `pc` with the state `n`.
+pub record Once
+    (i : Instruction) (at : N.Placement) (next : ℕ) (s : Core) (only : Access) (pc : ℕ)
+    (n : Core64) : Type 0 where
+  pub instruction : A.Instruction
+  pub end : ℕ
+  pub code : N.Is instruction at pc end
+  pub can_execute : CanExecute64 instruction end n
+  pub is_allowed : Allows (atomic only) (access_of64 instruction n)
+  pub suits : Native.Suits (atomic only) instruction
+  pub after : (result : ℕ)
+      → MayGive64 instruction n result
+      → (given : ℕ) × MayGive i s given
+        × ((execute64 instruction end result n).bytes ≡ (execute i next given s).bytes)
+        × ((later : ℕ → ℕ)
+            → ((address : ℕ) → later address < 256)
+            → Runs at no_rights (AfterOnce i next given s later) false
+              (destination64 instruction end n)
+              (record (execute64 instruction end result n) { bytes = later }))
+
+-- What is left to do once the steps before the access are taken.
+abbrev pub AtAccess :
+    Instruction → N.Placement → (next : ℕ) → Core → (pc : ℕ) → Core64 → Type 0
+AtAccess i at next s pc n =
+    (n.bytes ≡ s.bytes)  -- the steps before wrote nothing
+    × ((bytes : ℕ → ℕ) (only : Access)
+    → ((address : ℕ) → bytes address < 256)
+    → CanExecute i next (record s { bytes = bytes })
+    → Allows (atomic only) (access_of i (record s { bytes = bytes }))
+    → Once i at next (record s { bytes = bytes }) only pc (record n { bytes = bytes }))
+
+pub record LowersOnce (i : Instruction) : Type 0 where
+  pub runs : (at : N.Placement) (from to : ℕ) (s : Core) (n : Core64)
+      → InRange i
+      → Placed at (lower_spec i) from to
+      → Starts s n
+      → Runs at no_rights (AtAccess i at to s) false from n
+
+-- ## What is proved of the chip
+
+pub record Follows (chip : Chip) : Type 0 where
+  pub native : Follows64 chip
+  pub lowers : (i : Instruction) → Lowers i
+  pub lowers_once : (i : Instruction) (only : Access) → Suits (atomic only) i → LowersOnce i
+  pub are_words : (registers : chip.Registers) (r : Register)
+      → chip.register registers (real r) < 2 ^ 64
+  pub are_halves : (registers : chip.Registers) (x : Xmm)
+      → chip.vector registers (float x) < 2 ^ 64
+  pub has_unknown_flags : (registers : chip.Registers)
+      → chip.HasFlags registers F.unknown_flags
+
+pub follows_of : (chip : Chip)
+    → Follows64 chip
+    → ((i : Instruction) → Lowers i)
+    → ((i : Instruction) (only : Access) → Suits (atomic only) i → LowersOnce i)
+    → Follows chip
+follows_of chip native lowers lowers_once = record {
+  native = native;
+  lowers = lowers;
+  lowers_once = lowers_once;
+  are_words = λ registers r. native.are_words registers (real r);
+  are_halves = λ registers x. native.are_halves registers (float x);
+  has_unknown_flags = native.has_unknown_flags;
+}

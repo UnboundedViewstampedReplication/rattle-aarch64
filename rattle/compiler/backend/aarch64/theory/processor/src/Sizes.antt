@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every instruction keeps the sizes of a state: `Wf`, and 0 in the registers that the model has no
+-- instruction for, those above x30 and v31. So a state that the model steps to from the registers of a
+-- thread is read back as it is.
+
+use A64.Registers as R
+use A64.State as M
+use A64.Step as Model
+use A64.Insn.Atomic as Atomic
+use A64.Insn.Int as Int
+use A64.Insn.Mem
+use A64.Insn.Float
+use A64.Base
+use A64Chip.Atomic as ChipAtomic
+use A64Chip.Basics as Chip
+use A64Chip.Branch as ChipBranch
+use A64Chip.Float as ChipFloat
+use A64Chip.FloatSpells as Spells
+use A64Chip.Int as ChipInt
+use A64.Insn.FloatLib as FL
+from A64.State use Outcome, State, Wf, load_bytes, store_bytes, stepped
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use
+    AddBytes, Alu, Alu32, AluImm, AluImm32, AluShifted, Atomic, Barrier, BitfieldExtract, BitfieldInsert, Bits, BitsOn32, Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink, Breakpoint, CallIndirect, CountBytes, Float, FloatCompare, FloatMove, FloatMulAdd, FloatToFloat, FloatToInt, FloatToInt32, FromFp, IntToFloat, IntToFloat32, JumpIndirect, Load, LoadAcquire, LoadAddress, LoadFp, LoadFpIndexed, LoadIndexed, LoadPage, LoadPair, LoadSigned, LoadVector, Mov, MovKeep, MovNot, MovZero, MoveVector, Mul, Mul32, MulAdd, MulAdd32, MulSub, MulSub32, Nop, Offset, Pause, PostIndex, PreIndex, ReadThreadPointer, Relative, Ret, Select, Set, Shift, Shift32, ShiftImm, ShiftImm32, SignExtend, Store, StoreFp, StoreFpIndexed, StoreIndexed, StorePair, StoreRelease, StoreVector, Syscall, SyscallNamed, ToFp, Undefined, VectorBits, WriteThreadPointer, ZeroExtend, Instruction, AluOp, Address, AtomicOp, Width, Register, PairMode, Fp, Precision
+from Rattle.a64_assembler.specs.Encoding use fp_number
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+-- The registers that no instruction names hold 0.
+pub record Zeros (s : State) : Type 0 where
+  pub x_zero : (index : ℕ) → 31 ≤ index → s.x index ≡ 0
+  pub vec_zero : (index : ℕ) → 32 ≤ index → s.vec index ≡ 0
+
+pub record Fine (s : State) : Type 0 where
+  pub wf : Wf s
+  pub zeros : Zeros s
+
+abbrev pub Sized : Outcome → Type 0
+Sized (Outcome.stepped s) = Fine s
+Sized _ = Unit
+
+-- ## The writes
+
+pub zeros_zr : (r : Register) (value : ℕ) {s : State} → Zeros s → Zeros (R.write_zr r value s)
+zeros_zr r value z = record {
+  x_zero = λ i h. grind (z.x_zero i h);
+  vec_zero = λ i h. grind (z.vec_zero i h);
+}
+
+pub zeros_sp : (r : Register) (value : ℕ) {s : State} → Zeros s → Zeros (R.write_sp r value s)
+zeros_sp r value z = record {
+  x_zero = λ i h. grind (z.x_zero i h);
+  vec_zero = λ i h. grind (z.vec_zero i h);
+}
+
+pub zeros_vec : (v : Fp) (value : ℕ) {s : State} → Zeros s → Zeros (M.set_vec (Rattle.a64_assembler.specs.Encoding.fp_number v) value s)
+zeros_vec v value z = record { x_zero = z.x_zero; vec_zero = λ i h. grind (z.vec_zero i h) }
+
+pub fine_zr : (r : Register) (value : ℕ) {s : State} → Fine s → Fine (R.write_zr r value s)
+fine_zr r value fine = record { wf = Chip.wf_write_zr r value fine.wf; zeros = zeros_zr r value fine.zeros }
+
+pub fine_sp : (r : Register) (value : ℕ) {s : State} → Fine s → Fine (R.write_sp r value s)
+fine_sp r value fine = record { wf = Chip.wf_write_sp r value fine.wf; zeros = zeros_sp r value fine.zeros }
+
+pub fine_advance : {s : State} → Fine s → Fine (M.advance s)
+fine_advance fine = record {
+  wf = Chip.wf_advance fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_store : (count address word : ℕ) {s : State} → Fine s → Fine (store_bytes count address word s)
+fine_store count address word fine = record {
+  wf = Chip.wf_store count address word fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_vec : (v : Fp) (value : ℕ) {s : State} → Fine s → Fine (M.set_vec (fp_number v) value s)
+fine_vec v value fine = record { wf = Chip.wf_set_vec _ value fine.wf; zeros = zeros_vec v value fine.zeros }
+
+pub fine_jump : (target : ℕ) {s : State} → Fine s → Fine (M.jump target s)
+fine_jump target fine = record {
+  wf = ChipBranch.wf_jump target fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_nzcv : (flags : M.Nzcv) {s : State} → Fine s → Fine (M.set_nzcv flags s)
+fine_nzcv flags fine = record {
+  wf = ChipInt.wf_set_nzcv flags fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_tpidr : (value : ℕ) {s : State} → Fine s → Fine (record s { tpidr = A64.Base.wrap value })
+fine_tpidr value fine = record {
+  wf = ChipBranch.wf_set_tpidr value fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_raise : (flags : ℕ) {s : State} → flags < 32 → Fine s → Fine (A64.Insn.Float.raise flags s)
+fine_raise flags small fine = record {
+  wf = ChipFloat.wf_raise flags small fine.wf;
+  zeros = record { x_zero = fine.zeros.x_zero; vec_zero = fine.zeros.vec_zero };
+}
+
+pub fine_cond : (b : Bool) {x y : State} → Fine x → Fine y → Fine (cond b x y)
+fine_cond true x y = x
+fine_cond false x y = y
+
+pub sized_cond : (b : Bool) {x y : Outcome} → Sized x → Sized y → Sized (cond b x y)
+sized_cond true x y = x
+sized_cond false x y = y
+
+pub sized_guarded : (s : State) {after : State} → Fine after → Sized (Float.guarded s after)
+sized_guarded s fine = grind
+
+-- ## Every instruction
+
+pub sizes : (i : Instruction) (s : State) → Fine s → Sized (Model.exec i s)
+sizes (MovZero d n shift) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MovKeep d n shift) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MovNot d n shift) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Mov d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Alu op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Alu32 op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (AluImm op d n k shifted) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (AluImm32 op d n k shifted) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (AluShifted op d n m amount) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (ZeroExtend d n w) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (SignExtend d n w) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Set c d) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Select c d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Shift op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Shift32 op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (ShiftImm op d n amount) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (ShiftImm32 op d n amount) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Mul op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Mul32 op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MulAdd d n m a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MulSub d n m a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MulAdd32 d n m a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MulSub32 d n m a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Bits op d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (BitsOn32 op d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (BitfieldInsert d n lsb width) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (BitfieldExtract d n lsb width signed) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Load w t a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Store w a t) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadSigned w t a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadIndexed w t a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (StoreIndexed w a t) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadAcquire w t a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (StoreRelease w a t) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadFp p v a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadFpIndexed p v a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (StoreFp p a v) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (StoreFpIndexed p a v) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadPair mode t t2 a) s fine =
+    let x = Mem.pair_at mode a s in
+    let one = load_bytes 8 x s in
+    let g = fine_zr t2 (load_bytes 8 (x + 8) (R.write_zr t one s)) (fine_zr t one fine) in
+    let h = fine_advance (fine_cond (Mem.writes_back mode) (fine_sp a.base (R.effective a s) g) g) in
+    grind (h)
+sizes (StorePair Offset t t2 a) s fine =
+    let g = fine_store 8 (Mem.pair_at Offset a s + 8) (R.read_zr t2 s) (fine_store 8 (Mem.pair_at Offset a s) (R.read_zr t s) fine) in
+    let h = fine_advance (fine_cond (Mem.writes_back Offset) (fine_sp a.base (R.effective a s) g) g) in
+    grind (h)
+sizes (StorePair PreIndex t t2 a) s fine =
+    let g = fine_store 8 (Mem.pair_at PreIndex a s + 8) (R.read_zr t2 s) (fine_store 8 (Mem.pair_at PreIndex a s) (R.read_zr t s) fine) in
+    let h = fine_advance (fine_cond (Mem.writes_back PreIndex) (fine_sp a.base (R.effective a s) g) g) in
+    grind (h)
+sizes (StorePair PostIndex t t2 a) s fine =
+    let g = fine_store 8 (Mem.pair_at PostIndex a s + 8) (R.read_zr t2 s) (fine_store 8 (Mem.pair_at PostIndex a s) (R.read_zr t s) fine) in
+    let h = fine_advance (fine_cond (Mem.writes_back PostIndex) (fine_sp a.base (R.effective a s) g) g) in
+    grind (h)
+sizes (Atomic op w r t a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (CountBytes d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (AddBytes d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative Branch offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative BranchLink offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative (BranchIf c) offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative (BranchIfZero r) offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative (BranchIfNonzero r) offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative (LoadAddress r) offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Relative (LoadPage r) offset) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (CallIndirect r) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (JumpIndirect r) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (ReadThreadPointer r) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (WriteThreadPointer r) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (ToFp p v r) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (FromFp p r v) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Float op p d n m) s fine = sized_guarded s (fine_advance (fine_vec d _ (fine_raise _ (Spells.operate_flags_lt op p (R.read_scalar (FL.width_of p) n s) (R.read_scalar (FL.width_of p) m s)) fine)))
+sizes (FloatMulAdd p d n m a) s fine = sized_guarded s (fine_advance (fine_vec d _ (fine_raise _ (Spells.fused_flags_lt p (R.read_scalar (FL.width_of p) a s) (R.read_scalar (FL.width_of p) n s) (R.read_scalar (FL.width_of p) m s)) fine)))
+sizes (FloatCompare p a b) s fine = sized_guarded s (fine_advance (fine_nzcv _ (fine_raise _ (Spells.compare_flags_lt p (R.read_scalar (FL.width_of p) a s) (R.read_scalar (FL.width_of p) b s)) fine)))
+sizes (IntToFloat p v r) s fine = sized_guarded s (fine_advance (fine_vec v _ (fine_raise _ (Spells.from_integer_flags_lt p _) fine)))
+sizes (IntToFloat32 p v r) s fine = sized_guarded s (fine_advance (fine_vec v _ (fine_raise _ (Spells.from_integer_flags_lt p _) fine)))
+sizes (FloatToInt p r v) s fine = sized_guarded s (fine_advance (fine_zr r _ (fine_raise _ (Spells.to_integer_flags_lt 64 p (R.read_scalar (FL.width_of p) v s)) fine)))
+sizes (FloatToInt32 p r v) s fine = sized_guarded s (fine_advance (fine_zr r _ (fine_raise _ (Spells.to_integer_flags_lt 32 p (R.read_scalar (FL.width_of p) v s)) fine)))
+sizes (FloatToFloat p d n) s fine = sized_guarded s (fine_advance (fine_vec d _ (fine_raise _ (Spells.convert_flags_lt p _) fine)))
+sizes (FloatMove p d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (LoadVector v a) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (StoreVector a v) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (MoveVector d n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (VectorBits op d n m) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Barrier) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Ret) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Pause) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Nop) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Syscall) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (SyscallNamed n) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Undefined) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)
+sizes (Breakpoint) s fine = grind (fine_zr, fine_sp, fine_advance, fine_store, fine_vec, fine_jump, fine_nzcv, fine_tpidr)

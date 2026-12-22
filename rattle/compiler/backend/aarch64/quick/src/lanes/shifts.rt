@@ -1,0 +1,130 @@
+//===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Modified by Anthropic, 2026-12-14
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+//! Shifts of each lane.
+
+use crate::builder::Builder;
+use crate::data::Lowerer;
+use crate::fold;
+use crate::lanes::{filled, on_lanes, select};
+use flat_ir::*;
+
+/// In each byte of a word.
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Each lane by the count in its place, as far as the lane is wide.
+pub fn shift(
+    l: &mut Lowerer,
+    operator: u8,
+    width: u8,
+    value: Value,
+    counts: Value,
+) -> Value {
+    if let Some(count) = spread_number(&l.b, counts, width) {
+        by_constant(
+            l,
+            operator,
+            width,
+            value,
+            (count % (8 * width as u64)) as u8,
+        )
+    } else if width >= 4 {
+        by_lanes(l, operator, width, value, counts)
+    } else {
+        by_bits(l, operator, width, value, counts)
+    }
+}
+
+/// The number in each lane, if it is known and isn't zero.
+fn spread_number(b: &Builder, value: Value, width: u8) -> Option<u64> {
+    let it = b.at(value);
+    if it.kind == Kind::Broadcast
+        && it.width == width
+        && let Some(bits) = fold::bits(b, it.a)
+        && 0 < bits
+        && bits < 256
+    {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+fn by_lanes(l: &mut Lowerer, operator: u8, width: u8, value: Value, counts: Value) -> Value {
+    let most = filled(l, if width == 4 { 0x1F_0000_001F } else { 0x3F });
+    let low = on_lanes(l, LANE_AND, width, counts, most);
+    let code = match operator {
+        SHL => LANE_EACH_LEFT,
+        SHR => LANE_EACH_RIGHT,
+        _ => LANE_EACH_RIGHT_SIGNED,
+    };
+    on_lanes(l, code, width, value, low)
+}
+
+/// The processor has no such shift of small lanes.
+fn by_bits(l: &mut Lowerer, operator: u8, width: u8, value: Value, counts: Value) -> Value {
+    let by_one = if_set(l, operator, width, value, counts, 0);
+    let by_two = if_set(l, operator, width, by_one, counts, 1);
+    let by_four = if_set(l, operator, width, by_two, counts, 2);
+    if width == 1 {
+        by_four
+    } else {
+        if_set(l, operator, width, by_four, counts, 3)
+    }
+}
+
+fn if_set(
+    l: &mut Lowerer,
+    operator: u8,
+    width: u8,
+    value: Value,
+    counts: Value,
+    bit: u8,
+) -> Value {
+    let mask = at_once(l, SHL, 2, counts, 8 * width - 1 - bit);
+    let moved = by_constant(l, operator, width, value, 1 << bit);
+    select(l, width, mask, moved, value)
+}
+
+fn by_constant(l: &mut Lowerer, operator: u8, width: u8, value: Value, amount: u8) -> Value {
+    if width > 1 {
+        at_once(l, operator, width, value, amount)
+    } else if operator == SHL {
+        bytes_left(l, value, amount)
+    } else if operator == SHR {
+        bytes_right(l, value, amount)
+    } else {
+        signed_bytes_right(l, value, amount)
+    }
+}
+
+pub fn at_once(l: &mut Lowerer, operator: u8, width: u8, value: Value, amount: u8) -> Value {
+    fold::vectors::lanes_by(&mut l.b, operator, width, value, amount)
+}
+
+/// Pairs of bytes move together, so what would cross is cleared.
+fn bytes_left(l: &mut Lowerer, value: Value, amount: u8) -> Value {
+    let kept = filled(l, (0xFF >> amount) * ONES);
+    let low = on_lanes(l, LANE_AND, 1, value, kept);
+    at_once(l, SHL, 2, low, amount)
+}
+
+fn bytes_right(l: &mut Lowerer, value: Value, amount: u8) -> Value {
+    let moved = at_once(l, SHR, 2, value, amount);
+    let kept = filled(l, (0xFF >> amount) * ONES);
+    on_lanes(l, LANE_AND, 1, moved, kept)
+}
+
+/// The sign is where the top bit went.
+fn signed_bytes_right(l: &mut Lowerer, value: Value, amount: u8) -> Value {
+    let moved = bytes_right(l, value, amount);
+    let sign = filled(l, (0x80 >> amount) * ONES);
+    let flipped = on_lanes(l, LANE_XOR, 1, moved, sign);
+    on_lanes(l, LANE_SUB, 1, flipped, sign)
+}

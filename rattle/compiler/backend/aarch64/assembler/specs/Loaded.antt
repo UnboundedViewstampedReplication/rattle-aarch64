@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code once it is linked and in memory.
+--
+-- This is the text of `aarch64/virtual/specs/Loaded.antt`, which `assembler`'s own is to re-export from
+-- here, so that there is one `Linked` and one `IsLoaded` for the virtual and the native code.
+--
+-- A `b` or a `bl` reaches 128 MiB, so a branch that doesn't reach its target goes to a veneer
+-- instead, which `Code.with_stubs` leaves after the code: `adrp x16`, `add x16` and `br x16`. An
+-- address is an `adrp` and an `add`, which the linker fills in and which reach 4 GiB; `link` refuses more than 2 GiB.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use Code, field_value, little_endian, relocate
+from Rattle.object.types use
+    Branch26, Low12, Page21, relocation-Field as Field, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The executable bytes.
+abbrev pub Text : Type 0
+Text = (address : ℕ) → Option ℕ
+
+abbrev pub IsUserAddress : ℕ → Type 0
+IsUserAddress address = address < 2 ^ 48
+
+pub record HasText (text : Text) (address : ℕ) (bytes : Bytes) : Type 0 where
+  pub in_user_space : IsUserAddress (address + length bytes)
+  pub byte : (i : ℕ) → i < length bytes → text (address + i) ≡ some (get_or bytes i 0)
+
+-- A linked program in memory.
+pub record Linked : Type 0 where
+  pub text : Text
+  pub address : Symbol → ℕ
+  pub start : ℕ
+  pub end : ℕ
+  pub has_symbol : (symbol : Symbol) → (start ≤ address symbol) × (address symbol ≤ end)
+  pub in_user_space : IsUserAddress end
+
+-- ## What a reference reaches
+
+-- The fields whose reach is limited: a branch reaches 128 MiB, and a page 4 GiB.
+abbrev pub is_limited : Field → Bool
+is_limited Branch26 = true
+is_limited Page21 = true
+is_limited _ = false
+
+abbrev pub is_branch : Field → Bool
+is_branch Branch26 = true
+is_branch _ = false
+
+abbrev pub has_branch : {Target : Type 0} → List (Relocation Target) → Bool
+has_branch [] = false
+has_branch (r ∷ rest) = is_branch r.field || has_branch rest
+
+-- The target of a page's `adrp` is within 2 ^ 20 pages of the place's own, which is 4 GiB each way: as far
+-- as the word's 21 bits of pages go.
+abbrev pub ArePaged : (place target : ℕ) → Type 0
+ArePaged place target = (target / 4096 < place / 4096 + 2 ^ 20) × (place / 4096 ≤ target / 4096 + 2 ^ 20)
+
+-- ## Veneers
+
+-- The three words of a veneer at `start`: `adrp x16, target`, `add x16, x16, target` and `br x16`.
+abbrev pub veneer : (start target : ℕ) → Bytes
+veneer start target =
+    little_endian 4 (0x9000_0010 + field_value Page21 start target)
+    ++ little_endian 4 (0x9100_0210 + field_value Low12 (start + 4) target)
+    ++ little_endian 4 0xD61F_0200
+
+-- The branch at `place` goes this far, to its veneer.
+pub record HasVeneer (text : Text) (place gap target : ℕ) : Type 0 where
+  pub is_near : (gap < 2 ^ 27) × (gap % 4 ≡ 0) × ((place + gap) % 4 ≡ 0)
+  pub is_paged : ArePaged (place + gap) target
+  pub has_text : HasText text (place + gap) (veneer (place + gap) target)
+  -- A far target is a function or a runtime routine, which layout aligns, or a C function, which
+  -- the C ABI aligns. `br` to another address would fault.
+  pub is_target : target % 4 ≡ 0
+
+abbrev pub Reaches : Linked → (gap : Option ℕ) → Field → (place target : ℕ) → Type 0
+Reaches image none Branch26 place target =
+    (place % 4 ≡ 0) × (target % 4 ≡ 0) × (target < place + 2 ^ 27) × (place ≤ target + 2 ^ 27)
+Reaches image (some gap) Branch26 place target = HasVeneer image.text place gap target
+Reaches image _ Page21 place target = ArePaged place target
+Reaches image _ _ place target = Unit
+
+-- How far the branch at each address goes to its veneer, if it does.
+abbrev pub Detours : Type 0
+Detours = (place : ℕ) → Option ℕ
+
+-- What the field at `place` is filled for: its target, or the veneer of its branch.
+abbrev pub aimed : Linked → Detours → (base : ℕ) → Relocation Symbol → ℕ
+aimed image detours base r =
+    elim (detours (base + r.offset)) [
+      | none ↦ image.address r.target
+      | some gap ↦ if is_branch r.field then base + r.offset + gap else image.address r.target
+    ]
+
+-- The relocation that names itself as its target, so that a field is filled for what it `aimed`.
+abbrev pub aiming : Relocation Symbol → Relocation (Relocation Symbol)
+aiming r = record { offset = r.offset; field = r.field; target = r }
+
+abbrev pub linked_bytes : Linked → Detours → (base : ℕ) → Code → Bytes
+linked_bytes image detours base code =
+    relocate (aimed image detours base) base (map aiming code.relocations) code.bytes
+
+abbrev pub Arrives : Linked → Detours → (base : ℕ) → Relocation Symbol → Type 0
+Arrives image detours base r =
+    let place = base + r.offset in
+    is_limited r.field ≡ true → Reaches image (detours place) r.field place (image.address r.target)
+
+-- ## Code
+
+pub record IsLoaded (image : Linked) (base : ℕ) (code : Code) : Type 0 where
+  pub detours : Detours
+  pub is_inside : (image.start ≤ base) × (base + length code.bytes ≤ image.end)
+  pub is_aligned : base % 4 ≡ 0  -- every instruction is a word, and a fetch has to be of one
+  pub has_text : HasText image.text base (linked_bytes image detours base code)
+  pub reaches : All (Arrives image detours base) code.relocations
+
+unfoldable pub sign_extend : (bits a : ℕ) → ℕ
+sign_extend bits a =
+    let low = a % 2 ^ bits in if ltb low (2 ^ (bits - 1)) then low else low + (2 ^ 64 - 2 ^ bits)
+
+-- An address plus a signed offset of 32 bits.
+abbrev pub displace : (address offset : ℕ) → ℕ
+displace address offset = (address + sign_extend 32 offset) % 2 ^ 64

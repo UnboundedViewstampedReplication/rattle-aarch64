@@ -1,0 +1,203 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls whose flags differ. Four of the flags that `open` takes are other bits on AArch64 than
+//! on x86-64, and `fcntl` gives them back:
+//!
+//! | Flag | x86-64 | AArch64 |
+//! |---|---|---|
+//! | `O_DIRECT` | `0o40000` | `0o200000` |
+//! | `O_LARGEFILE` | `0o100000` | `0o400000` |
+//! | `O_DIRECTORY` | `0o200000` | `0o40000` |
+//! | `O_NOFOLLOW` | `0o400000` | `0o100000` |
+//!
+//! They are bits 14 to 17 both ways, and AArch64's four are x86-64's rotated by two places. So
+//! `O_TMPFILE`, which has `O_DIRECTORY` in it, turns right too. All other flags are the same.
+
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+
+ghost { from Rattle.a64_assembler.specs.Encoding use zero_fits };
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Flags as spec_flags };
+use crate::linux::{self, SYS_FCNTL};
+use crate::ops;
+use a64_assembler::Instruction::{Alu, AluImm, Load, Mov, Ret, Select, ShiftImm, Store};
+use a64_assembler::Register::{Sp, X0, X1, X2, X3, X9, X10, X11, X12, X13, X16, X17};
+use a64_assembler::{AluOp, Assembler, Condition, Register, RelativeOp, ShiftOp, Width};
+
+/// The error for an `open_how` that is too large.
+const E2BIG: u64 = 7;
+
+/// The most that `openat2` copies of its `open_how`, which has 24 bytes in every kernel until now.
+const MOST_HOW_BYTES: i32 = 256;
+
+/// Swaps the open flags in a register between x86-64's and AArch64's. It is its own inverse. This
+/// changes `x16` and `x17`, so the register can be neither of them.
+pub fn swap_open_flags(asm: &mut Assembler, register: Register)
+    requires { zero_fits register ≡ true }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.SwapsOpenFlags register) }
+{
+    // x16 gets the four bits, as a number from 0 to 15.
+    asm.emit(ShiftImm(ShiftOp::Right, X16, register, 14));
+    asm.emit(ShiftImm(ShiftOp::Left, X16, X16, 60));
+    asm.emit(ShiftImm(ShiftOp::Right, X16, X16, 60));
+
+    // Takes them out of the flags.
+    asm.emit(ShiftImm(ShiftOp::Left, X17, X16, 14));
+    asm.emit(Alu(AluOp::Xor, register, register, X17));
+
+    // The two higher bits go down, and the two lower ones go up.
+    asm.emit(ShiftImm(ShiftOp::Right, X17, X16, 2));
+    asm.emit(ShiftImm(ShiftOp::Left, X16, X16, 62));
+    asm.emit(ShiftImm(ShiftOp::Right, X16, X16, 60));
+    asm.emit(Alu(AluOp::Or, X16, X16, X17));
+    asm.emit(ShiftImm(ShiftOp::Left, X16, X16, 14));
+    asm.emit(Alu(AluOp::Or, register, register, X16));
+}
+
+/// `fn(path: *const u8, flags: u32, mode: u32, size: usize) -> isize`, as `openat` of the working
+/// directory.
+pub fn open(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.OpenCode number) }
+{
+    asm.emit(Mov(X3, X2));
+    asm.emit(Mov(X2, X1));
+    swap_open_flags(asm, X2);
+    asm.emit(Mov(X1, X0));
+    crate::forms::working_directory(asm, X0);
+    linux::call(asm, number);
+    asm.emit(Ret);
+}
+
+/// `fn(dirfd: u32, path: *const u8, flags: u32, mode: u32, size: usize) -> isize`.
+pub fn open_at(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.OpenAtCode number) }
+{
+    swap_open_flags(asm, X2);
+    linux::call(asm, number);
+    asm.emit(Ret);
+}
+
+/// `fn(dirfd: u32, path: *const u8, how: *const u8, size: usize, path_size: usize) -> isize`. The
+/// `open_how` is copied to the stack, so that its flags can change, if it has at most
+/// `MOST_HOW_BYTES`. A larger one is refused as Linux refuses one that it doesn't know.
+pub fn open_at_2(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.OpenAt2Code number) }
+{
+    let too_large = asm.new_label();
+    let to_too_large = too_large.label();
+    let copied = asm.new_label();
+    let to_copied = copied.label();
+    let kept = asm.new_label();
+    let to_kept = kept.label();
+
+    ops::compare(asm, X3, MOST_HOW_BYTES);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), to_too_large);
+    ops::add(asm, Sp, Sp, 0 - MOST_HOW_BYTES);
+
+    // x10 reads, x11 writes, and x12 is where the reading ends.
+    asm.emit(Mov(X10, X2));
+    asm.emit(Mov(X11, Sp));
+    asm.emit(Alu(AluOp::Add, X12, X2, X3));
+    let next = asm.label_here();
+    ops::compare_registers(asm, X10, X12);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_copied);
+    asm.emit(Load(Width::Bits8, X13, ops::at(X10, 0)));
+    asm.emit(Store(Width::Bits8, ops::at(X11, 0), X13));
+    asm.emit(AluImm(AluOp::Add, X10, X10, 1, false));
+    asm.emit(AluImm(AluOp::Add, X11, X11, 1, false));
+    asm.jump(RelativeOp::Branch, next);
+    asm.bind(copied);
+
+    // The flags are the first word, if there is one. Linux refuses a shorter one.
+    ops::compare(asm, X3, 8);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_kept);
+    asm.emit(Load(Width::Bits64, X13, ops::at(Sp, 0)));
+    swap_open_flags(asm, X13);
+    asm.emit(Store(Width::Bits64, ops::at(Sp, 0), X13));
+    asm.bind(kept);
+
+    asm.emit(Mov(X2, Sp));
+    linux::call(asm, number);
+    ops::add(asm, Sp, Sp, MOST_HOW_BYTES);
+    asm.emit(Ret);
+
+    asm.bind(too_large);
+    ops::fail(asm, E2BIG);
+}
+
+/// `fn(fds: *mut u8, flags: u32) -> isize`.
+pub fn pipe_2(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.Pipe2Code number) }
+{
+    swap_open_flags(asm, X1);
+    linux::call(asm, number);
+    asm.emit(Ret);
+}
+
+/// `fn(fds: *mut u8) -> isize`, as `pipe2` with no flags.
+pub fn pipe(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.PipeCode number) }
+{
+    ops::constant(asm, X1, 0);
+    linux::call(asm, number);
+    asm.emit(Ret);
+}
+
+/// `fcntl`, for a command that is told. The result of `F_GETFL`, which is flags and so not
+/// negative, is turned into x86-64's. Other commands give nothing that has these bits, and an error
+/// is negative.
+pub fn get_flags(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.GetFlagsCode number) }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    linux::call(asm, number);
+    ops::compare(asm, X9, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::Less), to_done);
+    swap_open_flags(asm, X9);
+    asm.bind(done);
+    asm.emit(Ret);
+}
+
+/// `fn(old: u32, new: u32) -> isize`, as `dup3` with no flags. If both are the same, `dup3` refuses,
+/// and `dup2` gives that descriptor if it is open, and an error if not.
+pub fn dup_2(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_flags.Dup2Code number) }
+{
+    let other = asm.new_label();
+    let to_other = other.label();
+
+    ops::compare_registers(asm, X0, X1);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), to_other);
+
+    // `fcntl(old, F_GETFD)` fails if it isn't open.
+    asm.emit(Mov(X10, X1));
+    ops::constant(asm, X1, 1);
+    linux::call(asm, SYS_FCNTL);
+    ops::compare(asm, X9, 0);
+    asm.emit(Select(Condition::GreaterOrEqual, X9, X10, X9));
+    asm.emit(Ret);
+
+    asm.bind(other);
+    ops::constant(asm, X2, 0);
+    linux::call(asm, number);
+    asm.emit(Ret);
+}

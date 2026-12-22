@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory operands: x86-64's `[base + index * scale + disp]` as loads and stores of AArch64's. An
+//! address that no single access names goes through `x17`. None of these touches the flags.
+
+use crate::regs::{ADDRESS, SCRATCH, is_sp, real};
+use crate::words::{add_offset, reach};
+use a64_assembler::{
+    Address as Place, Assembler, AluOp as Machine, Indexed as Registers, Instruction as A, Register as Phys,
+    ShiftOp as Shifting, Width as Access,
+};
+use machine::{Scale, Width};
+use x64::{Imm, Mem};
+
+pub fn access(w: Width) -> Access {
+    match w {
+        Width::W8 => Access::Bits8,
+        Width::W16 => Access::Bits16,
+        Width::W32 => Access::Bits32,
+        Width::W64 => Access::Bits64,
+    }
+}
+
+/// The log of the width in bytes.
+pub fn log_of(w: Width) -> u8 {
+    match w {
+        Width::W8 => 0,
+        Width::W16 => 1,
+        Width::W32 => 2,
+        Width::W64 => 3,
+    }
+}
+
+pub fn bits_of(w: Width) -> u32 {
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 16,
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+fn scale_log(s: Scale) -> u8 {
+    match s {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    }
+}
+
+/// The width that an immediate gives its instruction.
+pub fn imm_width(i: Imm) -> Width {
+    match i {
+        Imm::I8 { .. } => Width::W8,
+        Imm::I16 { .. } => Width::W16,
+        Imm::I32 { .. } => Width::W32,
+        Imm::I64 { .. } => Width::W64,
+    }
+}
+
+/// An immediate's value, sign-extended from its width.
+pub fn imm_value(i: Imm) -> i64 {
+    match i {
+        Imm::I8 { bits } => (bits as i8) as i64,
+        Imm::I16 { bits } => (bits as i16) as i64,
+        Imm::I32 { bits } => (bits as i32) as i64,
+        Imm::I64 { value } => value as i64,
+    }
+}
+
+/// How an access reaches its address.
+enum Where {
+    Plain(Place),
+    Registers(Registers),
+}
+
+/// `x17` holds `base + (index << scale) + disp`, which it names.
+fn sum_of(asm: &mut Assembler, base: Phys, index: Phys, scale: u8, disp: i32) -> Place {
+    let mut from = base;
+    if is_sp(from) {
+        asm.emit(A::Mov(ADDRESS, from));
+        from = ADDRESS;
+    }
+    asm.emit(A::AluShifted(Machine::Add, ADDRESS, from, index, scale));
+    if disp != 0 {
+        add_offset(asm, ADDRESS, ADDRESS, disp as i64);
+    }
+    Place { base: ADDRESS, offset: 0 }
+}
+
+/// `may_index` says whether the access takes a register offset. A sign-extending load here doesn't.
+fn place(asm: &mut Assembler, w: Width, m: Mem, may_index: bool) -> Where {
+    match m {
+        Mem::Base { base, disp } => {
+            let at = Place { base: real(base), offset: disp };
+            Where::Plain(reach(asm, access(w), at))
+        }
+        Mem::Indexed { base, index, scale, disp } => {
+            let s = scale_log(scale);
+            // The register form shifts by the size of the access, or by nothing.
+            if may_index && disp == 0 && (s == 0 || s == log_of(w)) {
+                return Where::Registers(Registers { base: real(base), index: real(index), scaled: s != 0 });
+            }
+            Where::Plain(sum_of(asm, real(base), real(index), s, disp))
+        }
+        Mem::Scaled { index, scale, disp } => {
+            let s = scale_log(scale);
+            if s == 0 {
+                asm.emit(A::Mov(ADDRESS, real(index)));
+            } else {
+                asm.emit(A::ShiftImm(Shifting::Left, ADDRESS, real(index), s));
+            }
+            if disp != 0 {
+                add_offset(asm, ADDRESS, ADDRESS, disp as i64);
+            }
+            Where::Plain(Place { base: ADDRESS, offset: 0 })
+        }
+    }
+}
+
+/// Loads `w` bits, zero-extended, into the register, which is not the stack pointer.
+pub fn load(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
+    match place(asm, w, m, true) {
+        Where::Plain(at) => asm.emit(A::Load(access(w), to, at)),
+        Where::Registers(r) => asm.emit(A::LoadIndexed(access(w), to, r)),
+    }
+}
+
+/// Loads `w` bits, sign-extended to 64.
+pub fn load_signed(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
+    match place(asm, w, m, false) {
+        Where::Plain(at) => asm.emit(A::LoadSigned(access(w), to, at)),
+        Where::Registers(_) => {}
+    }
+}
+
+/// Stores the low `w` bits of the register, which may be the zero register (31) but not the stack
+/// pointer.
+pub fn store(asm: &mut Assembler, w: Width, m: Mem, from: Phys) {
+    match place(asm, w, m, true) {
+        Where::Plain(at) => asm.emit(A::Store(access(w), at, from)),
+        Where::Registers(r) => asm.emit(A::StoreIndexed(access(w), r, from)),
+    }
+}
+
+/// The address itself, in the register, which may be the stack pointer.
+pub fn address_of(asm: &mut Assembler, to: Phys, m: Mem) {
+    match m {
+        Mem::Base { base, disp } => add_offset(asm, to, real(base), disp as i64),
+        Mem::Indexed { base, index, scale, disp } => {
+            let mut from = real(base);
+            if is_sp(from) {
+                asm.emit(A::Mov(ADDRESS, from));
+                from = ADDRESS;
+            }
+            let via = if is_sp(to) { SCRATCH } else { to };
+            asm.emit(A::AluShifted(Machine::Add, via, from, real(index), scale_log(scale)));
+            if disp != 0 {
+                add_offset(asm, via, via, disp as i64);
+            }
+            if is_sp(to) {
+                asm.emit(A::Mov(to, via));
+            }
+        }
+        Mem::Scaled { index, scale, disp } => {
+            let via = if is_sp(to) { SCRATCH } else { to };
+            let s = scale_log(scale);
+            if s == 0 {
+                asm.emit(A::Mov(via, real(index)));
+            } else {
+                asm.emit(A::ShiftImm(Shifting::Left, via, real(index), s));
+            }
+            if disp != 0 {
+                add_offset(asm, via, via, disp as i64);
+            }
+            if is_sp(to) {
+                asm.emit(A::Mov(to, via));
+            }
+        }
+    }
+}

@@ -1,0 +1,442 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each line of standard input is a case: a number, and then x86-64 instructions, each ended by `;`. The
+//! output has the same number and the words that `Lower` writes for them, in hex, or `refused` and the
+//! cause and the number of the instruction. `cases.py` makes the lines and runs the words.
+//!
+//! An instruction is a name and its operands, as tokens: `r3` is a register; `b6,16` is `[rsi + 16]`;
+//! `x6,7,4,16` is `[rsi + rdi * 4 + 16]`; `s7,8,16` is `[rdi * 8 + 16]`; `i32,5` is a number of 32 bits.
+//! A name that starts with `~` is one whose flags nothing wants. `jcc E` jumps to the end of the case.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![dialect(Rust)]
+
+use a64_assembler::Assembler;
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
+use std::io::Read;
+use x64::{
+    AluOp, BitOp, BitsOp, Cond, FloatLaneOp, Imm, LaneOp, Mem, Mix, Narrow, Op, PackedOp, Rm, ShiftOp, ThreeOp, UnaryOp,
+    WideOp, Whole, Xm,
+};
+use x64_lower::{FlagUse, Lower, flag_use, flags_wanted};
+
+fn fields(t: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for part in t[1..].split(',') {
+        out.push(part.parse::<i64>().unwrap());
+    }
+    out
+}
+
+fn reg(t: &str) -> Reg {
+    Reg { n: t[1..].parse::<u32>().unwrap() }
+}
+
+fn scale(n: i64) -> Scale {
+    match n {
+        1 => Scale::X1,
+        2 => Scale::X2,
+        4 => Scale::X4,
+        _ => Scale::X8,
+    }
+}
+
+fn mem(t: &str) -> Mem {
+    let f = fields(t);
+    match t.as_bytes()[0] {
+        b'b' => Mem::Base { base: Reg { n: f[0] as u32 }, disp: f[1] as i32 },
+        b'x' => Mem::Indexed {
+            base: Reg { n: f[0] as u32 },
+            index: Reg { n: f[1] as u32 },
+            scale: scale(f[2]),
+            disp: f[3] as i32,
+        },
+        _ => Mem::Scaled { index: Reg { n: f[0] as u32 }, scale: scale(f[1]), disp: f[2] as i32 },
+    }
+}
+
+fn rm(t: &str) -> Rm {
+    if t.as_bytes()[0] == b'r' {
+        Rm::Reg { reg: reg(t) }
+    } else {
+        Rm::Mem { mem: mem(t) }
+    }
+}
+
+fn imm(t: &str) -> Imm {
+    let (kind, value) = t[1..].split_once(',').unwrap();
+    let v = value.parse::<i64>().unwrap();
+    match kind {
+        "8" => Imm::I8 { bits: v as u8 },
+        "16" => Imm::I16 { bits: v as u16 },
+        "32" => Imm::I32 { bits: v as u32 },
+        _ => Imm::I64 { value: v as i32 },
+    }
+}
+
+fn vreg(t: &str) -> Vreg {
+    Vreg { n: t[1..].parse::<u32>().unwrap() }
+}
+
+fn float(t: &str) -> Float {
+    if t == "f32" { Float::F32 } else { Float::F64 }
+}
+
+fn xm(t: &str) -> Xm {
+    if t.as_bytes()[0] == b'v' {
+        Xm::Xmm { xmm: vreg(t) }
+    } else {
+        Xm::Mem { mem: mem(t) }
+    }
+}
+
+fn lane_op(t: &str) -> LaneOp {
+    match t {
+        "add" => LaneOp::Add,
+        "sub" => LaneOp::Sub,
+        "mul" => LaneOp::Mul,
+        "eq" => LaneOp::Eq,
+        "gt" => LaneOp::Gt,
+        "mins" => LaneOp::MinSigned,
+        "maxs" => LaneOp::MaxSigned,
+        "minu" => LaneOp::MinUnsigned,
+        "maxu" => LaneOp::MaxUnsigned,
+        "unpacklow" => LaneOp::UnpackLow,
+        "unpackhigh" => LaneOp::UnpackHigh,
+        "addclamped" => LaneOp::AddClamped,
+        "subclamped" => LaneOp::SubClamped,
+        "addclampedsigned" => LaneOp::AddClampedSigned,
+        "subclampedsigned" => LaneOp::SubClampedSigned,
+        "magnitude" => LaneOp::Magnitude,
+        _ => LaneOp::Extend,
+    }
+}
+
+fn float_lane_op(t: &str) -> FloatLaneOp {
+    match t {
+        "add" => FloatLaneOp::Add,
+        "mul" => FloatLaneOp::Mul,
+        "sub" => FloatLaneOp::Sub,
+        "div" => FloatLaneOp::Div,
+        "eq" => FloatLaneOp::Eq,
+        "lt" => FloatLaneOp::Lt,
+        "le" => FloatLaneOp::Le,
+        "ne" => FloatLaneOp::Ne,
+        "min" => FloatLaneOp::Min,
+        "max" => FloatLaneOp::Max,
+        "sqrt" => FloatLaneOp::Of { op: FloatUn::Sqrt },
+        "trunc" => FloatLaneOp::Of { op: FloatUn::Trunc },
+        "floor" => FloatLaneOp::Of { op: FloatUn::Floor },
+        "ceil" => FloatLaneOp::Of { op: FloatUn::Ceil },
+        "round" => FloatLaneOp::Of { op: FloatUn::Round },
+        _ => FloatLaneOp::Of { op: FloatUn::RoundEven },
+    }
+}
+
+fn packed_op(t: &str) -> PackedOp {
+    match t {
+        "andps" => PackedOp::Andps,
+        "andnps" => PackedOp::Andnps,
+        "orps" => PackedOp::Orps,
+        "xorps" => PackedOp::Xorps,
+        "packsswb" => PackedOp::Packsswb,
+        "packssdw" => PackedOp::Packssdw,
+        "packuswb" => PackedOp::Packuswb,
+        "packusdw" => PackedOp::Packusdw,
+        "pshufb" => PackedOp::Pshufb,
+        "pmulhuw" => PackedOp::Pmulhuw,
+        "pmuludq" => PackedOp::Pmuludq,
+        "pmaddwd" => PackedOp::Pmaddwd,
+        "psadbw" => PackedOp::Psadbw,
+        "cvtdq2ps" => PackedOp::Cvtdq2ps,
+        "pmulhw" => PackedOp::Pmulhw,
+        "cvttps2dq" => PackedOp::Cvttps2dq,
+        "cvtps2pd" => PackedOp::Cvtps2pd,
+        "cvtpd2ps" => PackedOp::Cvtpd2ps,
+        "cvtdq2pd" => PackedOp::Cvtdq2pd,
+        "cvttpd2dq" => PackedOp::Cvttpd2dq,
+        "pmaddubsw" => PackedOp::Pmaddubsw,
+        _ => PackedOp::Pmuldq,
+    }
+}
+
+/// `vec KIND ARGS.. dst first src`.
+fn vector_op(t: &[&str]) -> Op {
+    let (by, at) = match t[1] {
+        "lanes" => (Whole::Lanes { op: lane_op(t[2]), w: width(t[3]) }, 4),
+        "floats" => (Whole::Floats { op: float_lane_op(t[2]), f: float(t[3]) }, 4),
+        "packed" => (Whole::Packed { op: packed_op(t[2]) }, 3),
+        "align" => (Whole::Align { skip: t[2].parse::<u8>().unwrap() }, 3),
+        "shiftby" => (Whole::ShiftBy { op: shift_op(t[2]), w: width(t[3]) }, 4),
+        "shiftall" => (Whole::ShiftAll { op: shift_op(t[2]), w: width(t[3]) }, 4),
+        _ => (Whole::Spread { w: width(t[2]) }, 3),
+    };
+    Op::Vector { by, dst: vreg(t[at]), first: vreg(t[at + 1]), src: xm(t[at + 2]) }
+}
+
+fn width(t: &str) -> Width {
+    match t {
+        "w8" => Width::W8,
+        "w16" => Width::W16,
+        "w32" => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+fn size(t: &str) -> Size {
+    if t == "s32" { Size::S32 } else { Size::S64 }
+}
+
+fn cond(t: &str) -> Cond {
+    match t {
+        "o" => Cond::O,
+        "no" => Cond::No,
+        "b" => Cond::B,
+        "ae" => Cond::Ae,
+        "e" => Cond::E,
+        "ne" => Cond::Ne,
+        "be" => Cond::Be,
+        "a" => Cond::A,
+        "s" => Cond::S,
+        "ns" => Cond::Ns,
+        "p" => Cond::P,
+        "np" => Cond::Np,
+        "l" => Cond::L,
+        "ge" => Cond::Ge,
+        "le" => Cond::Le,
+        _ => Cond::G,
+    }
+}
+
+fn alu_op(t: &str) -> AluOp {
+    match t {
+        "add" => AluOp::Add,
+        "or" => AluOp::Or,
+        "and" => AluOp::And,
+        "sub" => AluOp::Sub,
+        "xor" => AluOp::Xor,
+        "cmp" => AluOp::Cmp,
+        "adc" => AluOp::Adc,
+        _ => AluOp::Sbb,
+    }
+}
+
+fn shift_op(t: &str) -> ShiftOp {
+    match t {
+        "rol" => ShiftOp::Rol,
+        "shl" => ShiftOp::Shl,
+        "shr" => ShiftOp::Shr,
+        _ => ShiftOp::Sar,
+    }
+}
+
+/// The instruction that the tokens spell, or `None` for the pseudo-instruction `jcc`.
+fn op_of(t: &[&str]) -> Option<Op> {
+    let name = t[0].trim_start_matches('~');
+    let op = match name {
+        "mov" => Op::Mov { s: size(t[1]), dst: reg(t[2]), src: rm(t[3]) },
+        "const" => Op::Const { dst: reg(t[1]), value: t[2].parse::<i64>().unwrap() as u64 },
+        "store" => Op::Store { w: width(t[1]), dst: mem(t[2]), src: reg(t[3]) },
+        "storeimm" => Op::StoreImm { dst: mem(t[1]), imm: imm(t[2]) },
+        "movzx" => Op::Movzx {
+            from: if t[1] == "n8" { Narrow::N8 } else { Narrow::N16 },
+            dst: reg(t[2]),
+            src: rm(t[3]),
+        },
+        "movsx" => Op::Movsx {
+            from: if t[1] == "n8" { Narrow::N8 } else { Narrow::N16 },
+            to: size(t[2]),
+            dst: reg(t[3]),
+            src: rm(t[4]),
+        },
+        "movsxd" => Op::Movsxd { dst: reg(t[1]), src: rm(t[2]) },
+        "lea" => Op::Lea { s: size(t[1]), dst: reg(t[2]), src: mem(t[3]) },
+        "prefetch" => Op::Prefetch { at: mem(t[1]) },
+        "alu" => Op::Alu { op: alu_op(t[1]), w: width(t[2]), dst: reg(t[3]), src: rm(t[4]) },
+        "aluto" => Op::AluTo { op: alu_op(t[1]), w: width(t[2]), dst: rm(t[3]), src: reg(t[4]) },
+        "aluimm" => Op::AluImm { op: alu_op(t[1]), dst: rm(t[2]), imm: imm(t[3]) },
+        "test" => Op::Test { w: width(t[1]), a: rm(t[2]), b: reg(t[3]) },
+        "testimm" => Op::TestImm { a: rm(t[1]), imm: imm(t[2]) },
+        "unary" => Op::Unary {
+            op: match t[1] {
+                "not" => UnaryOp::Not,
+                "neg" => UnaryOp::Neg,
+                "swap" => UnaryOp::Swap,
+                "inc" => UnaryOp::Inc,
+                _ => UnaryOp::Dec,
+            },
+            w: width(t[2]),
+            dst: rm(t[3]),
+        },
+        "shift" => Op::Shift {
+            op: shift_op(t[1]),
+            s: size(t[2]),
+            dst: rm(t[3]),
+            count: t[4].parse::<u8>().unwrap(),
+        },
+        "shiftcl" => Op::ShiftCl { op: shift_op(t[1]), s: size(t[2]), dst: rm(t[3]) },
+        "imul" => Op::Imul { s: size(t[1]), dst: reg(t[2]), src: rm(t[3]) },
+        "imulimm" => Op::ImulImm {
+            s: size(t[1]),
+            dst: reg(t[2]),
+            src: rm(t[3]),
+            imm: t[4].parse::<i64>().unwrap() as i32,
+        },
+        "wide" => Op::Wide {
+            op: match t[1] {
+                "mul" => WideOp::Mul,
+                "div" => WideOp::Div,
+                "idiv" => WideOp::Idiv,
+                _ => WideOp::Imul,
+            },
+            s: size(t[2]),
+            src: rm(t[3]),
+        },
+        "cdq" => Op::Cdq { s: size(t[1]) },
+        "set" => Op::Set { cond: cond(t[1]), dst: rm(t[2]) },
+        "cmov" => Op::Cmov { cond: cond(t[1]), s: size(t[2]), dst: reg(t[3]), src: rm(t[4]) },
+        "bits" => Op::Bits {
+            op: match t[1] {
+                "popcnt" => BitsOp::Popcnt,
+                "lzcnt" => BitsOp::Lzcnt,
+                "tzcnt" => BitsOp::Tzcnt,
+                "blsi" => BitsOp::Blsi,
+                _ => BitsOp::Blsr,
+            },
+            s: size(t[2]),
+            dst: reg(t[3]),
+            src: rm(t[4]),
+        },
+        "three" => Op::Three {
+            op: match t[1] {
+                "andn" => ThreeOp::Andn,
+                "pdep" => ThreeOp::Pdep,
+                "pext" => ThreeOp::Pext,
+                "shlx" => ThreeOp::Shlx,
+                "shrx" => ThreeOp::Shrx,
+                _ => ThreeOp::Sarx,
+            },
+            s: size(t[2]),
+            dst: reg(t[3]),
+            src: rm(t[4]),
+            by: reg(t[5]),
+        },
+        "rorx" => Op::Rorx { s: size(t[1]), dst: reg(t[2]), src: rm(t[3]), count: t[4].parse::<u8>().unwrap() },
+        "mulx" => Op::Mulx { s: size(t[1]), high: reg(t[2]), low: reg(t[3]), src: rm(t[4]) },
+        "bit" => Op::Bit {
+            op: match t[1] {
+                "test" => BitOp::Test,
+                "set" => BitOp::Set,
+                _ => BitOp::Flip,
+            },
+            s: size(t[2]),
+            dst: reg(t[3]),
+            at: reg(t[4]),
+        },
+        "vec" => vector_op(t),
+        "shiftlanes" => Op::ShiftLanes {
+            op: shift_op(t[1]),
+            w: width(t[2]),
+            dst: vreg(t[3]),
+            src: vreg(t[4]),
+            count: t[5].parse::<u8>().unwrap(),
+        },
+        "pshufd" => Op::Pshufd { dst: vreg(t[1]), src: vreg(t[2]), order: t[3].parse::<u8>().unwrap() },
+        "signs" => Op::Signs { w: width(t[1]), dst: reg(t[2]), src: vreg(t[3]) },
+        "mixlanes" => Op::MixLanes {
+            f: match t[1] {
+                "singles" => Mix::Singles,
+                "doubles" => Mix::Doubles,
+                _ => Mix::Tops,
+            },
+            dst: vreg(t[2]),
+            first: vreg(t[3]),
+            src: xm(t[4]),
+        },
+        "toxmm" => Op::ToXmm { s: size(t[1]), dst: vreg(t[2]), src: reg(t[3]) },
+        "ucomis" => Op::Ucomis { f: float(t[1]), a: vreg(t[2]), b: Xm::Xmm { xmm: vreg(t[3]) } },
+        _ => return None,
+    };
+    Some(op)
+}
+
+/// Writes the case's words, or says why not.
+fn run(line: &str) -> String {
+    let mut tokens = line.split_whitespace();
+    let id = tokens.next().unwrap();
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for t in tokens {
+        if t == ";" {
+            groups.push(current);
+            current = Vec::new();
+        } else {
+            current.push(t);
+        }
+    }
+    // `auto` first: the flags that each instruction wants come from the backward pass.
+    let is_auto = groups[0][0] == "auto";
+    if is_auto {
+        groups.remove(0);
+    }
+    let mut wanted_by_pass: Vec<bool> = Vec::new();
+    if is_auto {
+        let mut uses: Vec<FlagUse> = Vec::new();
+        for g in groups.iter() {
+            if g[0] == "jcc" {
+                uses.push(FlagUse::Reads);
+            } else {
+                match op_of(g) {
+                    Some(op) => uses.push(flag_use(&op)),
+                    None => return format!("{id} unknown {}", g[0]),
+                }
+            }
+        }
+        wanted_by_pass = flags_wanted(&uses);
+    }
+    let mut asm = Assembler::new();
+    let end = asm.new_label();
+    let mut lower = Lower::new();
+    for (k, g) in groups.iter().enumerate() {
+        if g[0] == "jcc" {
+            match lower.branch(&mut asm, cond(g[1]), end.label()) {
+                Ok(()) => {}
+                Err(refusal) => return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_")),
+            }
+            continue;
+        }
+        let wanted = if is_auto { wanted_by_pass[k] } else { !g[0].starts_with('~') };
+        let op = match op_of(g) {
+            Some(op) => op,
+            None => return format!("{id} unknown {}", g[0]),
+        };
+        if let Err(refusal) = lower.op(&mut asm, &op, wanted) {
+            return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_"));
+        }
+    }
+    asm.bind(end);
+    match asm.finish() {
+        Ok(code) => {
+            let mut s = format!("{id} ok");
+            for chunk in code.bytes().chunks(4) {
+                let w = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16) | ((chunk[3] as u32) << 24);
+                s.push_str(&format!(" {w:08x}"));
+            }
+            s
+        }
+        Err(_) => format!("{id} failed"),
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        println!("{}", run(line));
+    }
+}

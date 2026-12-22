@@ -1,0 +1,289 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lowers the items of a function to AArch64's, in rounds, until their sizes and what is known at each
+//! label stop changing.
+//!
+//! A round lowers each item in order into one assembler, with one `Lower` that keeps what is known
+//! between instructions. It says how many bytes each item came to and where each label stands, which
+//! fixes the distance of every jump. And it says what each label's ways in look like: the state after
+//! the item before it, if that falls through, and the state at each jump to it. The next round takes the
+//! state at a label to be the join of those. The states only lose what they know, so there are few
+//! rounds. A conditional jump that reaches a word is made one between rounds. The bytes of the last
+//! round, which changed nothing, are the function's.
+
+use crate::control;
+use crate::places::{ItemSize, Places};
+use a64_assembler::{Assembler, Label, RelativeOp, Unbound};
+use x64::Inst;
+use x64_asm::{Code, Item};
+use x64_lower::{FlagUse, Lower, State, flag_use, flags_wanted};
+
+/// More than this many rounds is a function that doesn't settle, which is refused.
+const MAX_ROUNDS: u32 = 64;
+
+/// A conditional jump reaches this far, with some to spare for the words of a jump of two or three.
+const NEAR: i64 = (1 << 20) - 64;
+
+/// The longest that an item may be.
+const LONGEST_ITEM: usize = 255;
+
+/// What an item does to the flags, for the pass that finds the instructions whose flags nothing reads.
+/// A jump and a label may be followed by a read of them, so they count as one.
+fn use_of(item: &Item) -> FlagUse {
+    match *item {
+        Item::Here { .. } | Item::Jmp { .. } | Item::Jcc { .. } | Item::Entry { .. } => FlagUse::Reads,
+        Item::Inst { inst } => match inst {
+            Inst::Op { op, .. } => flag_use(&op),
+            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::JmpTo { .. } => FlagUse::Reads,
+            // After these the flags are not those of the code before. `lock xadd` and `cmpxchg` set them.
+            Inst::Call { .. } | Inst::CallTo { .. } | Inst::Ret | Inst::Sync { .. } => FlagUse::Kills,
+            _ => FlagUse::Passes,
+        },
+        _ => FlagUse::Passes,
+    }
+}
+
+/// For each item, whether the flags that it sets are read before the next item sets them.
+fn wanted_by_item(code: &Code) -> Vec<bool> {
+    let mut uses: Vec<FlagUse> = Vec::with_capacity(code.nitems);
+    for k in 0..code.nitems {
+        uses.push(use_of(&code.items[k]));
+    }
+    flags_wanted(&uses)
+}
+
+/// What is known at a label: the join of the states of all the ways to it, if there is one.
+type Known = Vec<Option<State>>;
+
+fn join(known: &mut Known, label: usize, state: State) {
+    known[label] = match known[label] {
+        Some(before) => Some(before.join(state)),
+        None => Some(state),
+    };
+}
+
+/// Writes one instruction, and says whether it could be. `wanted` is whether anything reads its flags.
+fn write(asm: &mut Assembler, lower: &mut Lower, inst: &Inst, wanted: bool) -> bool {
+    match *inst {
+        Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Call { .. } | Inst::LeaRip { .. } => {
+            control::placeholder(asm, lower, inst)
+        }
+        _ => {
+            if lower.inst(asm, inst, wanted).is_err() {
+                return false;
+            }
+            // `lock xadd` and `cmpxchg` set flags that AArch64's do not.
+            if let Inst::Sync { .. } = *inst {
+                lower.forget();
+            }
+            true
+        }
+    }
+}
+
+/// Lowers every item once, with the sizes and the label states as they stand. It gives the position of
+/// the first item that could not be written. An instruction or a conditional jump whose state does not
+/// answer it is put in `refused` and left out, since a later round may know more at the labels: the
+/// first round knows nothing at a label that only later code reaches.
+fn round(
+    code: &Code,
+    wanted: &[bool],
+    p: &mut Places,
+    asm: &mut Assembler,
+    assumed: &Known,
+    is_first: bool,
+    next: &mut Known,
+    refused: &mut Option<usize>,
+) -> Result<(), usize> {
+    asm.clear();
+    let labels = code.nlabels;
+    let mut unbound: Vec<Option<Unbound>> = Vec::with_capacity(labels);
+    let mut names: Vec<Label> = Vec::with_capacity(labels);
+    for at in 0..labels {
+        let it = asm.new_label();
+        names.push(it.label());
+        unbound.push(Some(it));
+        next[at] = None;
+    }
+
+    *refused = None;
+    let mut lower = Lower::new();
+    let mut is_reachable = true;
+    for k in 0..code.nitems {
+        let start = asm.offset();
+        match code.items[k] {
+            Item::Here { label } => {
+                let at = label.id as usize;
+                if at >= labels {
+                    return Err(k);
+                }
+                if is_reachable {
+                    join(next, at, lower.state());
+                }
+                // The first round knows only the ways in that came before it.
+                let known = if is_first { next[at] } else { assumed[at] };
+                lower.set_state(match known {
+                    Some(known) => known,
+                    None => State::unknown(),
+                });
+                is_reachable = true;
+                p.labels[at] = start as u32;
+                match unbound[at].take() {
+                    Some(it) => asm.bind(it),
+                    None => return Err(k),
+                }
+            }
+            Item::Jmp { to } => {
+                let at = to.id as usize;
+                if at >= labels {
+                    return Err(k);
+                }
+                join(next, at, lower.state());
+                asm.jump(RelativeOp::Branch, names[at]);
+                lower.forget();
+                is_reachable = false;
+            }
+            Item::Jcc { cond, to } => {
+                let at = to.id as usize;
+                if at >= labels {
+                    return Err(k);
+                }
+                join(next, at, lower.state());
+                if !control::jump_if(asm, &lower, cond, names[at], p.sizes[k].short) && refused.is_none() {
+                    *refused = Some(k);
+                }
+            }
+            Item::AddrOf { dst, label } => {
+                let at = label.id as usize;
+                if at >= labels || !control::address_of_label(asm, &mut lower, dst, names[at]) {
+                    return Err(k);
+                }
+            }
+            Item::Entry { table, to } => {
+                let (a, b) = (table.id as usize, to.id as usize);
+                if a >= labels || b >= labels {
+                    return Err(k);
+                }
+                // A target of a table is reached from code that this does not follow.
+                join(next, b, State::unknown());
+                // The distance is written once the labels stand, since no jump names it.
+                asm.emit(a64_assembler::Instruction::Undefined);
+            }
+            Item::Address { dst, at } => {
+                if at != 0 || !control::address_of_pool(asm, &mut lower, dst) {
+                    return Err(k);
+                }
+            }
+            Item::Inst { inst } => {
+                let before = lower.state();
+                if !write(asm, &mut lower, &inst, wanted[k]) {
+                    if refused.is_none() {
+                        *refused = Some(k);
+                    }
+                    // What it leaves in the registers holds all the same.
+                    match inst {
+                        Inst::Op { op, .. } => lower.set_state(before.after(&op, wanted[k])),
+                        _ => lower.forget(),
+                    }
+                }
+                if control::ends_flow(&inst) {
+                    is_reachable = false;
+                }
+            }
+            Item::Enter { size, link } => {
+                if !control::enter(asm, size, link) {
+                    return Err(k);
+                }
+            }
+            Item::Leave { size, link } => {
+                if !control::leave(asm, size, link) {
+                    return Err(k);
+                }
+            }
+            Item::StoreRelease { w, base, value } => {
+                if !control::store_release(asm, w, base, value) {
+                    return Err(k);
+                }
+            }
+            Item::Call { .. } | Item::CallVia { .. } | Item::Tail { .. } => return Err(k),
+        }
+        let len = asm.offset() - start;
+        if len > LONGEST_ITEM {
+            return Err(k);
+        }
+        let short = p.sizes[k].short;
+        p.sizes[k] = ItemSize { len: len as u8, short };
+    }
+    p.len = asm.offset() as u32;
+    Ok(())
+}
+
+/// Makes the conditional jumps near that reach, judged on the places as they stand. Answers whether any
+/// became near.
+fn shrink(code: &Code, p: &mut Places) -> bool {
+    let mut changed = false;
+    let mut at: i64 = 0;
+    for k in 0..code.nitems {
+        let size = p.sizes[k];
+        if let Item::Jcc { to, .. } = code.items[k] {
+            if !size.short && (to.id as usize) < code.nlabels {
+                let target = p.labels[to.id as usize] as i64;
+                let distance = if target >= at { target - at } else { at - target };
+                if distance < NEAR {
+                    p.sizes[k].short = true;
+                    changed = true;
+                }
+            }
+        }
+        at += size.len as i64;
+    }
+    changed
+}
+
+/// Whether the states that the round found are those that it assumed.
+fn is_settled(assumed: &Known, next: &Known) -> bool {
+    for at in 0..assumed.len() {
+        let same = match (assumed[at], next[at]) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lowers the function until it settles. The assembler holds its bytes, and the places say where each
+/// item and label stands. Gives the first item that could not be written, if there is one.
+pub fn settle(code: &Code, p: &mut Places, asm: &mut Assembler) -> Result<(), usize> {
+    p.nlabels = code.nlabels;
+    for k in 0..code.nitems {
+        p.sizes[k] = ItemSize { len: 0, short: false };
+    }
+    let wanted = wanted_by_item(code);
+    let mut assumed: Known = vec![None; code.nlabels];
+    let mut next: Known = vec![None; code.nlabels];
+    let mut rounds = 0;
+    let mut refused = None;
+    loop {
+        round(code, &wanted, p, asm, &assumed, rounds == 0, &mut next, &mut refused)?;
+        let is_changed = shrink(code, p);
+        let is_stable = rounds > 0 && is_settled(&assumed, &next);
+        if is_stable && !is_changed {
+            return match refused {
+                Some(k) => Err(k),
+                None => Ok(()),
+            };
+        }
+        let swap = assumed;
+        assumed = next;
+        next = swap;
+        rounds += 1;
+        if rounds >= MAX_ROUNDS {
+            return Err(0);
+        }
+    }
+}

@@ -1,0 +1,222 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The types and values that instructions name.
+
+use crate::data::doubles::{Doubles, NO_DOUBLES, doubles_in};
+use crate::data::vectors::TWO_WORDS;
+use crate::data::{Datum, EMPTY, Form, Type, WORD, names_scalar};
+use crate::fold::{Address, address};
+use crate::from_code::{Known, Reader, listed};
+use crate::scalars;
+use crate::scalars::long;
+use crate::scalars::long::Signs;
+use flat_ir::NONE;
+use layout::ShapeId;
+use specializer::Written;
+use specializer::code::CONSTANT;
+use specializer::terms::{SCALAR_COUNT, TermId};
+
+#[inline(always)]
+pub fn ty(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> Type {
+    type_of(r, s, term)
+}
+
+/// It may come before the parameters have.
+#[inline(always)]
+pub fn type_of(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> Type {
+    match r.own.types.find(term) {
+        Some(known) if known.ty.size > 0 || term == 0 => known.ty,
+        _ => look_up(r, s, term),
+    }
+}
+
+/// Of a type that has been looked up.
+#[inline(always)]
+pub fn doubles(r: &Reader, term: TermId) -> Doubles {
+    if !r.has_doubles {
+        return NO_DOUBLES;
+    }
+    match r.own.types.find(term) {
+        Some(known) => known.doubles,
+        None => NO_DOUBLES,
+    }
+}
+
+/// It is good until another type is laid out. Declines a type that has none.
+#[inline(always)]
+pub fn shape(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> Option<ShapeId> {
+    let found = laid_out(s, term);
+    r.l.is_supported &= found.is_some();
+    found
+}
+
+/// The same, and it declines a type that has no fields.
+#[inline(always)]
+pub fn composite(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> Option<ShapeId> {
+    let found = shape(r, s, term)?;
+    let has_fields = s.layouts().find_shape(found).is_some();
+    r.l.is_supported &= has_fields;
+    if has_fields { Some(found) } else { None }
+}
+
+#[inline(always)]
+pub fn laid_out(s: &mut Written<'_, '_>, term: TermId) -> Option<ShapeId> {
+    if term < SCALAR_COUNT {
+        None
+    } else {
+        s.show();
+        s.laid_out(term)
+    }
+}
+
+#[inline(never)]
+fn look_up(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> Type {
+    let shape = laid_out(s, term);
+    let ty = r.l.shaped_type(s.layouts(), shape);
+    if r.l.is_supported {
+        let doubles = if r.has_doubles && ty.form == Form::Words {
+            doubles_in(s.layouts(), shape)
+        } else {
+            NO_DOUBLES
+        };
+        r.own.types.remember(term, Known { ty, doubles });
+    }
+    ty
+}
+
+pub fn align(r: &mut Reader, s: &mut Written<'_, '_>, term: TermId) -> u64 {
+    if term < SCALAR_COUNT {
+        return ty(r, s, term).size.max(1) as u64;
+    }
+    let Some(own) = shape(r, s, term) else {
+        return 1;
+    };
+    s.layouts().layout(own).align()
+}
+
+/// Declines a type that is too large for a value.
+#[inline(always)]
+pub fn offset(
+    r: &mut Reader,
+    s: &mut Written<'_, '_>,
+    term: TermId,
+    variant: u32,
+    index: u32,
+) -> u64 {
+    ty(r, s, term);
+    offset_in_place(r, s, term, variant, index)
+}
+
+/// What a pointer leads to may have any size.
+#[inline(always)]
+pub fn offset_in_place(
+    r: &mut Reader,
+    s: &mut Written<'_, '_>,
+    term: TermId,
+    variant: u32,
+    index: u32,
+) -> u64 {
+    let found = placed(s, term, variant, index);
+    r.l.is_supported &= found.is_some();
+    found.unwrap_or(0)
+}
+
+#[inline(always)]
+fn placed(s: &mut Written<'_, '_>, term: TermId, variant: u32, index: u32) -> Option<u64> {
+    if term < SCALAR_COUNT {
+        None
+    } else {
+        s.show();
+        s.offset(term, variant, index)
+    }
+}
+
+#[inline(always)]
+pub fn value(r: &mut Reader, s: &mut Written<'_, '_>, operand: u32) -> Datum {
+    if operand < CONSTANT {
+        computed(r, operand)
+    } else {
+        constant(r, s, operand)
+    }
+}
+
+#[inline(always)]
+fn computed(r: &Reader, position: u32) -> Datum {
+    r.own.values.item(position)
+}
+
+fn constant(r: &mut Reader, s: &mut Written<'_, '_>, operand: u32) -> Datum {
+    let it = s.store().constants.item(operand - CONSTANT);
+    let own = ty(r, s, it.ty);
+    if r.l.is_supported {
+        number(r, s, it.ty, own, it.bits, 0)
+    } else {
+        EMPTY.at(NONE)
+    }
+}
+
+/// A constant, from its type and its words. Only an integer of 128 bits has a high one.
+#[inline(always)]
+pub fn number(
+    r: &mut Reader,
+    s: &mut Written<'_, '_>,
+    term: TermId,
+    ty: Type,
+    low: u64,
+    high: u64,
+) -> Datum {
+    if ty != TWO_WORDS {
+        return scalars::literal(&mut r.l, ty, low);
+    } else if long_sign(term).is_some() {
+        return long::literal(&mut r.l, low, high);
+    }
+    let shape = laid_out(s, term);
+    r.l.is_supported &= !names_scalar(s.layouts(), shape);
+    ty.at(NONE)
+}
+
+/// Whether it is signed, if it is known to be an integer of 128 bits.
+#[inline(always)]
+pub fn long_sign(term: TermId) -> Option<bool> {
+    match specializer::terms::scalar(term) {
+        Some(ty) => long::sign_of(ty),
+        None => None,
+    }
+}
+
+/// The same, of the two types of a cast.
+#[inline(always)]
+pub fn long_signs(from: TermId, to: TermId) -> Signs {
+    Signs {
+        from: long_sign(from),
+        to: long_sign(to),
+    }
+}
+
+#[inline(always)]
+pub fn scalar(r: &mut Reader, s: &mut Written<'_, '_>, operand: u32) -> Datum {
+    let found = value(r, s, operand);
+    r.l.scalar(found)
+}
+
+/// An address, an index or a count.
+#[inline(always)]
+pub fn word(r: &mut Reader, s: &mut Written<'_, '_>, operand: u32) -> Datum {
+    let found = value(r, s, operand);
+    if found.ty.is_word() {
+        found
+    } else {
+        WORD.at(r.l.decline())
+    }
+}
+
+#[inline(always)]
+pub fn address(r: &mut Reader, s: &mut Written<'_, '_>, pointer: u32) -> Address {
+    let pointer = word(r, s, pointer).at;
+    address::address(&r.l.b, pointer)
+}
+
+pub fn variable_type(r: &Reader, s: &Written<'_, '_>, variable: u32) -> TermId {
+    listed(s, r.code.variables.start + variable)
+}

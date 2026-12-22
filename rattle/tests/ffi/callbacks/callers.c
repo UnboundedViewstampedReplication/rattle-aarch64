@@ -1,6 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 // Calls back on several kinds of thread and stack.
 
 #include <pthread.h>
@@ -15,6 +15,22 @@ static _Atomic uint64_t dropped;
 uint64_t add_to_dropped(uint64_t amount) { return dropped += amount; }
 
 // It has values of its own in the registers that a callee must keep.
+#if defined(__aarch64__)
+// These are x19 to x28, all that C may ask a callee to keep but the frame pointer.
+uint64_t call_here(Callback callback, uint64_t argument) {
+    register uint64_t a __asm__("x19") = 1, b __asm__("x20") = 2, c __asm__("x21") = 3;
+    register uint64_t d __asm__("x22") = 4, e __asm__("x23") = 5, f __asm__("x24") = 6;
+    register uint64_t g __asm__("x25") = 7, h __asm__("x26") = 8, i __asm__("x27") = 9;
+    register uint64_t j __asm__("x28") = 10;
+
+    __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d), "+r"(e), "+r"(f), "+r"(g), "+r"(h), "+r"(i), "+r"(j));
+    uint64_t result = callback(argument);
+    __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d), "+r"(e), "+r"(f), "+r"(g), "+r"(h), "+r"(i), "+r"(j));
+
+    if (a != 1 || b != 2 || c != 3 || d != 4 || e != 5 || f != 6 || g != 7 || h != 8 || i != 9 || j != 10) abort();
+    return result;
+}
+#else
 uint64_t call_here(Callback callback, uint64_t argument) {
     register uint64_t a __asm__("rbx") = 1, b __asm__("r12") = 2, c __asm__("r13") = 3;
     register uint64_t d __asm__("r14") = 4, e __asm__("r15") = 5;
@@ -26,6 +42,7 @@ uint64_t call_here(Callback callback, uint64_t argument) {
     if (a != 1 || b != 2 || c != 3 || d != 4 || e != 5) abort();
     return result;
 }
+#endif
 
 static void *call_twice(void *callback) {
     call_here(callback, 1);

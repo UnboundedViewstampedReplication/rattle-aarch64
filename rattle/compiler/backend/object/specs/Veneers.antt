@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code after a function's end, through which its branches reach any address. On AArch64 a `b` or `bl`
+-- reaches 128 MiB, so one that may not gets a veneer: three words that load the address of its target
+-- into `x16` and jump to it. The veneer's `adrp` and `add` are left to relocations of their own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use Code, fill, little_endian, width
+from Rattle.object.types use
+    Branch26, Function, IgnoreAction, Low12, Page21, Runtime, Settings, Table, Thunk,
+    relocation-Field as Field, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from native.Bool use eqb, leb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## One veneer
+
+-- `adrp x16, 0; add x16, x16, #0; br x16`, as `VENEER` in `src/stubs.rt` has them. The two relocations
+-- give the first two their target.
+abbrev pub veneer : Bytes
+veneer = little_endian 4 0x9000_0010 ++ little_endian 4 0x9100_0210 ++ little_endian 4 0xD61F_0200
+
+abbrev pub veneer_size : ℕ
+veneer_size = 12
+
+-- ## The branches
+
+abbrev pub is_branch : Field → Bool
+is_branch Branch26 = true
+is_branch _ = false
+
+-- What is always code, so what a branch may name. Table 253 is the tables' built-in bytes.
+abbrev pub is_code_symbol : Symbol → Bool
+is_code_symbol (Function _) = true
+is_code_symbol (Thunk _) = true
+is_code_symbol (Runtime Settings) = false
+is_code_symbol (Runtime IgnoreAction) = false
+is_code_symbol (Runtime (Table index)) = not (eqb index 253)
+is_code_symbol (Runtime _) = true
+is_code_symbol _ = false
+
+abbrev pub has_branch : List (Relocation Symbol) → Bool
+has_branch [] = false
+has_branch (r ∷ rest) = is_branch r.field || has_branch rest
+
+abbrev pub branch_count : List (Relocation Symbol) → ℕ
+branch_count [] = 0
+branch_count (r ∷ rest) = cond (is_branch r.field) (suc (branch_count rest)) (branch_count rest)
+
+-- A branch is at a word.
+abbrev pub at_word : Relocation Symbol → Bool
+at_word r = not (is_branch r.field) || (eqb (r.offset % 4) 0 && is_code_symbol r.target)
+
+-- They lie one after another between these offsets, and each branch is at a word.
+abbrev pub suit_veneers : (from : ℕ) → List (Relocation Symbol) → (to : ℕ) → Bool
+suit_veneers from [] to = leb from to
+suit_veneers from (r ∷ rest) to =
+    leb from r.offset && at_word r && suit_veneers (r.offset + width r.field) rest to
+
+-- ## A veneer for each branch, the first of which is at `start`
+
+-- The relocations that stay, which are all but the branches.
+abbrev pub kept : List (Relocation Symbol) → List (Relocation Symbol)
+kept [] = []
+kept (r ∷ rest) = cond (is_branch r.field) (kept rest) (r ∷ kept rest)
+
+-- The `adrp` and the `add` of each veneer, aimed at its branch's target.
+abbrev pub in_veneers : (start : ℕ) → List (Relocation Symbol) → List (Relocation Symbol)
+in_veneers _ [] = []
+in_veneers start (r ∷ rest) =
+    cond (is_branch r.field)
+      (record r { offset = start; field = Page21 }
+        ∷ record r { offset = start + 4; field = Low12 }
+        ∷ in_veneers (start + veneer_size) rest)
+      (in_veneers start rest)
+
+-- The branches, each of which keeps its opcode and gets its distance to its veneer in words.
+abbrev pub aimed : (start : ℕ) → List (Relocation Symbol) → Bytes → Bytes
+aimed _ [] bytes = bytes
+aimed start (r ∷ rest) bytes =
+    cond (is_branch r.field)
+      (aimed (start + veneer_size) rest (fill Branch26 r.offset r.offset start bytes))
+      (aimed start rest bytes)
+
+abbrev pub veneers : ℕ → Bytes
+veneers zero = []
+veneers (suc count) = veneer ++ veneers count
+
+-- Where the first veneer is: the first word after the code.
+abbrev pub start_of : (size : ℕ) → ℕ
+start_of size = (size + 3) / 4 * 4
+
+abbrev pub padded : Bytes → Bytes
+padded bytes = bytes ++ replicate (start_of (length bytes) - length bytes) 0
+
+-- It has a branch, they all fit in a word, and the veneers are within the branches' reach.
+abbrev pub takes_veneers : (reach : ℕ) → Code → Bool
+takes_veneers reach code =
+    has_branch code.relocations
+    && leb (start_of (length code.bytes) + veneer_size * branch_count code.relocations) reach
+    && suit_veneers 0 code.relocations (length code.bytes)
+
+abbrev pub veneered : Code → Code
+veneered code =
+    let start = start_of (length code.bytes) in
+    record {
+      bytes =
+          aimed start code.relocations (padded code.bytes)
+          ++ veneers (branch_count code.relocations);
+      relocations = kept code.relocations ++ in_veneers start code.relocations;
+    }
+
+-- `reach` is how far a branch reaches, 128 MiB.
+unfoldable pub with_veneers : (reach : ℕ) → Code → Code
+with_veneers reach code = cond (takes_veneers reach code) (veneered code) code

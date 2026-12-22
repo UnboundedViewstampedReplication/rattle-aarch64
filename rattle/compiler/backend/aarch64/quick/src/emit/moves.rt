@@ -1,0 +1,220 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The words that go with calls and variables, and moves that are made all at once.
+
+use crate::allocate::is_last;
+use crate::builder::Builder;
+use crate::emit::places::{assign, fetch, home, is_in, life, place, store};
+use crate::emit::{Emitter, Place, vectors};
+use crate::encode::{Encoder, floats, memory, words};
+use crate::sweep::NO_REGISTER;
+use crate::table::Table;
+use flat_ir::*;
+
+#[inline(always)]
+pub fn get(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let to = home(e, position);
+    let number = number(e.b, op.c);
+    let (own, own_slot) = home(e, number + e.count);
+    let from = if own == NO_REGISTER {
+        Place::Slot(own_slot)
+    } else {
+        Place::Register(own)
+    };
+    if op.class == FLOAT {
+        vectors::assign(e.out, to, from, own_slot);
+    } else {
+        assign(e.out, to, from, own_slot);
+    }
+}
+
+#[inline(always)]
+fn number(b: &Builder, variable: Variable) -> u32 {
+    b.entry(variable).number
+}
+
+#[inline(always)]
+pub fn set(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let from = place(e, op.a);
+    let (to, own) = (home(e, op.c), home(e, op.a).1);
+    if e.b.op(op.a).class == FLOAT {
+        vectors::assign(e.out, to, from, own);
+    } else {
+        assign(e.out, to, from, own);
+    }
+}
+
+#[inline(always)]
+pub fn incoming(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let (register, slot) = home(e, position);
+    // The caller's words start where the saved registers end, as there is no return address.
+    let above = e.frame.size + e.frame.saved;
+    let from = if op.x == ON_STACK {
+        Place::Slot(above + op.d * 8)
+    } else {
+        Place::Register(op.x)
+    };
+    receive(e.out, slot, from);
+    if register != NO_REGISTER && register != op.x {
+        e.moves.push((register, from));
+    }
+}
+
+/// A float is stored whole, as 8 bytes.
+#[inline(always)]
+fn receive(out: &mut Encoder, slot: u32, from: Place) {
+    if let Place::Register(own) = from
+        && own >= XMM0
+        && slot != NONE
+    {
+        return floats::store_float(out, 8, memory(RSP, slot), own);
+    }
+    spill(out, slot, from);
+}
+
+#[inline(always)]
+fn spill(out: &mut Encoder, slot: u32, from: Place) {
+    if slot != NONE {
+        store(out, memory(RSP, slot), 8, from, RAX);
+    }
+}
+
+#[inline(always)]
+pub fn outgoing(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let from = place(e, op.a);
+    if op.a == ANY {
+        return;
+    } else if op.x == ON_STACK {
+        return store(e.out, memory(RSP, op.d * 8), 8, from, RAX);
+    }
+    e.moves.push((op.x, from));
+}
+
+/// Stores the registers that the call overwrites, if their words aren't in the frame yet.
+pub fn before_call(e: &mut Emitter<'_>, op: Op, call: u32) {
+    if !is_crossed(e.b, op, call) {
+        return;
+    }
+    for index in e.oldest..e.a.reloaded.len() {
+        let (own, start) = e.a.reloaded.item(index);
+        let life = life(e, own);
+        if start >= call {
+            break;
+        } else if call < life.end && life.register != NO_REGISTER && life.slot == NONE {
+            spill(
+                e.out,
+                e.a.sources.item(index),
+                Place::Register(life.register),
+            );
+        }
+    }
+}
+
+/// Whether this is a call after which a run may go on.
+#[inline(always)]
+fn is_crossed(b: &Builder, op: Op, position: u32) -> bool {
+    op.kind == Kind::Call && op.x != FOR_GOOD && !is_last(b, position)
+}
+
+/// Puts the incoming words in their registers, and loads what the call overwrote.
+pub fn after_call(e: &mut Emitter<'_>, call: u32) {
+    make_moves(e.out, e.moves);
+    for index in e.oldest..e.a.reloaded.len() {
+        let (own, start) = e.a.reloaded.item(index);
+        let life = life(e, own);
+        if start >= call || call == NONE {
+            break;
+        } else if life.end <= call && index == e.oldest {
+            e.oldest = index + 1;
+        } else if call < life.end && life.register != NO_REGISTER {
+            reload(e.out, life.register, e.a.sources.item(index));
+        }
+    }
+}
+
+#[inline(always)]
+fn reload(out: &mut Encoder, register: u8, slot: u32) {
+    if register >= XMM0 {
+        vectors::fetch(out, register, Place::Slot(slot));
+    } else {
+        fetch(out, register, Place::Slot(slot));
+    }
+}
+
+pub fn make_moves(out: &mut Encoder, moves: &mut Table<(u8, Place)>) {
+    for _round in 0..moves.len() * 2 {
+        make_some(out, moves);
+        if moves.is_empty() {
+            return;
+        }
+    }
+}
+
+#[inline(always)]
+fn make_some(out: &mut Encoder, moves: &mut Table<(u8, Place)>) {
+    let (count, needed) = (moves.len(), sources(moves));
+    make_free(out, moves, needed);
+    if moves.len() == count {
+        break_cycle(out, moves);
+    }
+}
+
+#[inline(always)]
+fn sources(moves: &Table<(u8, Place)>) -> u32 {
+    let mut needed: u32 = 0;
+    for index in 0..moves.len() {
+        if let (to, Place::Register(from)) = moves.item(index)
+            && from != to
+        {
+            needed |= bit(from as u32);
+        }
+    }
+    needed
+}
+
+/// A move can be made once no other reads its register.
+#[inline(always)]
+fn make_free(out: &mut Encoder, moves: &mut Table<(u8, Place)>, needed: u32) {
+    let mut kept = 0;
+    for index in 0..moves.len() {
+        let (to, from) = moves.item(index);
+        if !has(needed, to as u32) || is_in(from, to) {
+            fetch(out, to, from);
+        } else {
+            moves.put(kept, (to, from));
+            kept += 1;
+        }
+    }
+    moves.truncate(kept);
+}
+
+/// Only cycles are left, so each register has one reader.
+fn break_cycle(out: &mut Encoder, moves: &mut Table<(u8, Place)>) {
+    let (to, Place::Register(from)) = moves.item(0) else {
+        unreachable!()
+    };
+    if to >= XMM0 {
+        fetch(out, XMM15, Place::Register(to));
+        rename(moves, to, XMM15);
+    } else {
+        words::exchange(out, to, from);
+        rename(moves, to, from);
+    }
+}
+
+fn rename(moves: &mut Table<(u8, Place)>, first: u8, second: u8) {
+    for index in 0..moves.len() {
+        let (to, from) = moves.item(index);
+        moves.put(index, (to, swap(from, first, second)));
+    }
+}
+
+#[inline(always)]
+fn swap(place: Place, first: u8, second: u8) -> Place {
+    match place {
+        Place::Register(own) if own == first => Place::Register(second),
+        Place::Register(own) if own == second => Place::Register(first),
+        _ => place,
+    }
+}

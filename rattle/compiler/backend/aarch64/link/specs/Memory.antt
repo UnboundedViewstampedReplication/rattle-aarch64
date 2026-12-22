@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is in memory once Linux has loaded the executable, before its first instruction, and once the
+-- start code has filled in the pointers of the statics.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES
+from Rattle.base.specs.Item use input_bounds_id
+from Rattle.link.specs.Link use
+    all_relocations, definitions_of, has_branch, is_cache, is_code, locals_footprint
+from Rattle.link.specs.Loading use HasBytes, Rights, byte_of, executable, read_only, writable
+from Rattle.link.specs.Placement use
+    AreTogether, FitsEachCopy, HasBounds, IsInRange, Labels, end_of_item, start_of_item
+from Rattle.link.specs.TheConstants use elf-format-R_RELATIVE as R_RELATIVE
+from Rattle.object.specs.Code use has_near, relocate
+from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Cache, Code, Constant, LocalsEnd, LocalsStart, Marker, PointersEnd, PointersStart, Runtime, Start,
+    Settings, ThreadLocal, Variable, Zeroed, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All, AllPairs
+from RattleLemmas.Widths use w64
+from native.Bool use eqb
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, true, ◌||◌
+from X86.Init use ◌∈◌
+from X86User.Linux.Execve.Loaded use EntryRegs, ProcessImage
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_from_start : Symbol → Bool
+is_from_start (Symbols.Runtime Settings) = true
+is_from_start (Symbols.Static id) = eqb id input_bounds_id
+is_from_start _ = false
+
+abbrev pub rights_of : Contents → Rights
+rights_of (Code _) = executable
+rights_of (Constant value) = cond (eqb (length value.pointers) 0) read_only writable
+rights_of _ = writable
+
+-- ELF's relative relocation: `R_X86_64_RELATIVE` or `R_AARCH64_RELATIVE`. It asks the runtime to
+-- store a pointer to `target` at `place`.
+abbrev pub pointer_entry : (place target : ℕ) → Bytes
+pointer_entry place target = flat_map (to_le_bytes w64) [ place, R_RELATIVE, target ]
+
+mod _ (offset : Symbol → ℕ) where
+  abbrev pub bytes_at : (start : ℕ) → Contents → Bytes
+  bytes_at start (Code code) = relocate offset start code.relocations code.bytes
+  bytes_at _ (Constant value) = value.bytes
+  bytes_at _ (Variable value) = value.bytes
+  bytes_at _ (Zeroed size _) = replicate size 0
+  bytes_at _ (ThreadLocal size _) = replicate size 0
+  bytes_at _ (Cache size _) = replicate size 0
+
+  abbrev pub initial_bytes : Definition → Bytes
+  initial_bytes it = bytes_at (start_of_item offset it) it.contents
+
+  abbrev pub pointer_entries : Definition → Bytes
+  pointer_entries it =
+      flat_map
+        (λ pointer.
+          pointer_entry (start_of_item offset it + pointer.offset)
+            (offset pointer.target + pointer.addend))
+        (pointers_of it.contents)
+
+  pub record HasItem (process : ProcessImage) (base : ℕ) (it : Definition) : Type 0 where
+    pub has_bytes :
+        HasBytes process (base + start_of_item offset it) (rights_of it.contents) (initial_bytes it)
+    pub has_size : length (initial_bytes it) ≡ size_of it.contents
+    pub is_aligned : start_of_item offset it % align_of it.contents ≡ 0
+    pub starts_a_slot :
+        ((id : ℕ) × (symbol_of it ≡ Symbols.ThreadLocal id)) ⊎ (start_of_item offset it % 16 ≡ 0)
+    pub base_is_aligned : base % align_of it.contents ≡ 0
+    pub fits_each_copy : FitsEachCopy offset (start_of_item offset it) it.contents
+    pub is_in_range : IsInRange offset (start_of_item offset it) (end_of_item offset it) it.contents
+    pub reaches : has_near (relocations_of it.contents) ≡ true → offset (Marker LocalsEnd) ≤ 2 ^ 32
+
+pub record HasProgram (objects : List Object) (process : ProcessImage) : Type 0 where
+  pub base : ℕ  -- the load address
+  pub is_base : base ≡ process.program.base
+  pub offset : Symbol → ℕ
+  pub has_bounds : HasBounds offset base
+  pub has_items : All (HasItem offset process base) (definitions_of objects)
+  pub are_disjoint :
+      AllPairs
+        (λ a b.
+          (end_of_item offset a ≤ start_of_item offset b)
+          ⊎ (end_of_item offset b ≤ start_of_item offset a))
+        (definitions_of objects)
+  pub has_labels :
+      let all = definitions_of objects in
+      (k : ℕ) (default : Definition)
+      → k + 1 < length all
+      → Labels offset (get_or all k default) (get_or all (k + 1) default)
+  -- The compiler's theorem treats the code as one range of addresses, and the cache as another.
+  pub has_text : AreTogether is_code offset (definitions_of objects)
+  pub has_cache : AreTogether is_cache offset (definitions_of objects)
+  -- The code's range ends before the cache's starts: their sections are in this order.
+  pub cache_apart : has_text.end ≤ has_cache.start
+  -- Where there is a `b` or a `bl`, the text is at most what one reaches (`DIRECT_REACH`), so that each
+  -- one whose target is code is within its reach. A larger program has veneers in their place.
+  pub branches_reach :
+      has_branch (all_relocations (definitions_of objects)) ≡ true
+      → has_text.end - has_text.start < 2 ^ 27
+  pub cache_is_zeros :
+      HasBytes process
+        (base + has_cache.start)
+        writable
+        (replicate (has_cache.end - has_cache.start) 0)
+  -- The main thread uses this copy.
+  pub locals_are_zeros :
+      HasBytes process
+        (base + offset (Marker LocalsStart))
+        writable
+        (replicate (offset (Marker LocalsEnd) - offset (Marker LocalsStart)) 0)
+  pub locals_are_tight :
+      offset (Marker LocalsEnd)
+      ≡ offset (Marker LocalsStart) + (locals_footprint (definitions_of objects) / 4096 + 1) * 4096
+  pub is_small : offset (Marker LocalsEnd) ≤ MAX_IMAGE_BYTES
+  -- An `adrp` reaches every place in the image: `link` refuses a larger one.
+  pub is_reachable : offset (Marker LocalsEnd) ≤ 2 ^ 32  -- ADDRESS_REACH
+  pub below : offset (Marker LocalsEnd) < 2 ^ 32
+  pub starts : EntryRegs (base + offset (Runtime Start)) process.regs
+  -- The pointers in statics aren't filled in yet. This is the runtime's list of them.
+  pub has_pointers :
+      let entries = flat_map (pointer_entries offset) (definitions_of objects) in
+      HasBytes process (base + offset (Marker PointersStart)) read_only entries
+      × (offset (Marker PointersEnd) ≡ offset (Marker PointersStart) + length entries)
+
+-- What the start code writes in the image besides the pointers, as `(offset, size)`: `_settings`
+-- (which holds the space for tables), `_input_bounds`, the caches that the table runtime fills, and
+-- `holes`, the words of statics that get a table's address.
+abbrev pub written_by_start :
+    (offset : Symbol → ℕ) (definitions : List Definition) (holes : List (ℕ × ℕ)) → List (ℕ × ℕ)
+written_by_start offset definitions holes =
+    flat_map
+      (λ it.
+        cond (is_from_start (symbol_of it) || is_cache it.contents)
+          [ (offset (symbol_of it), size_of it.contents) ]
+          [])
+      definitions
+    ++ holes
+
+-- What holds when Rattle's start code calls `main`. Each pointer in `pointers`, which are the
+-- `(place, target)` of the list between `PointersStart` and `PointersEnd`, is stored as 8 bytes,
+-- little-endian: the program is static PIE with no dynamic linker, so `ld.so` does none of this.
+-- Nothing else in the image differs from what was loaded, outside `written` (`written_by_start`),
+-- of whose content this says nothing.
+pub record IsRelocated (process : ProcessImage) (pointers written : List (ℕ × ℕ)) : Type 0 where
+  pub memory : (address : ℕ) → ℕ
+  pub are_bytes : (address : ℕ) → memory address < 256
+  pub is_filled : (place target k : ℕ)
+      → (place, target) ∈ pointers
+      → k < 8
+      → memory (process.program.base + place + k) ≡ get_or (to_le_bytes w64 (process.program.base + target)) k 0
+  pub is_unchanged : (address : ℕ)
+      → ((place target : ℕ)
+          → (place, target) ∈ pointers
+          → (address < process.program.base + place) ⊎ (process.program.base + place + 8 ≤ address))
+      → ((start size : ℕ)
+          → (start, size) ∈ written
+          → (address < process.program.base + start) ⊎ (process.program.base + start + size ≤ address))
+      → memory address ≡ byte_of process address
+

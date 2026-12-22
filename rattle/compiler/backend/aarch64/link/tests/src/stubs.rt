@@ -1,0 +1,221 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What code looks like in an executable that is too large for 32-bit distances.
+
+use crate::programs::{define, define_function, function, link_on, object_of, returns, symbol};
+use crate::reader::{number, range, section, section_header};
+use machine_constants::IS_AARCH64;
+use object::{Code, Contents, Field, Relocation};
+
+const TEXT: usize = 8;
+
+const BSS: usize = 10;
+
+const R12: u8 = 12;
+
+/// The code refers to a function after it, and to a static after this many zeros.
+fn executable(zeros: u64) -> Vec<u8> {
+    let bytes = vec![
+        0xE8, 0, 0, 0, 0, // call next
+        0x4C, 0x8D, 0x25, 0, 0, 0, 0, // lea r12, next
+        0xE9, 0, 0, 0, 0, // jmp last
+        0x4C, 0x8D, 0x25, 0, 0, 0, 0, // lea r12, last
+    ];
+    let relocations = vec![
+        Relocation::new(1, Field::Near, symbol("next")),
+        Relocation::new(5, Field::Address(R12), symbol("next")),
+        Relocation::new(13, Field::Near, symbol("last")),
+        Relocation::new(17, Field::Address(R12), symbol("last")),
+    ];
+    let code = Code::checked(&bytes, relocations).expect("the relocations are inside");
+
+    let definitions = vec![
+        define("first", Contents::Code(code)),
+        define("next", returns()),
+        define("zeros", Contents::Zeroed(zeros, 1)),
+        define("last", Contents::Zeroed(1, 1)),
+    ];
+    link_on(1, vec![object_of(definitions)]).expect("the program links")
+}
+
+/// The same on AArch64, where only code is branched to: it calls a function after it, and takes the
+/// addresses of that and of a static after this many zeros. After the function come `code` bytes of
+/// other code.
+fn aarch64_executable(zeros: u64, code: usize) -> Vec<u8> {
+    let bytes = vec![
+        0x00, 0x00, 0x00, 0x94, // bl next
+        0x01, 0x00, 0x00, 0x90, // adrp x1, next
+        0x21, 0x00, 0x00, 0x91, // add x1, x1, next
+        0x02, 0x00, 0x00, 0x90, // adrp x2, last
+        0x42, 0x00, 0x00, 0x91, // add x2, x2, last
+    ];
+    let relocations = vec![
+        Relocation::new(0, Field::Branch26, function("next")),
+        Relocation::new(4, Field::Page21, function("next")),
+        Relocation::new(8, Field::Low12, function("next")),
+        Relocation::new(12, Field::Page21, symbol("last")),
+        Relocation::new(16, Field::Low12, symbol("last")),
+    ];
+    let first = Code::checked(&bytes, relocations).expect("the relocations are inside");
+
+    let definitions = vec![
+        define("first", Contents::Code(first)),
+        define_function("next", returns()),
+        define("middle", Contents::Code(Code::new(vec![0; code], Vec::new()))),
+        define("zeros", Contents::Zeroed(zeros, 1)),
+        define("last", Contents::Zeroed(1, 1)),
+    ];
+    link_on(1, vec![object_of(definitions)]).expect("the program links")
+}
+
+fn address(file: &[u8], section: usize) -> usize {
+    number(&section_header(file, section), 16, 8)
+}
+
+/// The address that the stub at this offset computes, if it is ahead.
+fn target(file: &[u8], stub: usize) -> usize {
+    let code = range(&section(file, TEXT), stub, 27);
+    let nearby = address(file, TEXT).wrapping_add(stub).wrapping_add(7);
+
+    nearby
+        .wrapping_add(number(&code, 3, 4))
+        .wrapping_add(number(&code, 17, 4).wrapping_mul(1 << 31))
+}
+
+#[test]
+fn a_small_executable_has_no_stubs() {
+    if IS_AARCH64 {
+        let text = section(&aarch64_executable(1 << 30, 0), TEXT);
+        let expected: &[u8] = &[
+            0x08, 0x00, 0x00, 0x94, // bl next
+            0x01, 0x00, 0x00, 0x90, // adrp x1, next
+            0x21, 0x80, 0x00, 0x91, // add x1, x1, next
+            0x82, 0x00, 0x20, 0xB0, // adrp x2, last
+            0x42, 0x00, 0x00, 0x91, // add x2, x2, last
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(range(&text, 0, 24), expected);
+        return;
+    }
+    let text = section(&executable(1 << 30), TEXT);
+    let expected: &[u8] = &[
+        0xE8, 27, 0, 0, 0, // call next
+        0x4C, 0x8D, 0x25, 20, 0, 0, 0, // lea r12, next
+        0xE9, 0xEF, 0x1F, 0, 0x40, // jmp last
+        0x4C, 0x8D, 0x25, 0xE8, 0x1F, 0, 0x40, // lea r12, last
+        0xCC,
+    ];
+    assert_eq!(range(&text, 0, 25), expected);
+}
+
+/// On AArch64 only a branch has a veneer, and in code that is too large for it, it goes there however
+/// near its target is. A reference to a static stays as it is.
+#[test]
+fn only_a_reference_that_is_too_far_uses_its_stub() {
+    if IS_AARCH64 {
+        let file = aarch64_executable(1 << 30, 1 << 27);
+        let text = section(&file, TEXT);
+        let expected: &[u8] = &[
+            0x05, 0x00, 0x00, 0x94, // bl to the veneer
+            0x01, 0x00, 0x00, 0x90, // adrp x1, next
+            0x21, 0x80, 0x00, 0x91, // add x1, x1, next
+        ];
+        assert_eq!(range(&text, 0, 12), expected);
+        let veneer: &[u8] = &[
+            0x10, 0x00, 0x00, 0x90, // adrp x16, next
+            0x10, 0x82, 0x00, 0x91, // add x16, x16, next
+            0x00, 0x02, 0x1F, 0xD6, // br x16
+        ];
+        assert_eq!(range(&text, 20, 12), veneer);
+
+        // `adrp x2` and `add x2`, whose immediates lead from the code's page to the static.
+        let (adrp, add) = (number(&text, 12, 4), number(&text, 16, 4));
+        assert_eq!((adrp & 0x9F00_001F, add & 0xFFC0_03FF), (0x9000_0002, 0x9100_0042));
+        let pages = (adrp >> 29) % 4 + (adrp >> 5) % (1 << 19) * 4;
+        let page = address(&file, TEXT).wrapping_add(12) / 4096;
+        let target = page.wrapping_add(pages).wrapping_mul(4096).wrapping_add((add >> 10) % 4096);
+        assert_eq!(target, address(&file, BSS).wrapping_add(1 << 30));
+        return;
+    }
+    let file = executable(1 << 39);
+    let text = section(&file, TEXT);
+    let expected: &[u8] = &[
+        0xE8, 155, 0, 0, 0, // call next
+        0x4C, 0x8D, 0x25, 148, 0, 0, 0, // lea r12, next
+        0xE9, 68, 0, 0, 0, // jmp to the third stub
+        0xE9, 92, 0, 0, 0, 0, 0, // jmp to the fourth stub
+    ];
+    assert_eq!(range(&text, 0, 24), expected);
+
+    let last = address(&file, BSS).wrapping_add(1 << 39);
+    assert_eq!(target(&file, 85), last);
+    assert_eq!(target(&file, 114), last);
+
+    // `jmp rax`, then `lea r12`, and at the end a jump back to offset 24.
+    assert_eq!(range(&text, 112, 5), [0xFF, 0xE0, 0x4C, 0x8D, 0x25]);
+    assert_eq!(range(&text, 141, 5), [0xE9, 0x86, 0xFF, 0xFF, 0xFF]);
+}
+
+/// On AArch64 a `bl` that may not reach calls a veneer after the code, which loads its target into `x16`.
+#[test]
+fn on_aarch64_a_call_goes_through_a_veneer() {
+    if !IS_AARCH64 {
+        return;
+    }
+    let bytes = vec![
+        0x1F, 0x20, 0x03, 0xD5, // nop
+        0x00, 0x00, 0x00, 0x94, // bl next
+        0xC0, 0x03, 0x5F, 0xD6, // ret
+    ];
+    let relocations = vec![Relocation::new(4, Field::Branch26, function("next"))];
+    let code = Code::checked(&bytes, relocations).expect("the relocation is inside");
+
+    let stubbed = code.with_stubs();
+    let expected: &[u8] = &[
+        0x1F, 0x20, 0x03, 0xD5, // nop
+        0x02, 0x00, 0x00, 0x94, // bl, two words on
+        0xC0, 0x03, 0x5F, 0xD6, // ret
+        0x10, 0x00, 0x00, 0x90, // adrp x16, next
+        0x10, 0x02, 0x00, 0x91, // add x16, x16, next
+        0x00, 0x02, 0x1F, 0xD6, // br x16
+    ];
+    assert_eq!(stubbed.bytes(), expected);
+    assert_eq!(
+        stubbed.relocations(),
+        [
+            Relocation::new(12, Field::Page21, function("next")),
+            Relocation::new(16, Field::Low12, function("next")),
+        ]
+    );
+}
+
+/// On AArch64 a `bl` reaches 4 bytes less than 128 MiB ahead, so that a call from the start of 128 MiB
+/// of code to an empty function at its end is out of reach. Code of that size has veneers.
+#[test]
+fn on_aarch64_code_of_the_reach_of_a_call_has_veneers() {
+    if !IS_AARCH64 {
+        return;
+    }
+    let call = Code::checked(
+        &[0x00, 0x00, 0x00, 0x94], // bl last
+        vec![Relocation::new(0, Field::Branch26, function("last"))],
+    )
+    .expect("the relocation is inside");
+
+    // The call and `_start` take a slot of 16 bytes each, and the empty function none.
+    let definitions = vec![
+        define("first", Contents::Code(call)),
+        define(
+            "middle",
+            Contents::Code(Code::new(vec![0; (1 << 27) - 32], Vec::new())),
+        ),
+        define_function("last", Contents::Code(Code::new(Vec::new(), Vec::new()))),
+    ];
+    let file = link_on(1, vec![object_of(definitions)]).expect("the program links");
+    assert_eq!(number(&section_header(&file, TEXT), 32, 8), 1 << 27);
+
+    let branch_to_x16 = [0x00, 0x02, 0x1F, 0xD6];
+    let text = section(&file, TEXT);
+    assert!(text.chunks(4).any(|word| word == branch_to_x16));
+}

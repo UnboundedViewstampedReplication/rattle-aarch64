@@ -1,0 +1,113 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Two slots, in which a thread that ends may leave its region for the next spawn.
+//!
+//! A slot has a region's address, or 0. Only a region of the default size is left there.
+
+ghost { use Rattle.runtime.specs.Routines as spec };
+ghost { from Rattle.a64_assembler.specs.Labels use IsMade, SettlesWithin };
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+
+ghost { from Rattle.a64_assembler.specs.Encoding use sp_fits, zero_fits };
+use crate::linux::{self, SYS_MUNMAP};
+use crate::ops;
+use crate::thread::{self, SETTINGS_BYTES};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{Alu, AluImm, Atomic, Store};
+use a64_assembler::Register::{Sp, Zr, X0, X1, X3, X4, X5, X6, X9, X19};
+use a64_assembler::{AluOp, Assembler, AtomicOp, Label, Register, RelativeOp, Width};
+
+// Offsets into `Runtime::Settings`.
+pub const FIRST: i32 = SETTINGS_BYTES;
+
+pub const SECOND: i32 = FIRST + 8;
+
+pub const END: i32 = SECOND + 8;
+
+/// Puts in `x1` the size of a region that may be in a slot.
+pub fn find_size(asm: &mut Assembler, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.FindsDefaultSize reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 65536 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    thread::load_stack_size(asm, X1);
+    thread::find_region_size(asm, reserve);
+}
+
+/// Empties a slot into `register`, and compares that with 0. This changes `x6`.
+pub fn take(asm: &mut Assembler, slot: i32, register: Register)
+    requires { (sp_fits register ≡ true) × (zero_fits register ≡ true) }
+    ensures appends { Appends asm.old asm.new (spec.TakesFrom slot register) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    thread::load_settings(asm, X6);
+    ops::add(asm, X6, X6, slot);
+    ops::constant(asm, register, 0);
+    asm.emit(Atomic(AtomicOp::Swap, Width::Bits64, register, register, ops::at(X6, 0)));
+    ops::compare(asm, register, 0);
+}
+
+/// Leaves the region that starts at `x19` in the slot and jumps, if the slot is empty. This changes
+/// `x6` and `x9`.
+pub fn offer(asm: &mut Assembler, slot: i32, if_left: Label)
+    requires { IsMade asm.old if_left }
+    ensures appends { Appends asm.old asm.new (spec.OffersTo slot if_left) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    thread::load_settings(asm, X6);
+    ops::add(asm, X6, X6, slot);
+    ops::constant(asm, X9, 0);
+    asm.emit(Atomic(AtomicOp::CompareSwap, Width::Bits64, X9, X19, ops::at(X6, 0)));
+    asm.jump(RelativeOp::BranchIfZero(X9), if_left);
+}
+
+/// Zeroes the thread locals of the region that starts at `x4`, whose size is in `x1`. This changes
+/// `x0`, `x3`, `x5` and `x9`.
+pub fn clear_locals(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.ClearsLocals }
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    thread::load_locals_size(asm);
+    asm.emit(Alu(AluOp::Add, X5, X4, X1));
+    asm.emit(Alu(AluOp::Sub, X0, X5, X3));
+
+    let next = asm.label_here();
+    ops::compare_registers(asm, X0, X5);
+    asm.jump(RelativeOp::BranchIf(Condition::Equal), to_done);
+    asm.emit(Store(Width::Bits64, ops::at(X0, 0), Zr));
+    asm.emit(AluImm(AluOp::Add, X0, X0, 8, false));
+    asm.jump(RelativeOp::Branch, next);
+    asm.bind(done);
+}
+
+/// Unmaps what the slots hold. After a refusal, that may leave room to ask again.
+pub fn make_room(asm: &mut Assembler, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.MakesRoom reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 262144 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    release(asm, FIRST, reserve);
+    release(asm, SECOND, reserve);
+}
+
+fn release(asm: &mut Assembler, slot: i32, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.Releases slot reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 131072 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    take(asm, slot, X0);
+    asm.jump(RelativeOp::BranchIf(Condition::Equal), to_done);
+    find_size(asm, reserve);
+    linux::call(asm, SYS_MUNMAP);
+    asm.bind(done);
+}

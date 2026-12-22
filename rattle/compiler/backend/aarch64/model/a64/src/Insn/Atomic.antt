@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A3. Atomic read-modify-writes (the acquire-release forms), and the barrier.
+--
+-- `Atomic op w s t a` is one of six instructions, at one of four widths, with the address in the
+-- register of `a` and an offset of zero:
+--
+--   op            instruction     operand `s`    result register
+--   FetchAdd      ldaddal         added          `t`, the old value
+--   FetchClear    ldclral         cleared bits   `t`, the old value
+--   FetchXor      ldeoral         xor-ed         `t`, the old value
+--   FetchSet      ldsetal         set bits       `t`, the old value
+--   Swap          swpal           the new value  `t`, the old value
+--   CompareSwap   casal           compared       `s`, the old value, and `t` is the new value
+--
+-- Each reads the old value from memory and writes a new one, as one access. The register that gets the
+-- old value gets it zero-extended, in a hit or a miss of `CompareSwap` alike. The width is the low bits
+-- of each register that it names, and register 31 is the zero register, so that a read of it is 0 and
+-- a write is lost. The base register may be the stack pointer.
+--
+-- `Barrier` is `dmb ish`.
+
+from A64.Base use field
+from A64.Registers use effective, read_zr, register_of, write_zr, zero_register_of
+from A64.State use
+    Access, Order, Outcome, State, acquire_release, advance, faulted, fence, load_bytes,
+    misaligned_access, misaligned_stack, release, store_bytes, stepped, unmodelled, updates
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Atomic, AtomicOp, Barrier, Bits16, Bits32, Bits64, Bits8, CompareSwap, FetchAdd, FetchClear,
+    FetchSet, FetchXor, Instruction, Register, Swap, Width
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Widths and operands
+
+-- The size of an access, in bytes.
+abbrev pub width_bytes : Width → ℕ
+width_bytes Bits8 = 1
+width_bytes Bits16 = 2
+width_bytes Bits32 = 4
+width_bytes Bits64 = 8
+
+-- The width that the `size` field of a word says: 0 for 8 bits, up to 3 for 64.
+abbrev pub width_of : ℕ → Width
+width_of size =
+    cond (eqb size 0) Bits8 (cond (eqb size 1) Bits16 (cond (eqb size 2) Bits32 Bits64))
+
+-- Whether the offset of an address is zero, which is the only one that an atomic instruction has.
+abbrev pub no_offset : ℤ → Bool
+no_offset (pos zero) = true
+no_offset _ = false
+
+-- Whether the number is not a multiple of `unit`.
+abbrev pub not_multiple : (number unit : ℕ) → Bool
+not_multiple n unit = not (eqb (n % unit) 0)
+
+-- Whether the register has the field 31: `Sp` as a base, and `Zr` as an operand (`Sp` named where the
+-- encoder takes a zero reads as zero too, as `reg_field` has it).
+abbrev pub is_31 : Register → Bool
+is_31 r = eqb (reg_field r) 31
+
+-- ## What the operation puts in memory
+
+-- What memory holds after the operation: it has `old` and the width is `bits`. For all but the last
+-- `rs` is the operand, and `rt` is not used. `CompareSwap` has `rs` as what it compares with, and `rt`
+-- as the new value, which it writes if they are equal, and `does_write` says whether they are. (The store
+-- keeps the low bytes of `rt`.)
+abbrev pub combined : AtomicOp → (bits old rs rt : ℕ) → ℕ
+combined FetchAdd bits old rs rt = (old + rs) % 2 ^ bits
+combined FetchClear bits old rs rt = bit_and old (2 ^ bits - 1 - rs % 2 ^ bits)
+combined FetchXor bits old rs rt = bit_xor old (rs % 2 ^ bits)
+combined FetchSet bits old rs rt = bit_or old (rs % 2 ^ bits)
+combined Swap bits old rs rt = rs % 2 ^ bits
+combined CompareSwap bits old rs rt = rt
+
+-- Whether it writes: `CompareSwap` writes only if it finds what it compares with.
+abbrev pub does_write : AtomicOp → (bits old rs : ℕ) → Bool
+does_write CompareSwap bits old rs = eqb old (rs % 2 ^ bits)
+does_write _ bits old rs = true
+
+-- The register that gets the old value.
+abbrev pub gets_old : AtomicOp → (s t : Register) → Register
+gets_old CompareSwap s t = s
+gets_old _ s t = t
+
+-- ## What one instruction does
+
+-- The state after the access, which is at `address`, once the faults are out of the way.
+abbrev pub update : AtomicOp → Width → (s t : Register) → (address : ℕ) → State → State
+update op w s t address st =
+    let bytes = width_bytes w in
+    let old = load_bytes bytes address st in
+    let rs = read_zr s st in
+    let rt = read_zr t st in
+    let memory = cond (does_write op (8 * bytes) old rs)
+      (store_bytes bytes address (combined op (8 * bytes) old rs rt) st) st in
+    write_zr (gets_old op s t) old memory
+
+-- The outcome of the instruction: the stack check comes before the alignment check.
+abbrev pub run : AtomicOp → Width → (s t : Register) → Address → State → Outcome
+run op w s t a st =
+    cond (is_31 a.base && not_multiple st.sp 16) (faulted misaligned_stack)
+      (cond (not_multiple (effective a st) (width_bytes w)) (faulted misaligned_access)
+        (stepped (advance (update op w s t (effective a st) st))))
+
+-- How the access orders others. The load is an acquire, unless the register that gets the old value
+-- is the zero register: that is `t` for `ldadd` and its kin and for `swp`, and `s` for `cas`. The
+-- store is always a release. Source: the decode pseudocode of `LDADD`, `SWP` and `CAS` in a mirror of
+-- Arm's A64 instruction pages (www.scs.stanford.edu/~zyedidia/arm64/{ldadd,swp,cas}.html, the 2026-03
+-- release, read on 2026-12-21, not Arm's own site): `acquire = A == '1' && Rt != '11111'` for the
+-- first two, and `acquire = L == '1' && s != 31` for `cas`. Not confirmed against Arm's own pages.
+-- The processor does not show it, and the compiler never emits it. A weaker order than the
+-- processor's is the sound one.
+abbrev pub order_of : AtomicOp → (s t : Register) → Order
+order_of CompareSwap s t = cond (is_31 s) release acquire_release
+order_of _ s t = cond (is_31 t) release acquire_release
+
+-- The state after the instruction, or `none` if this group doesn't describe it. An atomic instruction
+-- with an offset has no word, and it is `unmodelled`.
+abbrev pub exec : Instruction → State → Option Outcome
+exec (Atomic op w s t a) st =
+    some (cond (no_offset a.offset) (run op w s t a st) (faulted unmodelled))
+exec Barrier st = some (stepped (advance st))
+exec _ _ = none
+
+-- What it does to memory: one atomic access, whatever its result, or the barrier.
+abbrev pub access_of : Instruction → State → Option Access
+access_of (Atomic op w s t a) st =
+    cond (no_offset a.offset)
+      (some (updates (order_of op s t) (effective a st) (width_bytes w))) none
+access_of Barrier st = some fence
+access_of _ _ = none
+
+-- ## Words
+
+-- The first of these that is an instruction.
+unfoldable pub first : List (Option Instruction) → Option Instruction
+first [] = none
+first (some i ∷ _) = some i
+first (none ∷ rest) = first rest
+
+-- This instruction, if the test holds.
+abbrev pub when : Bool → Option Instruction → Option Instruction
+when ok i = cond ok i none
+
+-- The instruction of a word that has the form of an atomic one, once its operation is known: the size
+-- is in bits 30 and 31, `Rs` in bits 16 to 20, the base in bits 5 to 9 and `Rt` in bits 0 to 4.
+abbrev pub atomic_of : ℕ → AtomicOp → Instruction
+atomic_of w op =
+    Atomic op (width_of (field w 30 2)) (zero_register_of (field w 16 5)) (zero_register_of (field w 0 5))
+      (record { base = register_of (field w 5 5); offset = pos 0 })
+
+-- The instruction that has this word, if it is of this group. A word has 32 bits, and one with more
+-- is not an instruction. `ldaddal` and its kin have 0b111000111 in bits 21 to 29, and the operation
+-- in bits 10 to 15: 0, 4, 8, 12 and 32 for `ldaddal`, `ldclral`, `ldeoral`, `ldsetal` and `swpal`. The
+-- others of this form (the signed and unsigned maximum and minimum, 16, 20, 24 and 28) are not
+-- emitted. `casal` has 0b001000111 in bits 21 to 29 and ones in bits 10 to 15. `dmb ish` has one word.
+abbrev pub decode : ℕ → Option Instruction
+decode w =
+    when (ltb w (2 ^ 32)) (
+      first [
+        when (eqb w 0xD5033BBF) (some Barrier),
+        when (eqb (field w 21 9) 0x1C7 && eqb (field w 10 6) 0) (some (atomic_of w FetchAdd)),
+        when (eqb (field w 21 9) 0x1C7 && eqb (field w 10 6) 4) (some (atomic_of w FetchClear)),
+        when (eqb (field w 21 9) 0x1C7 && eqb (field w 10 6) 8) (some (atomic_of w FetchXor)),
+        when (eqb (field w 21 9) 0x1C7 && eqb (field w 10 6) 12) (some (atomic_of w FetchSet)),
+        when (eqb (field w 21 9) 0x1C7 && eqb (field w 10 6) 32) (some (atomic_of w Swap)),
+        when (eqb (field w 21 9) 0x47 && eqb (field w 10 6) 63) (some (atomic_of w CompareSwap))
+      ])

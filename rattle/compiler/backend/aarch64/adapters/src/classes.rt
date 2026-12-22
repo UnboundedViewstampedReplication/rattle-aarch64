@@ -1,0 +1,195 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Classifies a type, as AAPCS64 does.
+//!
+//! A value of up to 16 bytes goes in general registers, unless it is a float or a *homogeneous
+//! aggregate* of up to four floats of one size. Those go in float registers, a member in each. More
+//! than that is copied by the caller, and passed by its address.
+
+use layout::{Concrete, Layout, Shape, Types, View};
+use mir::{Declaration, Ty};
+
+/// The most bytes of an argument that Rattle passes in registers, and that C does, but for floats.
+pub const MAX_IN_REGISTERS: u64 = 16;
+
+/// The most members of a homogeneous aggregate of floats.
+const MAX_MEMBERS: u64 = 4;
+
+/// How C takes a value.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// In one or two general registers.
+    Words,
+    /// A float is one member, and a struct of floats has as many as it has. They are all of this many
+    /// bytes, 4 or 8. Each takes a float register, and they are more than 16 bytes if there are
+    /// three or four of 8.
+    Floats(u8, u8),
+    /// More than 16 bytes that aren't floats.
+    Large,
+}
+
+/// All that the two conventions ask about a type.
+#[derive(Clone, Copy)]
+pub struct Value {
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) kind: Kind,
+    /// It is a float itself, and not a struct of one.
+    pub(crate) is_float: bool,
+    pub(crate) is_signed: bool,
+    pub(crate) is_bool: bool,
+    /// It is a slice's address, which C may leave null if the slice is empty.
+    pub(crate) starts_slice: bool,
+}
+
+impl Value {
+    pub fn word() -> Value {
+        Value {
+            size: 8,
+            align: 8,
+            kind: Kind::Words,
+            is_float: false,
+            is_signed: false,
+            is_bool: false,
+            starts_slice: false,
+        }
+    }
+
+    #[partial]
+    pub fn of(types: &mut Types<'_>, ty: Concrete) -> Option<Value> {
+        let (layout, view) = (layout_of(types, ty)?, types.try_view(ty)?);
+        let mut value = Value {
+            size: layout.size(),
+            align: layout.align(),
+            kind: Kind::Words,
+            is_float: is_float(view),
+            is_signed: is_signed(types, view),
+            is_bool: matches!(view, View::Scalar(Ty::Bool)),
+            starts_slice: false,
+        };
+        if value.align > 16 {
+            return None;
+        }
+        if value.size > MAX_IN_REGISTERS {
+            value.kind = Kind::Large;
+        }
+        if value.size <= MAX_MEMBERS * 8 {
+            match Leaves::of(types, ty) {
+                Some(leaves) => {
+                    if let Some(kind) = leaves.as_kind(value.size) {
+                        value.kind = kind;
+                    }
+                }
+                // Rattle passes a larger value by its address, so C's class of it is only a guess.
+                None if value.size > MAX_IN_REGISTERS => {}
+                None => return None,
+            }
+        }
+        Some(value)
+    }
+
+    /// Rattle passes it by its address, and returns it in registers only up to a limit.
+    pub fn is_large(self) -> bool {
+        self.size > MAX_IN_REGISTERS
+    }
+}
+
+/// What the scalars of a value are, all together.
+#[derive(Clone, Copy)]
+struct Leaves {
+    /// How many floats there are.
+    floats: u64,
+    /// How many bytes the first one takes.
+    bytes: u64,
+    /// There is something else, or a float of another size.
+    mixed: bool,
+}
+
+impl Leaves {
+    /// An enum is a union of its variants, each of which starts with the tag. The tag is not a float.
+    #[partial]
+    fn of(types: &mut Types<'_>, whole: Concrete) -> Option<Leaves> {
+        let mut found = Leaves {
+            floats: 0,
+            bytes: 0,
+            mixed: false,
+        };
+        let (mut pending, mut seen) = (vec![(0u64, whole)], Vec::new());
+        while let Some((offset, ty)) = pending.pop() {
+            let size = layout_of(types, ty)?.size();
+            if size == 0 || seen.contains(&(offset, ty)) {
+                continue;
+            }
+            seen.push((offset, ty));
+
+            match types.try_view(ty)? {
+                view if is_float(view) => found.add_float(size),
+                View::Scalar(_) => found.mixed = true,
+                View::MaybeUninit(inner) => pending.push((offset, inner)),
+                View::Array(..) | View::Instance(_) => {
+                    let shape = types.try_shape(ty)?;
+                    if shape.tag().size() > 0 {
+                        found.mixed = true;
+                    }
+                    add_fields(shape, offset, &mut pending)?;
+                }
+                _ => return None,
+            }
+        }
+        Some(found)
+    }
+
+    fn add_float(&mut self, size: u64) {
+        if self.floats == 0 {
+            self.bytes = size;
+        } else if self.bytes != size {
+            self.mixed = true;
+        }
+        self.floats = self.floats.saturating_add(1);
+    }
+
+    /// Whether a value of this many bytes is a float, or a homogeneous aggregate of up to four.
+    fn as_kind(self, size: u64) -> Option<Kind> {
+        let one_size = self.bytes == 4 || self.bytes == 8;
+        let fills = self.floats.saturating_mul(self.bytes) == size;
+        if self.mixed || !one_size || !fills || self.floats > MAX_MEMBERS {
+            return None;
+        }
+        Some(Kind::Floats(self.floats as u8, self.bytes as u8))
+    }
+}
+
+#[partial]
+fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Option<Layout> {
+    if !types.owns(ty) {
+        return None;
+    }
+    types.layout(ty).ok()
+}
+
+fn add_fields(shape: &Shape, start: u64, out: &mut Vec<(u64, Concrete)>) -> Option<()> {
+    'variants: for variant in 0..shape.variant_count() {
+        'fields: for index in 0..shape.field_count(variant)? {
+            let (offset, ty) = shape.field(variant, index)?;
+            out.push((start.checked_add(offset)?, ty));
+        }
+    }
+    Some(())
+}
+
+fn is_float(view: View) -> bool {
+    matches!(view, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)))
+}
+
+fn is_signed(types: &Types<'_>, view: View) -> bool {
+    let int = match view {
+        View::Scalar(Ty::Int(int)) => Some(int),
+        View::Instance(id) => match types.declaration(id) {
+            Some(Declaration::Type(definition)) => definition.repr.tag,
+            _ => None,
+        },
+        _ => None,
+    };
+    matches!(int, Some(it) if it.is_signed())
+}

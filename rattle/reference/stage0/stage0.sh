@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 # stage0.sh --unproved CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
 #
 # Each line of the file CRATES has a crate's name, its root file and the earlier crates that it uses.
@@ -25,17 +25,30 @@ for list in ${SKIPPED:-} ${UNCOMPILED:-}; do [ -f "$list" ] || { echo "error: th
 "$here/../../bootstrap/mounts/generate.sh"
 mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 
+# RATTLE_BACKEND=aarch64 picks the AArch64 backend, which has no proof, for a kernel with 4 KiB pages.
+export RATTLE_BACKEND=${RATTLE_BACKEND:-x86_64}
+case $RATTLE_BACKEND in
+  x86_64) backend_mounts= ;;
+  aarch64)
+    [ "$(getconf PAGESIZE)" = 4096 ] || { echo "error: the AArch64 backend needs 4096-byte pages" >&2; exit 2; }
+    backend_mounts="\"RattleMiniA64\": \"$here/../../bootstrap/backend-aarch64\", \"Rattle.a64_assembler\": \"$here/../../build/mounts/a64_assembler\","
+    ;;
+  *) echo "error: RATTLE_BACKEND is x86_64 or aarch64" >&2; exit 2 ;;
+esac
+
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
   s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here\",\
  \"RattleMini\": \"$here/../../bootstrap/backend\", \"RattleMiniProof\": \"$here/../../bootstrap/proof\",\
- $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
+ $backend_mounts$(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
 touch src/Lib.antt
 export imports=$here/imports
 source "$here/../../bootstrap/modules.sh"
 
 # The backend's proof comes first, so that a broken one doesn't wait for the front end.
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
-  { cat proof.log >&2; exit 1; }
+if [ "$RATTLE_BACKEND" = x86_64 ]; then
+  "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
+    { cat proof.log >&2; exit 1; }
+fi
 
 # Writes "104 ∷ 105 ∷" as 'text "hi" ++', which antt checks and loads several times faster.
 with_strings() {

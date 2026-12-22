@@ -1,0 +1,411 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Follows.antt`'s statements for `Locked` and `Fence`, on `Atomics.antt`. Under plain rights a locked
+-- instruction may not make its access at all, so its `Lowers` asks nothing. Its `LowersOnce` runs the
+-- steps before the access with no rights, makes the access by the one atomic instruction, and then
+-- takes the steps after it, which touch no memory.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Instructions as V-I
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Core64 as C
+use A64Small.Flags64 as Flags64
+use A64Small.Machine64 as M
+from A64.Base use load as base_load
+from A64Small.Core64 use Core64, set_flags, set_register
+from A64Small.Machine64 use execute64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.assembler.specs.Encoding use InRange, IsI32
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from Rattle.assembler.specs.Instructions use
+    Address, Condition, Fence, Locked, LockedOp, Rax, Register, Width
+from Rattle.assembler.specs.Lowering use base_code, base_only, is_sp, real, width_of
+from RattleFunction.Processor use Access, atomic, plain, updates
+from RattleLanguage.Bytes use range
+from VirtualTheory.Addressing use
+    all_straight_of_plain, base_code_plain, base_code_runs, base_code_straight, ready_of_plain,
+    real_field, real_is_not_scratch, run_cons, run_nil
+from VirtualTheory.Atomics use
+    address_after, atomic_suits, base_keeps_matches, base_unmoved, bytes_agree, old_agrees,
+    old_is_given, ready_append, through, update_is_aligned, updated_registers, address_stack_free,
+    add_step, cas_step, swap_step, mov_rax_step, subtract_step, zero_extend_step
+from VirtualTheory.Control use real_is_not_link
+from VirtualTheory.FloatRuns use agrees_unknown, named_register
+from VirtualTheory.Moves use
+    Matches, Small, Words, bit_count_agrees, byte_count_agrees, real_is_not_address, words_read
+from VirtualTheory.Runs use matches_of, run_then, words_of
+from VirtualTheory.Skeleton use AllStraight, Ready, Straight, run_code
+from VirtualTheory.Straight use straight_atomic, straight_barrier, straight_mov, straight_alu, straight_zero_extend
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the code of two lists is
+
+pub split_placed : (at : N.Placement) (xs : List A.Instruction) {ys : List A.Instruction} (from end : ℕ)
+    → F.Placed at (xs ++ ys) from end
+    → (mid : ℕ) × F.Placed at xs from mid × F.Placed at ys mid end
+unfolding F.Placed
+split_placed at [] from end placed = (from, refl, placed)
+split_placed at (x ∷ xs) from end placed =
+    let rest = split_placed at xs (from + 4) end placed.1 in
+    (rest.0, (placed.0, rest.1), rest.2)
+
+pub offset_small : (d : ℤ) → IsI32 d → Small d
+offset_small (pos n) h = grind_qf
+offset_small (negsuc n) h = grind_qf
+
+-- ## `Fence`
+
+pub fence_lowers : F.Lowers Fence
+unfolding L.lower_spec F.Placed
+fence_lowers = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      F.step A.Barrier placed.0 tt tt tt
+        (λ result given. F.arrived (0, tt, sym placed.1, starts.represents));
+}
+
+-- ## The names that a locked instruction may take
+
+pub named_locked : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+named_locked true true h = (refl, refl)
+named_locked true false h = absurd (false≢true h)
+named_locked false b h = absurd (false≢true h)
+
+-- The state after the code that reaches the address still represents the virtual one, at any later
+-- memory.
+pub represents_at_access : {s : V.Core} {n : Core64} (a : Address) (bytes : ℕ → ℕ) → F.Represents s n
+    → (n1 : Core64) → ((q : Register) → n1.register (real q) ≡ n.register (real q))
+    → n1.vector ≡ n.vector → n1.register A.X30 ≡ n.register A.X30 → n1.flags ≡ n.flags
+    → F.Represents (record s { bytes = bytes }) (record n1 { bytes = bytes })
+represents_at_access a bytes rep n1 registers vector link flags = record {
+  registers = λ q. registers q ∙ rep.registers q;
+  xmm = λ x. rw vector (rep.xmm x);
+  link = link ∙ rep.link;
+  flags = rw flags rep.flags;
+  bytes = refl;
+}
+
+-- A register that the lowering names is not `x30`.
+pub link_kept : (r : Register) (v : ℕ) (t : Core64) → (set_register (real r) v t).register A.X30 ≡ t.register A.X30
+link_kept r v t = grind_qf (real_is_not_link r)
+
+pub bits_are : (w : Width) → 2 ^ V.bit_count w ≡ 256 ^ V.byte_count w
+bits_are w = grind_qf
+
+-- ## `Swap` and `Add`
+
+pub swap_once : (w : Width) (a : Address) (r : Register) → F.LowersOnce (Locked LockedOp.Swap w a r)
+unfolding L.lower_spec F.Placed
+swap_once w a r = record {
+  runs = λ at from end s n in_range placed starts.
+      let rep = starts.represents in
+      let names = named_locked _ _ in_range.0 in
+      let e = named_register r names.0 in
+      let base = named_register a.base names.1 in
+      let split = split_placed at (base_code a) from end placed in
+      let last = split.2 in
+      let n1 = run_code (base_code a) n in
+      let bc = base_code_runs a n (words_read {n = n} (words_of starts) a.base) in
+      let m = matches_of rep in
+      let m1 = base_keeps_matches a m (words_of starts) in
+      let there = address_after a m (words_of starts) (offset_small a.offset in_range.1) in
+      let field : eqb (reg_field (real r)) 31 ≡ false = rw (real_field r, e) refl in
+      let cell = A.Atomic A.Swap (width_of w) (real r) (real r) (through a) in
+      run_then at (λ _. false) (λ _. false) (base_code a) from split.0 n split.1
+        (all_straight_of_plain _ (base_code_plain a)) (ready_of_plain _ _ (base_code_plain a) from n)
+        (F.arrived
+          (m1.bytes, λ bytes only small can allows.
+            let s1 = record s { bytes = bytes } in
+            let n2 = record n1 { bytes = bytes } in
+            let address = C.effective (through a) n2 in
+            let target = V.effective a s in
+            let old = base_load (C.byte_count (width_of w)) address bytes in
+            let value = V.load (V.byte_count w) target bytes in
+            let word = M.fetched A.Swap (C.bit_count (width_of w)) old (n2.register (real r)) in
+            let t = set_register (real r) old (C.set_bytes (C.byte_count (width_of w)) address word n2) in
+            let is_old : old ≡ value = old_agrees {s = s1} {n1 = n2} w a refl there in
+            let aligned = update_is_aligned (atomic only) target (V.byte_count w) allows in
+            record {
+              instruction = cell;
+              end = split.0 + 4;
+              code = last.0;
+              can_execute =
+                  (address_stack_free a base n2, rw (there, byte_count_agrees w) aligned);
+              is_allowed = rw (there, byte_count_agrees w) allows;
+              suits = atomic_suits (atomic only) A.Swap (width_of w) (real r) (real r) (through a);
+              after = λ result given.
+                let step : execute64 cell (split.0 + 4) result n2 ≡ t =
+                    (straight_atomic A.Swap (width_of w) (real r) (real r) (through a)).ignores (split.0 + 4) result n2
+                    ∙ swap_step (width_of w) (real r) (through a) n2 field in
+                let registers1 : n2.register (real r) ≡ s.register r = m1.registers r in
+                let low : word % 256 ^ V.byte_count w ≡ s.register r % 256 ^ V.byte_count w =
+                    rw (registers1, bit_count_agrees w, bits_are w) grind in
+                let memory : (C.set_bytes (C.byte_count (width_of w)) address word n2).bytes
+                             ≡ V.stored (V.byte_count w) target (s.register r) bytes =
+                    fun_ext (bytes_agree w address target word (s.register r) bytes bytes there refl low) in
+                (value,
+                 old_is_given w target bytes,
+                 rw step memory,
+                 λ later later_small.
+                   F.arrived
+                     (sym last.1,
+                      rw step
+                        (record {
+                          registers = updated_registers {s = s1} {n1 = n2} {n' = t} r value
+                              (record { registers = m1.registers; bytes = refl }) (grind_qf (is_old))
+                              (λ q hq. rw hq refl);
+                          xmm = λ x. rw bc.keeps.vector (rep.xmm x);
+                          link = link_kept r old (C.set_bytes (C.byte_count (width_of w)) address word n2)
+                              ∙ bc.keeps.registers A.X30 refl ∙ rep.link;
+                          flags = rw bc.keeps.flags rep.flags;
+                          bytes = refl;
+                        })));
+            }));
+}
+
+pub add_once : (w : Width) (a : Address) (r : Register) → F.LowersOnce (Locked LockedOp.Add w a r)
+unfolding L.lower_spec F.Placed
+add_once w a r = record {
+  runs = λ at from end s n in_range placed starts.
+      let rep = starts.represents in
+      let names = named_locked _ _ in_range.0 in
+      let e = named_register r names.0 in
+      let base = named_register a.base names.1 in
+      let split = split_placed at (base_code a) from end placed in
+      let last = split.2 in
+      let n1 = run_code (base_code a) n in
+      let bc = base_code_runs a n (words_read {n = n} (words_of starts) a.base) in
+      let m = matches_of rep in
+      let m1 = base_keeps_matches a m (words_of starts) in
+      let there = address_after a m (words_of starts) (offset_small a.offset in_range.1) in
+      let field : eqb (reg_field (real r)) 31 ≡ false = rw (real_field r, e) refl in
+      let cell = A.Atomic A.FetchAdd (width_of w) (real r) (real r) (through a) in
+      run_then at (λ _. false) (λ _. false) (base_code a) from split.0 n split.1
+        (all_straight_of_plain _ (base_code_plain a)) (ready_of_plain _ _ (base_code_plain a) from n)
+        (F.arrived
+          (m1.bytes, λ bytes only small can allows.
+            let s1 = record s { bytes = bytes } in
+            let n2 = record n1 { bytes = bytes } in
+            let address = C.effective (through a) n2 in
+            let target = V.effective a s in
+            let old = base_load (C.byte_count (width_of w)) address bytes in
+            let value = V.load (V.byte_count w) target bytes in
+            let word = M.fetched A.FetchAdd (C.bit_count (width_of w)) old (n2.register (real r)) in
+            let t = set_register (real r) old (C.set_bytes (C.byte_count (width_of w)) address word n2) in
+            let is_old : old ≡ value = old_agrees {s = s1} {n1 = n2} w a refl there in
+            let aligned = update_is_aligned (atomic only) target (V.byte_count w) allows in
+            record {
+              instruction = cell;
+              end = split.0 + 4;
+              code = last.0;
+              can_execute =
+                  (address_stack_free a base n2, rw (there, byte_count_agrees w) aligned);
+              is_allowed = rw (there, byte_count_agrees w) allows;
+              suits = atomic_suits (atomic only) A.FetchAdd (width_of w) (real r) (real r) (through a);
+              after = λ result given.
+                let step : execute64 cell (split.0 + 4) result n2 ≡ t =
+                    (straight_atomic A.FetchAdd (width_of w) (real r) (real r) (through a)).ignores (split.0 + 4) result n2
+                    ∙ add_step (width_of w) (real r) (through a) n2 field in
+                let registers1 : n2.register (real r) ≡ s.register r = m1.registers r in
+                let low : word % 256 ^ V.byte_count w ≡ (value + s.register r) % 256 ^ V.byte_count w =
+                    rw (is_old, registers1, bit_count_agrees w, bits_are w) grind in
+                let memory : (C.set_bytes (C.byte_count (width_of w)) address word n2).bytes
+                             ≡ V.stored (V.byte_count w) target (value + s.register r) bytes =
+                    fun_ext (bytes_agree w address target word (value + s.register r) bytes bytes there refl low) in
+                (value,
+                 old_is_given w target bytes,
+                 rw step memory,
+                 λ later later_small.
+                   F.arrived
+                     (sym last.1,
+                      rw step
+                        (record {
+                          registers = updated_registers {s = s1} {n1 = n2} {n' = t} r value
+                              (record { registers = m1.registers; bytes = refl }) (grind_qf (is_old))
+                              (λ q hq. rw hq refl);
+                          xmm = λ x. rw bc.keeps.vector (rep.xmm x);
+                          link = link_kept r old (C.set_bytes (C.byte_count (width_of w)) address word n2)
+                              ∙ bc.keeps.registers A.X30 refl ∙ rep.link;
+                          flags = agrees_unknown _;
+                          bytes = refl;
+                        })));
+            }));
+}
+
+-- ## `CompareSwap`
+
+-- What `Equal` and `NotEqual` say after a compare-exchange is what they say after comparing the two.
+pub exchanged_tests : (a b : ℕ) (c : Condition) → V.is_known c (V.exchanged (eqb a b)) ≡ true
+    → (Flags64.is_known (L.condition c) (Flags64.compared a b) ≡ true)
+      × (Flags64.test (L.condition c) (Flags64.compared a b) ≡ V.test c (V.exchanged (eqb a b)))
+exchanged_tests a b Condition.Below known = absurd (false≢true known)
+exchanged_tests a b Condition.AboveOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.Equal known = (refl, refl)
+exchanged_tests a b Condition.NotEqual known = (refl, refl)
+exchanged_tests a b Condition.BelowOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.Above known = absurd (false≢true known)
+exchanged_tests a b Condition.Parity known = absurd (false≢true known)
+exchanged_tests a b Condition.NoParity known = absurd (false≢true known)
+exchanged_tests a b Condition.Less known = absurd (false≢true known)
+exchanged_tests a b Condition.GreaterOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.LessOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.Greater known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatLess known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatLessOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatGreater known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatGreaterOrEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.FloatNotEqual known = absurd (false≢true known)
+exchanged_tests a b Condition.Carry known = absurd (false≢true known)
+exchanged_tests a b Condition.NoCarry known = absurd (false≢true known)
+
+pub agrees_exchanged : (a b : ℕ) → F.Agrees (V.exchanged (eqb a b)) (Flags64.compared a b)
+agrees_exchanged a b = record { tests = exchanged_tests a b }
+
+pub compare_swap_once : (w : Width) (a : Address) (r : Register)
+    → F.LowersOnce (Locked LockedOp.CompareSwap w a r)
+unfolding L.lower_spec F.Placed AllStraight Ready run_code
+compare_swap_once w a r = record {
+  runs = λ at from end s n in_range placed starts.
+      let rep = starts.represents in
+      let names = named_locked _ _ in_range.0 in
+      let e = named_register r names.0 in
+      let base = named_register a.base names.1 in
+      let split = split_placed at (base_code a) from end placed in
+      let mid = split.0 in
+      let after_base = split.2 in
+      let n0 = run_code (base_code a) n in
+      let bc = base_code_runs a n (words_read {n = n} (words_of starts) a.base) in
+      let q = width_of w in
+      let n1 = run_code (A.ZeroExtend A.X16 A.X9 q ∷ []) n0 in
+      let m = matches_of rep in
+      let m0 = base_keeps_matches a m (words_of starts) in
+      let there0 = address_after a m (words_of starts) (offset_small a.offset in_range.1) in
+      let there1 : C.effective (through a) n1 ≡ V.effective a s = base_unmoved a n0 _ ∙ there0 in
+      let field : eqb (reg_field (real r)) 31 ≡ false = rw (real_field r, e) refl in
+      let zero = A.ZeroExtend A.X16 A.X9 q in
+      let kept16 : (x : Register) → n1.register (real x) ≡ n0.register (real x) =
+          λ x. rw (real_is_not_scratch x) grind_qf in
+      let cell = A.Atomic A.CompareSwap q A.X16 (real r) (through a) in
+      let rest = A.ZeroExtend A.X17 A.X9 q ∷ A.Alu A.SubFlags A.Zr A.X16 A.X17 ∷ A.Mov A.X9 A.X16 ∷ [] in
+      run_then at (λ _. false) (λ _. false) (base_code a) from mid n split.1
+        (all_straight_of_plain _ (base_code_plain a)) (ready_of_plain _ _ (base_code_plain a) from n)
+        (run_then at (λ _. false) (λ _. false) (zero ∷ []) mid (mid + 4) n0
+          (after_base.0, refl)
+          (straight_zero_extend _ _ _, tt)
+          (tt, tt, tt, tt)
+          (F.arrived
+          (m0.bytes, λ bytes only small can allows.
+            let s1 = record s { bytes = bytes } in
+            let n2 = record n1 { bytes = bytes } in
+            let address = C.effective (through a) n2 in
+            let target = V.effective a s in
+            let old = base_load (C.byte_count q) address bytes in
+            let value = V.load (V.byte_count w) target bytes in
+            let word = cond (eqb old (n2.register A.X16 % 2 ^ C.bit_count q)) (C.read_zr (real r) n2) old in
+            let t = set_register A.X16 old (C.set_bytes (C.byte_count q) address word n2) in
+            let is_old : old ≡ value = old_agrees {s = s1} {n1 = n2} w a refl there1 in
+            let aligned = update_is_aligned (atomic only) target (V.byte_count w) allows in
+            let expected : ℕ = s.register Rax % 256 ^ V.byte_count w in
+            let rax : n0.register A.X9 ≡ s.register Rax = m0.registers Rax in
+            let narrow : n0.register A.X9 % 2 ^ C.bit_count q ≡ expected =
+                rw (rax, bit_count_agrees w, bits_are w) refl in
+            record {
+              instruction = cell;
+              end = mid + 4 + 4;
+              code = after_base.1.0;
+              can_execute = (address_stack_free a base n2, rw (there1, byte_count_agrees w) aligned);
+              is_allowed = rw (there1, byte_count_agrees w) allows;
+              suits = atomic_suits (atomic only) A.CompareSwap q A.X16 (real r) (through a);
+              after = λ result given.
+                let step : execute64 cell (mid + 4 + 4) result n2 ≡ t =
+                    (straight_atomic A.CompareSwap q A.X16 (real r) (through a)).ignores (mid + 4 + 4) result n2
+                    ∙ cas_step q (real r) (through a) n2 in
+                let new : C.read_zr (real r) n2 ≡ s.register r =
+                    let zr : C.read_zr (real r) n2 ≡ n2.register (real r) = rw field refl in
+                    let other : n2.register (real r) ≡ n0.register (real r) =
+                        rw (real_is_not_scratch r) grind_qf in
+                    zr ∙ other ∙ m0.registers r in
+                let chosen : ℕ = cond (eqb value expected) (s.register r) value in
+                let stored_word : word ≡ chosen =
+                    let again : n2.register A.X16 % 2 ^ C.bit_count q ≡ expected =
+                        let sixteen : n2.register A.X16 ≡ n0.register A.X9 % 2 ^ C.bit_count q = grind_qf in
+                        rw (sixteen, rax, bit_count_agrees w, bits_are w) grind in
+                    ap (λ o. cond (eqb o (n2.register A.X16 % 2 ^ C.bit_count q)) (C.read_zr (real r) n2) o) is_old
+                    ∙ ap (λ x. cond (eqb value x) (C.read_zr (real r) n2) value) again
+                    ∙ ap (λ y. cond (eqb value expected) y value) new in
+                let memory : (C.set_bytes (C.byte_count q) address word n2).bytes
+                             ≡ V.stored (V.byte_count w) target chosen bytes =
+                    fun_ext (bytes_agree w address target word chosen bytes bytes there1 refl
+                      (ap (λ v. v % 256 ^ V.byte_count w) stored_word)) in
+                (value,
+                 old_is_given w target bytes,
+                 ap (λ (u : Core64). u.bytes) step ∙ memory,
+                 λ later later_small.
+                   let t3 = record t { bytes = later } in
+                   let t4 = set_register A.X17 (t3.register A.X9 % 2 ^ C.bit_count q) t3 in
+                   let t5 = set_flags (Flags64.compared (t4.register A.X16) (t4.register A.X17)) t4 in
+                   let t6 = set_register A.X9 (t5.register A.X16) t5 in
+                   let narrow17 = A.ZeroExtend A.X17 A.X9 q in
+                   let compare = A.Alu A.SubFlags A.Zr A.X16 A.X17 in
+                   let move = A.Mov A.X9 A.X16 in
+                   let ran : run_code rest t3 ≡ t6 =
+                       run_cons narrow17 (compare ∷ move ∷ []) t3
+                       ∙ ap (run_code (compare ∷ move ∷ [])) (zero_extend_step A.X17 A.X9 q t3 refl refl)
+                       ∙ run_cons compare (move ∷ []) t4
+                       ∙ ap (run_code (move ∷ [])) (subtract_step t4)
+                       ∙ run_cons move [] t5
+                       ∙ ap (run_code []) (mov_rax_step t5)
+                       ∙ run_nil t6 in
+                   let back : t6.register A.X9 ≡ value =
+                       let moved : t6.register A.X9 ≡ old = grind_qf in
+                       moved ∙ is_old in
+                   let left : t4.register A.X16 ≡ value =
+                       let kept : t4.register A.X16 ≡ old = grind_qf in
+                       kept ∙ is_old in
+                   let right : t4.register A.X17 ≡ expected =
+                       let seventeen : t4.register A.X17 ≡ t3.register A.X9 % 2 ^ C.bit_count q = grind_qf in
+                       let nine : t3.register A.X9 ≡ n0.register A.X9 = grind_qf in
+                       seventeen ∙ ap (λ v. v % 2 ^ C.bit_count q) nine ∙ narrow in
+                   let flags : F.Agrees (V.exchanged (eqb value expected)) t6.flags =
+                       let same : Flags64.compared value expected ≡ t6.flags =
+                           sym (ap (λ v. Flags64.compared v (t4.register A.X17)) left
+                                ∙ ap (λ v. Flags64.compared value v) right) in
+                       rw same at (agrees_exchanged value expected) in
+                   run_then at (λ _. false) (λ _. false) rest (mid + 4 + 4) end t3
+                     after_base.1.1
+                     (straight_zero_extend _ _ _, (straight_alu _ _ _ _, (straight_mov _ _, tt)))
+                     (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, tt)))
+                     (rw ran
+                       (F.arrived
+                         (refl,
+                          record {
+                            registers = updated_registers {s = s1} {n1 = n2} {n' = t6} Rax value
+                                (record { registers = λ x. kept16 x ∙ m0.registers x; bytes = refl }) back
+                                (λ x hx.
+                                  let free : (eqb (number (real x)) 16 ≡ false)
+                                             × (eqb (number (real x)) 17 ≡ false) =
+                                      (real_is_not_scratch x, real_is_not_address x) in
+                                  grind_qf);
+                            xmm = λ x. rw bc.keeps.vector (rep.xmm x);
+                            link = let link : t6.register A.X30 ≡ n0.register A.X30 = grind_qf in
+                                link ∙ bc.keeps.registers A.X30 refl ∙ rep.link;
+                            flags = flags;
+                            bytes = refl;
+                          })))
+            )})));
+}
+
+-- Plain rights never allow an update, so there is nothing to show.
+pub locked_lowers : (op : LockedOp) (w : Width) (a : Address) (r : Register) → F.Lowers (Locked op w a r)
+locked_lowers op w a r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows. elim allows [ ];
+}

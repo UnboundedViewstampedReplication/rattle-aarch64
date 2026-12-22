@@ -1,5 +1,7 @@
 # Rattle
 
+> Modified by parasxos for the independent [ARM64 Linux preview](../ARM64.md). Use that guide for ARM64. The build commands and executable proof below describe the upstream x86-64 target.
+
 This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, build the compiler below and then read [the guide](docs/GUIDE.md).
 
 ## How it works
@@ -22,7 +24,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Upstream Rattle targets x86-64 Linux. This fork also has an experimental ARM64 Linux target. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 

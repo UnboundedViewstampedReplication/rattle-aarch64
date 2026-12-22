@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each line is on AArch64: the instructions of the crate's `Line::Emit`, and the few other things
+-- that its `Line` has.
+--
+-- A line may overwrite `x16` and `x17`, and the flags. `x16` holds a number that the line builds or a
+-- word that it reads, and `x17` an address that it makes. The stack pointer is only ever changed by an
+-- immediate of under 4096.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleAarch64TableAssembly.Assembly use
+    Label, Line, Offset, Register, Source, add, arithmetic, call_procedure, compare_swap,
+    divide_by, down, immediate, jump, jump_to_abort, jump_unless, keep_larger, keep_low, label, leave,
+    load_built_in, load_cache, load_cache_size, load_entry, load_limit, load_overflow, load_shared,
+    load_target, mask, memory_at, move, move_large, multiply, out_of_room, register, ret, scramble,
+    shift_right, store, subtract, take_remainder, up, x9
+from RattleTableRuntime.Language use Comparison, Limit, Name
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A machine register by its number, with 31 for the stack pointer.
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+-- Holds a value that a line reads.
+abbrev pub value_register : Reg
+value_register = 16
+
+-- Holds an address that a line uses.
+abbrev pub address_register : Reg
+address_register = 17
+
+-- The registers of `Assembly.antt`: `sp`, `x7`, `x9`, `x2`, the six temporaries, and `x30`.
+abbrev pub machine : Register → Reg
+machine number = get_or [ 31, 7, 9, 2, 3, 1, 0, 4, 5, 6, 30 ] number 99
+
+pub data Op : Type 0 where
+  movz movk : Reg → (half place : ℕ) → Op
+  mov : (to from : Reg) → Op
+  add_r sub_r and_r mul_r udiv_r : (to a b : Reg) → Op
+  cmp_r : (a b : Reg) → Op
+  add_i sub_i : (to a : Reg) (n : ℕ) (shifted : Bool) → Op
+  cmp_i : (a : Reg) (n : ℕ) (shifted : Bool) → Op
+  lsl_i lsr_i : (to from : Reg) (bits : ℕ) → Op
+  msub : (to a b c : Reg) → Op  -- c less a times b
+  csel_lo : (to a b : Reg) → Op  -- a if the last comparison was below, and otherwise b
+  ldr : (size : ℕ) (to base : Reg) → Offset → Op
+  str : (size : ℕ) (base : Reg) → Offset → (from : Reg) → Op
+  ldar : (to base : Reg) → Op
+  casal : (expected new base : Reg) → Op
+  ret_op : Op
+  -- These are not instructions.
+  branch_unless : Comparison → Label → Op
+  branch : Label → Op
+  bind : Label → Op
+  call : Name → Op
+  address_of_built_in find_settings find_overflow : Reg → Op
+  set_limit : Reg → Limit → Op
+  fail : Op
+
+-- ## Numbers
+
+-- Halfword `place` of a number.
+abbrev pub half : (n place : ℕ) → ℕ
+half n place = n / 2 ^ (16 * place) % 65536
+
+-- The `movk`s from this halfword on, for `places` of them.
+abbrev pub keep_halves : (to : Reg) (places : ℕ) (n place : ℕ) → List Op
+keep_halves _ zero _ _ = []
+keep_halves to (suc more) n place =
+    let rest = keep_halves to more n (suc place) in
+    cond (eqb (half n place) 0) rest (movk to (half n place) place ∷ rest)
+
+abbrev pub lowest_place : ℕ → ℕ
+lowest_place n = cond (eqb (half n 0) 0) (cond (eqb (half n 1) 0) (cond (eqb (half n 2) 0) 3 2) 1) 0
+
+-- One instruction for each halfword that isn't zero.
+abbrev pub load_constant : Reg → ℕ → List Op
+load_constant to n =
+    cond (eqb n 0) [ movz to 0 0 ] (
+      movz to (half n (lowest_place n)) (lowest_place n)
+      ∷ keep_halves to (3 - lowest_place n) n (suc (lowest_place n)))
+
+-- ## Addresses
+
+-- `to` is `base` plus `n`.
+abbrev pub add_up : (to base : Reg) (n : ℕ) → List Op
+add_up to base n =
+    cond (eqb n 0) (cond (eqb to base) [] [ mov to base ]) (
+      cond (ltb n 4096) [ add_i to base n false ] (
+        cond (ltb n 16777216)
+          (add_i to base (n / 4096) true
+           ∷ cond (eqb (n % 4096) 0) [] [ add_i to to (n % 4096) false ])
+          (load_constant to n ++ [ add_r to base to ])))
+
+-- `to` is `base` less `n`.
+abbrev pub add_down : (to base : Reg) (n : ℕ) → List Op
+add_down to base n =
+    cond (eqb n 0) (cond (eqb to base) [] [ mov to base ]) (
+      cond (ltb n 4096) [ sub_i to base n false ] (
+        cond (ltb n 16777216)
+          (sub_i to base (n / 4096) true
+           ∷ cond (eqb (n % 4096) 0) [] [ sub_i to to (n % 4096) false ])
+          (load_constant to n ++ [ sub_r to base to ])))
+
+abbrev pub add_offset : (to base : Reg) → Offset → List Op
+add_offset to base (up n) = add_up to base n
+add_offset to base (down n) = add_down to base n
+
+-- Whether one access of this many bytes can name the offset. It can if the offset is a multiple of
+-- the size, from 0 up to 4095 sizes, or if it is from -256 to 255.
+abbrev pub direct : (size : ℕ) → Offset → Bool
+direct size (up n) = cond (ltb n 256) true (cond (eqb (n % size) 0) (ltb (n / size) 4096) false)
+direct size (down n) = leb n 256
+
+-- What comes before an access, and the base and offset that it uses.
+pub data Access : Type 0 where
+  accessed : List Op → (base : Reg) → Offset → Access
+
+abbrev pub access : (size : ℕ) (base : Reg) → Offset → Access
+access size base offset =
+    cond (direct size offset) (accessed [] base offset)
+      (accessed (add_offset address_register base offset) address_register (up 0))
+
+abbrev pub after : Access → (Reg → Offset → Op) → List Op
+after (accessed before base offset) make = before ++ [ make base offset ]
+
+-- An instruction that takes an address in a register, and no offset.
+abbrev pub at_address : (base : Reg) → Offset → (Reg → Op) → List Op
+at_address base (up zero) make = [ make base ]
+at_address base offset make = add_offset address_register base offset ++ [ make address_register ]
+
+-- ## Second operands
+
+-- A register, or a number of 12 bits that a flag shifts by 12.
+pub data Operand : Type 0 where
+  in_register : Reg → Operand
+  small : (n : ℕ) → (shifted : Bool) → Operand
+
+pub data Supplied : Type 0 where
+  supplied : List Op → Operand → Supplied
+
+abbrev pub in_value_register : ℕ → Supplied
+in_value_register n = supplied (load_constant value_register n) (in_register value_register)
+
+-- The operand of an add, a subtract or a comparison.
+abbrev pub supply : Source → Supplied
+supply (register from) = supplied [] (in_register (machine from))
+supply (immediate n) =
+    cond (ltb n 4096) (supplied [] (small n false)) (
+      cond (eqb (n % 4096) 0)
+        (cond (ltb (n / 4096) 4096) (supplied [] (small (n / 4096) true)) (in_value_register n))
+        (in_value_register n))
+supply (memory_at base offset) =
+    supplied (after (access 8 (machine base) offset) (ldr 8 value_register)) (in_register value_register)
+
+-- The operand of an instruction that has no immediate form.
+abbrev pub supply_register : Source → Supplied
+supply_register (immediate n) = in_value_register n
+supply_register (register from) = supply (register from)
+supply_register (memory_at base offset) = supply (memory_at base offset)
+
+abbrev pub combined :
+    (with_number : (to a : Reg) (n : ℕ) (shifted : Bool) → Op) (with_register : (to a b : Reg) → Op)
+    (to : Reg) → Supplied → List Op
+combined with_number _ to (supplied before (small n shifted)) = before ++ [ with_number to to n shifted ]
+combined _ with_register to (supplied before (in_register from)) = before ++ [ with_register to to from ]
+
+abbrev pub in_registers : (with_register : (to a b : Reg) → Op) (to : Reg) → Supplied → List Op
+in_registers with_register to (supplied before (in_register from)) = before ++ [ with_register to to from ]
+in_registers _ _ (supplied before (small _ _)) = before
+
+abbrev pub compared : (left : Reg) → Supplied → List Op
+compared left (supplied before (small n shifted)) = before ++ [ cmp_i left n shifted ]
+compared left (supplied before (in_register from)) = before ++ [ cmp_r left from ]
+
+abbrev pub exponent_below : (limit n : ℕ) → Option ℕ
+exponent_below zero _ = none
+exponent_below (suc bits) n =
+    let lower = exponent_below bits n in cond (eqb n (2 ^ bits)) (some bits) lower
+
+-- A shift, if the number is a power of two, and otherwise the other code.
+abbrev pub by_shift : Reg → Option ℕ → List Op → List Op
+by_shift to (some bits) _ = [ lsl_i to to bits ]
+by_shift _ none other = other
+
+abbrev pub low_bits : Reg → (bits : ℕ) → List Op
+low_bits to bits =
+    cond (eqb bits 0) [ movz to 0 0 ] [ lsl_i to to (64 - bits), lsr_i to to (64 - bits) ]
+
+-- ## Lines
+
+abbrev pub expand : Line → List Op
+expand (move to (register from)) = [ mov (machine to) (machine from) ]
+expand (move to (memory_at base offset)) = after (access 8 (machine base) offset) (ldr 8 (machine to))
+expand (move to (immediate n)) = load_constant (machine to) n
+expand (move_large to n) = load_constant (machine to) n
+expand (store base offset from) =
+    after (access 8 (machine base) offset) (λ at offset_at. str 8 at offset_at (machine from))
+expand (arithmetic add to source) = combined add_i add_r (machine to) (supply source)
+expand (arithmetic subtract to source) = combined sub_i sub_r (machine to) (supply source)
+expand (arithmetic mask to source) = in_registers and_r (machine to) (supply_register source)
+expand (arithmetic multiply to (immediate n)) =
+    by_shift (machine to) (exponent_below 64 n) (in_registers mul_r (machine to) (in_value_register n))
+expand (arithmetic multiply to source) = in_registers mul_r (machine to) (supply_register source)
+expand (shift_right to bits) = [ lsr_i (machine to) (machine to) bits ]
+expand (keep_low to bits) = low_bits (machine to) bits
+expand (divide_by to by) = [ udiv_r (machine to) (machine to) (machine by) ]
+expand (take_remainder to by) =
+    [ udiv_r value_register (machine to) (machine by),
+      msub (machine to) value_register (machine by) (machine to) ]
+expand (keep_larger to from) =
+    [ cmp_r (machine to) (machine from), csel_lo (machine to) (machine from) (machine to) ]
+expand (scramble to) =
+    load_constant value_register 0x9E3779B97F4A7C15 ++ [ mul_r (machine to) (machine to) value_register ]
+expand (load_entry to offset) = after (access 2 (machine to) offset) (ldr 2 (machine to))
+expand (load_target to offset) =
+    add_offset (machine to) (machine to) offset
+    ++ [ ldr 8 value_register (machine to) (up 0), add_r (machine to) (machine to) value_register ]
+expand (load_built_in to) = [ address_of_built_in (machine to) ]
+expand (load_overflow to) = [ find_overflow (machine to) ]
+expand (load_cache to) = [ find_settings (machine to), ldr 8 (machine to) (machine to) (up 0) ]
+expand (load_cache_size to) = [ find_settings (machine to), ldr 8 (machine to) (machine to) (up 8) ]
+expand (load_limit to which) = [ set_limit (machine to) which ]
+expand (load_shared to offset) = at_address (machine to) offset (ldar (machine to))
+expand (compare_swap base offset from) =
+    at_address (machine base) offset (casal (machine x9) (machine from))
+expand (jump_unless comparison left source otherwise) =
+    compared (machine left) (supply source) ++ [ branch_unless comparison otherwise ]
+expand (jump to) = [ branch to ]
+expand (label name) = [ bind name ]
+expand (call_procedure name) = [ call name ]
+expand ret = [ ret_op ]
+expand leave = [ ldr 8 30 31 (up 0), ret_op ]
+expand jump_to_abort = [ fail ]
+expand out_of_room = [ fail ]

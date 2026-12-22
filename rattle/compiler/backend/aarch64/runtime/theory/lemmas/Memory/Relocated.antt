@@ -1,0 +1,402 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `link`'s `IsRelocated`: what memory holds when the start code calls `main`, over what it wrote in
+-- the image. x86-64 has no such record: its `Memory/Items.antt` states the same of the process.
+--
+-- What `IsRelocated` says holds of `prepared_ram`. That the start code leaves `prepared_ram` there
+-- is the business of its own proof, not of this file.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from A64.Base use stored
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use Option, ◌∈◌
+from X86User.Linux.Execve.Loaded use ProcessImage, ProcessImage-byteAt
+from Rattle.link.specs.Loading use byte_of
+from Rattle.link.specs.Link use is_cache
+from Rattle.link.specs.Memory use IsRelocated, is_from_start, written_by_start
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use LocalsEnd, contents-Pointer as Pointer, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Bounds use beside_bounds
+from Rattle.runtime_theory.specs.Lemmas.Bytes use stored_writes
+from Rattle.runtime_theory.specs.Lemmas.Environment use bounds_of, ram_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, pointers_fit, Owns, address_of, all_entries, bounds_range, is_in_item, is_present,
+    item_filling, item_is_inside, items, pointers, settings_range, same_byte
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
+    PointerFits, PointersApart, all_miss, entries_at
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use
+    IsSpace, beside_settings, bounded_ram, launched, prepared_has_bytes, prepared_ram
+from Rattle.runtime_theory.specs.Lemmas.Start use Space, filled_in
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Digits use to_digits, to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Widths use w64
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+in_front : {A : Type 0} {a : A} (front rest : List A)
+    → a ∈ front ++ rest
+    → (a ∈ front) ⊎ (a ∈ rest)
+in_front [] _ found = inr found
+in_front (_ ∷ _) _ ◌∈◌.head = inl ◌∈◌.head
+in_front (_ ∷ front) rest (◌∈◌.tail later) = elim (in_front front rest later) [
+  | inl found ↦ inl (◌∈◌.tail found)
+  | inr found ↦ inr found
+]
+
+left_of : {A : Type 0} {a : A} {front : List A} (rest : List A) → a ∈ front → a ∈ front ++ rest
+left_of _ ◌∈◌.head = ◌∈◌.head
+left_of rest (◌∈◌.tail later) = ◌∈◌.tail (left_of rest later)
+
+right_of : {A : Type 0} {a : A} (front : List A) {rest : List A} → a ∈ rest → a ∈ front ++ rest
+right_of [] found = found
+right_of (_ ∷ front) found = ◌∈◌.tail (right_of front found)
+
+from_map : {A B : Type 0} (f : A → B) (list : List A) {b : B}
+    → b ∈ map f list
+    → (a : A) × (a ∈ list) × (b ≡ f a)
+from_map _ [] never = elim never [ ]
+from_map _ (first ∷ _) ◌∈◌.head = (first, ◌∈◌.head, refl)
+from_map f (_ ∷ rest) (◌∈◌.tail later) =
+    let (a, found, is_it) = from_map f rest later in
+    (a, ◌∈◌.tail found, is_it)
+
+to_map : {A B : Type 0} (f : A → B) {a : A} {list : List A} → a ∈ list → f a ∈ map f list
+to_map _ ◌∈◌.head = ◌∈◌.head
+to_map f (◌∈◌.tail later) = ◌∈◌.tail (to_map f later)
+
+from_flat_map : {A B : Type 0} (f : A → List B) (list : List A) {b : B}
+    → b ∈ flat_map f list
+    → (a : A) × (IsIn list a) × (b ∈ f a)
+from_flat_map _ [] never = elim never [ ]
+from_flat_map f (first ∷ rest) found = elim (in_front (f first) _ found) [
+  | inl here ↦ (first, record { index = 0; is_index = omega; is_at = λ _. refl }, here)
+  | inr there ↦
+      let (a, listed, inside) = from_flat_map f rest there in
+      (a, record {
+        index = suc listed.index;
+        is_index = omega only listed.is_index;
+        is_at = listed.is_at;
+      }, inside)
+]
+
+to_flat_map : {A B : Type 0} (f : A → List B) (list : List A) (a : A) {b : B}
+    → (index : ℕ) → index < length list → (default : A) → get_or list index default ≡ a
+    → b ∈ f a
+    → b ∈ flat_map f list
+to_flat_map _ [] _ _ inside _ _ _ = absurd omega
+to_flat_map f (first ∷ rest) a {b} zero _ _ is_at found =
+    left_of _ (subst (λ x. b ∈ f x) (sym is_at) found)
+to_flat_map f (first ∷ rest) a (suc index) inside default is_at found =
+    right_of (f first) (to_flat_map f rest a index (omega only inside) default is_at found)
+
+member_split : {A : Type 0} {a first : A} {rest : List A}
+    → a ∈ first ∷ rest
+    → (a ≡ first) ⊎ (a ∈ rest)
+member_split ◌∈◌.head = inl refl
+member_split (◌∈◌.tail later) = inr later
+
+-- ## Words
+
+-- A stored word reads as its bytes, low byte first.
+stored_reads : (count address word : ℕ) (bytes : ℕ → ℕ) (k : ℕ)
+    → k < count
+    → stored count address word bytes (address + k) ≡ get_or (to_digits 256 count word) k 0
+unfolding stored
+stored_reads zero _ _ _ _ inside = absurd omega
+stored_reads (suc count) address word bytes zero _ =
+    let here : eqb (address + 0) address ≡ true = grind_qf only in
+    rw here
+stored_reads (suc count) address word bytes (suc k) inside =
+    let there : eqb (address + suc k) address ≡ false = grind_qf only in
+    rw there (
+      ap (stored count (address + 1) (word / 256) bytes) (omega only)
+      ∙ stored_reads count (address + 1) (word / 256) bytes k (omega only inside))
+
+stored_beside : (start word : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → (address < start) ⊎ (start + 8 ≤ address)
+    → stored 8 start word bytes address ≡ bytes address
+stored_beside start word bytes address outside =
+    (stored_writes 8 start word bytes).keeps address outside
+
+not_in_empty : {A : Type 0} {a : A} → a ∈ [] → ⊥
+not_in_empty never = elim never [ ]
+
+all_member : {A : Type 0} (P : A → Type 0) (list : List A) → All P list → {a : A} → a ∈ list → P a
+all_member _ [] _ never = absurd (not_in_empty never)
+all_member _ (first ∷ _) all ◌∈◌.head = all 0 first omega
+all_member P (_ ∷ rest) all (◌∈◌.tail later) =
+    all_member P rest (λ k d inside. all (suc k) d (omega only inside)) later
+
+-- ## One definition's pointers
+
+mod _ (base : ℕ) (offset : Symbol → ℕ) (start : ℕ) (pointer : Pointer) (k : ℕ)
+    (is_in_word : k < 8) where
+  abbrev place : ℕ
+  place = base + (start + pointer.offset) + k
+
+  abbrev value : ℕ
+  value = get_or (to_le_bytes w64 (base + (offset pointer.target + pointer.addend))) k 0
+
+  fills : (list : List Pointer)
+      → ((q : Pointer) → q ∈ list
+        → (pointer ≡ q) ⊎ ((pointer.offset + 8 ≤ q.offset) ⊎ (q.offset + 8 ≤ pointer.offset)))
+      → (bytes : ℕ → ℕ)
+      → (pointer ∈ list) ⊎ (bytes place ≡ value)
+      → filled_in base (entries_at base offset start list) bytes place ≡ value
+  fills [] _ _ found = elim found [ | inl never ↦ elim never [ ] | inr same ↦ same ]
+  fills (first ∷ rest) apart bytes found =
+      fills rest (λ q later. apart q (◌∈◌.tail later)) _ (elim (apart first ◌∈◌.head) [
+        | inl same ↦ inr (
+            subst (λ (q : Pointer).
+                stored 8 (base + (start + q.offset)) (base + (offset q.target + q.addend)) bytes
+                  place ≡ value)
+              same (stored_reads 8 _ _ bytes k is_in_word))
+        | inr beside ↦
+            let kept : stored 8 (base + (start + first.offset))
+                  (base + (offset first.target + first.addend)) bytes place ≡ bytes place =
+              stored_beside _ _ bytes place (omega only (beside, is_in_word)) in
+            elim found [
+              | inl listed ↦ elim (member_split listed) [
+                  | inl same ↦ absurd (omega only (beside, ap (λ (q : Pointer). q.offset) same))
+                  | inr later ↦ inl later
+                ]
+              | inr same ↦ inr (kept ∙ same)
+            ]
+      ])
+
+misses : (base : ℕ) (offset : Symbol → ℕ) (start address : ℕ) (list : List Pointer)
+    → ((q : Pointer) → q ∈ list
+      → (address < base + (start + q.offset)) ⊎ (base + (start + q.offset) + 8 ≤ address))
+    → (bytes : ℕ → ℕ)
+    → filled_in base (entries_at base offset start list) bytes address ≡ bytes address
+misses _ _ _ _ [] _ _ = refl
+misses base offset start address (first ∷ rest) outside bytes =
+    misses base offset start address rest (λ q later. outside q (◌∈◌.tail later)) _
+    ∙ stored_beside _ _ bytes address (outside first ◌∈◌.head)
+
+-- ## What the start code wrote
+
+byte_of_is_small : (process : ProcessImage) (address : ℕ) → byte_of process address < 256
+byte_of_is_small process address =
+    let each : (found : Option _) → ProcessImage-byteAt process address ≡ found
+        → byte_of process address < 256 = elim [
+      | Option.none ↦ λ is. rw is (omega)
+      | Option.some b ↦ λ is. rw is (BitVec.toNat_lt b)
+      ] in
+    each (ProcessImage-byteAt process address) refl
+
+mod _ (mapped : Mapped) (space : Space) (it : IsSpace mapped space) where
+  abbrev written_entry : Definition → List (ℕ × ℕ)
+  written_entry item =
+      cond (is_from_start (symbol_of item) || is_cache item.contents)
+        [ (mapped.program.offset (symbol_of item), size_of item.contents) ]
+        []
+
+  abbrev in_image : (address : ℕ) → Bool
+  in_image address =
+      in_range (range mapped.program.base (mapped.program.offset (Symbol.Marker LocalsEnd))) address
+
+  -- Linux's stack may lie anywhere in the model, in a gap of the image too.
+  abbrev pub main_memory : (address : ℕ) → ℕ
+  main_memory address =
+      cond (in_image address && not (in_range space.stack address))
+        (prepared_ram mapped space address)
+        (byte_of mapped.process address)
+
+  main_is_prepared : (address : ℕ)
+      → in_image address ≡ true
+      → in_range space.stack address ≡ false
+      → main_memory address ≡ prepared_ram mapped space address
+  main_is_prepared address inside outside = rw (inside, outside)
+
+  are_bytes : (address : ℕ) → main_memory address < 256
+  are_bytes address =
+      let split : (b : Bool)
+          → cond b (prepared_ram mapped space address) (byte_of mapped.process address) < 256 =
+        elim [
+          | Bool.true ↦ prepared_has_bytes mapped space it address
+          | Bool.false ↦ byte_of_is_small mapped.process address
+        ] in
+      split (in_image address && not (in_range space.stack address))
+
+  abbrev item_pointers : Definition → List (ℕ × ℕ)
+  item_pointers it =
+      map
+        (λ pointer.
+          (mapped.program.offset (symbol_of it) + pointer.offset,
+            mapped.program.offset pointer.target + pointer.addend))
+        (pointers_of it.contents)
+
+  -- The premise has no x86-64 counterpart: there, nothing says what each pointer word holds. Neither
+  -- `link` nor `object` states it, so whoever takes `relocated` owes it.
+  is_filled : All (λ it. PointersApart (pointers_of it.contents)) (items mapped)
+      → (place target k : ℕ)
+      → (place, target) ∈ pointers mapped
+      → k < 8
+      → main_memory (mapped.process.program.base + place + k)
+        ≡ get_or (to_le_bytes w64 (mapped.process.program.base + target)) k 0
+  is_filled pointers_apart place target k listed is_in_word =
+      let (item, is_item, among) = from_flat_map item_pointers (items mapped) listed in
+      let (pointer, is_one, is_pair) = from_map _ (pointers_of item.contents) among in
+      let same_base : mapped.process.program.base ≡ mapped.program.base = sym mapped.program.is_base in
+      let is_place : place ≡ mapped.program.offset (symbol_of item) + pointer.offset =
+        ap (λ (pair : ℕ × ℕ). pair.0) is_pair in
+      let is_target : target ≡ mapped.program.offset pointer.target + pointer.addend =
+        ap (λ (pair : ℕ × ℕ). pair.1) is_pair in
+      let address = mapped.process.program.base + place + k in
+      let fits =
+        all_member (PointerFits (size_of item.contents)) (pointers_of item.contents)
+          (subst (λ (d : Definition). All (PointerFits (size_of d.contents)) (pointers_of d.contents))
+            (is_item.is_at item)
+            (pointers_fit mapped is_item.index item is_item.is_index))
+          is_one in
+      let owns : Owns mapped item address = record {
+        is_item = is_item;
+        is_inside = omega only (same_base, is_place, fits, is_in_word);
+      } in
+      let within = item_is_inside mapped is_item in
+      let inside : in_image address ≡ true =
+        grind_qf only (within, owns.is_inside, mapped.program.has_bounds.has_locals) in
+      let present : is_present mapped address ≡ true =
+        rw (is_in_item mapped (λ _. true) owns refl) in
+      let off_stack : in_range space.stack address ≡ false =
+        let never : ¬ (in_range space.stack address ≡ true) =
+          λ on. cc only (present, it.is_apart address on) in
+        grind_qf only never in
+      let apart_here : PointersApart (pointers_of item.contents) =
+        subst (λ (d : Definition). PointersApart (pointers_of d.contents)) (is_item.is_at item)
+          (pointers_apart is_item.index item is_item.is_index) in
+      let filled =
+        fills mapped.program.base mapped.program.offset (mapped.program.offset (symbol_of item))
+          pointer k is_in_word (pointers_of item.contents)
+          (λ q is_q. apart_here pointer q is_one is_q)
+          (launched mapped space) (inl is_one) in
+      let is_address : address
+          ≡ mapped.program.base + (mapped.program.offset (symbol_of item) + pointer.offset) + k =
+        omega only (same_base, is_place) in
+      main_is_prepared address inside off_stack
+      ∙ item_filling mapped owns (launched mapped space)
+      ∙ ap (filled_in mapped.program.base
+            (entries_at mapped.program.base mapped.program.offset
+              (mapped.program.offset (symbol_of item)) (pointers_of item.contents))
+            (launched mapped space))
+          is_address
+      ∙ filled
+      ∙ ap (λ (word : ℕ). get_or (to_le_bytes w64 word) k 0)
+          (omega only (same_base, is_target))
+
+  is_unchanged : (address : ℕ)
+      → ((place target : ℕ)
+          → (place, target) ∈ pointers mapped
+          → (address < mapped.process.program.base + place) ⊎ (mapped.process.program.base + place + 8 ≤ address))
+      → ((start size : ℕ)
+          → (start, size) ∈ written_by_start mapped.program.offset (items mapped) mapped.holes
+          → (address < mapped.process.program.base + start)
+            ⊎ (mapped.process.program.base + start + size ≤ address))
+      → main_memory address ≡ byte_of mapped.process address
+  is_unchanged address beside_pointers beside_written =
+      let same_base : mapped.process.program.base ≡ mapped.program.base = sym mapped.program.is_base in
+      -- No entry reaches this byte.
+      let no_entry : filled_in mapped.program.base (all_entries mapped) (launched mapped space)
+              address
+            ≡ launched mapped space address =
+        all_miss mapped.program.base mapped.program.offset address (items mapped)
+          (λ k d is_index bytes.
+            let item = get_or (items mapped) k d in
+            misses mapped.program.base mapped.program.offset
+              (mapped.program.offset (symbol_of item)) address (pointers_of item.contents)
+              (λ q is_q.
+                let listed =
+                  to_flat_map item_pointers (items mapped) item k is_index d refl
+                    (to_map _ is_q) in
+                elim (beside_pointers _ _ listed) [
+                  | inl under ↦ inl (omega only (under, same_base))
+                  | inr over ↦ inr (omega only (over, same_base))
+                ])
+              bytes)
+          (launched mapped space) in
+      -- The start code's own items are in `written`.
+      let beside_item : (item : Definition)
+          → IsIn (items mapped) item
+          → is_from_start (symbol_of item) ≡ true
+          → (address < mapped.program.base + mapped.program.offset (symbol_of item))
+            ⊎ (mapped.program.base + mapped.program.offset (symbol_of item) + size_of item.contents
+              ≤ address) =
+        λ item is_item from_start.
+          let entry : ℕ × ℕ = (mapped.program.offset (symbol_of item), size_of item.contents) in
+          let in_own : entry ∈ written_entry item =
+            subst (λ (b : Bool). entry ∈ cond b [ entry ] [])
+              (sym (ap (λ (b : Bool). b || is_cache item.contents) from_start))
+              ◌∈◌.head in
+          let listed =
+            left_of mapped.holes
+              (to_flat_map written_entry (items mapped) item is_item.index is_item.is_index
+                item (is_item.is_at item) in_own) in
+          elim (beside_written _ _ listed) [
+            | inl under ↦ inl (omega only (under, same_base))
+            | inr over ↦ inr (omega only (over, same_base))
+          ] in
+      let settings = mapped.has_settings.1 in
+      let off_settings : in_range (settings_range mapped) address ≡ false =
+        let beside =
+          beside_item mapped.settings mapped.has_settings.0
+            (ap is_from_start settings.0) in
+        let is_at = ap (address_of mapped) (sym settings.0) in
+        let long : 112 ≤ size_of mapped.settings.contents =
+          rw settings.1 (omega) in
+        let never : ¬ (in_range (settings_range mapped) address ≡ true) =
+          λ on. absurd (grind_qf only (on, beside, is_at, long)) in
+        grind_qf only never in
+      let bounds = mapped.input_bounds.2 in
+      let off_bounds : in_range (bounds_range mapped) address ≡ false =
+        let beside =
+          beside_item mapped.input_bounds.0 mapped.input_bounds.1
+            (ap is_from_start bounds.0) in
+        let is_at = ap (address_of mapped) (sym bounds.0) in
+        let long : size_of mapped.input_bounds.0.contents ≡ 48 = ap size_of bounds.1 in
+        let never : ¬ (in_range (bounds_range mapped) address ≡ true) =
+          λ on. absurd (grind_qf only (on, beside, is_at, long)) in
+        grind_qf only never in
+      let unchanged : (on_stack image : Bool)
+          → in_image address ≡ image
+          → in_range space.stack address ≡ on_stack
+          → main_memory address ≡ byte_of mapped.process address =
+        elim [
+          | Bool.true ↦ λ image _ on. rw on (grind_qf only)
+          | Bool.false ↦ elim [
+              | Bool.false ↦ λ outside _. rw outside
+              | Bool.true ↦ λ inside off_stack.
+                  let bounded : bounded_ram mapped address ≡ ram_of mapped.process address =
+                    beside_bounds (bounds_range mapped).start (bounds_of mapped.is_valid)
+                      (ram_of mapped.process) address off_bounds in
+                  let is_launched : launched mapped space address
+                      ≡ ram_of mapped.process address =
+                    beside_settings (settings_range mapped).start space _ address off_settings
+                    ∙ rw (off_stack, off_settings) bounded in
+                  let agreed = same_byte mapped address in
+                  main_is_prepared address inside off_stack ∙ no_entry ∙ is_launched ∙ agreed
+            ]
+        ] in
+      unchanged (in_range space.stack address) (in_image address) refl refl
+
+  pub relocated : All (λ it. PointersApart (pointers_of it.contents)) (items mapped)
+      → IsRelocated mapped.process (pointers mapped)
+      (written_by_start mapped.program.offset (items mapped) mapped.holes)
+  relocated pointers_apart = record {
+    memory = main_memory;
+    are_bytes = are_bytes;
+    is_filled = is_filled pointers_apart;
+    is_unchanged = is_unchanged;
+  }

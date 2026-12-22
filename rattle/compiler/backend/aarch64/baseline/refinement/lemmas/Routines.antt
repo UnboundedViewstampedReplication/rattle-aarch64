@@ -1,0 +1,929 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the routines that copy and fill bytes do, for any caller.
+--
+-- The AArch64 variant of `codegen/baseline/refinement/lemmas/Routines.antt`, over the native machine.
+-- The routines return by `ret`, which reads `x30` and no memory.
+
+pub mod Few
+pub mod Ends
+pub mod Entered
+pub mod Bytes
+from A64.Base use load as native_load, stored as native_stored
+from A64Native.Chip64 use AllPass
+from A64Native.Kept64 use Kept64, kept
+from A64Native.Running use From, Goal, Runner, World, may_read
+from A64Native.Steps use
+    after_an_instruction, assume_words, forget_instruction, label_is_target, run, run_branch,
+    run_jump, run_ret, same_address
+from A64Small.Core64 use
+    Core64, byte_count, immediate_word, set_bytes, set_flags, set_register, wrap
+from A64Small.Flags64 use Flags64
+from A64Small.Machine64 use IsTarget
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use
+    Is, Label, Placement, RefersToLabel, label_address, ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Branch, Bits32, Below, Equal, Bits64, Bits8, Register, Ret, Width, X0, X1, X16, X17, X2, X3, X30, X9
+from Rattle.a64_assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Lemmas.Bytes use Writes
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    Advance, Align, AlignLong, AllBytes, CopyRoutine, FillRoutine, Piece, ReadPiece, Spread, Step,
+    Steps, UntilAligned, Way, WhileFits, WidePieces, WritePiece, down, fill, minus, narrow,
+    piece_bytes, up, wide
+from Rattle.x64_refinement.specs.Lemmas.Routines.Bytes use
+    Written, copies, each_copy, loads_old, nothing_written, repeated
+from Rattle.x64_refinement.specs.Lemmas.Routines.Ends use
+    edge, ends_whole, high_end, low_end, next_joins, next_start, starts_empty
+from Rattle.x64_refinement.specs.Lemmas.Routines.Few use
+    Block, blocks_join, byte_range, down_to, run_compare, run_few_bytes, same_load, stored_block,
+    up_to, written_block
+pub from Rattle.x64_refinement.specs.Lemmas.Routines.Few use CanLoad, run_load
+from RattleFunction.Operations use is_writable
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌ as IntN-+ℤ
+from RattleLanguage.Bytes use range
+from native.Bool use leb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Pieces
+
+has_size : (piece : Piece) → (1 ≤ piece_bytes piece) × (piece_bytes piece ≤ 32)
+has_size (narrow width) = omega only (byte_range width)
+has_size wide = omega only
+
+abbrev is_wide : Piece → Bool
+is_wide (narrow _) = false
+is_wide wide = true
+
+abbrev further : ℤ → ℤ
+further offset = IntN-+ℤ offset (pos 16)
+
+further_up : (k : ℕ) → further (pos k) ≡ pos (k + 16)
+further_up _ = refl
+
+further_down : (k : ℕ) → further (minus (k + 16)) ≡ minus k
+further_down zero = refl
+further_down (suc m) =
+    let past : leb (suc (m + 16)) 16 ≡ false = grind_qf in
+    let here : suc (m + 16) - suc 16 ≡ m = omega only in
+    ap (λ n. further (minus n)) {x = suc m + 16} {y = suc (m + 16)} (omega only)
+    ∙ ap (λ b. cond b (pos (16 - suc (m + 16))) (negsuc (suc (m + 16) - suc 16))) past
+    ∙ ap negsuc here
+
+-- A piece that starts at `address`, as the code writes it from a register that holds `x`.
+abbrev Points : Piece → (x : ℕ) → (offset : ℤ) → (address : ℕ) → Type 0
+Points (narrow _) x offset address = wrap (x + immediate_word offset) ≡ address
+Points wide x offset address =
+    (wrap (x + immediate_word offset) ≡ address)
+    × (wrap (x + immediate_word (further offset)) ≡ address + 16)
+
+points_up : (piece : Piece) (x k address : ℕ)
+    → (x + k ≡ address) × (address + piece_bytes piece < 2 ^ 64)
+    → Points piece x (pos k) address
+points_up (narrow width) x k _ fits =
+    up_to x k (omega only (fits, byte_range width)) ∙ fits.0
+points_up wide x k _ fits =
+    (up_to x k (omega only fits) ∙ fits.0,
+     ap (λ offset. wrap (x + immediate_word offset)) (further_up k)
+       ∙ up_to x (k + 16) (omega only fits)
+       ∙ omega only fits)
+
+points_down : (piece : Piece) (x k address : ℕ)
+    → (address + k ≡ x) × (piece_bytes piece ≤ k) × (x < 2 ^ 64)
+    → Points piece x (minus k) address
+points_down (narrow _) x k _ fits = down_to x k (omega only fits) ∙ omega only fits
+points_down wide x k _ fits =
+    (down_to x k (omega only fits) ∙ omega only fits,
+     ap (λ n. wrap (x + immediate_word (further (minus n)))) {x = k} {y = k - 16 + 16}
+         (omega only fits)
+       ∙ ap (λ offset. wrap (x + immediate_word offset)) (further_down (k - 16))
+       ∙ down_to x (k - 16) (omega only fits)
+       ∙ omega only fits)
+
+-- The state once a piece is read from `address`.
+abbrev read_into : Piece → (address : ℕ) → Core64 → Core64
+read_into (narrow width) address s =
+    set_register X9 (native_load (byte_count width) address s.bytes) s
+read_into wide address s =
+    set_register X17 (native_load 8 (address + 16 + 8) s.bytes)
+      (set_register X16 (native_load 8 (address + 16) s.bytes)
+        (set_register X3 (native_load 8 (address + 8) s.bytes)
+          (set_register X9 (native_load 8 address s.bytes) s)))
+
+-- The registers that a piece goes through hold these bytes.
+abbrev Carries : Piece → Core64 → (byte : (i : ℕ) → ℕ) → Type 0
+Carries (narrow width) s byte =
+    (i : ℕ) → i < byte_count width → word_bytes (s.register X9) i ≡ byte i
+Carries wide s byte =
+    ((i : ℕ) → i < 8 → word_bytes (s.register X9) i ≡ byte i)
+    × ((i : ℕ) → i < 8 → word_bytes (s.register X3) i ≡ byte (8 + i))
+    × ((i : ℕ) → i < 8 → word_bytes (s.register X16) i ≡ byte (16 + i))
+    × ((i : ℕ) → i < 8 → word_bytes (s.register X17) i ≡ byte (16 + (8 + i)))
+
+-- The two halves of a wide piece.
+low_half : {allows : (address : ℕ) → Bool} {a : ℕ}
+    → AllPass allows (range a 32) → AllPass allows (range a 16)
+low_half all = record {
+  each = λ x after before. all.each x after (omega only before);
+  is_low = omega only all.is_low;
+}
+
+high_half : {allows : (address : ℕ) → Bool} {a : ℕ}
+    → AllPass allows (range a 32) → AllPass allows (range (a + 16) 16)
+high_half all = record {
+  each = λ x after before. all.each x (omega only after) (omega only before);
+  is_low = omega only all.is_low;
+}
+
+-- ## What every routine does
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {from to : ℕ} where
+  run_read : {source size : ℕ} (piece : Piece) {offset : ℤ} (start : ℕ) (s : Core64)
+      → ReadPiece piece (record { base = X1; offset = offset }) at from to
+      → CanLoad w source size
+      → start + piece_bytes piece ≤ size
+      → Points piece (s.register X1) offset (source + start)
+      → From goal w to (read_into piece (source + start) s)
+      → From goal w from s
+  run_read (narrow width) start s code can_load fits points rest =
+      run_load start s code can_load fits points tt rest
+  run_read {source} {size} wide {offset = offset} start s code can_load fits points rest =
+      let is_low = can_load.is_low (omega only fits) in
+      let address = source + start in
+      let can_read : AllPass (may_read w) (range address 32) = record {
+        each = λ a after before. can_load.can_read a (omega only after) (omega only (before, fits));
+        is_low = omega only (is_low, fits);
+      } in
+      run code.first (tt, (λ same. absurd (omega only same), tt))
+        (subst⁻¹ (λ a. AllPass (may_read w) (range a 16)) points.0 (low_half can_read))
+        refl (
+        run code.rest (tt, (λ same. absurd (omega only same), tt))
+          (subst⁻¹ (λ a. AllPass (may_read w) (range a 16)) points.1 (high_half can_read))
+          refl (
+          subst⁻¹
+            (λ (ends : ℕ × ℕ). From goal w to
+              (set_register X17 (native_load 8 (ends.1 + 8) s.bytes)
+                (set_register X16 (native_load 8 ends.1 s.bytes)
+                  (set_register X3 (native_load 8 (ends.0 + 8) s.bytes)
+                    (set_register X9 (native_load 8 ends.0 s.bytes) s)))))
+            (ap (λ a. (a, wrap (s.register X1 + immediate_word (further offset)))) points.0
+              ∙ ap (λ b. (address, b)) points.1)
+            rest))
+
+  run_write : (piece : Piece) {offset : ℤ} (address : ℕ) (byte : (i : ℕ) → ℕ) (s : Core64)
+      → WritePiece piece (record { base = X0; offset = offset }) at from to
+      → Points piece (s.register X0) offset address
+      → AllPass (is_writable runner.setting w.memory w.touched) (range address (piece_bytes piece))
+      → Carries piece s byte
+      → ((bytes : ℕ → ℕ)
+          → Block address (piece_bytes piece) byte s.bytes bytes
+          → From goal w to (record s { bytes = bytes }))
+      → From goal w from s
+  run_write (narrow width) address byte s code points can_write carries rest =
+      run code tt
+        (subst⁻¹
+          (λ a. AllPass (is_writable runner.setting w.memory w.touched) (range a (byte_count width)))
+          points can_write)
+        refl
+        (subst⁻¹ (λ a. From goal w to (set_bytes (byte_count width) a (s.register X9) s)) points
+          (rest _
+            (stored_block (byte_count width) address (s.register X9) byte s.bytes carries)))
+  run_write wide {offset = offset} address byte s code points can_write carries rest =
+      let low0 = native_stored 8 address (s.register X9) s.bytes in
+      let low1 = native_stored 8 (address + 8) (s.register X3) low0 in
+      let high0 = native_stored 8 (address + 16) (s.register X16) low1 in
+      let high1 = native_stored 8 (address + 16 + 8) (s.register X17) high0 in
+      let low : Block address 16 byte s.bytes low1 =
+        blocks_join
+          (stored_block 8 address (s.register X9) byte s.bytes carries.0)
+          (stored_block 8 (address + 8) (s.register X3) (λ i. byte (8 + i)) low0 carries.1) in
+      let high : Block (address + 16) 16 (λ i. byte (16 + i)) low1 high1 =
+        blocks_join {byte = λ i. byte (16 + i)}
+          (stored_block 8 (address + 16) (s.register X16) (λ i. byte (16 + i)) low1 carries.2)
+          (stored_block 8 (address + 16 + 8) (s.register X17) (λ i. byte (16 + (8 + i))) high0
+            carries.3) in
+      run code.first (tt, tt)
+        (subst⁻¹ (λ a. AllPass (is_writable runner.setting w.memory w.touched) (range a 16))
+          points.0 (low_half can_write))
+        refl (
+        subst⁻¹
+          (λ a. From goal w code.middle
+            (set_bytes 8 (a + 8) (s.register X3) (set_bytes 8 a (s.register X9) s)))
+          points.0 (
+          run code.rest (tt, tt)
+            (subst⁻¹ (λ a. AllPass (is_writable runner.setting w.memory w.touched) (range a 16))
+              points.1 (high_half can_write))
+            refl (
+            subst⁻¹
+              (λ a. From goal w to
+                (set_bytes 8 (a + 8) (s.register X17)
+                  (set_bytes 8 a (s.register X16) (record s { bytes = low1 }))))
+              points.1
+              (rest high1 (blocks_join low high)))))
+
+-- The registers move on by `more` bytes of a range at `base`.
+mod _ (size more count done : ℕ) (s : Core64)
+    (fits : (count + more ≡ done) × (done ≤ size) × (0 < size)) (base : ℕ)
+    (is_low : 0 < size → (base + size ≤ 2 ^ 48)) where
+  pub moves_up : (r : Register)
+      → s.register r ≡ base + count → (s.register r + more) % 2 ^ 64 ≡ base + done
+  moves_up _ is_at = omega only (is_at, fits, is_low fits.2)
+
+  moves_down : (r : Register)
+      → s.register r ≡ base + (size - count)
+      → (s.register r + (2 ^ 64 - more % 2 ^ 64)) % 2 ^ 64 ≡ base + (size - done)
+  moves_down _ is_at = omega only (is_at, fits, is_low fits.2)
+
+  pub counts_down : s.register X2 + count ≡ size
+      → (s.register X2 + (2 ^ 64 - more % 2 ^ 64)) % 2 ^ 64 + done ≡ size
+  counts_down left = omega only (left, fits, is_low fits.2)
+
+-- ## Copying and filling
+
+mod _ (at : Placement) {runner : Runner at.image} (goal : Goal runner) (w : World runner)
+    (first : Core64) (target size back : ℕ) where
+  pub record IsCalled : Type 0 where
+    pub has_target : (first.register X0 ≡ target) × (first.register X2 ≡ size)
+    pub can_write : (a : ℕ)
+        → target ≤ a
+        → a < target + size
+        → is_writable runner.setting w.memory w.touched a ≡ true
+    pub is_low : 0 < size → (target + size ≤ 2 ^ 48)
+    pub returns : (first.register X30 ≡ back) × IsTarget back
+
+  -- It has returned, and each byte of the target is as this says.
+  abbrev pub Returns : (byte : (i : ℕ) → ℕ) → Type 0
+  Returns byte =
+      (t : Core64)
+      → kept t ≡ record (kept first) { bytes = t.bytes }
+      → Writes target size first.bytes t.bytes
+      → ((i : ℕ) → i < size → t.bytes (target + i) ≡ byte i)
+      → From goal w back t
+
+  -- The source is an address for a copy, and the byte for a fill.
+  mod _ (called : IsCalled) (source : ℕ) where
+    -- A copy reads each byte before it writes there.
+    abbrev CanGo : Way → Type 0
+    CanGo up = CanLoad w source size × ((target ≤ source) ⊎ (source + size ≤ target))
+    CanGo down = CanLoad w source size × (source ≤ target)
+    CanGo fill = source < 256
+
+    abbrev wanted : Way → (i : ℕ) → ℕ
+    wanted fill _ = source
+    wanted _ i = first.bytes (source + i) % 256
+
+    abbrev HasSource : Way → (count x1 x9 : ℕ) → Type 0
+    HasSource fill _ _ x9 = x9 ≡ repeated source
+    HasSource way count x1 _ = x1 ≡ source + edge way size count
+
+    -- A fill has its byte in the other registers of a wide piece too, while it writes from them.
+    abbrev HasSpread : (spreads : Bool) → Way → (x3 x16 x17 : ℕ) → Type 0
+    HasSpread false _ _ _ _ = Unit
+    HasSpread true fill x3 x16 x17 =
+        (x3 ≡ repeated source) × (x16 ≡ repeated source) × (x17 ≡ repeated source)
+    HasSpread true _ _ _ _ = Unit
+
+    -- The registers have counted `count` bytes, and `done` are written.
+    record Progress (way : Way) (spreads : Bool) (count done : ℕ) (t : Core64) : Type 0 where
+      counts : (t.register X0 ≡ target + edge way size count) × (t.register X2 + count ≡ size)
+      has_source : HasSource way count (t.register X1) (t.register X9)
+      has_spread : HasSpread spreads way (t.register X3) (t.register X16) (t.register X17)
+      keeps : kept t ≡ record (kept first) { bytes = t.bytes }
+      written :
+          Written target
+            (low_end way size done)
+            (high_end way size done)
+            (wanted way)
+            first.bytes t.bytes
+
+    abbrev Then : Way → (spreads : Bool) (count done pc : ℕ) → Type 0
+    Then way spreads count done pc =
+        (t : Core64) → Progress way spreads count done t → From goal w pc t
+
+    fills : (piece : Piece) (count done start : ℕ) (t : Core64)
+        → source < 256
+        → Progress fill (is_wide piece) count done t
+        → Carries piece t (λ i. wanted fill (start + i))
+    fills (narrow width) _ _ _ t is_byte progress = λ i is_within.
+        let same : t.register X9 ≡ copies 8 source = omega only (progress.has_source, is_byte) in
+        ap (λ word. word_bytes word i) same
+        ∙ each_copy 8 source i is_byte (omega only (is_within, byte_range width))
+    fills wide _ _ _ t is_byte progress =
+        let has : (word : ℕ) → word ≡ repeated source
+            → (i : ℕ) → i < 8 → word_bytes word i ≡ source =
+          λ word is i is_within.
+            let same : word ≡ copies 8 source = omega only (is, is_byte) in
+            ap (λ it. word_bytes it i) same ∙ each_copy 8 source i is_byte is_within in
+        (has _ progress.has_source, has _ progress.has_spread.0, has _ progress.has_spread.1,
+         has _ progress.has_spread.2)
+
+    -- What a copy has read is in the registers, as it was in the source at first.
+    copies_read : (piece : Piece) (start : ℕ) (now : ℕ → ℕ) (s : Core64) {low high : ℕ}
+        {byte : (i : ℕ) → ℕ}
+        → Written target low high byte first.bytes now
+        → s.bytes ≡ now
+        → (source + start + piece_bytes piece ≤ target + low)
+          ⊎ (target + high ≤ source + start)
+        → Carries piece (read_into piece (source + start) s)
+            (λ i. first.bytes (source + (start + i)) % 256)
+    copies_read piece start now s {low} {high} written same apart =
+        let has : (count from address : ℕ)
+            → (address ≡ source + start + from) × (from + count ≤ piece_bytes piece)
+            → (i j : ℕ) → (i < count) × (j ≡ from + i)
+            → word_bytes (native_load count address s.bytes) i ≡ first.bytes (source + (start + j)) % 256 =
+          λ count from address is i j within.
+            ap (λ word. word_bytes word i) (same_load count address s.bytes)
+            ∙ ap (λ bytes. word_bytes (load count address bytes) i) same
+            ∙ loads_old written address count (omega only (apart, is)) i within.0
+            ∙ ap (λ a. first.bytes a % 256) {x = address + i} {y = source + (start + j)}
+                (omega only (is, within)) in
+        (elim piece
+            as (λ p.
+              ((count from address : ℕ)
+                → (address ≡ source + start + from) × (from + count ≤ piece_bytes p)
+                → (i j : ℕ) → (i < count) × (j ≡ from + i)
+                → word_bytes (native_load count address s.bytes) i
+                  ≡ first.bytes (source + (start + j)) % 256)
+              → Carries p (read_into p (source + start) s)
+                  (λ i. first.bytes (source + (start + i)) % 256)) [
+              | narrow width ↦ λ each i is_within.
+                  each (byte_count width) 0 (source + start) (omega only) i i
+                    (is_within, omega only)
+              | wide ↦ λ each.
+                  (λ i within. each 8 0 (source + start) (omega only) i i (within, omega only),
+                   λ i within. each 8 8 (source + start + 8) (omega only) i (8 + i)
+                       (within, omega only),
+                   λ i within. each 8 16 (source + start + 16) (omega only) i (16 + i)
+                       (within, omega only),
+                   λ i within. each 8 (16 + 8) (source + start + 16 + 8) (omega only) i
+                       (16 + (8 + i)) (within, omega only))
+            ])
+          has
+
+    -- What a copy reads a piece into is no part of its progress.
+    after_read : (way : Way) (piece : Piece) (count done address : ℕ) (t : Core64)
+        → ¬ (way ≡ fill)
+        → Progress way (is_wide piece) count done t
+        → Progress way (is_wide piece) count done (read_into piece address t)
+    after_read fill _ _ _ _ _ never _ = absurd (never refl)
+    after_read up (narrow _) _ _ _ _ _ it = record {
+      counts = it.counts;
+      has_source = it.has_source;
+      has_spread = tt;
+      keeps = it.keeps;
+      written = it.written;
+    }
+    after_read up wide _ _ _ _ _ it = record {
+      counts = it.counts;
+      has_source = it.has_source;
+      has_spread = tt;
+      keeps = it.keeps;
+      written = it.written;
+    }
+    after_read down (narrow _) _ _ _ _ _ it = record {
+      counts = it.counts;
+      has_source = it.has_source;
+      has_spread = tt;
+      keeps = it.keeps;
+      written = it.written;
+    }
+    after_read down wide _ _ _ _ _ it = record {
+      counts = it.counts;
+      has_source = it.has_source;
+      has_spread = tt;
+      keeps = it.keeps;
+      written = it.written;
+    }
+
+    run_store : (way : Way) (piece : Piece) {offset : ℤ} (count done from to : ℕ) (s : Core64)
+        → WritePiece piece (record { base = X0; offset = offset }) at from to
+        → Progress way (is_wide piece) count done s
+        → done + piece_bytes piece ≤ size
+        → Points piece (s.register X0) offset
+            (target + next_start way size done (piece_bytes piece))
+        → Carries piece s (λ i. wanted way (next_start way size done (piece_bytes piece) + i))
+        → Then way (is_wide piece) count (done + piece_bytes piece) to
+        → From goal w from s
+    run_store way piece count done _ _ s code progress fits points carries rest =
+        let more = piece_bytes piece in
+        let start = next_start way size done more in
+        let (joins, is_inside) = next_joins way size done more fits in
+        let is_low = called.is_low (omega only (fits, has_size piece)) in
+        run_write piece (target + start) (λ i. wanted way (start + i)) s code points
+          (record {
+            each = λ a after before.
+                called.can_write a (omega only after) (omega only (before, is_inside));
+            is_low = omega only (is_low, is_inside);
+          })
+          carries
+          λ bytes block. rest _ (record {
+            counts = progress.counts;
+            has_source = progress.has_source;
+            has_spread = progress.has_spread;
+            keeps = ap (λ (k : Kept64). record k { bytes = bytes }) progress.keeps;
+            written = written_block progress.written start more _ _ joins block;
+          })
+
+    run_step : (way : Way) (piece : Piece) (count ahead done from to : ℕ) (s : Core64)
+        → Step way piece ahead at from to
+        → CanGo way
+        → Progress way (is_wide piece) count done s
+        → (count + ahead ≡ done) × (done + piece_bytes piece ≤ size)
+        → Then way (is_wide piece) count (done + piece_bytes piece) to
+        → From goal w from s
+    run_step up piece count ahead done _ _ s code (can_load, reads_first) progress fits rest =
+        let is_some : 0 < size = omega only (fits, has_size piece) in
+        let still = after_read up piece count done (source + done) s (cc only) progress in
+        run_read piece done s code.first can_load fits.1
+          (points_up piece (s.register X1) ahead (source + done)
+            (omega only (progress.has_source, fits),
+             omega only (fits, can_load.is_low is_some)))
+          (run_store up piece count done _ _ _ code.rest still fits.1
+            (points_up piece _ ahead (target + done)
+              (omega only (still.counts, fits), omega only (fits, called.is_low is_some)))
+            (copies_read piece done s.bytes s progress.written refl
+              (omega only (reads_first, fits)))
+            rest)
+    run_step down piece count ahead done _ _ s code (can_load, is_below) progress fits rest =
+        let more = piece_bytes piece in
+        let start = size - (done + more) in
+        let is_some : 0 < size = omega only (fits, has_size piece) in
+        let still = after_read down piece count done (source + start) s (cc only) progress in
+        run_read piece start s code.first can_load (omega only fits)
+          (points_down piece (s.register X1) (ahead + more) (source + start)
+            (omega only (progress.has_source, fits),
+             omega only,
+             omega only (progress.has_source, fits, can_load.is_low is_some)))
+          (run_store down piece count done _ _ _ code.rest still fits.1
+            (points_down piece _ (ahead + more) (target + start)
+              (omega only (still.counts, fits),
+               omega only,
+               omega only (still.counts, fits, called.is_low is_some)))
+            (copies_read piece start s.bytes s progress.written refl
+              (omega only (is_below, fits)))
+            rest)
+    run_step fill piece count ahead done _ _ s code is_byte progress fits rest =
+        let is_some : 0 < size = omega only (fits, has_size piece) in
+        run_store fill piece count done _ _ s code progress fits.1
+          (points_up piece (s.register X0) ahead (target + done)
+            (omega only (progress.counts, fits), omega only (fits, called.is_low is_some)))
+          (fills piece count done done s is_byte progress) rest
+
+    run_steps : (way : Way) (piece : Piece) (steps count ahead done last from to : ℕ) (s : Core64)
+        → Steps way piece steps ahead at from to
+        → CanGo way
+        → Progress way (is_wide piece) count done s
+        → (count + ahead ≡ done) × (done + steps * piece_bytes piece ≡ last) × (last ≤ size)
+        → Then way (is_wide piece) count last to
+        → From goal w from s
+    run_steps way piece zero count _ done last _ _ s code _ progress fits rest =
+        let is_last : done ≡ last = omega only fits in
+        same_address code
+          (rest s (subst (λ n. Progress way (is_wide piece) count n s) is_last progress))
+    run_steps way piece (suc steps) count ahead done last _ to s code can_go progress fits rest =
+        run_step way piece count ahead done _ _ s code.first can_go progress (omega only fits)
+          λ t further.
+            run_steps way piece steps count _ _ last _ to t code.rest can_go further
+              (omega only fits) rest
+
+    run_advance : (way : Way) (spreads : Bool) (more count done from to : ℕ) (s : Core64)
+        → Advance way more at from to
+        → CanGo way
+        → Progress way spreads count done s
+        → (count + more ≡ done) × (done ≤ size) × (0 < size)
+        → Then way spreads done done to
+        → From goal w from s
+    run_advance up _ more count done _ _ s code (can_load, _) progress fits rest =
+        let moves = moves_up size more count done s fits in
+        run code.first.first tt tt refl (
+          run code.first.rest tt tt refl (
+            run code.rest tt tt refl (
+              rest _ (record {
+                counts = (moves target called.is_low X0 progress.counts.0,
+                    counts_down size more count done s fits target called.is_low progress.counts.1);
+                has_source = moves source can_load.is_low X1 progress.has_source;
+                has_spread = progress.has_spread;
+                keeps = progress.keeps;
+                written = progress.written;
+              }))))
+    run_advance down _ more count done _ _ s code (can_load, _) progress fits rest =
+        let moves = moves_down size more count done s fits in
+        run code.first.first tt tt refl (
+          run code.first.rest tt tt refl (
+            run code.rest tt tt refl (
+              rest _ (record {
+                counts = (moves target called.is_low X0 progress.counts.0,
+                    counts_down size more count done s fits target called.is_low progress.counts.1);
+                has_source = moves source can_load.is_low X1 progress.has_source;
+                has_spread = progress.has_spread;
+                keeps = progress.keeps;
+                written = progress.written;
+              }))))
+    run_advance fill _ more count done _ _ s code _ progress fits rest =
+        let moves = moves_up size more count done s fits in
+        run code.first tt tt refl (
+          run code.rest tt tt refl (
+            rest _ (record {
+                counts = (moves target called.is_low X0 progress.counts.0,
+                    counts_down size more count done s fits target called.is_low progress.counts.1);
+                has_source = progress.has_source;
+                has_spread = progress.has_spread;
+                keeps = progress.keeps;
+                written = progress.written;
+              })))
+
+    run_spread : (way : Way) (count from to : ℕ)
+        → Spread way at from to
+        → Then way true count count to
+        → Then way false count count from
+    run_spread fill _ _ _ code rest s progress = run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          run code.rest.rest tt tt refl (
+            rest _ (record {
+              counts = progress.counts;
+              has_source = progress.has_source;
+              has_spread = (progress.has_source, progress.has_source, progress.has_source);
+              keeps = progress.keeps;
+              written = progress.written;
+            }))))
+    run_spread up _ _ _ code rest s progress = same_address code (
+        rest s (record {
+          counts = progress.counts;
+          has_source = progress.has_source;
+          has_spread = tt;
+          keeps = progress.keeps;
+          written = progress.written;
+        }))
+    run_spread down _ _ _ code rest s progress = same_address code (
+        rest s (record {
+          counts = progress.counts;
+          has_source = progress.has_source;
+          has_spread = tt;
+          keeps = progress.keeps;
+          written = progress.written;
+        }))
+
+    jump : {label : Label} {from to : ℕ} {s : Core64}
+        → RefersToLabel Branch label at from to
+        → From (after_an_instruction goal) w (label_address at label) s
+        → From goal w from s
+    jump {label} code rest =
+        same_address code.first (run_jump code.rest (label_is_target at label) rest)
+
+    mod _ (way : Way) (can_go : CanGo way) where
+      run_turns : (piece : Piece) (steps from to : ℕ)
+          → WhileFits way piece steps at from to
+          → (0 < steps * piece_bytes piece) × (steps * piece_bytes piece < 4096)
+          → ((count : ℕ)
+              → size < count + steps * piece_bytes piece
+              → Then way (is_wide piece) count count to)
+          → (turns count : ℕ) → size < count + turns
+          → Then way (is_wide piece) count count from
+      run_turns _ _ _ _ _ _ _ zero _ has_turns _ progress =
+          absurd (omega only (has_turns, progress.counts.1))
+      run_turns piece steps from to code is_some rest (suc turns) count has_turns s progress =
+          let more = steps * piece_bytes piece in
+          let parts = code.code.code in
+          let turn = parts.rest.rest in
+          let ending = turn.rest.rest in
+          let left = progress.counts.1 in
+          same_address parts.first.0 (
+            run_compare X2 more parts.rest.first.first is_some.1 (
+              run_branch {c = Below} parts.rest.first.rest (label_is_target at code.code.label) refl
+                (λ is_short. same_address (ending.rest.0 ∙ sym ending.rest.1) (
+                  rest count (omega only ((ltb-eq-true_iff (s.register X2) more).0 is_short, left))
+                    _
+                    (record {
+                      counts = progress.counts;
+                      has_source = progress.has_source;
+                      has_spread = progress.has_spread;
+                      keeps = progress.keeps;
+                      written = progress.written;
+                    })))
+                λ does_fit.
+                  let fits : count + more ≤ size =
+                    omega only ((ltb-eq-false_iff (s.register X2) more).0 does_fit, left) in
+                  run_steps way piece steps count 0 count (count + more) _ _ _ turn.first can_go
+                    (record {
+                      counts = progress.counts;
+                      has_source = progress.has_source;
+                      has_spread = progress.has_spread;
+                      keeps = progress.keeps;
+                      written = progress.written;
+                    })
+                    (omega only, refl, fits)
+                    λ t stepped.
+                      run_advance way _ more count (count + more) _ _ t turn.rest.first can_go
+                        stepped (refl, fits, omega only (fits, is_some.0))
+                        λ u advanced. jump ending.first (
+                          forget_instruction (
+                            same_address (sym parts.first.1) (
+                              run_turns piece steps from to code is_some rest turns (count + more)
+                                (omega only (has_turns, is_some.0)) u advanced)))))
+
+      run_while_fits : (piece : Piece) (steps from to : ℕ)
+          → WhileFits way piece steps at from to
+          → (0 < steps * piece_bytes piece) × (steps * piece_bytes piece < 4096)
+          → ((count : ℕ)
+              → size < count + steps * piece_bytes piece
+              → Then way (is_wide piece) count count to)
+          → (count : ℕ) → Then way (is_wide piece) count count from
+      run_while_fits piece steps from to code is_some rest count =
+          run_turns piece steps from to code is_some rest (suc size) count (omega only)
+
+      -- It may stop at any turn, so the mask needs no proof.
+      run_until_aligned : (width : Width) (mask from to : ℕ)
+          → UntilAligned way width mask at from to
+          → ((count : ℕ) → Then way false count count to)
+          → (turns count : ℕ) → size < count + turns
+          → Then way false count count from
+      run_until_aligned _ _ _ _ _ _ zero _ has_turns _ progress =
+          absurd (omega only (has_turns, progress.counts.1))
+      run_until_aligned width mask from to code rest (suc turns) count has_turns s progress =
+          let more = byte_count width in
+          let parts = code.code.code in
+          let test = parts.rest.rest in
+          let turn = test.rest.rest.rest in
+          let ending = turn.rest.rest in
+          let at_end = ending.rest.0 ∙ sym ending.rest.1 in
+          same_address parts.first.0 (
+            run_compare X2 more parts.rest.first.first (omega only (byte_range width)) (
+              run_branch {c = Below} parts.rest.first.rest (label_is_target at code.code.label) refl
+                (λ _. same_address at_end (rest count _ (record {
+                    counts = progress.counts;
+                    has_source = progress.has_source;
+                    has_spread = progress.has_spread;
+                    keeps = progress.keeps;
+                    written = progress.written;
+                  })))
+                λ is_long.
+                  let fits : count + more ≤ size =
+                    omega only ((ltb-eq-false_iff (s.register X2) more).0 is_long,
+                      progress.counts.1, byte_range width) in
+                  run test.first tt tt refl (
+                    run test.rest.first tt tt refl (
+                      run_branch {c = Equal} test.rest.rest.first (label_is_target at code.code.label) refl
+                        (λ _. same_address at_end (rest count _ (record {
+                            counts = progress.counts;
+                            has_source = progress.has_source;
+                            has_spread = progress.has_spread;
+                            keeps = progress.keeps;
+                            written = progress.written;
+                          })))
+                        λ _.
+                          run_step way (narrow width) count 0 count _ _ _ turn.first can_go
+                            (record {
+                              counts = progress.counts;
+                              has_source = progress.has_source;
+                              has_spread = progress.has_spread;
+                              keeps = progress.keeps;
+                              written = progress.written;
+                            })
+                            (omega only, fits)
+                            λ t stepped.
+                              run_advance way _ more count (count + more) _ _ t turn.rest.first
+                                can_go stepped
+                                (refl, fits, omega only (fits, byte_range width))
+                                λ u advanced. jump ending.first (
+                                  forget_instruction (
+                                    same_address (sym parts.first.1) (
+                                      run_until_aligned width mask from to code rest turns
+                                        (count + more)
+                                        (omega only (has_turns, byte_range width)) u
+                                        advanced)))))))
+
+      run_long : (from to : ℕ)
+          → AlignLong way at from to
+          → ((count : ℕ) → Then way false count count to)
+          → Then way false 0 0 from
+      run_long _ _ code rest s progress =
+          let parts = code.code in
+          let ending = parts.rest.rest.rest in
+          let still : (flags : Flags64) → Progress way false 0 0 (set_flags flags s) = λ _. record {
+            counts = progress.counts;
+            has_source = progress.has_source;
+            has_spread = progress.has_spread;
+            keeps = progress.keeps;
+            written = progress.written;
+          } in
+          run parts.first.first tt tt refl (
+            run_branch {c = Below} parts.first.rest (label_is_target at code.label) refl
+              (λ _. same_address (ending.0 ∙ sym ending.1) (rest 0 _ (still _)))
+              λ _.
+                run_until_aligned Bits8 7 _ _ parts.rest.first
+                  (λ bytes.
+                    run_until_aligned Bits64 31 _ _ parts.rest.rest.first
+                      (λ words t aligned. same_address ending.0 (rest words t aligned)) (suc size)
+                      bytes (omega only))
+                  (suc size) 0 (omega only) _ (still _))
+
+    run_align : (way : Way)
+        → CanGo way
+        → (from to : ℕ) → Align way at from to
+        → ((count : ℕ) → Then way false count count to)
+        → Then way false 0 0 from
+    run_align up can_go from to code = run_long up can_go from to code
+    run_align down can_go _ _ code = λ rest s progress.
+        let test = code.code in
+        let ending = test.rest.rest.rest.rest in
+        run test.first tt tt refl (
+          run test.rest.first tt tt refl (
+            run_branch {c = Equal} test.rest.rest.first (label_is_target at code.label) refl
+              (λ _. same_address (ending.0 ∙ sym ending.1) (
+                rest 0 _ (record {
+                  counts = progress.counts;
+                  has_source = progress.has_source;
+                  has_spread = progress.has_spread;
+                  keeps = progress.keeps;
+                  written = progress.written;
+                })))
+              λ _.
+                run_long down can_go _ _ test.rest.rest.rest.first
+                  (λ count t aligned. same_address ending.0 (rest count t aligned)) _
+                  (record {
+                    counts = progress.counts;
+                    has_source = progress.has_source;
+                    has_spread = progress.has_spread;
+                    keeps = progress.keeps;
+                    written = progress.written;
+                  })))
+    run_align fill can_go from to code = run_long fill can_go from to code
+
+    run_return : (way : Way) (done from to : ℕ) (t : Core64)
+        → Is Ret at from to
+        → Returns (wanted way)
+        → done ≡ size
+        → kept t ≡ record (kept first) { bytes = t.bytes }
+        → Written target
+            (low_end way size done)
+            (high_end way size done)
+            (wanted way)
+            first.bytes t.bytes
+        → From goal w from t
+    run_return way done _ _ t code rest is_over keeps written =
+        let ends = ends_whole way size done (omega only is_over) in
+        let writes : Writes target size first.bytes t.bytes = record {
+          keeps = λ a outside. written.keeps a (omega only (outside, ends));
+        } in
+        let goes_back : t.register X30 ≡ back =
+          ap (λ (k : Kept64). k.x30) keeps ∙ called.returns.0 in
+        run_ret code (subst⁻¹ IsTarget goes_back called.returns.1) (
+          forget_instruction (
+            same_address (sym goes_back) (
+              rest _ keeps writes
+                λ i is_inside. written.each i (omega only ends) (omega only (ends, is_inside)))))
+
+    mod _ (way : Way) (can_go : CanGo way) where
+      run_wide_pieces : (from to : ℕ)
+          → WidePieces way at from to
+          → ((count : ℕ) → Then way false count count to)
+          → Then way false 0 0 from
+      run_wide_pieces _ _ code rest s progress =
+          let parts = code.code in
+          let loops = parts.rest.rest.rest in
+          let ending = loops.rest.rest in
+          let still : (flags : Flags64) → Progress way false 0 0 (set_flags flags s) = λ _. record {
+            counts = progress.counts;
+            has_source = progress.has_source;
+            has_spread = progress.has_spread;
+            keeps = progress.keeps;
+            written = progress.written;
+          } in
+          run_compare X2 32 parts.first.first (omega only) (
+            run_branch {c = Below} parts.first.rest (label_is_target at code.label) refl
+              (λ _. same_address (ending.0 ∙ sym ending.1) (rest 0 _ (still _)))
+              λ _.
+                run_align way can_go _ _ parts.rest.first
+                  (λ words. run_spread way words _ _ parts.rest.rest.first (
+                    run_while_fits way can_go wide 4 _ _ loops.first (omega only, omega only)
+                      (λ fours _.
+                        run_while_fits way can_go wide 1 _ _ loops.rest.first
+                          (omega only, omega only)
+                          (λ count _ t last. same_address ending.0 (
+                              rest count _ (record {
+                                counts = last.counts;
+                                has_source = last.has_source;
+                                has_spread = tt;
+                                keeps = last.keeps;
+                                written = last.written;
+                              })))
+                          fours)
+                      words))
+                  _ (still _))
+
+      run_all_bytes :
+          (from to : ℕ) → AllBytes way at from to → Returns (wanted way) → Then way false 0 0 from
+      run_all_bytes _ _ code rest = run_wide_pieces _ _ code.first λ wides.
+          run_while_fits way can_go (narrow Bits64) 1 _ _ code.rest.first (omega only, omega only)
+            (λ words _.
+              run_while_fits way can_go (narrow Bits32) 1 _ _ code.rest.rest.first (omega only, omega only)
+                (λ halves _.
+                  run_while_fits way can_go (narrow Bits8) 1 _ _ code.rest.rest.rest.first
+                    (omega only, omega only)
+                    (λ count is_over t progress.
+                      run_return way count _ _ t code.rest.rest.rest.rest rest
+                        (omega only (is_over, progress.counts.1)) progress.keeps progress.written)
+                    halves)
+                words)
+            wides
+
+      untouched :
+          Written target
+            (low_end way size 0)
+            (high_end way size 0)
+            (wanted way)
+            first.bytes first.bytes
+      untouched = nothing_written _ _ _ _ _ (starts_empty way size)
+
+  pub run_copy_routine : (source from to : ℕ)
+      → CopyRoutine at from to
+      → IsCalled
+      → first.register X1 ≡ source
+      → ((a : ℕ) → source ≤ a → a < source + size → may_read w a ≡ true)
+      → (0 < size → (source + size ≤ 2 ^ 48))
+      → Returns (λ i. first.bytes (source + i) % 256)
+      → From goal w from first
+  run_copy_routine source from to code called has_source can_read is_low rest =
+      let can_load : CanLoad w source size = record { can_read = can_read; is_low = is_low } in
+      run_few_bytes at goal w first target source size can_load (called.can_write, called.is_low)
+        (λ t at_return next code. run_return called source up size at_return next t code rest refl)
+        _ _ code.code.first (called.has_target.0, has_source, called.has_target.1)
+        λ _. assume_words λ words.
+          let parts = code.code.rest in
+          let choice = parts.rest.rest.rest in
+          let downward = choice.rest in
+          let registers : (first.register X0 ≡ target)
+              × (first.register X1 ≡ source)
+              × (first.register X2 ≡ size) =
+            (called.has_target.0, has_source, called.has_target.1) in
+          let are_words : (first.register X0 < 2 ^ 64) × (first.register X1 < 2 ^ 64) =
+            (words.register X0, words.register X1) in
+          let apart = (first.register X0 + (2 ^ 64 - first.register X1 % 2 ^ 64)) % 2 ^ 64 in
+          run parts.first tt tt refl (
+            run parts.rest.first tt tt refl (
+              run_branch {c = Below} parts.rest.rest.first (label_is_target at code.label) refl
+                (λ is_inside.
+                  let is_less : apart < size =
+                    omega only ((ltb-eq-true_iff apart (first.register X2)).0 is_inside, registers) in
+                  let is_some : 0 < size = omega only is_less in
+                  let are_low : (target + size ≤ 2 ^ 48) × (source + size ≤ 2 ^ 48) =
+                    (called.is_low is_some, is_low is_some) in
+                  let can_go : CanGo called source down =
+                    (can_load, omega only (is_less, registers, are_low)) in
+                  same_address (downward.first.0 ∙ sym downward.first.1) (
+                    run downward.rest.first tt tt refl (
+                      run downward.rest.rest.first tt tt refl (
+                        run_all_bytes called source down can_go _ _ downward.rest.rest.rest rest _
+                          (record {
+                            counts = (omega only (registers, are_low),
+                                omega only registers);
+                            has_source = omega only (registers, are_low);
+                            has_spread = tt;
+                            keeps = refl;
+                            written = untouched called source down can_go;
+                          })))))
+                λ is_apart.
+                  let is_more : size ≤ apart =
+                    omega only ((ltb-eq-false_iff apart (first.register X2)).0 is_apart, registers)
+                  in
+                  let can_go : CanGo called source up =
+                    (can_load, omega only (is_more, registers, are_words)) in
+                  run_all_bytes called source up can_go _ _ choice.first rest _ (record {
+                    counts = omega only registers;
+                    has_source = omega only registers;
+                    has_spread = tt;
+                    keeps = refl;
+                    written = untouched called source up can_go;
+                  })))
+
+  pub run_fill_routine : (byte from to : ℕ)
+      → FillRoutine at from to
+      → IsCalled
+      → (first.register X1 ≡ byte) × byte < 256
+      → Returns (λ _. byte)
+      → From goal w from first
+  run_fill_routine byte from to code called has_byte rest =
+      -- `LoadConstant x16 0x0101010101010101`: a `movz` and three `movk`.
+      let constant = code.first in
+      let third = constant.rest.first in
+      let second = third.first in
+      let first_part = second.first in
+      run constant.first tt tt refl (
+        same_address (first_part.rest ∙ first_part.first) (
+          run second.rest tt tt refl (
+            run third.rest tt tt refl (
+              run constant.rest.rest tt tt refl (
+                run code.rest.first tt tt refl (
+                  run_all_bytes called byte fill has_byte.1 _ _ code.rest.rest rest _ (record {
+                    counts = omega only called.has_target;
+                    has_source = ap repeated has_byte.0;
+                    has_spread = tt;
+                    keeps = refl;
+                    written = untouched called byte fill has_byte.1;
+                  })))))))

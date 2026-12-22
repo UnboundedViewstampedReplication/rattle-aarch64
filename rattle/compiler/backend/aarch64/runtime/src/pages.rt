@@ -1,0 +1,245 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mapping, unmapping and remapping memory. A page has 4096 bytes, and a huge page 2 MiB, as on x86-64.
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Meets };
+ghost { use Rattle.runtime.specs.Routines as spec };
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+
+use crate::linux::{self, SYS_MADVISE, SYS_MMAP, SYS_MREMAP, SYS_MUNMAP};
+use crate::{ops, slots};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{Alu, AluImm, Mov, Ret, Select, ShiftImm};
+use a64_assembler::Register::{Sp, X0, X1, X2, X3, X4, X5, X9, X10};
+use a64_assembler::{AluOp, Assembler, RelativeOp, ShiftOp};
+use object::Code;
+
+/// The user space of AArch64 Linux has 48 bits, and a mapping that is larger than it is refused
+/// whatever Linux overcommits. This is the runtime's own bound: the most that a stack size is lowered
+/// to, so that its sum with the locals can't wrap, and the most that the room for tables is.
+pub const ADDRESS_SPACE_BYTES: u64 = 1 << 48;
+
+/// The language's number, which it takes from x86-64's 47 bits (`bytes_for` of `Budget.antt`, and the
+/// remap rule of `Stubs.antt`): a stack size above `LANGUAGE_BYTES` counts as zero, "which Linux
+/// rejects outright", and a mapping grows in place only if it ends below it. Linux here would allow
+/// more, and the runtime does what the language says: `map` and `spawn` refuse a size above it
+/// without asking, and `remap` keeps its check against it.
+pub const LANGUAGE_BYTES: u64 = (1 << 47) - 8192;
+
+const PROT_READ_WRITE: u64 = 0x3;
+
+pub const MAP_PRIVATE_ANONYMOUS: u64 = 0x22;
+
+const MAP_STACK: u64 = 0x2_0000;
+
+const MREMAP_MAYMOVE: u64 = 1;
+
+const MADV_DONTNEED: u64 = 4;
+
+const MADV_HUGEPAGE: u64 = 14;
+
+const MADV_NOHUGEPAGE: u64 = 15;
+
+const HUGE_PAGE_BYTES: u64 = 0x20_0000;
+
+/// Shifting a multiple of a quarter of a huge page left by this leaves zero.
+const ABOVE_QUARTER_BITS: u8 = 45;
+
+/// Threads take turns to unmap, but may discard side by side. That repays a call from this size on.
+const FEWEST_DISCARDED_BYTES: u64 = 0x4_0000;
+
+const NO_FILE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// `fn(size: u64) -> *mut u8`, which is null if Linux refuses, or isn't asked because the size is
+/// above `LANGUAGE_BYTES`, which the budget counts as nothing. A size of one huge page asks for
+/// that. Other multiples of a quarter of one take what Linux gives, and the rest decline.
+pub fn map<level l>(reserve: i32) -> Code
+where
+    l >= 1,
+    logic l
+    ensures meets { Meets result (spec.MapCode reserve) }
+{
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+
+    asm.emit(Mov(X1, X0));
+    at_least_one_byte(&mut asm);
+    ops::constant(&mut asm, X9, LANGUAGE_BYTES);
+    ops::compare_registers(&mut asm, X1, X9);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), to_failed);
+    call_mmap(&mut asm, MAP_PRIVATE_ANONYMOUS);
+    linux::jump_if_failed(&mut asm, to_failed);
+    advise_on_huge_pages(&mut asm);
+    asm.emit(Ret);
+
+    asm.bind(failed);
+    slots::make_room(&mut asm, reserve);
+    ops::constant(&mut asm, X9, 0);
+    asm.emit(Ret);
+
+    crate::finished(&asm)
+}
+
+/// For the `x1` bytes at `x9`, which it keeps. It is only advice, so a refusal doesn't matter.
+fn advise_on_huge_pages(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.AdvisesOnHugePages }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Mov(X2, X1));
+    asm.emit(ShiftImm(ShiftOp::Left, X2, X2, ABOVE_QUARTER_BITS));
+    ops::constant(asm, X10, HUGE_PAGE_BYTES);
+    ops::compare_registers(asm, X1, X10);
+    asm.emit(Select(Condition::Equal, X2, X1, X2));
+    asm.jump(RelativeOp::BranchIfZero(X2), to_done);
+
+    ops::constant(asm, X2, MADV_NOHUGEPAGE);
+    ops::constant(asm, X4, MADV_HUGEPAGE);
+    ops::compare_registers(asm, X1, X10);
+    asm.emit(Select(Condition::Equal, X2, X4, X2));
+
+    // Linux gives its answer in `x0`, so the address stays in `x9`.
+    asm.emit(Mov(X0, X9));
+    linux::raw_call(asm, SYS_MADVISE);
+    asm.bind(done);
+}
+
+/// `fn(start: *mut u8, size: u64)`. If Linux refuses, the pages leak. A size of 0 does nothing, so
+/// an empty mapping's page leaks too.
+pub fn unmap<level l>() -> Code
+where
+    l >= 1,
+    logic l
+    ensures meets { Meets result spec.UnmapCode }
+{
+    let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let small = asm.new_label();
+    let to_small = small.label();
+
+    asm.jump(RelativeOp::BranchIfZero(X1), to_done);
+    ops::compare(&mut asm, X1, FEWEST_DISCARDED_BYTES as i32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_small);
+
+    // Linux gives its answer in `x0`, so the start is kept in another register.
+    asm.emit(Mov(X10, X0));
+    ops::constant(&mut asm, X2, MADV_DONTNEED);
+    linux::raw_call(&mut asm, SYS_MADVISE);
+    asm.emit(Mov(X0, X10));
+
+    asm.bind(small);
+    linux::call(&mut asm, SYS_MUNMAP);
+
+    asm.bind(done);
+    asm.emit(Ret);
+
+    crate::finished(&asm)
+}
+
+/// `fn(start: *mut u8, size: u64, new_size: u64) -> *mut u8`, which is null if Linux refuses or
+/// isn't asked.
+pub fn remap<level l>() -> Code
+where
+    l >= 1,
+    logic l
+    ensures meets { Meets result spec.RemapCode }
+{
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+
+    // It neither shrinks a mapping nor grows an empty one.
+    asm.jump(RelativeOp::BranchIfZero(X1), to_failed);
+    ops::compare_registers(&mut asm, X1, X2);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), to_failed);
+
+    ops::constant(&mut asm, X9, LANGUAGE_BYTES);
+    ops::compare_registers(&mut asm, X2, X9);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), to_failed);
+
+    // The pages have to end below 2^47, as the language has it.
+    // The start has to be below that: a pointer at `sp` is in the caller's own stack, so it is no
+    // block of the heap, and refusing it changes nothing for a real program. Without it the theorem
+    // would need the caller's `sp` to be below the stack's end.
+    asm.emit(Alu(AluOp::Sub, X9, X9, X2));
+    asm.emit(Mov(X10, Sp));
+    ops::compare_registers(&mut asm, X9, X10);
+    asm.emit(Select(Condition::Below, X9, X10, X9));
+    ops::compare_registers(&mut asm, X0, X9);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_failed);
+
+    ops::constant(&mut asm, X3, MREMAP_MAYMOVE);
+    linux::call(&mut asm, SYS_MREMAP);
+    linux::jump_if_failed(&mut asm, to_failed);
+    asm.emit(Ret);
+
+    asm.bind(failed);
+    ops::constant(&mut asm, X9, 0);
+    asm.emit(Ret);
+
+    crate::finished(&asm)
+}
+
+/// MIR allows an empty mapping and Linux doesn't, so this turns a 0 in `x1` into a 1.
+fn at_least_one_byte(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.AtLeastOneByte }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.jump(RelativeOp::BranchIfNonzero(X1), to_done);
+    ops::constant(asm, X1, 1);
+    asm.bind(done);
+}
+
+/// Asks for `x1` bytes of zeros, anywhere. The address is in `x9`, or an error.
+pub fn call_mmap(asm: &mut Assembler, flags: u64)
+    ensures appends { Appends asm.old asm.new (spec.CallsMmap flags) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::constant(asm, X0, 0);
+    ops::constant(asm, X2, PROT_READ_WRITE);
+    ops::constant(asm, X3, flags);
+    ops::constant(asm, X4, NO_FILE);
+    ops::constant(asm, X5, 0);
+    linux::call(asm, SYS_MMAP);
+}
+
+/// The same with no huge pages, or a stack's first byte could take 2 MiB.
+pub fn map_stack(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.MapsStack }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    call_mmap(asm, MAP_PRIVATE_ANONYMOUS + MAP_STACK);
+}
+
+/// Rounds `x1` up to whole pages.
+pub fn round_up_to_pages(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.RoundsUpToPages }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(AluImm(AluOp::Add, X1, X1, 4095, false));
+    round_down_to_pages(asm);
+}
+
+/// Rounds `x1` down to whole pages.
+pub fn round_down_to_pages(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.RoundsDownToPages }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(ShiftImm(ShiftOp::Right, X1, X1, 12));
+    asm.emit(ShiftImm(ShiftOp::Left, X1, X1, 12));
+}

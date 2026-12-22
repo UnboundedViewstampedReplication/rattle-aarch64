@@ -1,0 +1,184 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds the runtime twin's object, as the compiler would, and writes it as assembly text for the GNU
+//! assembler, so that C programs can link the routines and run them. Run it in a folder where it may
+//! make `out/`.
+//!
+//! A routine's label is `rt` and its name, such as `rt_start` and `rt_stat`. A symbol that the object
+//! doesn't define is named by its kind: `m_LoadAddress` for a marker, and `main_fn` for `main`. The
+//! C tests define those.
+
+use a64_assembler::{Assembler, Instruction, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Field, Object, Runtime, Symbol};
+use runtime::{Calls, Fills, RuntimeConfig, Starter, helpers};
+use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
+use std::fs;
+
+fn name_of(declaration: &Declaration) -> String {
+    declaration.name().0.clone()
+}
+
+fn fallback(symbol: Symbol) -> String {
+    match symbol {
+        Symbol::Marker(marker) => format!("m_{marker:?}"),
+        Symbol::Function(_) => "main_fn".to_string(),
+        Symbol::Static(id) => format!("static_{:x}", id.to_bits()),
+        Symbol::Shortcut(id) => format!("shortcut_{:x}", id.to_bits()),
+        Symbol::Recipe(id) => format!("recipe_{:x}", id.to_bits()),
+        Symbol::Runtime(Runtime::Table(n)) => format!("table_{n}"),
+        other => format!("unknown_{other:?}").replace(['(', ')', ' ', '{', '}', ':'], "_"),
+    }
+}
+
+/// The whole object as assembly text. An instruction with a relocation is written with its symbol,
+/// and the rest are words.
+fn assembly(object: &Object) -> String {
+    let mut labels: HashMap<Symbol, String> = HashMap::new();
+    for definition in &object.definitions {
+        let declaration = &definition.declaration;
+        labels.insert(declaration.symbol(), format!("rt{}", name_of(declaration)));
+    }
+    let label = |symbol: Symbol| labels.get(&symbol).cloned().unwrap_or_else(|| fallback(symbol));
+    let mut out = String::new();
+    for definition in &object.definitions {
+        let name = label(definition.declaration.symbol());
+        match &definition.contents {
+            Contents::Code(code) => {
+                let bytes = code.bytes();
+                assert!(bytes.len() % 4 == 0, "{name} has {} bytes", bytes.len());
+                writeln!(out, "    .text\n    .balign 16\n    .globl {name}\n{name}:").unwrap();
+                if name == "rt_ignore_action" {
+                    let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+                    writeln!(out, "    .byte {}", list.join(",")).unwrap();
+                    continue;
+                }
+                let mut relocations: HashMap<u32, (Field, Symbol)> = HashMap::new();
+                for r in code.relocations() {
+                    relocations.insert(r.offset(), (r.field(), r.target()));
+                }
+                for (i, w) in bytes.chunks(4).enumerate() {
+                    let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                    let (d, n) = (word & 31, (word >> 5) & 31);
+                    match relocations.get(&((i * 4) as u32)) {
+                        Some((Field::Branch26, t)) => {
+                            let op = if word >> 26 == 0x25 { "bl" } else { "b" };
+                            writeln!(out, "    {op} {}", label(*t)).unwrap();
+                        }
+                        Some((Field::Page21, t)) => writeln!(out, "    adrp x{d}, {}", label(*t)).unwrap(),
+                        Some((Field::Low12, t)) => {
+                            writeln!(out, "    add x{d}, x{n}, :lo12:{}", label(*t)).unwrap()
+                        }
+                        Some(other) => panic!("relocation {other:?}"),
+                        None => writeln!(out, "    .inst 0x{word:08x}").unwrap(),
+                    }
+                }
+            }
+            Contents::Zeroed(size, align) => {
+                writeln!(out, "    .bss\n    .balign {align}\n    .globl {name}\n{name}:\n    .skip {size}")
+                    .unwrap();
+            }
+        }
+    }
+    out
+}
+
+/// Adds a routine that the tests call by its name.
+fn add(object: &mut Object, name: &str, code: Code) {
+    let symbol = Symbol::Runtime(Runtime::SystemCall(ItemId::root(name)));
+    let declaration = Declaration::new(symbol, Name::new(name), Vec::new());
+    object.definitions.push(Definition::new(declaration, Contents::Code(code)));
+}
+
+/// The C test of the helpers in `helpers.rt`.
+fn helper_tests() -> String {
+    let mut names = Vec::new();
+    let mut body = String::new();
+    for (i, v) in helpers::CONSTANTS.iter().enumerate() {
+        names.push(format!("rt_t_const_{i}[]"));
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_const_{i}, 0, 0, 0, 0, 0, 0), (long){v}UL);").unwrap();
+    }
+    for (i, n) in helpers::NUMBERS.iter().enumerate() {
+        names.push(format!("rt_t_add_{i}[]"));
+        names.push(format!("rt_t_addsp_{i}[]"));
+        names.push(format!("rt_t_cmp_{i}[]"));
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_add_{i}, 1000000, 0, 0, 0, 0, 0), 1000000L + ({n}L));").unwrap();
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_addsp_{i}, 0, 0, 0, 0, 0, 0), {n}L);").unwrap();
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_cmp_{i}, {n}L, 0, 0, 0, 0, 0), 1);").unwrap();
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_cmp_{i}, {n}L + 1, 0, 0, 0, 0, 0), 0);").unwrap();
+        writeln!(body, "  CHECK_EQ(call_rt(rt_t_cmp_{i}, {n}L - 1, 0, 0, 0, 0, 0), 0);").unwrap();
+    }
+    writeln!(body, "  unsigned char *arena = malloc(1 << 28);").unwrap();
+    writeln!(body, "  memset(arena, 0, 1 << 28);").unwrap();
+    writeln!(body, "  unsigned char *mid = arena + (1 << 27);").unwrap();
+    for (i, o) in helpers::OFFSETS.iter().enumerate() {
+        for (bits, mask, size) in [(64, "0xFFFFFFFFFFFFFFFFUL", 8), (32, "0xFFFFFFFFUL", 4), (16, "0xFFFFUL", 2), (8, "0xFFUL", 1)] {
+            names.push(format!("rt_t_mem{bits}_{i}[]"));
+            writeln!(body, "  {{").unwrap();
+            writeln!(body, "    unsigned long v = 0x1122334455667788UL ^ ({o}L * 77), want = v & {mask};").unwrap();
+            writeln!(body, "    CHECK_EQ(call_rt(rt_t_mem{bits}_{i}, (long)mid, (long)v, 0, 0, 0, 0), (long)want);").unwrap();
+            writeln!(body, "    unsigned long got = 0;").unwrap();
+            writeln!(body, "    memcpy(&got, mid + ({o}L), {size});").unwrap();
+            writeln!(body, "    CHECK_EQ(got, (long)want);").unwrap();
+            writeln!(body, "  }}").unwrap();
+        }
+    }
+    let mut out = String::new();
+    out.push_str("// Generated by `harness/gen`. Runs the helpers of `ops.rt` that `harness/helpers.rt` writes as routines.\n");
+    out.push_str("#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    out.push_str("long call_rt(void *fn, long a0, long a1, long a2, long a3, long a4, long a5);\n");
+    out.push_str("static int fails = 0, checks = 0;\n");
+    out.push_str("#define CHECK_EQ(a, b) do { long _a = (long)(a), _b = (long)(b); checks++; if (_a != _b) { fails++; ");
+    out.push_str("printf(\"FAIL line %d: %s = %ld (0x%lx), want %ld (0x%lx)\\n\", __LINE__, #a, _a, _a, _b, _b); } } while (0)\n");
+    writeln!(out, "extern char {};", names.join(", ")).unwrap();
+    out.push_str("int main(void) {\n");
+    out.push_str(&body);
+    out.push_str("  printf(\"helpers: %d checks, %d failures\\n\", checks, fails);\n  return fails != 0;\n}\n");
+    out
+}
+
+fn main() -> u8 {
+    let main_symbol = Symbol::Function(ItemId::root("main"));
+    let main = Declaration::new(main_symbol, Name::new("main"), Vec::new());
+    let config = RuntimeConfig::new(4112);
+    let mut object = runtime::object(main.clone(), &Calls::all(), &Fills::new(), config, 4112);
+
+    // The part of the library start that all threads share, as a routine.
+    let mut asm = Assembler::new();
+    runtime::set_up_library(&mut asm, config);
+    asm.emit(Instruction::Ret);
+    add(&mut object, "_test_library", asm.finish().unwrap());
+
+    for (i, v) in helpers::CONSTANTS.iter().enumerate() {
+        add(&mut object, &format!("_t_const_{i}"), helpers::constant_routine(*v));
+    }
+    for (i, n) in helpers::NUMBERS.iter().enumerate() {
+        add(&mut object, &format!("_t_add_{i}"), helpers::add_routine(*n));
+        add(&mut object, &format!("_t_addsp_{i}"), helpers::add_sp_routine(*n));
+        add(&mut object, &format!("_t_cmp_{i}"), helpers::compare_routine(*n));
+    }
+    for (i, o) in helpers::OFFSETS.iter().enumerate() {
+        add(&mut object, &format!("_t_mem64_{i}"), helpers::memory_routine(Width::Bits64, *o));
+        add(&mut object, &format!("_t_mem32_{i}"), helpers::memory_routine(Width::Bits32, *o));
+        add(&mut object, &format!("_t_mem16_{i}"), helpers::memory_routine(Width::Bits16, *o));
+        add(&mut object, &format!("_t_mem8_{i}"), helpers::memory_routine(Width::Bits8, *o));
+    }
+
+    fs::create_dir_all("out/linux").unwrap();
+    fs::create_dir_all("out/libc").unwrap();
+    fs::write("out/linux/all.s", assembly(&object)).unwrap();
+    fs::write("out/tests_e.c", helper_tests()).unwrap();
+    let hosted = runtime::unproved_object(main, Starter::Libc, &Calls::all(), &Fills::new(), config, 4112);
+    fs::write("out/libc/all.s", assembly(&hosted)).unwrap();
+
+    // The routines, one by one, for a disassembler.
+    for definition in &object.definitions {
+        if let Contents::Code(code) = &definition.contents {
+            fs::write(format!("out/linux/{}.bin", name_of(&definition.declaration)), code.bytes()).unwrap();
+        }
+    }
+    println!("{} routines", object.definitions.len());
+    0
+}

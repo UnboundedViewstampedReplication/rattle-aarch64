@@ -1,0 +1,549 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The linker's half of the facts that `Loading` takes, from `link`'s `HasProgram` over `Mapped`
+-- (`link/specs/Memory.antt`). Not given by `HasProgram`, and so taken here:
+--
+-- - `text_has`: what is mapped as executable, within the code's range, is in the image's text
+--   (`linked_of`, whose memory is after the start code, which doesn't write there);
+-- - `from_base`, `to_end`: the image's bounds hold the program;
+-- - of the compiler: no code is a thread local's, no reference is to Linux's stack, each branch's target
+--   is code, and each branch is at and to a multiple of 4.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use HasText, Linked
+from Rattle.link.specs.Link use all_relocations, definitions_of, is_cache, is_code, is_from_linux
+use Rattle.link.specs.Link as Link
+from Rattle.link.specs.Loading use HasBytes, HasSegmentBytes, byte_of, executable
+from X86User.Linux.Execve.Loaded use ProcessImage
+from Rattle.link.specs.Memory use
+    HasItem, HasProgram, IsRelocated, initial_bytes, is_from_start, written_by_start
+from Rattle.link.specs.Placement use Labels, end_of_item, start_of_item
+from Rattle.object.specs.Code use AreInside, Code, relocate, width
+from Rattle.object.specs.Contents use pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.specs.Veneers use is_branch, takes_veneers
+from Rattle.object.types use
+    Address, AddressOrStub, contents-Pointer as Pointer, Branch26, LocalsEnd, Marker, contents-Contents as Kinds,
+    relocation-Field as Field, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.x64_linking.specs.Lemmas.Image use linked_of, text_range
+from Rattle.x64_linking.specs.Lemmas.Loading use
+    IsAarch64, IsNear, laid, laid_code, laid_contents, laid_is, veneer_reach
+from Rattle.x64_linking.specs.Lemmas.Veneered use unveneered
+from Rattle.x64_linking.specs.Objects use Defines
+from X86.Init use ◌∈◌
+from X86.Std.List use head, tail
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use only_if
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use MatchBool
+from RattleTables.Table use IsIn
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What holds of each of `map f xs` holds of the image of each of `xs`.
+of_mapped : (P : Definition → Type 0) (f : Definition → Definition) (xs : List Definition)
+    → All P (map f xs)
+    → (it : Definition)
+    → IsIn it xs
+    → P (f it)
+of_mapped _ _ [] _ _ never = absurd never
+of_mapped P f (first ∷ rest) each it (inl same) =
+    subst (λ (x : Definition). P (f x)) (sym same) (All-head P (f first) (map f rest) each)
+of_mapped P f (first ∷ rest) each it (inr later) =
+    of_mapped P f rest (All-tail P (f first) (map f rest) each) it later
+
+mod _ (objects : List Object) (process : ProcessImage) (program : HasProgram objects process)
+    (small : Bool) (definitions : List Definition)
+    (laid_same : definitions_of objects ≡ map (laid small) definitions)
+    (linked : Linked)
+    (text_has : (address : ℕ) (bytes : List ℕ)
+      → program.base + program.has_text.start ≤ address
+      → address + length bytes ≤ program.base + program.has_text.end
+      → HasBytes process address executable bytes
+      → HasText linked.text address bytes)
+    (from_base : linked.start ≤ program.base)
+    (to_end : program.base + program.offset (Marker LocalsEnd) ≤ linked.end) where
+  -- What `HasProgram` says of the definition as it was laid out.
+  mod _ (symbol : Symbol) (code : Code) (defines : Defines definitions symbol (Kinds.Code code)) where
+    abbrev item : Definition
+    item = laid small defines.it
+
+    has_item : HasItem program.offset process program.base item
+    has_item =
+        of_mapped (HasItem program.offset process program.base) (laid small) definitions
+          (subst (All (HasItem program.offset process program.base)) laid_same program.has_items)
+          defines.it defines.is_listed
+
+    contents : item.contents ≡ Kinds.Code (laid_code small code)
+    contents = ap (laid_contents small) defines.has_contents ∙ laid_is small code
+
+    at : start_of_item program.offset item ≡ program.offset symbol
+    at = ap program.offset defines.has_symbol
+
+    -- Its end is below the room for the thread locals.
+    ends : program.offset symbol + length (laid_code small code).bytes
+        < program.offset (Marker LocalsEnd)
+    ends =
+        let range =
+          subst
+            (λ it.
+              Rattle.link.specs.Placement.IsInRange program.offset
+                (start_of_item program.offset item)
+                (start_of_item program.offset item + Rattle.object.specs.Contents.size_of it)
+                it)
+            contents has_item.is_in_range in
+        omega only (range.1, at, program.has_bounds.has_locals)
+
+    in_text : (program.has_text.start ≤ start_of_item program.offset item)
+        × (end_of_item program.offset item ≤ program.has_text.end)
+    in_text =
+        let separates =
+          of_mapped
+            (λ (it : Definition).
+              MatchBool (is_code it.contents)
+                ((program.has_text.start ≤ start_of_item program.offset it)
+                  × (end_of_item program.offset it ≤ program.has_text.end))
+                ((end_of_item program.offset it ≤ program.has_text.start)
+                  ⊎ (program.has_text.end ≤ start_of_item program.offset it)))
+            (laid small) definitions
+            (subst
+              (All (λ (it : Definition).
+                MatchBool (is_code it.contents)
+                  ((program.has_text.start ≤ start_of_item program.offset it)
+                    × (end_of_item program.offset it ≤ program.has_text.end))
+                  ((end_of_item program.offset it ≤ program.has_text.start)
+                    ⊎ (program.has_text.end ≤ start_of_item program.offset it))))
+              laid_same program.has_text.separates)
+            defines.it defines.is_listed in
+        subst
+          (λ it.
+            MatchBool (is_code it)
+              ((program.has_text.start ≤ start_of_item program.offset item)
+                × (end_of_item program.offset item ≤ program.has_text.end))
+              ((end_of_item program.offset item ≤ program.has_text.start)
+                ⊎ (program.has_text.end ≤ start_of_item program.offset item)))
+          contents separates
+
+    pub has_text : HasText linked.text (program.base + program.offset symbol)
+        (relocate program.offset (program.offset symbol) (laid_code small code).relocations
+          (laid_code small code).bytes)
+    has_text =
+        let same : initial_bytes program.offset item
+            ≡ relocate program.offset (program.offset symbol) (laid_code small code).relocations
+              (laid_code small code).bytes =
+          λ i. Rattle.link.specs.Memory.bytes_at program.offset (at i) (contents i) in
+        let mapped =
+          subst
+            (λ it.
+              HasBytes process (program.base + start_of_item program.offset item)
+                (Rattle.link.specs.Memory.rights_of it) (initial_bytes program.offset item))
+            contents has_item.has_bytes in
+        subst
+          (λ (address : ℕ).
+            HasText linked.text address
+              (relocate program.offset (program.offset symbol) (laid_code small code).relocations
+                (laid_code small code).bytes))
+          (ap (λ (n : ℕ). program.base + n) at)
+          (subst (HasText linked.text (program.base + start_of_item program.offset item)) same
+            (text_has (program.base + start_of_item program.offset item)
+              (initial_bytes program.offset item)
+              (omega only (in_text.0))
+              (omega only (in_text.1, has_item.has_size))
+              mapped))
+
+    pub is_inside : (linked.start ≤ program.base + program.offset symbol)
+        × (program.base + program.offset symbol + length (laid_code small code).bytes ≤ linked.end)
+    is_inside = (omega only (from_base), omega only (ends, to_end))
+
+    pub fits : program.offset symbol + length (laid_code small code).bytes ≤ 2 ^ 32
+    fits = omega only (ends, program.below)
+
+    pub starts_a_slot : ¬ ((id : ℕ) × (symbol ≡ Symbols.ThreadLocal id))
+        → program.offset symbol % 16 ≡ 0
+    starts_a_slot not_local =
+        elim has_item.starts_a_slot [
+          | inl (id, is_local) ↦ absurd (not_local (id, sym defines.has_symbol ∙ is_local))
+          | inr aligned ↦ subst (λ (n : ℕ). n % 16 ≡ 0) at aligned
+        ]
+
+    pub targets : All (λ (r : Relocation Symbol). is_from_linux r.target ≡ false) code.relocations
+        → All (λ (r : Relocation Symbol). program.offset r.target < 2 ^ 32) code.relocations
+    targets ours = λ i default inside.
+        let target = (get_or code.relocations i default).target in
+        let last = program.has_bounds.last target (ours i default inside) in
+        omega only (last, program.below)
+
+  -- Where no veneer is made, what was laid out is the code.
+  mod _ (symbol : Symbol) (code : Code) (defines : Defines definitions symbol (Kinds.Code code)) where
+    pub direct : All IsAarch64 code.relocations
+        → AreInside code.relocations (length code.bytes)
+        → All (λ (r : Relocation Symbol). is_branch r.field ≡ true
+            → (to : Code) × Defines definitions r.target (Kinds.Code to))
+          code.relocations
+        → All (λ (r : Relocation Symbol). is_branch r.field ≡ true
+            → (r.offset % 4 ≡ 0) × (program.offset r.target % 4 ≡ 0))
+          code.relocations
+        → (small ≡ true) ⊎ (takes_veneers veneer_reach code ≡ false)
+        → All (λ (r : Relocation Symbol).
+            is_branch r.field ≡ true → IsNear program.offset (program.offset symbol) r)
+          code.relocations
+    direct fields has_room to_code sites why =
+        let same : laid_code small code ≡ code = as_it_is small why in
+        λ i default inside is_it.
+          let r = get_or code.relocations i default in
+          let (to, to_is) = to_code i default inside is_it in
+          let is_branch26 : r.field ≡ Branch26 =
+            branch_field r (fields i default inside) is_it in
+          let in_code =
+            some_branch definitions defines.it defines.is_listed defines.has_contents i default
+              inside is_branch26 in
+          let short =
+            program.branches_reach
+              (subst
+                (λ (all : List Definition). Link.has_branch (all_relocations all) ≡ true)
+                (sym laid_same) in_code) in
+          let room = has_room i default inside in
+          let here = in_text symbol code defines in
+          let there = in_text r.target to to_is in
+          let size : length (laid_code small code).bytes ≡ length code.bytes =
+            ap (λ (it : Code). length it.bytes) same in
+          let ends : end_of_item program.offset (item symbol code defines)
+              ≡ program.offset symbol + length code.bytes =
+            omega only
+              (at symbol code defines,
+                ap Rattle.object.specs.Contents.size_of (contents symbol code defines), size) in
+          let aligned = sites i default inside is_it in
+          let target_at = at r.target to to_is in
+          (aligned.0, aligned.1,
+            omega only
+              (short, room, width_positive r.field, here.0, ends, here.1, there.0, there.1,
+                target_at, at symbol code defines, program.has_text.is_in_range),
+            omega only
+              (short, room, width_positive r.field, here.0, ends, here.1, there.0, there.1,
+                target_at, at symbol code defines, program.has_text.is_in_range))
+      where
+        as_it_is : (it : Bool)
+            → (it ≡ true) ⊎ (takes_veneers veneer_reach code ≡ false)
+            → laid_code it code ≡ code
+        as_it_is true _ = refl
+        as_it_is false (inl wrong) = absurd (cc only wrong)
+        as_it_is false (inr takes_none) = unveneered veneer_reach code takes_none
+
+        width_positive : (field : Field) → 0 < width field
+        width_positive (Address _) = omega
+        width_positive (AddressOrStub _) = omega
+        width_positive _ = omega
+
+        branch_field : (r : Relocation Symbol) → IsAarch64 r → is_branch r.field ≡ true
+            → r.field ≡ Branch26
+        branch_field _ (inl is_branching) _ = is_branching
+        branch_field _ (inr (inl is_page)) is_it = absurd (cc only (is_it, ap is_branch is_page))
+        branch_field _ (inr (inr (inl is_low))) is_it = absurd (cc only (is_it, ap is_branch is_low))
+        branch_field _ (inr (inr (inr (inl is_word)))) is_it =
+            absurd (cc only (is_it, ap is_branch is_word))
+        branch_field _ (inr (inr (inr (inr is_word)))) is_it =
+            absurd (cc only (is_it, ap is_branch is_word))
+
+        branch_before : (rs more : List (Relocation Symbol)) → Link.has_branch rs ≡ true
+            → Link.has_branch (rs ++ more) ≡ true
+        branch_before [] _ never = absurd (cc only never)
+        branch_before (first ∷ rest) more found =
+            grind_qf only (found, branch_before rest more)
+
+        branch_after : (rs more : List (Relocation Symbol)) → Link.has_branch more ≡ true
+            → Link.has_branch (rs ++ more) ≡ true
+        branch_after [] _ found = found
+        branch_after (first ∷ rest) more found =
+            grind_qf only (branch_after rest more found)
+
+        at_index : (rs : List (Relocation Symbol)) (i : ℕ) (default : Relocation Symbol)
+            → i < length rs
+            → (get_or rs i default).field ≡ Branch26
+            → Link.has_branch rs ≡ true
+        at_index [] _ _ inside _ = absurd (omega only inside)
+        at_index (first ∷ rest) zero _ _ is_one =
+            rw is_one refl
+        at_index (first ∷ rest) (suc i) default inside is_one =
+            branch_after [ first ] rest (at_index rest i default (omega only inside) is_one)
+
+        -- A branch of one of the compiler's definitions is one of what was laid out.
+        some_branch : (all : List Definition) (it : Definition) → IsIn it all
+            → it.contents ≡ Kinds.Code code
+            → (i : ℕ) (default : Relocation Symbol) → i < length code.relocations
+            → (get_or code.relocations i default).field ≡ Branch26
+            → Link.has_branch (all_relocations (map (laid small) all)) ≡ true
+        some_branch [] _ never _ _ _ _ _ = absurd never
+        some_branch (first ∷ rest) it (inl here) has_code i default inside is_one =
+            let laid_first : (laid small first).contents ≡ Kinds.Code (laid_code small code) =
+              ap (laid_contents small) (subst⁻¹ (λ (x : Definition). x.contents ≡ Kinds.Code code)
+                (sym here) has_code)
+              ∙ laid_is small code in
+            branch_before (relocations_of (laid small first).contents)
+              (all_relocations (map (laid small) rest))
+              (subst⁻¹
+                (λ (c : Contents). Link.has_branch (relocations_of c) ≡ true)
+                laid_first
+                (subst⁻¹
+                  (λ (laid_out : Code). Link.has_branch laid_out.relocations ≡ true)
+                  (as_it_is small why)
+                  (at_index code.relocations i default inside is_one)))
+        some_branch (first ∷ rest) it (inr later) has_code i default inside is_one =
+            branch_after (relocations_of (laid small first).contents)
+              (all_relocations (map (laid small) rest))
+              (some_branch rest it later has_code i default inside is_one)
+
+  pub has_labels : (k : ℕ) (default : Definition)
+      → k + 1 < length (map (laid small) definitions)
+      → Labels program.offset
+        (get_or (map (laid small) definitions) k default)
+        (get_or (map (laid small) definitions) (k + 1) default)
+  has_labels =
+      subst
+        (λ (all : List Definition).
+          (k : ℕ) (default : Definition)
+          → k + 1 < length all
+          → Labels program.offset (get_or all k default) (get_or all (k + 1) default))
+        laid_same program.has_labels
+
+-- ## What the start code writes is not code
+
+-- `IsRelocated.is_unchanged` asks of its places what `link`'s layout gives: each pointer is in an item
+-- that holds pointers, and each written range in an item that isn't code, and only items of code are
+-- within the code's range (`has_text.separates`).
+mod _ {objects : List Object} {mapped : ProcessImage} (program : HasProgram objects mapped) where
+  abbrev IsApart : (start size : ℕ) → Type 0
+  IsApart start size =
+      (start + size ≤ program.has_text.start) ⊎ (program.has_text.end ≤ start)
+
+  of_listed : (P : Definition → Type 0) (all : List Definition) → All P all
+      → (it : Definition) → IsIn it all → P it
+  of_listed _ [] _ _ never = absurd never
+  of_listed P (first ∷ rest) each it (inl same) = subst P (sym same) (All-head P first rest each)
+  of_listed P (first ∷ rest) each it (inr later) =
+      of_listed P rest (All-tail P first rest each) it later
+
+  -- A range within an item that isn't code.
+  within_data : (it : Definition) → IsIn it (definitions_of objects) → is_code it.contents ≡ false
+      → (start size : ℕ)
+      → program.offset (symbol_of it) ≤ start
+      → start + size ≤ program.offset (symbol_of it) + size_of it.contents
+      → IsApart start size
+  within_data it listed is_data start size from_it to_it =
+      let separated =
+        of_listed
+          (λ (it : Definition).
+            MatchBool (is_code it.contents)
+              ((program.has_text.start ≤ start_of_item program.offset it)
+                × (end_of_item program.offset it ≤ program.has_text.end))
+              ((end_of_item program.offset it ≤ program.has_text.start)
+                ⊎ (program.has_text.end ≤ start_of_item program.offset it)))
+          (definitions_of objects) program.has_text.separates it listed in
+      let outside : (end_of_item program.offset it ≤ program.has_text.start)
+          ⊎ (program.has_text.end ≤ start_of_item program.offset it) =
+        subst
+          (λ (b : Bool).
+            MatchBool b
+              ((program.has_text.start ≤ start_of_item program.offset it)
+                × (end_of_item program.offset it ≤ program.has_text.end))
+              ((end_of_item program.offset it ≤ program.has_text.start)
+                ⊎ (program.has_text.end ≤ start_of_item program.offset it)))
+          is_data separated in
+      elim outside [
+        | inl before ↦ inl (omega only (before, to_it))
+        | inr after ↦ inr (omega only (after, from_it))
+      ]
+
+  holds_pointers : (contents : Contents) (pointer : Pointer) → pointer ∈ pointers_of contents
+      → is_code contents ≡ false
+  holds_pointers (Kinds.Code _) _ never = elim never [ ]
+  holds_pointers (Kinds.Constant _) _ _ = refl
+  holds_pointers (Kinds.Variable _) _ _ = refl
+  holds_pointers (Kinds.Zeroed _ _) _ _ = refl
+  holds_pointers (Kinds.ThreadLocal _ _) _ _ = refl
+  holds_pointers (Kinds.Cache _ _) _ _ = refl
+
+  -- `pointers` has no place but those of the definitions' pointers, each within its definition (which
+  -- the compiler gives).
+  pub pointers_apart : (pointers : List (ℕ × ℕ))
+      → ((place target : ℕ) → (place, target) ∈ pointers
+          → (it : Definition) × IsIn it (definitions_of objects)
+            × ((pointer : Pointer) × (pointer ∈ pointers_of it.contents)
+              × (place ≡ program.offset (symbol_of it) + pointer.offset)
+              × (pointer.offset + 8 ≤ size_of it.contents)))
+      → (place target : ℕ) → (place, target) ∈ pointers
+      → (place + 8 ≤ program.has_text.start) ⊎ (program.has_text.end ≤ place)
+  pointers_apart pointers listed place target found =
+      let (it, is_listed, (pointer, is_pointer, at, fits)) = listed place target found in
+      within_data it is_listed (holds_pointers it.contents pointer is_pointer) place 8
+        (omega only at) (omega only (at, fits))
+
+  in_append : {x : ℕ × ℕ} (first rest : List (ℕ × ℕ)) → x ∈ first ++ rest
+      → (x ∈ first) ⊎ (x ∈ rest)
+  in_append [] _ found = inr found
+  in_append (_ ∷ _) _ head = inl head
+  in_append (_ ∷ others) rest (tail found) =
+      elim (in_append others rest found) [
+        | inl early ↦ inl (tail early)
+        | inr late ↦ inr late
+      ]
+
+  -- `written` is `written_by_start`: the items that the start code fills in, none of them code (no
+  -- definition of code has a name of the start code's, which the compiler gives), and the holes, each in
+  -- an item that isn't code.
+  pub written_apart : (definitions : List Definition) (holes : List (ℕ × ℕ))
+      → ((it : Definition) → IsIn it definitions → IsIn it (definitions_of objects))
+      → ((it : Definition) → IsIn it definitions → is_from_start (symbol_of it) ≡ true
+          → is_code it.contents ≡ false)
+      → ((start size : ℕ) → (start, size) ∈ holes
+          → (it : Definition) × IsIn it (definitions_of objects) × (is_code it.contents ≡ false)
+            × (program.offset (symbol_of it) ≤ start)
+            × (start + size ≤ program.offset (symbol_of it) + size_of it.contents))
+      → (start size : ℕ) → (start, size) ∈ written_by_start program.offset definitions holes
+      → (start + size ≤ program.has_text.start) ⊎ (program.has_text.end ≤ start)
+  written_apart definitions holes listed from_start_is_data holes_in start size found =
+      walk definitions listed from_start_is_data found
+    where
+      in_hole : (start, size) ∈ holes → IsApart start size
+      in_hole found =
+          let (it, is_listed, is_data, from_it, to_it) = holes_in start size found in
+          within_data it is_listed is_data start size from_it to_it
+
+      filled : (it : Definition) → Bool
+      filled it = is_from_start (symbol_of it) || is_cache it.contents
+
+      cache_is_data : (contents : Contents) → is_cache contents ≡ true → is_code contents ≡ false
+      cache_is_data (Kinds.Code _) wrong = absurd (cc only wrong)
+      cache_is_data (Kinds.Constant _) _ = refl
+      cache_is_data (Kinds.Variable _) _ = refl
+      cache_is_data (Kinds.Zeroed _ _) _ = refl
+      cache_is_data (Kinds.ThreadLocal _ _) _ = refl
+      cache_is_data (Kinds.Cache _ _) _ = refl
+
+      single : (other : ℕ × ℕ) → (start, size) ∈ [ other ] → (start, size) ≡ other
+      single _ head = refl
+      single _ (tail never) = elim never [ ]
+
+      on_either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+      on_either true _ _ = inl refl
+      on_either false _ second = inr second
+
+      entry : (it : Definition) → IsIn it (definitions_of objects)
+          → (is_from_start (symbol_of it) ≡ true → is_code it.contents ≡ false)
+          → (b : Bool) → filled it ≡ b
+          → ◌∈◌ {A = ℕ × ℕ} (start, size)
+              (cond b [ (program.offset (symbol_of it), size_of it.contents) ] [])
+          → IsApart start size
+      entry _ _ _ false _ never = elim never [ ]
+      entry it is_listed own true is_filled found =
+          let same = single (program.offset (symbol_of it), size_of it.contents) found in
+          let is_data : is_code it.contents ≡ false =
+            elim (on_either (is_from_start (symbol_of it)) (is_cache it.contents) is_filled) [
+              | inl started ↦ own started
+              | inr cached ↦ cache_is_data it.contents cached
+            ] in
+          within_data it is_listed is_data start size
+            (omega only (ap (λ (x : ℕ × ℕ). x.0) same))
+            (omega only (ap (λ (x : ℕ × ℕ). x.0) same, ap (λ (x : ℕ × ℕ). x.1) same))
+
+      walk : (rest : List Definition)
+          → ((it : Definition) → IsIn it rest → IsIn it (definitions_of objects))
+          → ((it : Definition) → IsIn it rest → is_from_start (symbol_of it) ≡ true
+              → is_code it.contents ≡ false)
+          → (start, size) ∈ written_by_start program.offset rest holes
+          → IsApart start size
+      walk [] _ _ found = in_hole found
+      walk (first ∷ others) listed own found =
+          let entries = λ (it : Definition).
+            cond (filled it) [ (program.offset (symbol_of it), size_of it.contents) ] [] in
+          let split_up : (start, size) ∈ entries first ++ written_by_start program.offset others holes =
+            subst (λ (all : List (ℕ × ℕ)). (start, size) ∈ all)
+              (append_assoc (entries first) (flat_map entries others) holes) found in
+          elim (in_append (entries first) (written_by_start program.offset others holes) split_up) [
+            | inl here ↦
+                entry first (listed first (inl refl)) (own first (inl refl)) (filled first) refl here
+            | inr later ↦
+                walk others (λ it inside. listed it (inr inside))
+                  (λ it inside. own it (inr inside)) later
+          ]
+
+-- ## With `linked_of`
+
+-- What `Placed` asks of the image, of `Image`'s `linked_of`. The start code writes nothing in the
+-- code: no pointer is there, and nothing that it fills in.
+mod _ {objects : List Object} {mapped : ProcessImage} (program : HasProgram objects mapped)
+    {pointers written : List (ℕ × ℕ)} (relocated : IsRelocated mapped pointers written)
+    (inputs : Symbol → ℕ) (top : ℕ)
+    (top_is_above : program.base + program.offset (Symbol.Marker LocalsEnd) ≤ top)
+    (inputs_are_below : (symbol : Symbol) → is_from_linux symbol ≡ true
+        → program.base + inputs symbol ≤ top)
+    (top_is_low : top < 2 ^ 48)
+    (pointers_apart : (place target : ℕ) → (place, target) ∈ pointers
+        → (place + 8 ≤ program.has_text.start) ⊎ (program.has_text.end ≤ place))
+    (written_apart : (start size : ℕ) → (start, size) ∈ written
+        → (start + size ≤ program.has_text.start) ⊎ (program.has_text.end ≤ start)) where
+  abbrev placed_image : Linked
+  placed_image =
+      linked_of program relocated inputs top top_is_above inputs_are_below top_is_low
+
+  pub linked_from_base : placed_image.start ≤ program.base
+  unfolding linked_of
+  linked_from_base = omega
+
+  pub linked_to_end : program.base + program.offset (Symbol.Marker LocalsEnd) ≤ placed_image.end
+  unfolding linked_of
+  linked_to_end = top_is_above
+
+  pub code_is_unwritten : (address : ℕ)
+      → program.base + program.has_text.start ≤ address
+      → address < program.base + program.has_text.end
+      → relocated.memory address ≡ byte_of mapped address
+  code_is_unwritten address from_start to_end =
+      relocated.is_unchanged address
+        (λ place target listed.
+          elim (pointers_apart place target listed) [
+            | inl before ↦ inr (omega only (before, from_start, program.is_base))
+            | inr after ↦ inl (omega only (after, to_end, program.is_base))
+          ])
+        λ start size listed.
+          elim (written_apart start size listed) [
+            | inl before ↦ inr (omega only (before, from_start, program.is_base))
+            | inr after ↦ inl (omega only (after, to_end, program.is_base))
+          ]
+
+  pub linked_text_has : (loaded : HasSegmentBytes mapped) (address : ℕ) (bytes : List ℕ)
+      → program.base + program.has_text.start ≤ address
+      → address + length bytes ≤ program.base + program.has_text.end
+      → HasBytes mapped address executable bytes
+      → HasText placed_image.text address bytes
+  unfolding linked_of
+  linked_text_has has_segments address bytes from_start to_end has = record {
+    in_user_space =
+        omega only
+          (to_end, program.has_text.is_in_range, program.has_bounds.has_locals, top_is_above,
+            top_is_low);
+    byte = λ i inside.
+        let at = address + i in
+        let found = has.byte i inside in
+        let loaded : byte_of mapped at ≡ get_or bytes i 0 =
+          subst (λ (a : ℕ). byte_of mapped a ≡ get_or bytes i 0) found.is_at
+            (has_segments found.segment found.offset found.is_listed found.has_rights.0 found.contains
+              ∙ found.is_byte) in
+        let same : relocated.memory at ≡ byte_of mapped at =
+          code_is_unwritten at (omega only (from_start)) (omega only (to_end, inside)) in
+        let in_code : in_range
+            (text_range program relocated inputs top top_is_above inputs_are_below top_is_low)
+            at
+            ≡ true =
+          grind_qf only (from_start, to_end, inside, program.has_text.is_in_range) in
+        ap (λ (b : Bool). only_if b (relocated.memory at)) in_code ∙ ap some (same ∙ loaded);
+  }

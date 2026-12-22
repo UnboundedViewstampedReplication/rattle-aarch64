@@ -1,0 +1,612 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The frame of one instruction: of memory it reads only the bytes of its access, and it passes the
+-- rest through. A memory `b` that has those bytes may stand for the state's own: the access is the
+-- same, and so is the outcome, but for the memory, which is `after i s b`.
+
+use A64.Insn.Atomic as Atomic
+use A64.Step as Step
+from A64.Base use load, stored
+from A64.Insn.Mem use bytes_of, load_into, float_bytes, float_log, indexed_address, pair_at
+from A64.Registers use effective, read_scalar, read_zr, write_sp, write_zr
+from A64.State use Access, Outcome, State, acquire, advance, misaligned_access, misaligned_stack, reads, store_bytes, updates
+from Prim.Native.Nat use zero, suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use is_zero, size_of
+from Rattle.a64_assembler.specs.Instructions use
+    AddBytes, Alu, Alu32, AluImm, AluImm32, AluShifted, Atomic, Barrier, BitfieldExtract, BitfieldInsert, Bits, BitsOn32, Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink, Breakpoint, CallIndirect, CountBytes, Float, FloatCompare, FloatMove, FloatMulAdd, FloatToFloat, FloatToInt, FloatToInt32, FromFp, IntToFloat, IntToFloat32, JumpIndirect, Load, LoadAcquire, LoadAddress, LoadFp, LoadFpIndexed, LoadIndexed, LoadPage, LoadPair, LoadSigned, LoadVector, Mov, MovKeep, MovNot, MovZero, MoveVector, Mul, Mul32, MulAdd, MulAdd32, MulSub, MulSub32, Nop, Pause, ReadThreadPointer, Relative, Ret, Select, Set, Shift, Shift32, ShiftImm, ShiftImm32, SignExtend, Store, StoreFp, StoreFpIndexed, StoreIndexed, StorePair, StoreRelease, StoreVector, Syscall, SyscallNamed, ToFp, Undefined, VectorBits, WriteThreadPointer, ZeroExtend, Address, AtomicOp, Register, Width, Instruction, Offset, PostIndex, PreIndex
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌≡◌
+
+-- The same state over other memory.
+abbrev pub with_bytes : (ℕ → ℕ) → State → State
+with_bytes b s = record s { bytes = b }
+
+-- The same outcome over other memory.
+abbrev pub rebase : (ℕ → ℕ) → Outcome → Outcome
+rebase b (Outcome.stepped s) = Outcome.stepped (with_bytes b s)
+rebase b (Outcome.trapped t s) = Outcome.trapped t (with_bytes b s)
+rebase b (Outcome.faulted f) = Outcome.faulted f
+
+-- Two memories have the same `count` bytes at the address.
+abbrev pub SameAt : (b f : ℕ → ℕ) (address count : ℕ) → Type 0
+SameAt b f address count = (k : ℕ) → k < count → b (address + k) ≡ f (address + k)
+
+-- What an instruction with this access needs of the memory that stands for `f`. A store needs nothing.
+abbrev pub Agrees : (b f : ℕ → ℕ) → Option Access → Type 0
+Agrees b f (some (Access.reads _ address size)) = SameAt b f address size
+Agrees b f (some (Access.updates _ address size)) = SameAt b f address size
+Agrees b f _ = Unit
+
+pub load_same : (b f : ℕ → ℕ) (count address : ℕ) → SameAt b f address count → load count address b ≡ load count address f
+unfolding load
+load_same b f zero address same = refl
+load_same b f (suc count) address same =
+    grind (same 0, load_same b f count (address + 1) (λ k less. grind (same (k + 1))))
+
+pub same_part : (b f : ℕ → ℕ) (address count offset size : ℕ) → offset + size ≤ count → SameAt b f address count →
+    SameAt b f (address + offset) size
+same_part b f address count offset size inside same k less = grind (same (offset + k))
+
+pub low_part : (b f : ℕ → ℕ) (address count size : ℕ) → size ≤ count → SameAt b f address count → SameAt b f address size
+low_part b f address count size inside same k less = grind (same k)
+
+pub holds_or_not : (c : Bool) → (c ≡ true) ⊎ (c ≡ false)
+holds_or_not c = grind_qf
+
+-- An access that stands only if a test holds, once it does.
+pub under : (b f : ℕ → ℕ) (c : Bool) (access : Access) → Agrees b f (Step.orelse (cond c (some access) none) none) → c ≡ true →
+    Agrees b f (some access)
+under b f true access agrees holds = agrees
+under b f false access agrees holds = grind
+
+-- The memory once the instruction has run, if `b` was the memory before.
+abbrev pub after : Instruction → State → (ℕ → ℕ) → ℕ → ℕ
+after (Store w a t) s b = stored (bytes_of w) (effective a s) (read_zr t s) b
+after (StoreIndexed w a t) s b = stored (bytes_of w) (indexed_address (size_of w) a s) (read_zr t s) b
+after (StoreRelease w a t) s b =
+    cond (is_zero a.offset) (stored (bytes_of w) (effective a s) (read_zr t s) b) b
+after (StorePair mode t t2 a) s b =
+    stored 8 (pair_at mode a s + 8) (read_zr t2 s) (stored 8 (pair_at mode a s) (read_zr t s) b)
+after (StoreFp p a v) s b = stored (float_bytes p) (effective a s) (read_scalar (8 * float_bytes p) v s) b
+after (StoreFpIndexed p a v) s b =
+    stored (float_bytes p) (indexed_address (float_log p) a s) (read_scalar (8 * float_bytes p) v s) b
+after (StoreVector a v) s b = stored 16 (effective a s) (read_scalar 128 v s) b
+after (Atomic op w s t a) st b =
+    let n = Atomic.width_bytes w in
+    let old = load n (effective a st) st.bytes in
+    cond (Atomic.no_offset a.offset)
+      (cond (Atomic.does_write op (8 * n) old (read_zr s st))
+        (stored n (effective a st) (Atomic.combined op (8 * n) old (read_zr s st) (read_zr t st)) b) b)
+      b
+after _ s b = b
+
+pub zr_with : (b : ℕ → ℕ) (r : Register) (v : ℕ) (s : State) →
+    write_zr r v (with_bytes b s) ≡ with_bytes b (write_zr r v s)
+zr_with b r v s = grind
+
+pub zr_bytes : (r : Register) (v : ℕ) (s : State) → (write_zr r v s).bytes ≡ s.bytes
+zr_bytes r v s = grind
+
+pub sp_with : (b : ℕ → ℕ) (r : Register) (v : ℕ) (s : State) → write_sp r v (with_bytes b s) ≡ with_bytes b (write_sp r v s)
+sp_with b r v s = grind
+
+pub load_into_with : (b : ℕ → ℕ) (r : Register) (count address : ℕ) (s : State) →
+    load count address b ≡ load count address s.bytes →
+    load_into r count address (with_bytes b s) ≡ with_bytes b (load_into r count address s)
+load_into_with b r count address s same = rw (same) (zr_with b r (load count address s.bytes) s)
+
+-- The shape of an atomic instruction's run: two faults, then a write or none, then the old value.
+pub atomic_shape : (c1 c2 d : Bool) (count address word : ℕ) (r : Register) (old : ℕ) (b : ℕ → ℕ) (s : State) →
+    cond c1 (Outcome.faulted misaligned_stack) (cond c2 (Outcome.faulted misaligned_access)
+      (Outcome.stepped (advance (write_zr r old (cond d (store_bytes count address word (with_bytes b s)) (with_bytes b s))))))
+    ≡ rebase (cond d (stored count address word b) b)
+      (cond c1 (Outcome.faulted misaligned_stack) (cond c2 (Outcome.faulted misaligned_access)
+        (Outcome.stepped (advance (write_zr r old (cond d (store_bytes count address word s) s))))))
+atomic_shape true c2 d count address word r old b s = refl
+atomic_shape false true d count address word r old b s = refl
+atomic_shape false false true count address word r old b s =
+    ap (λ x. Outcome.stepped (advance x)) (zr_with (stored count address word b) r old (store_bytes count address word s))
+atomic_shape false false false count address word r old b s =
+    ap (λ x. Outcome.stepped (advance x)) (zr_with b r old s)
+
+pub atomic_frame : (b : ℕ → ℕ) (op : AtomicOp) (w : Width) (s t : Register) (a : Address) (st : State) →
+    load (Atomic.width_bytes w) (effective a st) b ≡ load (Atomic.width_bytes w) (effective a st) st.bytes →
+    Atomic.no_offset a.offset ≡ true →
+    Step.exec (Atomic op w s t a) (with_bytes b st) ≡ rebase (after (Atomic op w s t a) st b) (Step.exec (Atomic op w s t a) st)
+atomic_frame b op w s t a st same plain =
+    let n = Atomic.width_bytes w in
+    let e = effective a st in
+    let old = load n e st.bytes in
+    let rs = read_zr s st in
+    rw (plain, same) (atomic_shape (Atomic.is_31 a.base && Atomic.not_multiple st.sp 16) (Atomic.not_multiple e n)
+      (Atomic.does_write op (8 * n) old rs) n e (Atomic.combined op (8 * n) old rs (read_zr t st))
+      (Atomic.gets_old op s t) old b st)
+
+pub frame : (b : ℕ → ℕ) (i : Instruction) (s : State) → Agrees b s.bytes (Step.access_of i s) →
+    Step.exec i (with_bytes b s) ≡ rebase (after i s b) (Step.exec i s)
+frame b (MovZero d n shift) st agrees = grind
+frame b (MovKeep d n shift) st agrees = grind
+frame b (MovNot d n shift) st agrees = grind
+frame b (Mov d n) st agrees = grind
+frame b (Alu op d n m) st agrees = grind
+frame b (AluImm op d n k shifted) st agrees = grind
+frame b (Shift op d n m) st agrees = grind
+frame b (ShiftImm op d n amount) st agrees = grind
+frame b (Mul op d n m) st agrees = grind
+frame b (MulAdd d n m a) st agrees = grind
+frame b (MulSub d n m a) st agrees = grind
+frame b (Bits op d n) st agrees = grind
+frame b (ZeroExtend d n w) st agrees = grind
+frame b (SignExtend d n w) st agrees = grind
+frame b (Set c d) st agrees = grind
+frame b (Select c d n m) st agrees = grind
+frame b (Alu32 op d n m) st agrees = grind
+frame b (AluImm32 op d n k shifted) st agrees = grind
+frame b (Shift32 op d n m) st agrees = grind
+frame b (ShiftImm32 op d n amount) st agrees = grind
+frame b (Mul32 op d n m) st agrees = grind
+frame b (MulAdd32 d n m a) st agrees = grind
+frame b (MulSub32 d n m a) st agrees = grind
+frame b (BitsOn32 op d n) st agrees = grind
+frame b (AluShifted op d n m amount) st agrees = grind
+frame b (BitfieldInsert d n lsb width) st agrees = grind
+frame b (BitfieldExtract d n lsb width signed) st agrees = grind
+frame b (Relative Branch d) st agrees = grind
+frame b (Relative BranchLink d) st agrees = grind
+frame b (Relative (BranchIf c) d) st agrees = grind
+frame b (Relative (BranchIfZero r) d) st agrees = grind
+frame b (Relative (BranchIfNonzero r) d) st agrees = grind
+frame b (Relative (LoadAddress r) d) st agrees = grind
+frame b (Relative (LoadPage r) d) st agrees = grind
+frame b (CallIndirect r) st agrees = grind
+frame b (JumpIndirect r) st agrees = grind
+frame b Ret st agrees = grind
+frame b Syscall st agrees = grind
+frame b (SyscallNamed n) st agrees = grind
+frame b Undefined st agrees = grind
+frame b Breakpoint st agrees = grind
+frame b Pause st agrees = grind
+frame b Nop st agrees = grind
+frame b (ReadThreadPointer r) st agrees = grind
+frame b (WriteThreadPointer r) st agrees = grind
+frame b (Float op p d n m) st agrees = grind
+frame b (FloatMulAdd p d n m a) st agrees = grind
+frame b (FloatCompare p n m) st agrees = grind
+frame b (IntToFloat p d r) st agrees = grind
+frame b (IntToFloat32 p d r) st agrees = grind
+frame b (FloatToInt p r d) st agrees = grind
+frame b (FloatToInt32 p r d) st agrees = grind
+frame b (FloatToFloat p d n) st agrees = grind
+frame b (FloatMove p d n) st agrees = grind
+frame b (ToFp p d r) st agrees = grind
+frame b (FromFp p r d) st agrees = grind
+frame b (CountBytes d n) st agrees = grind
+frame b (AddBytes d n) st agrees = grind
+frame b (MoveVector d n) st agrees = grind
+frame b (VectorBits op d n m) st agrees = grind
+frame b Barrier st agrees = grind
+frame b (Load w t a) st agrees = grind (load_same b st.bytes (bytes_of w) (effective a st) agrees)
+frame b (LoadSigned w t a) st agrees = grind (load_same b st.bytes (bytes_of w) (effective a st) agrees)
+frame b (LoadIndexed w t a) st agrees = grind (load_same b st.bytes (bytes_of w) (indexed_address (size_of w) a st) agrees)
+frame b (LoadFp p v a) st agrees = grind (load_same b st.bytes (float_bytes p) (effective a st) agrees)
+frame b (LoadFpIndexed p v a) st agrees = grind (load_same b st.bytes (float_bytes p) (indexed_address (float_log p) a st) agrees)
+frame b (LoadVector v a) st agrees = grind (load_same b st.bytes (16) (effective a st) agrees)
+frame b (Store w a t) st agrees = grind
+frame b (StoreIndexed w a t) st agrees = grind
+frame b (StorePair mode t t2 a) st agrees = grind
+frame b (StoreFp p a v) st agrees = grind
+frame b (StoreFpIndexed p a v) st agrees = grind
+frame b (StoreVector a v) st agrees = grind
+frame b (StoreRelease w a t) st agrees = grind
+frame b (LoadAcquire w t a) st agrees =
+    elim (holds_or_not (is_zero a.offset)) [
+      | inl e ↦ grind (e, load_same b st.bytes (bytes_of w) (effective a st)
+          (under b st.bytes (is_zero a.offset) (reads acquire (effective a st) (bytes_of w)) agrees e))
+      | inr e ↦ grind (e)
+    ]
+frame b (LoadPair mode t t2 a) st agrees =
+    let x = pair_at mode a st in
+    let one = load_into t 8 x st in
+    let first = load_into_with b t 8 x st
+      (load_same b st.bytes 8 x (low_part b st.bytes x 16 8 (grind) agrees)) in
+    let second = load_into_with b t2 8 (x + 8) one
+      (rw (zr_bytes t (load 8 x st.bytes) st)
+        (load_same b st.bytes 8 (x + 8) (same_part b st.bytes x 16 8 8 (grind) agrees))) in
+    grind only (first, second, sp_with)
+frame b (Atomic op w s t a) st agrees =
+    elim (holds_or_not (Atomic.no_offset a.offset)) [
+      | inl e ↦ atomic_frame b op w s t a st
+          (load_same b st.bytes (Atomic.width_bytes w) (effective a st)
+            (under b st.bytes (Atomic.no_offset a.offset)
+              (updates (Atomic.order_of op s t) (effective a st) (Atomic.width_bytes w)) agrees e))
+          e
+      | inr e ↦ grind only (e)
+    ]
+
+-- ## What a store leaves
+
+pub stored_outside : (b : ℕ → ℕ) (count address word a : ℕ) → (a < address) ⊎ (address + count ≤ a) →
+    stored count address word b a ≡ b a
+unfolding stored
+stored_outside b zero address word a out = refl
+stored_outside b (suc count) address word a out =
+    grind (stored_outside b count (address + 1) (word / 256) a)
+
+pub stored_inside : (b c : ℕ → ℕ) (count address word a : ℕ) → address ≤ a → a < address + count →
+    stored count address word b a ≡ stored count address word c a
+unfolding stored
+stored_inside b c zero address word a low high = grind
+stored_inside b c (suc count) address word a low high =
+    grind (stored_inside b c count (address + 1) (word / 256) a)
+
+pub outside_if : (d : Bool) (b : ℕ → ℕ) (count address word a : ℕ) → (a < address) ⊎ (address + count ≤ a) →
+    cond d (stored count address word b) b a ≡ b a
+outside_if true b count address word a out = stored_outside b count address word a out
+outside_if false b count address word a out = refl
+
+pub inside_if : (d : Bool) (b1 b2 : ℕ → ℕ) (count address word a : ℕ) → address ≤ a → a < address + count → b1 a ≡ b2 a →
+    cond d (stored count address word b1) b1 a ≡ cond d (stored count address word b2) b2 a
+inside_if true b1 b2 count address word a low high same = stored_inside b1 b2 count address word a low high
+inside_if false b1 b2 count address word a low high same = same
+
+-- Where the access doesn't write, the memory is left as it was.
+abbrev pub Outside : Option Access → (a : ℕ) → Type 0
+Outside (some (Access.writes _ address size)) a = (a < address) ⊎ (address + size ≤ a)
+Outside (some (Access.updates _ address size)) a = (a < address) ⊎ (address + size ≤ a)
+Outside _ _ = Unit
+
+-- Where the memory after the instruction is the same for two memories before it: at a byte that a
+-- store writes, at any byte that they share, and at one that an update writes if they share it.
+abbrev pub Inside : Option Access → (b c : ℕ → ℕ) → (a : ℕ) → Type 0
+Inside (some (Access.writes _ address size)) b c a = (address ≤ a) × (a < address + size)
+Inside (some (Access.updates _ address size)) b c a = (address ≤ a) × (a < address + size) × (b a ≡ c a)
+Inside _ b c a = b a ≡ c a
+
+abbrev pub is_stepped : Outcome → Bool
+is_stepped (Outcome.stepped _) = true
+is_stepped _ = false
+
+pub outside : (b : ℕ → ℕ) (i : Instruction) (s : State) (a : ℕ) → Outside (Step.access_of i s) a → after i s b a ≡ b a
+outside b (MovZero d n shift) st x out = refl
+outside b (MovKeep d n shift) st x out = refl
+outside b (MovNot d n shift) st x out = refl
+outside b (Mov d n) st x out = refl
+outside b (Alu op d n m) st x out = refl
+outside b (AluImm op d n k shifted) st x out = refl
+outside b (Shift op d n m) st x out = refl
+outside b (ShiftImm op d n amount) st x out = refl
+outside b (Mul op d n m) st x out = refl
+outside b (MulAdd d n m a) st x out = refl
+outside b (MulSub d n m a) st x out = refl
+outside b (Bits op d n) st x out = refl
+outside b (ZeroExtend d n w) st x out = refl
+outside b (SignExtend d n w) st x out = refl
+outside b (Set c d) st x out = refl
+outside b (Select c d n m) st x out = refl
+outside b (Alu32 op d n m) st x out = refl
+outside b (AluImm32 op d n k shifted) st x out = refl
+outside b (Shift32 op d n m) st x out = refl
+outside b (ShiftImm32 op d n amount) st x out = refl
+outside b (Mul32 op d n m) st x out = refl
+outside b (MulAdd32 d n m a) st x out = refl
+outside b (MulSub32 d n m a) st x out = refl
+outside b (BitsOn32 op d n) st x out = refl
+outside b (AluShifted op d n m amount) st x out = refl
+outside b (BitfieldInsert d n lsb width) st x out = refl
+outside b (BitfieldExtract d n lsb width signed) st x out = refl
+outside b (Load w t a) st x out = refl
+outside b (LoadSigned w t a) st x out = refl
+outside b (LoadIndexed w t a) st x out = refl
+outside b (Store w a t) st x out = stored_outside b (bytes_of w) (effective a st) (read_zr t st) x out
+outside b (StoreIndexed w a t) st x out = stored_outside b (bytes_of w) (indexed_address (size_of w) a st) (read_zr t st) x out
+outside b (LoadAcquire w t a) st x out = refl
+outside b (StoreRelease w a t) st x out = elim (holds_or_not (is_zero a.offset)) [
+      | inl e ↦ rw (e) (stored_outside b (bytes_of w) (effective a st) (read_zr t st) x (rw (e) at out))
+      | inr e ↦ grind only (e)
+    ]
+outside b (LoadPair mode t t2 a) st x out = refl
+outside b (StorePair mode t t2 a) st x out = grind (stored_outside b 8 (pair_at mode a st) (read_zr t st) x, stored_outside (stored 8 (pair_at mode a st) (read_zr t st) b) 8 (pair_at mode a st + 8) (read_zr t2 st) x (grind))
+outside b (LoadFp p v a) st x out = refl
+outside b (LoadFpIndexed p v a) st x out = refl
+outside b (StoreFp p a v) st x out = stored_outside b (float_bytes p) (effective a st) (read_scalar (8 * float_bytes p) v st) x out
+outside b (StoreFpIndexed p a v) st x out = stored_outside b (float_bytes p) (indexed_address (float_log p) a st) (read_scalar (8 * float_bytes p) v st) x out
+outside b (LoadVector v a) st x out = refl
+outside b (StoreVector a v) st x out = stored_outside b (16) (effective a st) (read_scalar 128 v st) x out
+outside b (Atomic op w s t a) st x out = elim (holds_or_not (Atomic.no_offset a.offset)) [
+      | inl e ↦ rw (e) (outside_if (Atomic.does_write op (8 * Atomic.width_bytes w) (load (Atomic.width_bytes w) (effective a st) st.bytes) (read_zr s st)) b (Atomic.width_bytes w) (effective a st) (Atomic.combined op (8 * Atomic.width_bytes w) (load (Atomic.width_bytes w) (effective a st) st.bytes) (read_zr s st) (read_zr t st)) x (rw (e) at out))
+      | inr e ↦ grind only (e)
+    ]
+outside b Barrier st x out = refl
+outside b (Relative Branch d) st x out = refl
+outside b (Relative BranchLink d) st x out = refl
+outside b (Relative (BranchIf c) d) st x out = refl
+outside b (Relative (BranchIfZero r) d) st x out = refl
+outside b (Relative (BranchIfNonzero r) d) st x out = refl
+outside b (Relative (LoadAddress r) d) st x out = refl
+outside b (Relative (LoadPage r) d) st x out = refl
+outside b (CallIndirect r) st x out = refl
+outside b (JumpIndirect r) st x out = refl
+outside b Ret st x out = refl
+outside b Syscall st x out = refl
+outside b (SyscallNamed n) st x out = refl
+outside b Undefined st x out = refl
+outside b Breakpoint st x out = refl
+outside b Pause st x out = refl
+outside b Nop st x out = refl
+outside b (ReadThreadPointer r) st x out = refl
+outside b (WriteThreadPointer r) st x out = refl
+outside b (Float op p d n m) st x out = refl
+outside b (FloatMulAdd p d n m a) st x out = refl
+outside b (FloatCompare p n m) st x out = refl
+outside b (IntToFloat p d r) st x out = refl
+outside b (IntToFloat32 p d r) st x out = refl
+outside b (FloatToInt p r d) st x out = refl
+outside b (FloatToInt32 p r d) st x out = refl
+outside b (FloatToFloat p d n) st x out = refl
+outside b (FloatMove p d n) st x out = refl
+outside b (ToFp p d r) st x out = refl
+outside b (FromFp p r d) st x out = refl
+outside b (CountBytes d n) st x out = refl
+outside b (AddBytes d n) st x out = refl
+outside b (MoveVector d n) st x out = refl
+outside b (VectorBits op d n m) st x out = refl
+
+pub inside : (b1 b2 : ℕ → ℕ) (i : Instruction) (s : State) (a : ℕ) → Inside (Step.access_of i s) b1 b2 a → after i s b1 a ≡ after i s b2 a
+inside b1 b2 (MovZero d n shift) st x here = here
+inside b1 b2 (MovKeep d n shift) st x here = here
+inside b1 b2 (MovNot d n shift) st x here = here
+inside b1 b2 (Mov d n) st x here = here
+inside b1 b2 (Alu op d n m) st x here = here
+inside b1 b2 (AluImm op d n k shifted) st x here = here
+inside b1 b2 (Shift op d n m) st x here = here
+inside b1 b2 (ShiftImm op d n amount) st x here = here
+inside b1 b2 (Mul op d n m) st x here = here
+inside b1 b2 (MulAdd d n m a) st x here = here
+inside b1 b2 (MulSub d n m a) st x here = here
+inside b1 b2 (Bits op d n) st x here = here
+inside b1 b2 (ZeroExtend d n w) st x here = here
+inside b1 b2 (SignExtend d n w) st x here = here
+inside b1 b2 (Set c d) st x here = here
+inside b1 b2 (Select c d n m) st x here = here
+inside b1 b2 (Alu32 op d n m) st x here = here
+inside b1 b2 (AluImm32 op d n k shifted) st x here = here
+inside b1 b2 (Shift32 op d n m) st x here = here
+inside b1 b2 (ShiftImm32 op d n amount) st x here = here
+inside b1 b2 (Mul32 op d n m) st x here = here
+inside b1 b2 (MulAdd32 d n m a) st x here = here
+inside b1 b2 (MulSub32 d n m a) st x here = here
+inside b1 b2 (BitsOn32 op d n) st x here = here
+inside b1 b2 (AluShifted op d n m amount) st x here = here
+inside b1 b2 (BitfieldInsert d n lsb width) st x here = here
+inside b1 b2 (BitfieldExtract d n lsb width signed) st x here = here
+inside b1 b2 (Load w t a) st x here = here
+inside b1 b2 (LoadSigned w t a) st x here = here
+inside b1 b2 (LoadIndexed w t a) st x here = here
+inside b1 b2 (Store w a t) st x here = stored_inside b1 b2 (bytes_of w) (effective a st) (read_zr t st) x here.0 here.1
+inside b1 b2 (StoreIndexed w a t) st x here = stored_inside b1 b2 (bytes_of w) (indexed_address (size_of w) a st) (read_zr t st) x here.0 here.1
+inside b1 b2 (LoadAcquire w t a) st x here = elim (holds_or_not (is_zero a.offset)) [
+      | inl e ↦ rw (e) at here
+      | inr e ↦ rw (e) at here
+    ]
+inside b1 b2 (StoreRelease w a t) st x here = elim (holds_or_not (is_zero a.offset)) [
+      | inl e ↦ let h = rw (e) at here in rw (e) (stored_inside b1 b2 (bytes_of w) (effective a st) (read_zr t st) x h.0 h.1)
+      | inr e ↦ rw (e) (rw (e) at here)
+    ]
+inside b1 b2 (LoadPair mode t t2 a) st x here = here
+inside b1 b2 (StorePair mode t t2 a) st x here = grind (
+      stored_inside b1 b2 8 (pair_at mode a st) (read_zr t st) x,
+      stored_inside (stored 8 (pair_at mode a st) (read_zr t st) b1) (stored 8 (pair_at mode a st) (read_zr t st) b2)
+        8 (pair_at mode a st + 8) (read_zr t2 st) x,
+      stored_outside (stored 8 (pair_at mode a st) (read_zr t st) b1) 8 (pair_at mode a st + 8) (read_zr t2 st) x,
+      stored_outside (stored 8 (pair_at mode a st) (read_zr t st) b2) 8 (pair_at mode a st + 8) (read_zr t2 st) x)
+inside b1 b2 (LoadFp p v a) st x here = here
+inside b1 b2 (LoadFpIndexed p v a) st x here = here
+inside b1 b2 (StoreFp p a v) st x here = stored_inside b1 b2 (float_bytes p) (effective a st) (read_scalar (8 * float_bytes p) v st) x here.0 here.1
+inside b1 b2 (StoreFpIndexed p a v) st x here = stored_inside b1 b2 (float_bytes p) (indexed_address (float_log p) a st) (read_scalar (8 * float_bytes p) v st) x here.0 here.1
+inside b1 b2 (LoadVector v a) st x here = here
+inside b1 b2 (StoreVector a v) st x here = stored_inside b1 b2 (16) (effective a st) (read_scalar 128 v st) x here.0 here.1
+inside b1 b2 (Atomic op w s t a) st x here = elim (holds_or_not (Atomic.no_offset a.offset)) [
+      | inl e ↦ let h = rw (e) at here in
+          rw (e) (inside_if (Atomic.does_write op (8 * Atomic.width_bytes w) (load (Atomic.width_bytes w) (effective a st) st.bytes) (read_zr s st)) b1 b2 (Atomic.width_bytes w) (effective a st) (Atomic.combined op (8 * Atomic.width_bytes w) (load (Atomic.width_bytes w) (effective a st) st.bytes) (read_zr s st) (read_zr t st)) x h.0 h.1 h.2)
+      | inr e ↦ rw (e) (rw (e) at here)
+    ]
+inside b1 b2 Barrier st x here = here
+inside b1 b2 (Relative Branch d) st x here = here
+inside b1 b2 (Relative BranchLink d) st x here = here
+inside b1 b2 (Relative (BranchIf c) d) st x here = here
+inside b1 b2 (Relative (BranchIfZero r) d) st x here = here
+inside b1 b2 (Relative (BranchIfNonzero r) d) st x here = here
+inside b1 b2 (Relative (LoadAddress r) d) st x here = here
+inside b1 b2 (Relative (LoadPage r) d) st x here = here
+inside b1 b2 (CallIndirect r) st x here = here
+inside b1 b2 (JumpIndirect r) st x here = here
+inside b1 b2 Ret st x here = here
+inside b1 b2 Syscall st x here = here
+inside b1 b2 (SyscallNamed n) st x here = here
+inside b1 b2 Undefined st x here = here
+inside b1 b2 Breakpoint st x here = here
+inside b1 b2 Pause st x here = here
+inside b1 b2 Nop st x here = here
+inside b1 b2 (ReadThreadPointer r) st x here = here
+inside b1 b2 (WriteThreadPointer r) st x here = here
+inside b1 b2 (Float op p d n m) st x here = here
+inside b1 b2 (FloatMulAdd p d n m a) st x here = here
+inside b1 b2 (FloatCompare p n m) st x here = here
+inside b1 b2 (IntToFloat p d r) st x here = here
+inside b1 b2 (IntToFloat32 p d r) st x here = here
+inside b1 b2 (FloatToInt p r d) st x here = here
+inside b1 b2 (FloatToInt32 p r d) st x here = here
+inside b1 b2 (FloatToFloat p d n) st x here = here
+inside b1 b2 (FloatMove p d n) st x here = here
+inside b1 b2 (ToFp p d r) st x here = here
+inside b1 b2 (FromFp p r d) st x here = here
+inside b1 b2 (CountBytes d n) st x here = here
+inside b1 b2 (AddBytes d n) st x here = here
+inside b1 b2 (MoveVector d n) st x here = here
+inside b1 b2 (VectorBits op d n m) st x here = here
+
+pub steps_alike : (b : ℕ → ℕ) (i : Instruction) (s : State) → is_stepped (Step.exec i (with_bytes b s)) ≡ is_stepped (Step.exec i s)
+steps_alike b (MovZero d n shift) st = grind
+steps_alike b (MovKeep d n shift) st = grind
+steps_alike b (MovNot d n shift) st = grind
+steps_alike b (Mov d n) st = grind
+steps_alike b (Alu op d n m) st = grind
+steps_alike b (AluImm op d n k shifted) st = grind
+steps_alike b (Shift op d n m) st = grind
+steps_alike b (ShiftImm op d n amount) st = grind
+steps_alike b (Mul op d n m) st = grind
+steps_alike b (MulAdd d n m a) st = grind
+steps_alike b (MulSub d n m a) st = grind
+steps_alike b (Bits op d n) st = grind
+steps_alike b (ZeroExtend d n w) st = grind
+steps_alike b (SignExtend d n w) st = grind
+steps_alike b (Set c d) st = grind
+steps_alike b (Select c d n m) st = grind
+steps_alike b (Alu32 op d n m) st = grind
+steps_alike b (AluImm32 op d n k shifted) st = grind
+steps_alike b (Shift32 op d n m) st = grind
+steps_alike b (ShiftImm32 op d n amount) st = grind
+steps_alike b (Mul32 op d n m) st = grind
+steps_alike b (MulAdd32 d n m a) st = grind
+steps_alike b (MulSub32 d n m a) st = grind
+steps_alike b (BitsOn32 op d n) st = grind
+steps_alike b (AluShifted op d n m amount) st = grind
+steps_alike b (BitfieldInsert d n lsb width) st = grind
+steps_alike b (BitfieldExtract d n lsb width signed) st = grind
+steps_alike b (Load w t a) st = grind
+steps_alike b (LoadSigned w t a) st = grind
+steps_alike b (LoadIndexed w t a) st = grind
+steps_alike b (Store w a t) st = grind
+steps_alike b (StoreIndexed w a t) st = grind
+steps_alike b (LoadAcquire w t a) st = grind
+steps_alike b (StoreRelease w a t) st = grind
+steps_alike b (LoadPair mode t t2 a) st = grind
+steps_alike b (StorePair mode t t2 a) st = grind
+steps_alike b (LoadFp p v a) st = grind
+steps_alike b (LoadFpIndexed p v a) st = grind
+steps_alike b (StoreFp p a v) st = grind
+steps_alike b (StoreFpIndexed p a v) st = grind
+steps_alike b (LoadVector v a) st = grind
+steps_alike b (StoreVector a v) st = grind
+steps_alike b (Atomic op w s t a) st = grind
+steps_alike b Barrier st = grind
+steps_alike b (Relative Branch d) st = grind
+steps_alike b (Relative BranchLink d) st = grind
+steps_alike b (Relative (BranchIf c) d) st = grind
+steps_alike b (Relative (BranchIfZero r) d) st = grind
+steps_alike b (Relative (BranchIfNonzero r) d) st = grind
+steps_alike b (Relative (LoadAddress r) d) st = grind
+steps_alike b (Relative (LoadPage r) d) st = grind
+steps_alike b (CallIndirect r) st = grind
+steps_alike b (JumpIndirect r) st = grind
+steps_alike b Ret st = grind
+steps_alike b Syscall st = grind
+steps_alike b (SyscallNamed n) st = grind
+steps_alike b Undefined st = grind
+steps_alike b Breakpoint st = grind
+steps_alike b Pause st = grind
+steps_alike b Nop st = grind
+steps_alike b (ReadThreadPointer r) st = grind
+steps_alike b (WriteThreadPointer r) st = grind
+steps_alike b (Float op p d n m) st = grind
+steps_alike b (FloatMulAdd p d n m a) st = grind
+steps_alike b (FloatCompare p n m) st = grind
+steps_alike b (IntToFloat p d r) st = grind
+steps_alike b (IntToFloat32 p d r) st = grind
+steps_alike b (FloatToInt p r d) st = grind
+steps_alike b (FloatToInt32 p r d) st = grind
+steps_alike b (FloatToFloat p d n) st = grind
+steps_alike b (FloatMove p d n) st = grind
+steps_alike b (ToFp p d r) st = grind
+steps_alike b (FromFp p r d) st = grind
+steps_alike b (CountBytes d n) st = grind
+steps_alike b (AddBytes d n) st = grind
+steps_alike b (MoveVector d n) st = grind
+steps_alike b (VectorBits op d n m) st = grind
+
+-- The access does not depend on memory.
+pub access_frame : (b : ℕ → ℕ) (i : Instruction) (s : State) → Step.access_of i (with_bytes b s) ≡ Step.access_of i s
+access_frame b (MovZero d n shift) st = refl
+access_frame b (MovKeep d n shift) st = refl
+access_frame b (MovNot d n shift) st = refl
+access_frame b (Mov d n) st = refl
+access_frame b (Alu op d n m) st = refl
+access_frame b (AluImm op d n k shifted) st = refl
+access_frame b (Shift op d n m) st = refl
+access_frame b (ShiftImm op d n amount) st = refl
+access_frame b (Mul op d n m) st = refl
+access_frame b (MulAdd d n m a) st = refl
+access_frame b (MulSub d n m a) st = refl
+access_frame b (Bits op d n) st = refl
+access_frame b (ZeroExtend d n w) st = refl
+access_frame b (SignExtend d n w) st = refl
+access_frame b (Set c d) st = refl
+access_frame b (Select c d n m) st = refl
+access_frame b (Alu32 op d n m) st = refl
+access_frame b (AluImm32 op d n k shifted) st = refl
+access_frame b (Shift32 op d n m) st = refl
+access_frame b (ShiftImm32 op d n amount) st = refl
+access_frame b (Mul32 op d n m) st = refl
+access_frame b (MulAdd32 d n m a) st = refl
+access_frame b (MulSub32 d n m a) st = refl
+access_frame b (BitsOn32 op d n) st = refl
+access_frame b (AluShifted op d n m amount) st = refl
+access_frame b (BitfieldInsert d n lsb width) st = refl
+access_frame b (BitfieldExtract d n lsb width signed) st = refl
+access_frame b (Load w t a) st = refl
+access_frame b (LoadSigned w t a) st = refl
+access_frame b (LoadIndexed w t a) st = refl
+access_frame b (Store w a t) st = refl
+access_frame b (StoreIndexed w a t) st = refl
+access_frame b (LoadAcquire w t a) st = refl
+access_frame b (StoreRelease w a t) st = refl
+access_frame b (LoadPair Offset t t2 a) st = refl
+access_frame b (LoadPair PreIndex t t2 a) st = refl
+access_frame b (LoadPair PostIndex t t2 a) st = refl
+access_frame b (StorePair Offset t t2 a) st = refl
+access_frame b (StorePair PreIndex t t2 a) st = refl
+access_frame b (StorePair PostIndex t t2 a) st = refl
+access_frame b (LoadFp p v a) st = refl
+access_frame b (LoadFpIndexed p v a) st = refl
+access_frame b (StoreFp p a v) st = refl
+access_frame b (StoreFpIndexed p a v) st = refl
+access_frame b (LoadVector v a) st = refl
+access_frame b (StoreVector a v) st = refl
+access_frame b (Atomic op w s t a) st = refl
+access_frame b Barrier st = refl
+access_frame b (Relative Branch d) st = refl
+access_frame b (Relative BranchLink d) st = refl
+access_frame b (Relative (BranchIf c) d) st = refl
+access_frame b (Relative (BranchIfZero r) d) st = refl
+access_frame b (Relative (BranchIfNonzero r) d) st = refl
+access_frame b (Relative (LoadAddress r) d) st = refl
+access_frame b (Relative (LoadPage r) d) st = refl
+access_frame b (CallIndirect r) st = refl
+access_frame b (JumpIndirect r) st = refl
+access_frame b Ret st = refl
+access_frame b Syscall st = refl
+access_frame b (SyscallNamed n) st = refl
+access_frame b Undefined st = refl
+access_frame b Breakpoint st = refl
+access_frame b Pause st = refl
+access_frame b Nop st = refl
+access_frame b (ReadThreadPointer r) st = refl
+access_frame b (WriteThreadPointer r) st = refl
+access_frame b (Float op p d n m) st = refl
+access_frame b (FloatMulAdd p d n m a) st = refl
+access_frame b (FloatCompare p n m) st = refl
+access_frame b (IntToFloat p d r) st = refl
+access_frame b (IntToFloat32 p d r) st = refl
+access_frame b (FloatToInt p r d) st = refl
+access_frame b (FloatToInt32 p r d) st = refl
+access_frame b (FloatToFloat p d n) st = refl
+access_frame b (FloatMove p d n) st = refl
+access_frame b (ToFp p d r) st = refl
+access_frame b (FromFp p r d) st = refl
+access_frame b (CountBytes d n) st = refl
+access_frame b (AddBytes d n) st = refl
+access_frame b (MoveVector d n) st = refl
+access_frame b (VectorBits op d n m) st = refl

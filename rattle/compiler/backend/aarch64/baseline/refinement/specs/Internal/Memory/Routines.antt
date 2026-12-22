@@ -1,0 +1,338 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `src/memory/routines.rt`.
+--
+-- The AArch64 variant of `codegen/baseline/refinement/specs/Internal/Memory/Routines.antt`, written over
+-- the native instructions and the native `Fragment` language, since the twin builds these routines with
+-- `a64_assembler` and not with the virtual `emit` layer. The registers are the twin's: `x0`, `x1`
+-- and `x2` are `rdi`, `rsi` and `rdx` of the x86-64 routines, `x9` is `rax` and `x3` is `rcx`, and `x16`
+-- and `x17` are the scratch registers. The names are the x86-64 file's, with `CompareWith` and
+-- `LoadConstant` new. `RemainderRoutine`, at the end, is x86-64's text: its code is the virtual one of
+-- `src/number/remainder.rt`.
+
+from A64Small.Core64 use byte_count
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.a64_assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, WithLabel, ◌▹◌
+from Rattle.a64_assembler.specs.Sequences use CompareNumberWith, Constant
+from Rattle.a64_assembler.specs.Instructions use
+    AboveOrEqual, Add, Address, Alu, Condition, AluImm, AndFlags, Below, Bits, Bits16, Bits32,
+    Bits64, Bits8, Branch, BranchIf, BranchIfNonzero, Equal, Left, Load, LoadPair, Mov, MovNot,
+    MovZero, Mul, Multiply, NotEqual, Offset, Or, Register, Ret, Right, ReverseBits, LeadingZeros,
+    Select, Set, Shift, ShiftImm, Store, StorePair, Sub, SubFlags, Width, X0, X1, X16, X17, X2,
+    X3, X9, Xor, ZeroExtend, Zr
+from Rattle.assembler.specs.Assembler use
+    Binds as V-Binds, Fragment as V-Fragment, Is as V-Is, WithLabel as V-WithLabel, ◌▹◌ as V-then
+use Rattle.x64_refinement.specs.Instructions as V
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen as V-JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Number.Float use FloatRemainder
+from RattleIeee.Float use binary32, binary64
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌ as IntN-+ℤ
+from std.Bool use false
+
+pub data Way : Type 0 where
+  up down fill : Way
+
+pub data Piece : Type 0 where
+  narrow : Width → Piece
+  wide : Piece
+
+abbrev pub piece_bytes : Piece → ℕ
+piece_bytes (narrow w) = byte_count w
+piece_bytes wide = 32
+
+-- Places in memory, as the code writes them.
+abbrev pub above : Register → (offset : ℕ) → Address
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub minus : ℕ → ℤ
+minus zero = pos 0
+minus (suc n) = negsuc n
+
+abbrev pub below : Register → (offset : ℕ) → Address
+below base offset = record { base = base; offset = minus offset }
+
+-- `load_constant`, and `compare_with`, which sets the flags as `register` less a number and takes `x16` for
+-- one that doesn't fit: the sequences of `Sequences`, which the runtime's `src/ops.rt` writes too.
+abbrev pub LoadConstant : Register → (word : ℕ) → Fragment
+LoadConstant to word = Constant to word
+
+abbrev pub CompareWith : Register → (number : ℕ) → Fragment
+CompareWith register number = CompareNumberWith X16 register (pos number)
+
+abbrev pub JumpWhen : Register → Condition → (number : ℕ) → Label → Fragment
+JumpWhen register condition number label =
+    CompareWith register number ▹ RefersToLabel (BranchIf condition) label
+
+-- ## Steps
+
+abbrev pub ReadPiece : Piece → Address → Fragment
+ReadPiece (narrow w) from = Is (Load w X9 from)
+ReadPiece wide from =
+    Is (LoadPair Offset X9 X3 from)
+    ▹ Is (LoadPair Offset X16 X17 (record from { offset = IntN-+ℤ from.offset (pos 16) }))
+
+abbrev pub WritePiece : Piece → Address → Fragment
+WritePiece (narrow w) to = Is (Store w to X9)
+WritePiece wide to =
+    Is (StorePair Offset X9 X3 to)
+    ▹ Is (StorePair Offset X16 X17 (record to { offset = IntN-+ℤ to.offset (pos 16) }))
+
+abbrev pub Step : Way → Piece → (done : ℕ) → Fragment
+Step up p done = ReadPiece p (above X1 done) ▹ WritePiece p (above X0 done)
+Step down p done =
+    ReadPiece p (below X1 (done + piece_bytes p)) ▹ WritePiece p (below X0 (done + piece_bytes p))
+Step fill p done = WritePiece p (above X0 done)
+
+abbrev pub Steps : Way → Piece → (count done : ℕ) → Fragment
+Steps _ _ zero _ = Nothing
+Steps way p (suc count) done = Step way p done ▹ Steps way p count (done + piece_bytes p)
+
+abbrev pub MovesOn : Way → (bytes : ℕ) → Fragment
+MovesOn up bytes = Is (AluImm Add X0 X0 bytes false) ▹ Is (AluImm Add X1 X1 bytes false)
+MovesOn down bytes = Is (AluImm Sub X0 X0 bytes false) ▹ Is (AluImm Sub X1 X1 bytes false)
+MovesOn fill bytes = Is (AluImm Add X0 X0 bytes false)
+
+abbrev pub Advance : Way → (bytes : ℕ) → Fragment
+Advance way bytes = MovesOn way bytes ▹ Is (AluImm Sub X2 X2 bytes false)
+
+abbrev pub WhileFits : Way → Piece → (count : ℕ) → Fragment
+WhileFits way p count = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ JumpWhen X2 Below (count * piece_bytes p) finished
+    ▹ Steps way p count 0
+    ▹ Advance way (count * piece_bytes p)
+    ▹ RefersToLabel Branch start
+    ▹ Binds finished
+
+abbrev pub UntilAligned : Way → Width → (mask : ℕ) → Fragment
+UntilAligned way w mask = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ JumpWhen X2 Below (byte_count w) finished
+    ▹ Is (MovZero X16 mask 0)
+    ▹ Is (Alu AndFlags Zr X0 X16)
+    ▹ RefersToLabel (BranchIf Equal) finished
+    ▹ Step way (narrow w) 0
+    ▹ Advance way (byte_count w)
+    ▹ RefersToLabel Branch start
+    ▹ Binds finished
+
+abbrev pub AlignLong : Way → Fragment
+AlignLong way = WithLabel λ short.
+    JumpWhen X2 Below 4096 short
+    ▹ UntilAligned way Bits8 7
+    ▹ UntilAligned way Bits64 31
+    ▹ Binds short
+
+abbrev pub Align : Way → Fragment
+Align down = WithLabel λ skip.
+    Is (MovZero X16 31 0)
+    ▹ Is (Alu AndFlags Zr X1 X16)
+    ▹ RefersToLabel (BranchIf Equal) skip
+    ▹ AlignLong down
+    ▹ Binds skip
+Align way = AlignLong way
+
+-- A wide fill stores the same four words each time, so they are filled once.
+abbrev pub Spread : Way → Fragment
+Spread fill = Is (Mov X3 X9) ▹ Is (Mov X16 X9) ▹ Is (Mov X17 X9)
+Spread _ = Nothing
+
+abbrev pub WidePieces : Way → Fragment
+WidePieces way = WithLabel λ few.
+    JumpWhen X2 Below 32 few
+    ▹ Align way
+    ▹ Spread way
+    ▹ WhileFits way wide 4
+    ▹ WhileFits way wide 1
+    ▹ Binds few
+
+abbrev pub AllBytes : Way → Fragment
+AllBytes way =
+    WidePieces way
+    ▹ WhileFits way (narrow Bits64) 1
+    ▹ WhileFits way (narrow Bits32) 1
+    ▹ WhileFits way (narrow Bits8) 1
+    ▹ Is Ret
+
+-- ## Copy and fill
+
+abbrev pub BothEnds : Width → Fragment
+BothEnds w = WithLabel λ fewer.
+    JumpWhen X2 Below (byte_count w) fewer
+    ▹ Is (Load w X9 (above X1 0))
+    ▹ Is (Alu Add X1 X1 X2)
+    ▹ Is (Load w X3 (below X1 (byte_count w)))
+    ▹ Is (Store w (above X0 0) X9)
+    ▹ Is (Alu Add X0 X0 X2)
+    ▹ Is (Store w (below X0 (byte_count w)) X3)
+    ▹ Is Ret
+    ▹ Binds fewer
+
+abbrev pub FewBytes : Fragment
+FewBytes = WithLabel λ many.
+    JumpWhen X2 AboveOrEqual 17 many
+    ▹ BothEnds Bits64
+    ▹ BothEnds Bits32
+    ▹ BothEnds Bits16
+    ▹ BothEnds Bits8
+    ▹ Is Ret
+    ▹ Binds many
+
+abbrev pub CopyRoutine : Fragment
+CopyRoutine = WithLabel λ downward.
+    FewBytes
+    ▹ Is (Alu Sub X9 X0 X1)
+    ▹ Is (Alu SubFlags Zr X9 X2)
+    ▹ RefersToLabel (BranchIf Below) downward
+    ▹ AllBytes up
+    ▹ Binds downward
+    ▹ Is (Alu Add X0 X0 X2)
+    ▹ Is (Alu Add X1 X1 X2)
+    ▹ AllBytes down
+
+abbrev pub FillRoutine : Fragment
+FillRoutine =
+    LoadConstant X16 0x0101010101010101 ▹ Is (Mul Multiply X9 X16 X1) ▹ AllBytes fill
+
+-- ## Compare
+
+abbrev pub UnlessEqual : (ahead : ℕ) → Label → Fragment
+UnlessEqual ahead to =
+    Is (Load Bits64 X9 (above X0 ahead))
+    ▹ Is (Load Bits64 X3 (above X1 ahead))
+    ▹ Is (Alu SubFlags Zr X9 X3)
+    ▹ RefersToLabel (BranchIf NotEqual) to
+
+-- A block is four words.
+abbrev pub IfBlockFits : Label → Fragment
+IfBlockFits to = JumpWhen X2 AboveOrEqual 32 to
+
+abbrev pub PassBlock : Label → Fragment
+PassBlock to =
+    UnlessEqual 0 to ▹ UnlessEqual 8 to ▹ UnlessEqual 16 to ▹ UnlessEqual 24 to ▹ Advance up 32
+
+-- The 32 bytes this far on differ if any of the xors is not zero, which `x9` gathers.
+abbrev pub UnlessSame : (ahead : ℕ) → Label → Fragment
+UnlessSame ahead to =
+    Is (LoadPair Offset X9 X3 (above X0 ahead))
+    ▹ Is (LoadPair Offset X16 X17 (above X1 ahead))
+    ▹ Is (Alu Xor X9 X9 X16)
+    ▹ Is (Alu Xor X3 X3 X17)
+    ▹ Is (Alu Or X9 X9 X3)
+    ▹ Is (LoadPair Offset X3 X16 (above X0 (ahead + 16)))
+    ▹ Is (Load Bits64 X17 (above X1 (ahead + 16)))
+    ▹ Is (Alu Xor X3 X3 X17)
+    ▹ Is (Alu Or X9 X9 X3)
+    ▹ Is (Load Bits64 X17 (above X1 (ahead + 24)))
+    ▹ Is (Alu Xor X16 X16 X17)
+    ▹ Is (Alu Or X9 X9 X16)
+    ▹ RefersToLabel (BranchIfNonzero X9) to
+
+abbrev pub PassFour : Label → Fragment
+PassFour to =
+    UnlessSame 0 to ▹ UnlessSame 32 to ▹ UnlessSame 64 to ▹ UnlessSame 96 to ▹ Advance up 128
+
+abbrev pub PassMany : Fragment
+PassMany = WithLabel λ few. WithLabel λ start. WithLabel λ finished.
+    JumpWhen X2 Below 160 few
+    ▹ Binds start
+    ▹ PassFour finished
+    ▹ JumpWhen X2 AboveOrEqual 160 start
+    ▹ Binds finished
+    ▹ Binds few
+
+abbrev pub PassEqual : Width → (short differ : Label) → Fragment
+PassEqual w short differ =
+    JumpWhen X2 Below (byte_count w) short
+    ▹ Is (Load w X9 (above X0 0))
+    ▹ Is (Load w X3 (above X1 0))
+    ▹ Is (Alu SubFlags Zr X9 X3)
+    ▹ RefersToLabel (BranchIf NotEqual) differ
+    ▹ Advance up (byte_count w)
+
+abbrev pub LastWord : (differ : Label) → Fragment
+LastWord differ =
+    Is (Alu Add X0 X0 X2)
+    ▹ Is (Alu Add X1 X1 X2)
+    ▹ Is (Load Bits64 X9 (below X0 8))
+    ▹ Is (Load Bits64 X3 (below X1 8))
+    ▹ Is (Alu SubFlags Zr X9 X3)
+    ▹ RefersToLabel (BranchIf NotEqual) differ
+
+abbrev pub WhileEqual : (differ : Label) → Fragment
+WhileEqual differ = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ PassEqual Bits64 finished differ
+    ▹ JumpWhen X2 AboveOrEqual 9 start
+    ▹ LastWord differ
+    ▹ Is (MovZero X9 0 0)
+    ▹ Is Ret
+    ▹ Binds finished
+
+abbrev pub OnceEqual : Width → (differ : Label) → Fragment
+OnceEqual w differ = WithLabel λ short. PassEqual w short differ ▹ Binds short
+
+-- The bytes in which `x9` and `x3` differ first, since their difference has its lowest bit there. The
+-- trailing zeros are the leading zeros of the reversed bits.
+abbrev pub DifferingBytes : Fragment
+DifferingBytes =
+    Is (Mov X2 X3)
+    ▹ Is (Alu Sub X3 X3 X9)
+    ▹ Is (Bits ReverseBits X3 X3)
+    ▹ Is (Bits LeadingZeros X3 X3)
+    ▹ Is (ShiftImm Right X3 X3 3)
+    ▹ Is (ShiftImm Left X3 X3 3)
+    ▹ Is (Shift Right X9 X9 X3)
+    ▹ Is (Shift Right X2 X2 X3)
+    ▹ Is (ZeroExtend X9 X9 Bits8)
+    ▹ Is (ZeroExtend X2 X2 Bits8)
+    ▹ Is (Mov X3 X2)
+
+-- Leaves -1, 0 or 1 in `x9`, by how it compares with `x3`.
+abbrev pub OrderWords : Fragment
+OrderWords =
+    Is (Alu SubFlags Zr X9 X3)
+    ▹ Is (Set NotEqual X9)
+    ▹ Is (MovNot X3 0 0)
+    ▹ Is (Select Below X9 X3 X9)
+
+abbrev pub CompareRoutine : Fragment
+CompareRoutine = WithLabel λ blocks. WithLabel λ words. WithLabel λ differ. WithLabel λ many.
+    IfBlockFits many
+    ▹ Binds words
+    ▹ WhileEqual differ
+    ▹ OnceEqual Bits32 differ
+    ▹ OnceEqual Bits16 differ
+    ▹ OnceEqual Bits8 differ
+    ▹ Is (MovZero X9 0 0)
+    ▹ Is Ret
+    ▹ Binds differ
+    ▹ DifferingBytes
+    ▹ OrderWords
+    ▹ Is Ret
+    ▹ Binds many
+    ▹ PassMany
+    ▹ Binds blocks
+    ▹ PassBlock words
+    ▹ IfBlockFits blocks
+    ▹ RefersToLabel Branch words
+
+-- ## The remainder of two floats
+
+infixr 20 ◌▸◌
+abbrev ◌▸◌ : (First Rest : V-Fragment) → V-Fragment
+First ▸ Rest = V-then First Rest
+
+-- From `src/number/remainder.rt`, whose code is that of the virtual instructions.
+abbrev pub RemainderRoutine : V-Fragment
+RemainderRoutine = V-WithLabel λ narrow.
+    V-Is (V.Mov V.Rax (V.Reg V.Rdi))
+    ▸ V-Is (V.Mov V.Rcx (V.Reg V.Rsi))
+    ▸ V-JumpWhen V.Rdx V.Equal (small 0) narrow
+    ▸ FloatRemainder binary64
+    ▸ V-Is V.Ret
+    ▸ V-Binds narrow
+    ▸ FloatRemainder binary32
+    ▸ V-Is V.Ret

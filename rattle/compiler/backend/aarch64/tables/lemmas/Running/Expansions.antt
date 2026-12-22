@@ -1,0 +1,494 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions that several lines expand to do: a number built a halfword at a time, and an
+-- address that is a base and an offset.
+--
+-- Only AArch64 has this file: x86-64's instructions take such numbers and offsets as they are.
+
+from A64Native.Running use From, Goal, Runner, World
+from A64Native.Steps use
+    forget_instruction, run, same_core, set_register-own, set_register-same, set_register-twice
+from A64Small.Core64 use Core64, read_sp, read_zr, reg_field, set_flags, set_register, write_sp, write_zr
+from A64Small.Machine64 use immediate, inserted
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.a64_assembler.types use Sp, instruction-Register as Register
+from Rattle.tables.specs.Listings use AreListed, IsListed, line_of, lines_of, physical
+from Rattle.table_listings.types use Line as Listed
+from RattleAarch64TableAssembly.Machine use
+    Op, Reg, add_down, add_i, add_offset, add_r, add_up, half, keep_halves, load_constant, lowest_place,
+    mov, movk, movz, sub_i, sub_r
+from RattleAarch64TableAssembly.Assembly use Offset, down, up
+from RattleAarch64TableAssembly.Rules use Points
+from Rattle.tables.specs.Lemmas.Running.Words use is_offset
+from RattleLanguage.Limits use CompilationConfig
+from native.Bool use eqb, ltb
+from native.Nat use
+    div-add-mod, div-div-eq-div-mul, div-eq_of_lt, mod-eq_of_lt, mod-lt, mul_comm, one-le-pow, pow-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+low_halves : (n m : ℕ) → n % (m * 65536) ≡ n % m + m * (n / m % 65536)
+low_halves n m =
+    grind (div-add-mod n (m * 65536), div-add-mod n m, div-add-mod (n / m) 65536,
+      div-div-eq-div-mul n m 65536)
+
+-- A halfword more of a number.
+pub one_half_more : (n place : ℕ)
+    → n % 2 ^ (16 * suc place) ≡ n % 2 ^ (16 * place) + half n place * 2 ^ (16 * place)
+one_half_more n place =
+    let m = 2 ^ (16 * place) in
+    let longer : 16 * suc place ≡ 16 * place + 16 = omega only in
+    let split : 2 ^ (16 * suc place) ≡ m * 65536 = ap (2 ^◌) longer ∙ pow-add 2 (16 * place) 16 in
+    ap (n %◌) split ∙ low_halves n m ∙ ap (λ k. n % m + k) (mul_comm m (half n place))
+
+pub inserting : (old new lsb : ℕ) → old < 2 ^ lsb
+    → inserted old new lsb 16 ≡ old + new % 65536 * 2 ^ lsb
+inserting old new lsb small =
+    let wider : old < 2 ^ (lsb + 16) = grind (pow-add 2 lsb 16) in
+    let kept : old % 2 ^ lsb ≡ old = mod-eq_of_lt small in
+    let none : old / 2 ^ (lsb + 16) ≡ 0 = div-eq_of_lt wider in
+    ap (λ low. low + old / 2 ^ (lsb + 16) * 2 ^ (lsb + 16) + new % 65536 * 2 ^ lsb) kept
+    ∙ ap (λ high. old + high * 2 ^ (lsb + 16) + new % 65536 * 2 ^ lsb) none
+    ∙ omega only
+
+mod _ {limits : CompilationConfig} {bound : ℕ → ℕ} {at : Placement} {runner : Runner at.image}
+    {goal : Goal runner} {w : World runner} where
+  -- From `s`, the ops run, and what follows them goes on from `t`.
+  abbrev pub Runs : List Op → (s t : Core64) → Type 0
+  Runs ops s t =
+      (rest : List Listed) (from to : ℕ)
+      → AreListed limits bound (lines_of ops rest) at from to
+      → ((middle : ℕ) → AreListed limits bound rest at middle to → From goal w middle t)
+      → From goal w from s
+
+  pub runs_nothing : (s : Core64) → Runs [] s s
+  runs_nothing _ rest from _ code next = next from code
+
+  pub appended : (a b : List Op) (rest : List Listed)
+      → lines_of (a ++ b) rest ≡ lines_of a (lines_of b rest)
+  appended [] _ _ = refl
+  appended (op ∷ more) b rest = ap (λ lines. line_of op ∷ lines) (appended more b rest)
+
+  pub runs_both : (a b : List Op) → {s t u : Core64} → Runs a s t → Runs b t u → Runs (a ++ b) s u
+  runs_both a b first second rest from to code next =
+      first (lines_of b rest) from to
+        (subst (λ lines. AreListed limits bound lines at from to) (appended a b rest) code)
+        λ middle more. second rest middle to more next
+
+  pub runs_movz : (to : Reg) (value place : ℕ) (s : Core64)
+      → Runs [ movz to value place ] s (write_zr (physical to) (value * 2 ^ (16 * place)) s)
+  runs_movz _ _ _ _ _ _ _ code next = run code.first tt tt refl (next _ code.rest)
+
+  pub runs_movk : (to : Reg) (value place : ℕ) (s : Core64)
+      → Runs [ movk to value place ] s
+          (write_zr (physical to)
+            (inserted (read_zr (physical to) s) value (16 * place) 16) s)
+  runs_movk _ _ _ _ _ _ _ code next = run code.first tt tt refl (next _ code.rest)
+
+  -- A register that is not the zero register.
+  abbrev pub IsGeneral : Reg → Type 0
+  IsGeneral to = eqb (reg_field (physical to)) 31 ≡ false
+
+  writes : (to : Reg) → IsGeneral to → (word : ℕ) (s : Core64)
+      → write_zr (physical to) word s ≡ set_register (physical to) word s
+  writes to general word s = ap (λ b. cond b s (set_register (physical to) word s)) general
+
+  reads : (to : Reg) → IsGeneral to → (s : Core64)
+      → read_zr (physical to) s ≡ s.register (physical to)
+  reads to general s = ap (λ b. cond b 0 (s.register (physical to))) general
+
+  pub runs_ops : {ops ops' : List Op} {s t : Core64} → ops ≡ ops' → Runs ops' s t → Runs ops s t
+  runs_ops {s = s} {t} same goes = subst⁻¹ (λ ops. Runs ops s t) same goes
+
+  pub runs_to : (ops : List Op) → {s t u : Core64} → t ≡ u → Runs ops s t → Runs ops s u
+  runs_to ops {s} same goes = subst (Runs ops s) same goes
+
+  -- The `movk`s of the halfwords from `place` on, onto a register that has those below.
+  keeps_halves : (to : Reg) → IsGeneral to → (places n place : ℕ) (s : Core64)
+      → s.register (physical to) ≡ n % 2 ^ (16 * place)
+      → Runs (keep_halves to places n place) s
+          (set_register (physical to) (n % 2 ^ (16 * (place + places))) s)
+  keeps_halves to general zero n place s holds =
+      runs_to (keep_halves to zero n place)
+        (sym (ap (λ word. set_register (physical to) word s)
+                (ap (λ k. n % 2 ^ (16 * k)) (omega only) ∙ sym holds)
+              ∙ set_register-own (physical to) s))
+        (runs_nothing s)
+  keeps_halves to general (suc more) n place s holds =
+      (elim (eqb (half n place) 0)
+          as (λ b.
+            eqb (half n place) 0 ≡ b
+            → Runs
+                (cond b (keep_halves to more n (suc place))
+                  (movk to (half n place) place ∷ keep_halves to more n (suc place)))
+                s (set_register (physical to) (n % 2 ^ (16 * (place + suc more))) s)) [
+              | true ↦ λ is_zero.
+                  let none : half n place ≡ 0 = grind_qf only is_zero in
+                  let still : s.register (physical to) ≡ n % 2 ^ (16 * suc place) =
+                    holds
+                    ∙ sym (one_half_more n place
+                        ∙ ap (λ h. n % 2 ^ (16 * place) + h * 2 ^ (16 * place)) none
+                        ∙ omega only) in
+                  runs_to (keep_halves to more n (suc place))
+                    (ap (λ k. set_register (physical to) (n % 2 ^ (16 * k)) s) (omega only))
+                    (keeps_halves to general more n (suc place) s still)
+              | false ↦ λ _.
+                  let low : n % 2 ^ (16 * place) < 2 ^ (16 * place) =
+                    mod-lt n (one-le-pow (16 * place) 2 (omega only)) in
+                  let word : inserted (read_zr (physical to) s) (half n place) (16 * place) 16
+                      ≡ n % 2 ^ (16 * suc place) =
+                    ap (λ old. inserted old (half n place) (16 * place) 16)
+                      (reads to general s ∙ holds)
+                    ∙ inserting (n % 2 ^ (16 * place)) (half n place) (16 * place) low
+                    ∙ ap (λ h. n % 2 ^ (16 * place) + h * 2 ^ (16 * place)) (mod-half n place)
+                    ∙ sym (one_half_more n place) in
+                  let next : Core64 = set_register (physical to) (n % 2 ^ (16 * suc place)) s in
+                  runs_both [ movk to (half n place) place ] (keep_halves to more n (suc place))
+                    (runs_to [ movk to (half n place) place ]
+                      (ap (λ w. write_zr (physical to) w s) word
+                        ∙ writes to general _ s)
+                      (runs_movk to (half n place) place s))
+                    (runs_to (keep_halves to more n (suc place))
+                      (set_register-twice (physical to) _ _ s
+                        ∙ ap (λ k. set_register (physical to) (n % 2 ^ (16 * k)) s) (omega only))
+                      (keeps_halves to general more n (suc place) next
+                        (set_register-same (physical to) _ s)))
+            ])
+        refl
+    where
+      mod-half : (n place : ℕ) → half n place % 65536 ≡ half n place
+      mod-half n place = omega
+
+  -- ## A number in a register
+
+  lowest_is : (n : ℕ)
+      → (n % 2 ^ (16 * lowest_place n) ≡ 0) × (lowest_place n ≤ 3)
+  lowest_is n =
+      (elim (eqb (half n 0) 0)
+          as (λ a. eqb (half n 0) 0 ≡ a
+            → (eqb (half n 1) 0 ≡ eqb (half n 1) 0)
+            → (n % 2 ^ (16 * cond a (cond (eqb (half n 1) 0) (cond (eqb (half n 2) 0) 3 2) 1) 0)
+                ≡ 0)
+              × (cond a (cond (eqb (half n 1) 0) (cond (eqb (half n 2) 0) 3 2) 1) 0 ≤ 3)) [
+          | false ↦ λ _ _. (omega only, omega only)
+          | true ↦ λ first _.
+              let one : n % 2 ^ (16 * 1) ≡ 0 = next_is_zero n 0 (omega only) first in
+              (elim (eqb (half n 1) 0)
+                  as (λ b. eqb (half n 1) 0 ≡ b
+                    → (n % 2 ^ (16 * cond b (cond (eqb (half n 2) 0) 3 2) 1) ≡ 0)
+                      × (cond b (cond (eqb (half n 2) 0) 3 2) 1 ≤ 3)) [
+                  | false ↦ λ _. (one, omega only)
+                  | true ↦ λ second.
+                      let two : n % 2 ^ (16 * 2) ≡ 0 = next_is_zero n 1 one second in
+                      (elim (eqb (half n 2) 0)
+                          as (λ c. eqb (half n 2) 0 ≡ c
+                            → (n % 2 ^ (16 * cond c 3 2) ≡ 0) × (cond c 3 2 ≤ 3)) [
+                          | false ↦ λ _. (two, omega only)
+                          | true ↦ λ third. (next_is_zero n 2 two third, omega only)
+                        ])
+                        refl
+                ])
+                refl
+        ])
+        refl refl
+    where
+      next_is_zero : (n place : ℕ) → n % 2 ^ (16 * place) ≡ 0 → eqb (half n place) 0 ≡ true
+          → n % 2 ^ (16 * suc place) ≡ 0
+      next_is_zero n place low is_zero =
+          let none : half n place ≡ 0 = grind_qf only is_zero in
+          one_half_more n place
+          ∙ ap (λ a. a + half n place * 2 ^ (16 * place)) low
+          ∙ ap (λ h. 0 + h * 2 ^ (16 * place)) none
+          ∙ omega only
+
+  pub runs_constant : (to : Reg) → IsGeneral to → (n : ℕ) → n < 2 ^ 64 → (s : Core64)
+      → Runs (load_constant to n) s (set_register (physical to) n s)
+  runs_constant to general n small s =
+      (elim (eqb n 0)
+          as (λ b. eqb n 0 ≡ b
+            → Runs
+                (cond b [ movz to 0 0 ]
+                  (movz to (half n (lowest_place n)) (lowest_place n)
+                    ∷ keep_halves to (3 - lowest_place n) n (suc (lowest_place n))))
+                s (set_register (physical to) n s)) [
+              | true ↦ λ is_zero.
+                  let none : n ≡ 0 = grind_qf only is_zero in
+                  runs_to [ movz to 0 0 ]
+                    (writes to general _ s
+                      ∙ ap (λ word. set_register (physical to) word s) (omega only none))
+                    (runs_movz to 0 0 s)
+              | false ↦ λ _.
+                  let p = lowest_place n in
+                  let low = lowest_is n in
+                  let first : half n p * 2 ^ (16 * p) ≡ n % 2 ^ (16 * suc p) =
+                    sym (one_half_more n p
+                        ∙ ap (λ a. a + half n p * 2 ^ (16 * p)) low.0
+                        ∙ omega only) in
+                  let here : Core64 = set_register (physical to) (n % 2 ^ (16 * suc p)) s in
+                  let ends : n % 2 ^ (16 * (suc p + (3 - p))) ≡ n =
+                    ap (λ k. n % 2 ^ (16 * k)) {x = suc p + (3 - p)} {y = 4} (omega only low.1)
+                    ∙ mod-eq_of_lt small in
+                  runs_both [ movz to (half n p) p ] (keep_halves to (3 - p) n (suc p))
+                    (runs_to [ movz to (half n p) p ]
+                      (writes to general _ s
+                        ∙ ap (λ word. set_register (physical to) word s) first)
+                      (runs_movz to (half n p) p s))
+                    (runs_to (keep_halves to (3 - p) n (suc p))
+                      (set_register-twice (physical to) _ _ s
+                        ∙ ap (λ word. set_register (physical to) word s) ends)
+                      (keeps_halves to general (3 - p) n (suc p) here
+                        (set_register-same (physical to) _ s)))
+            ])
+        refl
+
+  -- ## An address in a register
+
+  moves : (to : Reg) → IsGeneral to → (word : ℕ) (s : Core64)
+      → write_sp (physical to) word s ≡ set_register (physical to) word s
+  moves to general word s =
+      ap (λ b. cond b (set_register Sp word s) (set_register (physical to) word s)) general
+
+  pub runs_mov : (to base : Reg) → IsGeneral to → (s : Core64)
+      → Runs [ mov to base ] s (set_register (physical to) (read_sp (physical base) s) s)
+  runs_mov to base general s rest from end code next =
+      run code.first tt tt refl (
+        same_core (sym (moves to general _ s)) (next _ code.rest))
+
+  pub runs_add_i : (to base : Reg) → IsGeneral to → (k : ℕ) (shifted : Bool) (s : Core64)
+      → Runs [ add_i to base k shifted ] s
+          (set_register (physical to)
+            ((read_sp (physical base) s + immediate k shifted) % 2 ^ 64) s)
+  runs_add_i to base general k shifted s rest from end code next =
+      run code.first tt tt refl (
+        same_core (ap (set_flags s.flags) (sym (moves to general _ s))) (next _ code.rest))
+
+  pub runs_sub_i : (to base : Reg) → IsGeneral to → (k : ℕ) (shifted : Bool) (s : Core64)
+      → Runs [ sub_i to base k shifted ] s
+          (set_register (physical to)
+            ((read_sp (physical base) s + (2 ^ 64 - immediate k shifted % 2 ^ 64)) % 2 ^ 64) s)
+  runs_sub_i to base general k shifted s rest from end code next =
+      run code.first tt tt refl (
+        same_core (ap (set_flags s.flags) (sym (moves to general _ s))) (next _ code.rest))
+
+  -- ## A base and an offset
+
+  -- A register that an add can read as itself: not the zero register, or the stack pointer.
+  reads_register : (to : Reg) → IsGeneral to → (s : Core64)
+      → read_sp (physical to) s ≡ s.register (physical to)
+  reads_register to general s =
+      ap (λ b. cond b (s.register Sp) (s.register (physical to))) general
+
+  moves_nothing : (to : Reg) (address : ℕ) (s : Core64) → s.register (physical to) ≡ address
+      → s ≡ set_register (physical to) address s
+  moves_nothing to address s same =
+      sym (ap (λ word. set_register (physical to) word s) (sym same) ∙ set_register-own (physical to) s)
+
+  -- `to` is `base` plus `n`.
+  runs_add_up : (to base : Reg) → IsGeneral to → (n b : ℕ) (s : Core64)
+      → read_sp (physical base) s ≡ b
+      → n < 16777216
+      → b + n < 2 ^ 64
+      → (cond (eqb n 0) (cond (eqb to base) (s.register (physical to) ≡ b) Unit) Unit)
+      → Runs (add_up to base n) s (set_register (physical to) (b + n) s)
+  runs_add_up to base general n b s is_base few fits same =
+      (elim (eqb n 0)
+          as (λ zero. eqb n 0 ≡ zero → Runs
+              (cond zero (cond (eqb to base) [] [ mov to base ])
+                (cond (ltb n 4096) [ add_i to base n false ]
+                  (cond (ltb n 16777216) (add_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ add_i to to (n % 4096) false ]) (load_constant to n ++ [ add_r to base to ]))))
+              s (set_register (physical to) (b + n) s)) [
+            | true ↦ λ is_zero.
+                let none : n ≡ 0 = grind_qf only is_zero in
+                (elim (eqb to base)
+                    as (λ one. eqb to base ≡ one
+                        → Runs (cond one [] [ mov to base ]) s (set_register (physical to) (b + n) s)) [
+                      | true ↦ λ is_one.
+                          let equal : to ≡ base = grind_qf only is_one in
+                          let holds : s.register (physical to) ≡ b + n =
+                              ap (λ a. s.register (physical to)) equal
+                              ∙ sym (reads_register to general s)
+                              ∙ ap (λ r. read_sp (physical r) s) equal ∙ is_base
+                              ∙ omega only none in
+                          runs_to [] (moves_nothing to (b + n) s holds) (runs_nothing s)
+                      | false ↦ λ _.
+                          runs_to [ mov to base ]
+                            (ap (λ word. set_register (physical to) word s) (is_base ∙ omega only none))
+                            (runs_mov to base general s)
+                    ]) refl
+            | false ↦ λ _.
+                (elim (ltb n 4096)
+                    as (λ near. ltb n 4096 ≡ near → Runs
+                        (cond near [ add_i to base n false ]
+                          (cond (ltb n 16777216) (add_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ add_i to to (n % 4096) false ]) (load_constant to n ++ [ add_r to base to ])))
+                        s (set_register (physical to) (b + n) s)) [
+                      | true ↦ λ _.
+                          runs_to [ add_i to base n false ]
+                            (ap (λ word. set_register (physical to) word s)
+                              (ap (λ w. (w + n) % 2 ^ 64) is_base ∙ mod-eq_of_lt fits))
+                            (runs_add_i to base general n false s)
+                      | false ↦ λ _.
+                          let under : ltb n 16777216 ≡ true = grind_qf only few in
+                          runs_ops
+                            (ap (λ b. cond b (add_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ add_i to to (n % 4096) false ]) (load_constant to n ++ [ add_r to base to ])) under) (
+                          let high = (n / 4096) * 4096 in
+                          let part : b + high < 2 ^ 64 = omega only fits in
+                          let first : Core64 = set_register (physical to) (b + high) s in
+                          let begins : Runs [ add_i to base (n / 4096) true ] s first =
+                              runs_to [ add_i to base (n / 4096) true ]
+                                (ap (λ word. set_register (physical to) word s)
+                                  (ap (λ w. (w + high) % 2 ^ 64) is_base ∙ mod-eq_of_lt part))
+                                (runs_add_i to base general (n / 4096) true s) in
+                          (elim (eqb (n % 4096) 0)
+                              as (λ whole. eqb (n % 4096) 0 ≡ whole → Runs
+                                  (add_i to base (n / 4096) true
+                                   ∷ cond whole [] [ add_i to to (n % 4096) false ])
+                                  s (set_register (physical to) (b + n) s)) [
+                                | true ↦ λ is_whole.
+                                    let none : n % 4096 ≡ 0 = grind_qf only is_whole in
+                                    runs_to [ add_i to base (n / 4096) true ]
+                                      (ap (λ word. set_register (physical to) word s) (omega only none))
+                                      begins
+                                | false ↦ λ _.
+                                    let holds : read_sp (physical to) first ≡ b + high =
+                                        reads_register to general first
+                                        ∙ set_register-same (physical to) _ s in
+                                    runs_both [ add_i to base (n / 4096) true ]
+                                      [ add_i to to (n % 4096) false ] begins
+                                      (runs_to [ add_i to to (n % 4096) false ]
+                                        (set_register-twice (physical to) _ _ s
+                                          ∙ ap (λ word. set_register (physical to) word s)
+                                              (ap (λ w. (w + n % 4096) % 2 ^ 64) holds
+                                                ∙ omega only fits))
+                                        (runs_add_i to to general (n % 4096) false first))
+                              ]) refl)
+                    ]) refl
+          ]) refl
+
+  taken_off : (address n : ℕ) → address + n < 2 ^ 64
+      → (address + n + (2 ^ 64 - n % 2 ^ 64)) % 2 ^ 64 ≡ address
+  taken_off address n fits = omega
+
+  -- `to` is `base` less `n`.
+  runs_add_down : (to base : Reg) → IsGeneral to → (n address : ℕ) (s : Core64)
+      → read_sp (physical base) s ≡ address + n
+      → n < 16777216
+      → address + n < 2 ^ 64
+      → (cond (eqb n 0) (cond (eqb to base) (s.register (physical to) ≡ address + n) Unit) Unit)
+      → Runs (add_down to base n) s (set_register (physical to) address s)
+  runs_add_down to base general n address s is_base few fits same =
+      (elim (eqb n 0)
+          as (λ zero. eqb n 0 ≡ zero → Runs
+              (cond zero (cond (eqb to base) [] [ mov to base ])
+                (cond (ltb n 4096) [ sub_i to base n false ]
+                  (cond (ltb n 16777216) (sub_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ sub_i to to (n % 4096) false ]) (load_constant to n ++ [ sub_r to base to ]))))
+              s (set_register (physical to) address s)) [
+            | true ↦ λ is_zero.
+                let none : n ≡ 0 = grind_qf only is_zero in
+                (elim (eqb to base)
+                    as (λ one. eqb to base ≡ one
+                        → Runs (cond one [] [ mov to base ]) s (set_register (physical to) address s)) [
+                      | true ↦ λ is_one.
+                          let equal : to ≡ base = grind_qf only is_one in
+                          let holds : s.register (physical to) ≡ address =
+                              ap (λ a. s.register (physical to)) equal
+                              ∙ sym (reads_register to general s)
+                              ∙ ap (λ r. read_sp (physical r) s) equal ∙ is_base
+                              ∙ omega only none in
+                          runs_to [] (moves_nothing to address s holds) (runs_nothing s)
+                      | false ↦ λ _.
+                          runs_to [ mov to base ]
+                            (ap (λ word. set_register (physical to) word s) (is_base ∙ omega only none))
+                            (runs_mov to base general s)
+                    ]) refl
+            | false ↦ λ _.
+                (elim (ltb n 4096)
+                    as (λ near. ltb n 4096 ≡ near → Runs
+                        (cond near [ sub_i to base n false ]
+                          (cond (ltb n 16777216) (sub_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ sub_i to to (n % 4096) false ]) (load_constant to n ++ [ sub_r to base to ])))
+                        s (set_register (physical to) address s)) [
+                      | true ↦ λ _.
+                          runs_to [ sub_i to base n false ]
+                            (ap (λ word. set_register (physical to) word s)
+                              (ap (λ w. (w + (2 ^ 64 - n % 2 ^ 64)) % 2 ^ 64) is_base ∙ taken_off address n fits))
+                            (runs_sub_i to base general n false s)
+                      | false ↦ λ _.
+                          let under : ltb n 16777216 ≡ true = grind_qf only few in
+                          runs_ops
+                            (ap (λ b. cond b (sub_i to base (n / 4096) true ∷ cond (eqb (n % 4096) 0) [] [ sub_i to to (n % 4096) false ]) (load_constant to n ++ [ sub_r to base to ])) under) (
+                          let high = (n / 4096) * 4096 in
+                          let middle = address + n % 4096 in
+                          let part : middle + high < 2 ^ 64 = omega only fits in
+                          let split : address + n ≡ middle + high = omega only in
+                          let first : Core64 = set_register (physical to) middle s in
+                          let begins : Runs [ sub_i to base (n / 4096) true ] s first =
+                              runs_to [ sub_i to base (n / 4096) true ]
+                                (ap (λ word. set_register (physical to) word s)
+                                  (ap (λ w. (w + (2 ^ 64 - high % 2 ^ 64)) % 2 ^ 64) (is_base ∙ split)
+                                    ∙ taken_off middle high part))
+                                (runs_sub_i to base general (n / 4096) true s) in
+                          (elim (eqb (n % 4096) 0)
+                              as (λ whole. eqb (n % 4096) 0 ≡ whole → Runs
+                                  (sub_i to base (n / 4096) true
+                                   ∷ cond whole [] [ sub_i to to (n % 4096) false ])
+                                  s (set_register (physical to) address s)) [
+                                | true ↦ λ is_whole.
+                                    let none : n % 4096 ≡ 0 = grind_qf only is_whole in
+                                    runs_to [ sub_i to base (n / 4096) true ]
+                                      (ap (λ word. set_register (physical to) word s) (omega only none))
+                                      begins
+                                | false ↦ λ _.
+                                    let holds : read_sp (physical to) first ≡ middle =
+                                        reads_register to general first
+                                        ∙ set_register-same (physical to) _ s in
+                                    runs_both [ sub_i to base (n / 4096) true ]
+                                      [ sub_i to to (n % 4096) false ] begins
+                                      (runs_to [ sub_i to to (n % 4096) false ]
+                                        (set_register-twice (physical to) _ _ s
+                                          ∙ ap (λ word. set_register (physical to) word s)
+                                              (ap (λ w. (w + (2 ^ 64 - n % 4096 % 2 ^ 64)) % 2 ^ 64) holds
+                                                ∙ taken_off address (n % 4096) (omega only fits)))
+                                        (runs_sub_i to to general (n % 4096) false first))
+                              ]) refl)
+                    ]) refl
+          ]) refl
+
+  -- ## The address that a line names
+
+  guarded : (to base : Reg) (n : ℕ) (s : Core64) (b : ℕ)
+      → (eqb to base ≡ true → s.register (physical to) ≡ b)
+      → cond (eqb n 0) (cond (eqb to base) (s.register (physical to) ≡ b) Unit) Unit
+  guarded to base n s b same =
+      (elim (eqb n 0) as (λ z. cond z (cond (eqb to base) (s.register (physical to) ≡ b) Unit) Unit) [
+        | true ↦
+            (elim (eqb to base)
+                as (λ one. eqb to base ≡ one → cond one (s.register (physical to) ≡ b) Unit) [
+                  | true ↦ λ is_one. same is_one
+                  | false ↦ λ _. tt
+                ]) refl
+        | false ↦ tt
+      ])
+
+  -- What an add of the offset leaves, from the base's own value.
+  pub runs_add_offset : (to base : Reg) → IsGeneral to → (offset : Offset) → (b address : ℕ) (s : Core64)
+      → read_sp (physical base) s ≡ b
+      → Points b offset address
+      → is_offset offset ≡ true
+      → b < 2 ^ 64
+      → address < 2 ^ 64
+      → (eqb to base ≡ true → s.register (physical to) ≡ b)
+      → Runs (add_offset to base offset) s (set_register (physical to) address s)
+  runs_add_offset to base general (up n) b address s is_base points fits small_base small same =
+      let few : n < 16777216 = grind_qf only fits in
+      let at : address ≡ b + n = points in
+      runs_to (add_up to base n)
+        (ap (λ word. set_register (physical to) word s) (sym at))
+        (runs_add_up to base general n b s is_base few (omega only (at, small))
+          (guarded to base n s b same))
+  runs_add_offset to base general (down n) b address s is_base points fits small_base small same =
+      let few : n < 16777216 = grind_qf only fits in
+      let at : address + n ≡ b = points in
+      runs_add_down to base general n address s (is_base ∙ sym at) few (omega only (at, small_base))
+        (guarded to base n s (address + n) (λ one. same one ∙ sym at))

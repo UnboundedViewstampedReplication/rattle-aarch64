@@ -1,0 +1,218 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls that give a structure whose layout differs, or a form of it that is older. Linux writes
+//! its own layout to the stack, and the routine writes x86-64's to the program's buffer.
+//!
+//! `struct stat` has 144 bytes on x86-64 and 128 on AArch64, with the same fields from the size on.
+//! The first ones differ:
+//!
+//! | Field | x86-64 | AArch64 |
+//! |---|---|---|
+//! | `st_dev`, `st_ino` | 0, 8 | 0, 8 |
+//! | `st_nlink` | 16, 8 bytes | 20, 4 bytes |
+//! | `st_mode` | 24 | 16 |
+//! | `st_uid`, `st_gid` | 28, 32 | 24, 28 |
+//! | `st_rdev` | 40 | 32 |
+//! | `st_size` | 48 | 48 |
+//! | `st_blksize` | 56, 8 bytes | 56, 4 bytes |
+//! | `st_blocks` and the three times | 64 to 119 | 64 to 119 |
+//!
+//! x86-64's has zeros after that, to 144.
+
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Stat as spec_stat };
+use crate::forms::working_directory;
+use crate::linux;
+use crate::ops;
+use a64_assembler::Instruction::{
+    Alu, AluImm, Load, LoadPair, Mov, Ret, ShiftImm, Store, StorePair,
+};
+use a64_assembler::Register::{Sp, Zr, X0, X1, X2, X3, X9, X10, X11, X12, X13, X14};
+use a64_assembler::{AluOp, Assembler, Condition, PairMode, RelativeOp, ShiftOp, Width};
+
+/// What Linux writes of a `struct stat`.
+const STAT_BYTES: i32 = 128;
+
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+
+/// `fn(path: *const u8, buffer: *mut u8, size: usize) -> isize`, as `newfstatat` of the working
+/// directory, with a link followed or not.
+pub fn stat(asm: &mut Assembler, number: u16, follows: bool)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.StatCode number follows) }
+{
+    asm.emit(Mov(X10, X1));
+    ops::add(asm, Sp, Sp, 0 - STAT_BYTES);
+    asm.emit(Mov(X1, X0));
+    asm.emit(Mov(X2, Sp));
+    ops::constant(asm, X3, if follows { 0 } else { AT_SYMLINK_NOFOLLOW });
+    working_directory(asm, X0);
+    linux::call(asm, number);
+    convert(asm);
+}
+
+/// `fn(fd: u32, buffer: *mut u8) -> isize`.
+pub fn fstat(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.FstatCode number) }
+{
+    asm.emit(Mov(X10, X1));
+    ops::add(asm, Sp, Sp, 0 - STAT_BYTES);
+    asm.emit(Mov(X1, Sp));
+    linux::call(asm, number);
+    convert(asm);
+}
+
+/// `fn(dirfd: u32, path: *const u8, buffer: *mut u8, flags: u32, size: usize) -> isize`.
+pub fn new_fstatat(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.NewFstatatCode number) }
+{
+    asm.emit(Mov(X10, X2));
+    ops::add(asm, Sp, Sp, 0 - STAT_BYTES);
+    asm.emit(Mov(X2, Sp));
+    linux::call(asm, number);
+    convert(asm);
+}
+
+/// Turns the structure that Linux wrote at `sp` into x86-64's at the address in `x10`, if the call
+/// worked. The result is in `x9`.
+fn convert(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.ConvertsStat) }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.jump(RelativeOp::BranchIfNonzero(X9), to_done);
+
+    // The device and the inode stay.
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 0)));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 0)));
+
+    // The mode and the link count are the halves of one word, and so are the user and the group.
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 16)));
+    asm.emit(ShiftImm(ShiftOp::Right, X13, X11, 32));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 16), X13));
+    asm.emit(Store(Width::Bits32, ops::at(X10, 24), X11));
+    asm.emit(Store(Width::Bits32, ops::at(X10, 28), X12));
+    asm.emit(ShiftImm(ShiftOp::Right, X13, X12, 32));
+    asm.emit(Store(Width::Bits32, ops::at(X10, 32), X13));
+    asm.emit(Store(Width::Bits32, ops::at(X10, 36), Zr));
+
+    asm.emit(Load(Width::Bits64, X11, ops::at(Sp, 32)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 40), X11));
+    asm.emit(Load(Width::Bits64, X11, ops::at(Sp, 48)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 48), X11));
+
+    // The block size has 4 bytes on AArch64 and 8 on x86-64.
+    asm.emit(Load(Width::Bits32, X11, ops::at(Sp, 56)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 56), X11));
+
+    // From the blocks to the last time.
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 64)));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 64)));
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 80)));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 80)));
+    asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 96)));
+    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 96)));
+    asm.emit(Load(Width::Bits64, X11, ops::at(Sp, 112)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 112), X11));
+
+    // The zero register stands for `Sp` in the place of a stored register.
+    asm.emit(StorePair(PairMode::Offset, Zr, Zr, ops::at(X10, 120)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 136), Zr));
+
+    asm.bind(done);
+    ops::add(asm, Sp, Sp, STAT_BYTES);
+    asm.emit(Ret);
+}
+
+/// `fn(fd: u32, buffer: *mut u8, size: u32) -> isize`, as `getdents64`. The records of `getdents`
+/// have the same sizes as those of `getdents64`, and the same first three fields. What `getdents64`
+/// has next is the type, one byte, and then the name. In the older form the name comes first, and the
+/// type is the record's last byte.
+pub fn get_dents(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.GetDentsCode number) }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+    let copied = asm.new_label();
+    let to_copied = copied.label();
+
+    asm.emit(Mov(X10, X1));
+    linux::call(asm, number);
+    ops::compare(asm, X9, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::LessOrEqual), to_done);
+
+    // x11 is where the records end, and x12 where one starts.
+    asm.emit(Alu(AluOp::Add, X11, X10, X9));
+    asm.emit(Mov(X12, X10));
+
+    let next_record = asm.label_here();
+    ops::compare_registers(asm, X12, X11);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_done);
+    asm.emit(Load(Width::Bits16, X13, ops::at(X12, 16)));
+    asm.emit(Load(Width::Bits8, X14, ops::at(X12, 18)));
+
+    // The name moves down by a byte. x0 reads it, x1 writes it, and x2 is the end of the record.
+    asm.emit(AluImm(AluOp::Add, X0, X12, 19, false));
+    asm.emit(AluImm(AluOp::Sub, X1, X0, 1, false));
+    asm.emit(Alu(AluOp::Add, X2, X12, X13));
+    let next_byte = asm.label_here();
+    ops::compare_registers(asm, X0, X2);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_copied);
+    asm.emit(Load(Width::Bits8, X3, ops::at(X0, 0)));
+    asm.emit(Store(Width::Bits8, ops::at(X1, 0), X3));
+    asm.emit(AluImm(AluOp::Add, X0, X0, 1, false));
+    asm.emit(AluImm(AluOp::Add, X1, X1, 1, false));
+    asm.jump(RelativeOp::Branch, next_byte);
+
+    asm.bind(copied);
+    asm.emit(Store(Width::Bits8, ops::at(X2, -1), X14));
+    asm.emit(Mov(X12, X2));
+    asm.jump(RelativeOp::Branch, next_record);
+
+    asm.bind(done);
+    asm.emit(Ret);
+}
+
+/// `fn(id: u32, number: u32, command: u32, buffer: *mut u8) -> isize`, for the commands that fill a
+/// `struct semid64_ds`. It has 104 bytes on x86-64 and 88 on AArch64, after 48 bytes of permissions
+/// that are the same. The rest, in words, is on AArch64 the time of the last operation, the time of
+/// the last change, the number of semaphores and two that are unused. On x86-64 each time is
+/// followed by an unused word, and then come the number, and two more unused words.
+pub fn sem_ctl_stat(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_stat.SemCtlStatCode number) }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Mov(X10, X3));
+    linux::call(asm, number);
+    ops::compare(asm, X9, 0);
+    asm.jump(RelativeOp::BranchIf(Condition::Less), to_done);
+
+    asm.emit(Load(Width::Bits64, X11, ops::at(X10, 56)));
+    asm.emit(Load(Width::Bits64, X12, ops::at(X10, 64)));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 56), Zr));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 64), X11));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 72), Zr));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 80), X12));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 88), Zr));
+    asm.emit(Store(Width::Bits64, ops::at(X10, 96), Zr));
+
+    asm.bind(done);
+    asm.emit(Ret);
+}

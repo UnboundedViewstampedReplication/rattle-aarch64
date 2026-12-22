@@ -1,0 +1,128 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sixteen bytes that stay in a vector register, and the way to and from words.
+
+use crate::data::{Datum, Form, Lowerer, Type, memory};
+use crate::fold::{Address, vectors};
+use flat_ir::*;
+use layout::{Layouts, ShapeId};
+
+/// The type of the values that a vector can hold.
+pub const TWO_WORDS: Type = Type {
+    form: Form::Words,
+    size: VECTOR_BYTES as u32,
+};
+
+/// A variable for a vector is declared as one for a float.
+pub const HOME: Type = Type {
+    form: Form::Float,
+    size: 8,
+};
+
+use limits::MAX_VECTOR_WRAPPERS;
+
+/// Whether a value may stay in a vector register, and a statement on vectors may take the quick way.
+/// The AArch64 emitter writes no vector instruction yet. With this off, no value is held whole, a
+/// copy goes by words, and a statement on vectors that only moves its operand is the one that the
+/// function keeps: any other declines it, which leaves it to the one-pass generator.
+pub const HAS_VECTOR_REGISTERS: bool = false;
+
+/// Whether a value is likely to be used whole: a vector, an array of small elements, or a struct
+/// around one.
+pub fn suits(layouts: &Layouts<'_>, mut shape: ShapeId, bytes: u32) -> bool {
+    if !HAS_VECTOR_REGISTERS {
+        return false;
+    }
+    for _ in 0..MAX_VECTOR_WRAPPERS {
+        if layouts.layout(shape).size() != bytes as u64 {
+            return false;
+        }
+        match layouts.kind(shape) {
+            layout::Kind::Simd(_) => return true,
+            layout::Kind::Array(count) => return count >= 4,
+            layout::Kind::Instance => {
+                let Some(found) = layouts.find_shape(shape) else {
+                    return false;
+                };
+                let Some(field) = layouts.field(shape, 0, 0) else {
+                    return false;
+                };
+                if found.variant_count() != 1 {
+                    return false;
+                }
+                shape = field;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The vector's halves. They are dropped again if nothing reads them.
+pub fn unpacked(l: &mut Lowerer, vector: Value) -> Datum {
+    let low = vectors::get_lane(&mut l.b, 8, 0, vector);
+    let first = l.words.push(low);
+    let high = vectors::get_lane(&mut l.b, 8, 1, vector);
+    l.words.push(high);
+    TWO_WORDS.at(first)
+}
+
+/// The vector whose halves these words are.
+pub fn whole(l: &Lowerer, value: Datum) -> Option<Value> {
+    if value.ty != TWO_WORDS {
+        return None;
+    }
+    let (low, high) = (l.b.at(l.word(value, 0)), l.b.at(l.word(value, 1)));
+    if is_half(low, 0) && is_half(high, 1) && low.a == high.a {
+        Some(low.a)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn is_half(it: Op, index: u8) -> bool {
+    it.kind == Kind::GetLane && it.width == 8 && it.x == index
+}
+
+/// The same bytes in a vector.
+pub fn packed(l: &mut Lowerer, value: Datum) -> Value {
+    if let Some(vector) = whole(l, value) {
+        return vector;
+    } else if value.ty != TWO_WORDS {
+        return l.decline();
+    }
+    let (low, high) = (l.word(value, 0), l.word(value, 1));
+    let half = vectors::set_lane(&mut l.b, 8, 0, ANY, low);
+    vectors::set_lane(&mut l.b, 8, 1, half, high)
+}
+
+pub fn load(l: &mut Lowerer, from: Address) -> Datum {
+    let vector = vectors::load(&mut l.b, from);
+    unpacked(l, vector)
+}
+
+/// Of any value, and at once if it is a whole vector.
+pub fn store(l: &mut Lowerer, to: Address, value: Datum) {
+    match whole(l, value) {
+        Some(vector) => vectors::store(&mut l.b, to, vector),
+        None => memory::store(l, to, value),
+    }
+}
+
+/// In one piece, even if the words have to be put together first.
+pub fn store_packed(l: &mut Lowerer, to: Address, value: Datum) {
+    let vector = packed(l, value);
+    vectors::store(&mut l.b, to, vector);
+}
+
+pub fn get(l: &mut Lowerer, variable: Variable) -> Datum {
+    let vector = l.b.get(variable);
+    unpacked(l, vector)
+}
+
+pub fn set(l: &mut Lowerer, variable: Variable, value: Datum) {
+    let vector = packed(l, value);
+    l.b.set(variable, vector, false);
+}

@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A4. Control and the rest of the system: relative branches and calls, `adr` and `adrp`, indirect jumps, return, system call, breakpoint, undefined, `nop`, `yield`, the thread pointer.
+--
+-- A distance is a 32-bit number in two's complement, from the instruction's own address (`s.pc`). A
+-- branch to it sets `pc` there, and a branch that is not taken goes on to the next instruction. A
+-- call, `bl` or `blr`, writes the address of the next instruction to x30. Nothing here touches memory.
+--
+-- A jump to an address sets `pc` there, whatever the address is. A target that is not a multiple of
+-- four, or that nobody maps, makes the next fetch fault. That fetch is the layer above's, and not
+-- this one's: the hardware shows it as `SIGBUS` or `SIGSEGV` at the target, with the jump already done
+-- (and x30 written, for a call). An address with its top byte set is not modelled either: Linux
+-- ignores the top byte of a target and puts the rest in `pc`, and the layer above requires user
+-- addresses.
+
+from A64.Base use field, sign_extend, wrap, wrap32
+from A64.Conditions use holds
+from A64.Registers use read_zr, write_zr, zero_register_of
+from A64.State use
+    Access, Outcome, State, advance, breakpoint, jump, named, stepped, syscall, trapped, undefined
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Branch, BranchIf, BranchIfNonzero, BranchIfZero,
+    BranchLink, Breakpoint, CallIndirect, Condition, Equal, Greater, GreaterOrEqual, Instruction,
+    JumpIndirect, Less, LessOrEqual, LoadAddress, LoadPage, Negative, Nop, NotEqual, NotNegative,
+    Ordered, Pause, ReadThreadPointer, Relative, Ret, Syscall, SyscallNamed, Undefined, Unordered, WriteThreadPointer,
+    X30
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Where a jump goes
+
+-- The address that a distance names, from the instruction's own address.
+abbrev pub target_of : (distance : ℕ) → State → ℕ
+target_of d s = wrap (s.pc + sign_extend 32 d)
+
+-- The address that a distance names for `adrp`: the distance is from the 4096-byte page that has the
+-- instruction, and the result is a multiple of 4096 if the distance is.
+abbrev pub page_target_of : (distance : ℕ) → State → ℕ
+page_target_of d s = wrap (s.pc - s.pc % 4096 + sign_extend 32 d * 4096)
+
+-- The address of the next instruction, which a call keeps in x30.
+abbrev pub link_of : State → ℕ
+link_of s = wrap (s.pc + 4)
+
+-- Jumps to this address in this state.
+abbrev pub go_to : (target : ℕ) → State → Option Outcome
+go_to t s = some (stepped (jump t s))
+
+-- Jumps to the target if `taken`, and otherwise goes on.
+abbrev pub branch_if : Bool → (distance : ℕ) → State → Option Outcome
+branch_if taken d s = cond taken (go_to (target_of d s) s) (some (stepped (advance s)))
+
+-- ## What an instruction does
+
+-- The state after the instruction, or `none` if this group doesn't describe it.
+abbrev pub exec : Instruction → State → Option Outcome
+exec (Relative Branch d) s = go_to (target_of d s) s
+exec (Relative BranchLink d) s = go_to (target_of d s) (write_zr X30 (link_of s) s)
+exec (Relative (BranchIf c) d) s = branch_if (holds c s.nzcv) d s
+exec (Relative (BranchIfZero r) d) s = branch_if (eqb (read_zr r s) 0) d s
+exec (Relative (BranchIfNonzero r) d) s = branch_if (cond (eqb (read_zr r s) 0) false true) d s
+exec (Relative (LoadAddress r) d) s = some (stepped (advance (write_zr r (target_of d s) s)))
+exec (Relative (LoadPage r) d) s = some (stepped (advance (write_zr r (page_target_of d s) s)))
+-- `blr x30` jumps to the old x30, so the target is read before the link is written.
+exec (CallIndirect r) s = go_to (read_zr r s) (write_zr X30 (link_of s) s)
+exec (JumpIndirect r) s = go_to (read_zr r s) s
+exec Ret s = go_to (read_zr X30 s) s
+-- `svc #0`: the kernel sees the state at the next instruction.
+exec Syscall s = some (trapped syscall (advance s))
+exec (SyscallNamed n) s = some (trapped (named n) (advance s))
+-- `udf #0` and `brk #0`: the signal handler sees the state at the instruction itself.
+exec Undefined s = some (trapped undefined s)
+exec Breakpoint s = some (trapped breakpoint s)
+-- `yield` and `nop` change nothing but `pc`.
+exec Pause s = some (stepped (advance s))
+exec Nop s = some (stepped (advance s))
+-- `mrs xN, tpidr_el0` and `msr tpidr_el0, xN`. Register 31 is the zero register in both.
+exec (ReadThreadPointer r) s = some (stepped (advance (write_zr r s.tpidr s)))
+exec (WriteThreadPointer r) s = some (stepped (advance (record s { tpidr = wrap (read_zr r s) })))
+exec _ _ = none
+
+-- What it does to memory. These instructions do nothing to it.
+abbrev pub access_of : Instruction → State → Option Access
+access_of _ _ = none
+
+-- ## Which word it is
+
+-- The condition that has this code. The codes 14 and 15 (`al` and `nv`) are not a condition of the
+-- compiler's.
+abbrev pub condition_of : ℕ → Option Condition
+condition_of n =
+    get_or
+      [ some Equal, some NotEqual, some AboveOrEqual, some Below, some Negative, some NotNegative, some Unordered, some Ordered, some Above, some BelowOrEqual, some GreaterOrEqual, some Less, some Greater, some LessOrEqual ]
+      n none
+
+-- The distance that a field of `bits` bits holds, which is in words, as a 32-bit number in two's
+-- complement.
+abbrev pub distance_of : (bits value : ℕ) → ℕ
+distance_of bits value = wrap32 (sign_extend (bits + 2) (value * 4))
+
+-- The 21 bits of `adr` and `adrp`: the high 19 at bit 5 and the low two at bit 29.
+abbrev pub image_of : ℕ → ℕ
+image_of w = field w 5 19 * 4 + field w 29 2
+
+-- A word where the register field at bit 5 is anything, and the rest is `base`.
+abbrev pub is_with_rn : (w base : ℕ) → Bool
+is_with_rn w base = eqb (w - field w 5 5 * 32) base
+
+-- A word where the register field at bit 0 is anything, and the rest is `base`.
+abbrev pub is_with_rt : (w base : ℕ) → Bool
+is_with_rt w base = eqb (w - field w 0 5) base
+
+-- This one if it is an instruction, and otherwise that one.
+abbrev pub or_else : Option Instruction → Option Instruction → Option Instruction
+or_else (some i) _ = some i
+or_else none other = other
+
+-- This instruction, if the test holds.
+abbrev pub when : Bool → Option Instruction → Option Instruction
+when ok i = cond ok i none
+
+-- The conditional branch that has this word, which has bit 4 clear.
+abbrev pub decode_if : ℕ → Option Instruction
+decode_if w = elim (condition_of (field w 0 4)) [
+  | some c ↦ some (Relative (BranchIf c) (distance_of 19 (field w 5 19)))
+  | none ↦ none
+]
+
+-- `b`, `bl`, `b.cond`, `cbz` and `cbnz`. The 64-bit forms of the last two are here, and the 32-bit
+-- ones are not.
+abbrev pub decode_branch : ℕ → Option Instruction
+decode_branch w =
+    or_else (when (eqb (field w 26 6) 0x05) (some (Relative Branch (distance_of 26 (field w 0 26))))) (
+    or_else (when (eqb (field w 26 6) 0x25) (some (Relative BranchLink (distance_of 26 (field w 0 26))))) (
+    or_else (when (eqb (field w 24 8) 0x54 && eqb (field w 4 1) 0) (decode_if w)) (
+    or_else
+      (when (eqb (field w 24 8) 0xB4)
+        (some (Relative (BranchIfZero (zero_register_of (field w 0 5))) (distance_of 19 (field w 5 19))))) (
+      when (eqb (field w 24 8) 0xB5)
+        (some (Relative (BranchIfNonzero (zero_register_of (field w 0 5))) (distance_of 19 (field w 5 19))))))))
+
+-- `adr` and `adrp`. Both have 21 bits, which count bytes in the first and pages in the second.
+abbrev pub decode_address : ℕ → Option Instruction
+decode_address w =
+    or_else
+      (when (eqb (field w 24 5) 0x10 && eqb (field w 31 1) 0)
+        (some (Relative (LoadAddress (zero_register_of (field w 0 5))) (wrap32 (sign_extend 21 (image_of w)))))) (
+    when
+      (eqb (field w 24 5) 0x10 && eqb (field w 31 1) 1)
+      (some (Relative (LoadPage (zero_register_of (field w 0 5))) (wrap32 (sign_extend 21 (image_of w))))))
+
+-- `blr`, `br` and `ret`.
+abbrev pub decode_indirect : ℕ → Option Instruction
+decode_indirect w =
+    or_else (when (is_with_rn w 0xD63F0000) (some (CallIndirect (zero_register_of (field w 5 5))))) (
+    or_else (when (is_with_rn w 0xD61F0000) (some (JumpIndirect (zero_register_of (field w 5 5))))) (
+    when (eqb w 0xD65F03C0) (some Ret)))
+
+-- `svc`, `udf`, `brk`, `yield`, `nop`, `mrs` and `msr` of the thread pointer.
+abbrev pub decode_system : ℕ → Option Instruction
+decode_system w =
+    or_else (when (eqb w 0xD4000001) (some Syscall)) (
+    or_else (when (eqb w 0) (some Undefined)) (
+    or_else (when (ltb 0 (field w 5 16) && eqb (w - field w 5 16 * 32) 0xD4000001) (some (SyscallNamed (field w 5 16)))) (
+    or_else (when (eqb w 0xD4200000) (some Breakpoint)) (
+    or_else (when (eqb w 0xD503203F) (some Pause)) (
+    or_else (when (eqb w 0xD503201F) (some Nop)) (
+    or_else (when (is_with_rt w 0xD53BD040) (some (ReadThreadPointer (zero_register_of (field w 0 5))))) (
+    when (is_with_rt w 0xD51BD040) (some (WriteThreadPointer (zero_register_of (field w 0 5)))))))))))
+
+-- The instruction that has this word, if it is of this group. A word has 32 bits, and one with more
+-- is not an instruction.
+abbrev pub decode : ℕ → Option Instruction
+decode w =
+    when (ltb w (2 ^ 32)) (
+      or_else (decode_branch w) (
+      or_else (decode_address w) (
+      or_else (decode_indirect w) (decode_system w))))

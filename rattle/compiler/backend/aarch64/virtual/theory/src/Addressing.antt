@@ -1,0 +1,1055 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lowering's address code does, on the small machine of AArch64 (`execute64`): `add_offset`,
+-- `base_code` and `reach_code` of `Lowering.antt`, and `load_word`, which they use. Unit E1.
+--
+-- The code is moves and adds. It uses `x16` and `x17` and the destination, and nothing else:
+--
+-- - `load_word_runs`: `load_word to w` leaves `w % 2 ^ 64` in `to`, which is not register 31.
+-- - `add_offset_runs`: `add_offset to base delta` leaves `wrap (base + delta)` in `to`, from a `base` that
+--   is not x16, with `to` not x16 either. Either may be the stack pointer, and the base may be x17.
+-- - `base_code_runs`: `base_code a` leaves the address in the register `base_only a`.
+-- - `reach_code_runs`: after `reach_code w at`, the address of `reach w at` is that of `at`.
+--
+-- Each says what it leaves in a `Leaves`: the value, and `Keeps`: every other register, the vector
+-- registers, `TPIDR_EL0`, the flags and memory are as they were. The registers that may change are the
+-- ones that `touch` names (the destination, x16 and x17).
+--
+-- The instructions are plain: `execute64` ignores where an instruction ends and the result that it may
+-- be given (`Plain`, `plain_exec`), so `run_code`, which gives 0 for both, is the run on the chip, and
+-- `CanExecute64` is `Unit` for each of them, which `AllPlain` stands for.
+
+from A64Small.Core64 use Core64, StackOk, effective, immediate_word, read_sp, read_zr, set_register, wrap, write_sp
+from A64Small.Machine64 use CanExecute64, CarryOk, access_of64, execute64, immediate, inserted
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.specs.Instructions use Address, Register
+from Rattle.assembler.specs.Lowering use
+    ADDRESS, SCRATCH, add_by, add_offset, after_sp, above_page, at_address, base_code, base_only, by_pages, chunk,
+    first_chunk, fits, is_positive, is_sp, keep, load_word, magnitude, page_up, reach, reach_code, real, same,
+    usual, via
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleFunction.Processor use Rights
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from VirtualTheory.Skeleton use AllStraight, Ready, Straight, makes_access, run_append, run_code
+from VirtualTheory.Straight use straight_alu, straight_mov
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Running native code
+
+-- `run_code` and `run_append` are `Skeleton`'s: the state after the instructions, one at a time.
+
+-- The registers that are named by these numbers.
+abbrev pub among : (a b c : ℕ) → ℕ → Bool
+among a b c n = eqb n a || eqb n b || eqb n c
+
+-- `after` is `s` but for what `touched` says: the registers by number. Memory, the flags, the
+-- vector registers and `TPIDR_EL0` are as they were.
+pub record Keeps (touched : ℕ → Bool) (s after : Core64) : Type 0 where
+  pub registers : (r : A.Register) → touched (number r) ≡ false → after.register r ≡ s.register r
+  pub vector : after.vector ≡ s.vector
+  pub tpidr : after.tpidr ≡ s.tpidr
+  pub flags : after.flags ≡ s.flags
+  pub bytes : after.bytes ≡ s.bytes
+
+-- ## What a run keeps
+
+pub keeps_refl : (t : ℕ → Bool) (s : Core64) → Keeps t s s
+keeps_refl t s = record {
+  registers = λ r h. refl;
+  vector = refl;
+  tpidr = refl;
+  flags = refl;
+  bytes = refl;
+}
+
+pub keeps_trans : {t : ℕ → Bool} {a b c : Core64} → Keeps t a b → Keeps t b c → Keeps t a c
+keeps_trans {t} {a} {b} {c} x y = record {
+  registers = λ r h. y.registers r h ∙ x.registers r h;
+  vector = y.vector ∙ x.vector;
+  tpidr = y.tpidr ∙ x.tpidr;
+  flags = y.flags ∙ x.flags;
+  bytes = y.bytes ∙ x.bytes;
+}
+
+-- A write to a register that `touched` names keeps all the rest.
+pub keeps_set : (t : ℕ → Bool) (d : A.Register) (v : ℕ) (s : Core64) → t (number d) ≡ true
+    → Keeps t s (set_register d v s)
+keeps_set t d v s h = record {
+  registers = λ r hr. grind_qf;
+  vector = refl;
+  tpidr = refl;
+  flags = refl;
+  bytes = refl;
+}
+
+-- ## One instruction
+
+-- A register that is not `Zr`. The model reads `Zr` as the stack pointer where an instruction reads
+-- register 31 so, and writes it there too, and reads the zero register as `Sp` does: every register of
+-- the lowering is one of these.
+abbrev pub Ordinary : A.Register → Type 0
+Ordinary r = eqb (number r) 32 ≡ false
+
+pub field_of : (r : A.Register) → Ordinary r → reg_field r ≡ number r
+field_of r h = grind_qf
+
+-- A test is true or it is false.
+pub on_bool : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+on_bool true = inl refl
+on_bool false = inr refl
+
+-- The register that has number 31 is the stack pointer.
+pub sp_is_31 : (r : A.Register) → is_sp r ≡ true → r ≡ A.Sp
+sp_is_31 r h = grind_qf
+
+pub write_sp_is_set : (d : A.Register) → Ordinary d → (v : ℕ) (s : Core64) → write_sp d v s ≡ set_register d v s
+write_sp_is_set d h v s =
+    elim (on_bool (eqb (reg_field d) 31)) [
+      | inl e ↦ rw (e, sp_is_31 d (grind_qf (field_of d h))) refl
+      | inr e ↦ rw e refl
+    ]
+
+pub read_sp_is : (n : A.Register) → Ordinary n → (s : Core64) → read_sp n s ≡ s.register n
+read_sp_is n h s =
+    elim (on_bool (eqb (reg_field n) 31)) [
+      | inl e ↦ rw (e, sp_is_31 n (grind_qf (field_of n h))) refl
+      | inr e ↦ rw e refl
+    ]
+
+pub alu_imm_add : (d n : A.Register) (k : ℕ) (shifted : Bool) (s : Core64) → Ordinary d
+    → execute64 (A.AluImm A.Add d n k shifted) 0 0 s ≡ set_register d ((read_sp n s + immediate k shifted) % 2 ^ 64) s
+alu_imm_add d n k shifted s h = rw (write_sp_is_set d h) refl
+
+pub alu_imm_sub : (d n : A.Register) (k : ℕ) (shifted : Bool) (s : Core64) → Ordinary d
+    → execute64 (A.AluImm A.Sub d n k shifted) 0 0 s
+      ≡ set_register d ((read_sp n s + (2 ^ 64 - immediate k shifted % 2 ^ 64)) % 2 ^ 64) s
+alu_imm_sub d n k shifted s h = rw (write_sp_is_set d h) refl
+
+pub mov_step : (d n : A.Register) (s : Core64) → Ordinary d
+    → execute64 (A.Mov d n) 0 0 s ≡ set_register d (read_sp n s) s
+mov_step d n s h = write_sp_is_set d h (read_sp n s) s
+
+pub alu_add : (d n m : A.Register) (s : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Alu A.Add d n m) 0 0 s ≡ set_register d ((read_zr n s + read_zr m s) % 2 ^ 64) s
+alu_add d n m s h = rw h refl
+
+pub alu_sub : (d n m : A.Register) (s : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Alu A.Sub d n m) 0 0 s
+      ≡ set_register d ((read_zr n s + (2 ^ 64 - read_zr m s % 2 ^ 64)) % 2 ^ 64) s
+alu_sub d n m s h = rw h refl
+
+-- ## What a run leaves
+
+-- Code that leaves `value` in the register `to`, and changes nothing but the registers that `touched` names.
+pub record Leaves (to : A.Register) (value : ℕ) (touched : ℕ → Bool) (s after : Core64) : Type 0 where
+  pub has_value : after.register to ≡ value
+  pub keeps : Keeps touched s after
+
+pub keeps_widen : {t u : ℕ → Bool} {s after : Core64} → ((n : ℕ) → u n ≡ false → t n ≡ false)
+    → Keeps t s after → Keeps u s after
+keeps_widen {t} {u} {s} {after} h k = record {
+  registers = λ r hr. k.registers r (h (number r) hr);
+  vector = k.vector;
+  tpidr = k.tpidr;
+  flags = k.flags;
+  bytes = k.bytes;
+}
+
+-- ## The words of a number
+
+pub move_zero : (d : A.Register) (n shift : ℕ) (s : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.MovZero d n shift) 0 0 s ≡ set_register d (n * 2 ^ (16 * shift)) s
+move_zero d n shift s h = rw h refl
+
+pub move_not : (d : A.Register) (n shift : ℕ) (s : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.MovNot d n shift) 0 0 s ≡ set_register d (2 ^ 64 - 1 - n * 2 ^ (16 * shift)) s
+move_not d n shift s h = rw h refl
+
+pub move_keep : (d : A.Register) (n shift : ℕ) (s : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.MovKeep d n shift) 0 0 s ≡ set_register d (inserted (s.register d) n (16 * shift) 16) s
+move_keep d n shift s h = rw h refl
+
+-- What `load_word` leaves in the register: the first instruction's number, and then each `keep`.
+abbrev pub first_word : ℕ → ℕ
+first_word w =
+    cond (eqb (usual w) 0) (chunk w (first_chunk w) * 2 ^ (16 * first_chunk w))
+      (2 ^ 64 - 1 - (65535 - chunk w (first_chunk w)) * 2 ^ (16 * first_chunk w))
+
+abbrev pub kept_word : (w i old : ℕ) → ℕ
+kept_word w i old =
+    cond (not (eqb i (first_chunk w)) && not (eqb (chunk w i) (usual w)))
+      (inserted old (chunk w i) (16 * i) 16) old
+
+abbrev pub loaded_word : ℕ → ℕ
+loaded_word w = kept_word w 3 (kept_word w 2 (kept_word w 1 (kept_word w 0 (first_word w))))
+
+pub loaded_word_is : (w : ℕ) → loaded_word w ≡ w % 2 ^ 64
+loaded_word_is w = grind_qf
+
+pub run_cons : (i : A.Instruction) (rest : List A.Instruction) (s : Core64)
+    → run_code (i ∷ rest) s ≡ run_code rest (execute64 i 0 0 s)
+unfolding run_code
+run_cons i rest s = refl
+
+pub run_nil : (s : Core64) → run_code [] s ≡ s
+unfolding run_code
+run_nil s = refl
+
+-- One more piece of code, which starts from the state that the first one left, and writes the same register.
+pub leaves_compose : {to : A.Register} {t : ℕ → Bool} {s m after : Core64} {v : ℕ} (f : ℕ → ℕ)
+    → Leaves to v t s m → Leaves to (f (m.register to)) t m after → Leaves to (f v) t s after
+leaves_compose {to} {t} {s} {m} {after} {v} f a b = record {
+  has_value = b.has_value ∙ ap f a.has_value;
+  keeps = keeps_trans a.keeps b.keeps;
+}
+
+-- Code that does nothing leaves what is there.
+pub leaves_nothing : (to : A.Register) (t : ℕ → Bool) (s : Core64) → Leaves to (s.register to) t s s
+leaves_nothing to t s = record { has_value = refl; keeps = keeps_refl t s }
+
+-- ## `load_word`
+
+abbrev pub on_register : A.Register → ℕ → Bool
+on_register to n = eqb n (number to)
+
+pub first_runs : (to : A.Register) (w : ℕ) (s : Core64) → eqb (reg_field to) 31 ≡ false
+    → Leaves to (first_word w) (on_register to)
+        s (execute64
+            (cond (eqb (usual w) 0) (A.MovZero to (chunk w (first_chunk w)) (first_chunk w))
+              (A.MovNot to (65535 - chunk w (first_chunk w)) (first_chunk w)))
+            0 0 s)
+first_runs to w s h = elim (on_bool (eqb (usual w) 0)) [
+  | inl e ↦ rw (e, move_zero to (chunk w (first_chunk w)) (first_chunk w) s h)
+      (record { has_value = grind_qf; keeps = keeps_set (on_register to) to _ s grind_qf })
+  | inr e ↦ rw (e, move_not to (65535 - chunk w (first_chunk w)) (first_chunk w) s h)
+      (record { has_value = grind_qf; keeps = keeps_set (on_register to) to _ s grind_qf })
+]
+
+pub keep_runs : (to : A.Register) (w i : ℕ) (s : Core64) → eqb (reg_field to) 31 ≡ false
+    → Leaves to (kept_word w i (s.register to)) (on_register to) s (run_code (keep to w i) s)
+keep_runs to w i s h =
+    elim (on_bool (not (eqb i (first_chunk w)) && not (eqb (chunk w i) (usual w)))) [
+      | inl e ↦ rw (e, run_cons (A.MovKeep to (chunk w i) i) [] s, run_nil, move_keep to (chunk w i) i s h)
+          (record { has_value = grind_qf; keeps = keeps_set (on_register to) to _ s grind_qf })
+      | inr e ↦ rw (e, run_nil s) (leaves_nothing to (on_register to) s)
+    ]
+
+pub load_word_runs : (to : A.Register) (w : ℕ) (s : Core64) → eqb (reg_field to) 31 ≡ false
+    → Leaves to (w % 2 ^ 64) (on_register to) s (run_code (load_word to w) s)
+load_word_runs to w s h =
+    let first = first_runs to w s h in
+    let s1 = execute64
+            (cond (eqb (usual w) 0) (A.MovZero to (chunk w (first_chunk w)) (first_chunk w))
+              (A.MovNot to (65535 - chunk w (first_chunk w)) (first_chunk w)))
+            0 0 s in
+    let s2 = run_code (keep to w 0) s1 in
+    let s3 = run_code (keep to w 1) s2 in
+    let s4 = run_code (keep to w 2) s3 in
+    rw (run_cons _ _ s, run_append (keep to w 0 ++ keep to w 1 ++ keep to w 2) (keep to w 3) s1,
+        run_append (keep to w 0 ++ keep to w 1) (keep to w 2) s1,
+        run_append (keep to w 0) (keep to w 1) s1)
+      (rw (← loaded_word_is w)
+        (leaves_compose (kept_word w 3)
+          (leaves_compose (kept_word w 2)
+            (leaves_compose (kept_word w 1)
+              (leaves_compose (kept_word w 0) first (keep_runs to w 0 s1 h))
+              (keep_runs to w 1 s2 h))
+            (keep_runs to w 2 s3 h))
+          (keep_runs to w 3 s4 h)))
+
+-- ## Adds and subtracts
+
+-- An add or a subtract, which is the operation `op` of `g`: the registers and the immediates.
+pub record Sum (op : A.AluOp) (g : ℕ → ℕ → ℕ) : Type 0 where
+  pub imm : (d n : A.Register) (k : ℕ) (shifted : Bool) (s : Core64) → Ordinary d
+      → execute64 (A.AluImm op d n k shifted) 0 0 s ≡ set_register d (g (read_sp n s) (immediate k shifted)) s
+  pub reg : (d n m : A.Register) (s : Core64) → eqb (reg_field d) 31 ≡ false
+      → execute64 (A.Alu op d n m) 0 0 s ≡ set_register d (g (read_zr n s) (read_zr m s)) s
+  pub twice : (l a b : ℕ) → a + b < 2 ^ 63 → g (g l a) b ≡ g l (a + b)
+  pub wraps : (l m : ℕ) → g l (m % 2 ^ 64) ≡ g l m
+
+pub add_sum : Sum A.Add (λ l r. (l + r) % 2 ^ 64)
+add_sum = record {
+  imm = alu_imm_add;
+  reg = alu_add;
+  twice = λ l a b h. grind_qf;
+  wraps = λ l m. grind_qf;
+}
+
+pub sub_sum : Sum A.Sub (λ l r. (l + (2 ^ 64 - r % 2 ^ 64)) % 2 ^ 64)
+sub_sum = record {
+  imm = alu_imm_sub;
+  reg = alu_sub;
+  twice = λ l a b h. grind_qf;
+  wraps = λ l m. grind_qf;
+}
+
+-- The registers that an address sum may change: its destination and the two scratch registers.
+abbrev pub touch : A.Register → ℕ → Bool
+touch to = among (number to) 16 17
+
+pub imm_leaves : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (d n : A.Register) (k : ℕ) (shifted : Bool)
+    (s : Core64) (t : ℕ → Bool) → Ordinary d → t (number d) ≡ true
+    → Leaves d (g (read_sp n s) (immediate k shifted)) t s (execute64 (A.AluImm op d n k shifted) 0 0 s)
+imm_leaves sum d n k shifted s t od h =
+    rw (sum.imm d n k shifted s od) (record { has_value = grind_qf; keeps = keeps_set t d _ s h })
+
+pub alu_leaves : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (d n m : A.Register) (s : Core64)
+    (t : ℕ → Bool) → eqb (reg_field d) 31 ≡ false → t (number d) ≡ true
+    → Leaves d (g (read_zr n s) (read_zr m s)) t s (execute64 (A.Alu op d n m) 0 0 s)
+alu_leaves sum d n m s t h31 h =
+    rw (sum.reg d n m s h31) (record { has_value = grind_qf; keeps = keeps_set t d _ s h })
+
+pub mov_leaves : (d n : A.Register) (s : Core64) (t : ℕ → Bool) → Ordinary d → t (number d) ≡ true
+    → Leaves d (read_sp n s) t s (execute64 (A.Mov d n) 0 0 s)
+mov_leaves d n s t od h =
+    rw (mov_step d n s od) (record { has_value = grind_qf; keeps = keeps_set t d _ s h })
+
+-- A value is the same value.
+pub leaves_value : {to : A.Register} {t : ℕ → Bool} {s after : Core64} {v w : ℕ}
+    → v ≡ w → Leaves to v t s after → Leaves to w t s after
+leaves_value e l = rw (← e) l
+
+-- The code that came before leaves a register that this piece reads, for the last piece.
+pub leaves_pass : {a to : A.Register} {t : ℕ → Bool} {s m after : Core64} {v : ℕ}
+    → Leaves a v t s m → Leaves to (m.register a) t m after → Leaves to v t s after
+leaves_pass {a} {to} {t} {s} {m} {after} {v} f g = record {
+  has_value = g.has_value ∙ f.has_value;
+  keeps = keeps_trans f.keeps g.keeps;
+}
+
+pub leaves_widen : {to : A.Register} {t u : ℕ → Bool} {s after : Core64} {v : ℕ}
+    → ((n : ℕ) → u n ≡ false → t n ≡ false) → Leaves to v t s after → Leaves to v u s after
+leaves_widen h l = record { has_value = l.has_value; keeps = keeps_widen h l.keeps }
+
+-- ## `add_by`
+
+-- A number below 4096.
+pub add_by_small : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → Ordinary to → ltb m 4096 ≡ true
+    → Leaves to (g (read_sp base s) m) (touch to) s (run_code (add_by op to base m) s)
+add_by_small sum to base m s ot h =
+    rw (h, run_cons _ _ s, run_nil) (imm_leaves sum to base m false s (touch to) ot grind_qf)
+
+-- A multiple of 4096, below 2 ^ 24.
+pub add_by_shifted : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → Ordinary to → ltb m 4096 ≡ false → ltb m (2 ^ 24) ≡ true → eqb (m % 4096) 0 ≡ true
+    → Leaves to (g (read_sp base s) m) (touch to) s (run_code (add_by op to base m) s)
+add_by_shifted {op} {g} sum to base m s ot h1 h2 h3 =
+    rw (h1, h2, h3, run_cons _ _ s, run_nil)
+      (leaves_value (ap (g (read_sp base s)) grind_qf)
+        (imm_leaves sum to base (m / 4096) true s (touch to) ot grind_qf))
+
+-- The two adds of a number below 2 ^ 24 make that add.
+pub two_value : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (l m : ℕ) → ltb m (2 ^ 24) ≡ true
+    → g (g l (immediate (m / 4096) true)) (m % 4096) ≡ g l m
+two_value {op} {g} sum l m h =
+    sum.twice l (m / 4096 * 4096) (m % 4096) grind_qf ∙ ap (g l) grind_qf
+
+-- A number below 2 ^ 24 that is not a multiple of 4096: two adds.
+pub add_by_two : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → Ordinary to → ltb m 4096 ≡ false → ltb m (2 ^ 24) ≡ true → eqb (m % 4096) 0 ≡ false
+    → Leaves to (g (read_sp base s) m) (touch to) s (run_code (add_by op to base m) s)
+add_by_two {op} {g} sum to base m s ot h1 h2 h3 =
+    leaves_value (two_value sum (read_sp base s) m h2)
+      (elim (on_bool (is_sp to)) [
+        | inl e ↦
+            rw (h1, h2, h3, e, sp_is_31 to e, run_cons _ _ _, run_cons _ _ _, run_cons _ _ _, run_nil)
+              (let first = imm_leaves sum A.X16 base (m / 4096) true s (touch A.Sp) refl grind_qf in
+               let second = imm_leaves sum A.X16 A.X16 (m % 4096) false _ (touch A.Sp) refl grind_qf in
+               leaves_pass (leaves_compose (λ x. g x (m % 4096)) first second)
+                 (mov_leaves A.Sp A.X16 _ (touch A.Sp) refl grind_qf))
+        | inr e ↦
+            rw (h1, h2, h3, e, run_cons _ _ _, run_cons _ _ _, run_nil)
+              (let first = imm_leaves sum to base (m / 4096) true s (touch to) ot grind_qf in
+               let mid = execute64 (A.AluImm op to base (m / 4096) true) 0 0 s in
+               let second =
+                 leaves_value (ap (λ x. g x (m % 4096)) (read_sp_is to ot mid))
+                   (imm_leaves sum to to (m % 4096) false mid (touch to) ot grind_qf) in
+               leaves_compose (λ x. g x (m % 4096)) first second)
+      ])
+
+-- ### A number of 24 bits or more: it is loaded into x16, and then added.
+
+pub read_zr_of : (r : A.Register) (s : Core64) → eqb (reg_field r) 31 ≡ false → read_zr r s ≡ s.register r
+read_zr_of r s h = rw h refl
+
+pub leaves_after : {to : A.Register} {t : ℕ → Bool} {s m after : Core64} {v : ℕ}
+    → Keeps t s m → Leaves to v t m after → Leaves to v t s after
+leaves_after k l = record { has_value = l.has_value; keeps = keeps_trans k l.keeps }
+
+-- Neither the base nor the destination is the stack pointer: one add of x16.
+pub add_by_large_plain : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → is_sp base ≡ false → is_sp to ≡ false
+    → Leaves to (g (read_sp base s) m) (touch to)
+        s (run_code (load_word SCRATCH m ++ (A.Alu op to base SCRATCH ∷ [])) s)
+add_by_large_plain {op} {g} sum to base m s ht hb ot ob eb et =
+    let load = load_word_runs A.X16 m s refl in
+    let sl = run_code (load_word A.X16 m) s in
+    rw (run_append _ _ s, run_cons _ _ _, run_nil)
+      (leaves_after (keeps_widen (λ n h. grind_qf) load.keeps)
+        (leaves_value
+          (rw (read_sp_is base ob s, read_zr_of base sl (grind_qf (field_of base ob)), load.keeps.registers base grind_qf, read_zr_of A.X16 sl refl, load.has_value)
+            (sum.wraps (s.register base) m))
+          (alu_leaves sum to base A.X16 sl (touch to) (grind_qf (field_of to ot)) grind_qf)))
+
+-- The base is the stack pointer, and the destination is not: it goes through x17.
+pub add_by_large_from_sp : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → is_sp base ≡ true → is_sp to ≡ false
+    → Leaves to (g (read_sp base s) m) (touch to)
+        s (run_code (load_word SCRATCH m ++ (A.Mov ADDRESS A.Sp ∷ A.Alu op to ADDRESS SCRATCH ∷ [])) s)
+add_by_large_from_sp {op} {g} sum to base m s ht hb ot ob eb et =
+    let load = load_word_runs A.X16 m s refl in
+    let sl = run_code (load_word A.X16 m) s in
+    let moved = mov_leaves A.X17 A.Sp sl (on_register A.X17) refl grind_qf in
+    let s1 = execute64 (A.Mov A.X17 A.Sp) 0 0 sl in
+    rw (sp_is_31 base eb, run_append _ _ s, run_cons _ _ _, run_cons _ _ _, run_nil)
+      (leaves_after (keeps_widen (λ n h. grind_qf) load.keeps)
+        (leaves_after (keeps_widen (λ n h. grind_qf) moved.keeps)
+          (leaves_value
+            (rw (read_zr_of A.X17 s1 refl, moved.has_value, load.keeps.registers A.Sp grind_qf,
+                 read_zr_of A.X16 s1 refl, moved.keeps.registers A.X16 grind_qf, load.has_value)
+              (sum.wraps (s.register A.Sp) m))
+            (alu_leaves sum to A.X17 A.X16 s1 (touch to) (grind_qf (field_of to ot)) grind_qf))))
+
+-- The destination is the stack pointer, and the base is not: the sum is made in x16, and moved.
+pub add_by_large_to_sp : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → is_sp base ≡ false → is_sp to ≡ true
+    → Leaves to (g (read_sp base s) m) (touch to)
+        s (run_code (load_word SCRATCH m ++ (A.Alu op SCRATCH base SCRATCH ∷ A.Mov A.Sp SCRATCH ∷ [])) s)
+add_by_large_to_sp {op} {g} sum to base m s ht hb ot ob eb et =
+    let load = load_word_runs A.X16 m s refl in
+    let sl = run_code (load_word A.X16 m) s in
+    let added = alu_leaves sum A.X16 base A.X16 sl (on_register A.X16) refl grind_qf in
+    let s1 = execute64 (A.Alu op A.X16 base A.X16) 0 0 sl in
+    rw (sp_is_31 to et, run_append _ _ s, run_cons _ _ _, run_cons _ _ _, run_nil)
+      (leaves_after (keeps_widen (λ n h. grind_qf) load.keeps)
+        (leaves_pass
+          (leaves_widen (λ n h. grind_qf)
+            (leaves_value
+              (rw (read_sp_is base ob s, read_zr_of base sl (grind_qf (field_of base ob)), load.keeps.registers base grind_qf,
+                   read_zr_of A.X16 sl refl, load.has_value)
+                (sum.wraps (s.register base) m))
+              added))
+          (mov_leaves A.Sp A.X16 s1 (touch A.Sp) refl grind_qf)))
+
+-- Both are the stack pointer.
+pub add_by_large_sp_to_sp : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → is_sp base ≡ true → is_sp to ≡ true
+    → Leaves to (g (read_sp base s) m) (touch to)
+        s (run_code (load_word SCRATCH m ++ (A.Mov ADDRESS A.Sp ∷ A.Alu op SCRATCH ADDRESS SCRATCH ∷ A.Mov A.Sp SCRATCH ∷ [])) s)
+add_by_large_sp_to_sp {op} {g} sum to base m s ht hb ot ob eb et =
+    let load = load_word_runs A.X16 m s refl in
+    let sl = run_code (load_word A.X16 m) s in
+    let moved = mov_leaves A.X17 A.Sp sl (on_register A.X17) refl grind_qf in
+    let s1 = execute64 (A.Mov A.X17 A.Sp) 0 0 sl in
+    let added = alu_leaves sum A.X16 A.X17 A.X16 s1 (on_register A.X16) refl grind_qf in
+    let s2 = execute64 (A.Alu op A.X16 A.X17 A.X16) 0 0 s1 in
+    rw (sp_is_31 to et, sp_is_31 base eb, run_append _ _ s, run_cons _ _ _, run_cons _ _ _, run_cons _ _ _, run_nil)
+      (leaves_after (keeps_widen (λ n h. grind_qf) load.keeps)
+        (leaves_after (keeps_widen (λ n h. grind_qf) moved.keeps)
+          (leaves_pass
+            (leaves_widen (λ n h. grind_qf)
+              (leaves_value
+                (rw (read_zr_of A.X17 s1 refl, moved.has_value, load.keeps.registers A.Sp grind_qf,
+                     read_zr_of A.X16 s1 refl, moved.keeps.registers A.X16 grind_qf, load.has_value)
+                  (sum.wraps (s.register A.Sp) m))
+                added))
+            (mov_leaves A.Sp A.X16 s2 (touch A.Sp) refl grind_qf))))
+
+-- ### All of `add_by`
+
+-- `to = base ± m` for a number `m`, with `g` the operation: one of its pieces for each size of `m`.
+pub add_by_runs : {op : A.AluOp} {g : ℕ → ℕ → ℕ} → Sum op g → (to base : A.Register) (m : ℕ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → Leaves to (g (read_sp base s) m) (touch to) s (run_code (add_by op to base m) s)
+add_by_runs sum to base m s ht hb ot ob =
+    elim (on_bool (ltb m 4096)) [
+      | inl e1 ↦ add_by_small sum to base m s ot e1
+      | inr e1 ↦
+          elim (on_bool (ltb m (2 ^ 24))) [
+            | inl e2 ↦
+                elim (on_bool (eqb (m % 4096) 0)) [
+                  | inl e3 ↦ add_by_shifted sum to base m s ot e1 e2 e3
+                  | inr e3 ↦ add_by_two sum to base m s ot e1 e2 e3
+                ]
+            | inr e2 ↦
+                rw (e1, e2)
+                  (elim (on_bool (is_sp base)) [
+                    | inl eb ↦
+                        elim (on_bool (is_sp to)) [
+                          | inl et ↦ rw (eb, et) (add_by_large_sp_to_sp sum to base m s ht hb ot ob eb et)
+                          | inr et ↦ rw (eb, et) (add_by_large_from_sp sum to base m s ht hb ot ob eb et)
+                        ]
+                    | inr eb ↦
+                        elim (on_bool (is_sp to)) [
+                          | inl et ↦ rw (eb, et) (add_by_large_to_sp sum to base m s ht hb ot ob eb et)
+                          | inr et ↦ rw (eb, et) (add_by_large_plain sum to base m s ht hb ot ob eb et)
+                        ]
+                  ])
+          ]
+    ]
+
+-- ## `add_offset`
+
+pub successor_is_not_zero : (n : ℕ) → eqb (n + 1) 0 ≡ false
+successor_is_not_zero n = grind_qf
+
+pub is_positive_of : (n : ℕ) → eqb n 0 ≡ false → is_positive (pos n) ≡ true
+is_positive_of n h = grind_qf
+
+-- The register that has this number.
+abbrev pub unnumber : ℕ → A.Register
+unnumber n =
+    get_or
+      [ A.X0, A.X1, A.X2, A.X3, A.X4, A.X5, A.X6, A.X7, A.X8, A.X9, A.X10, A.X11, A.X12, A.X13, A.X14, A.X15, A.X16, A.X17, A.X18, A.X19, A.X20, A.X21, A.X22, A.X23, A.X24, A.X25, A.X26, A.X27, A.X28, A.X29, A.X30, A.Sp, A.Zr ]
+      n A.Sp
+
+pub unnumber_number : (r : A.Register) → unnumber (number r) ≡ r
+unnumber_number r = grind_qf
+
+-- Two registers of one number are one register.
+pub same_register : (a b : A.Register) → eqb (number a) (number b) ≡ true → a ≡ b
+same_register a b h = grind_qf (unnumber_number a, unnumber_number b)
+
+-- `to = base + delta`, in 64 bits.
+pub add_offset_runs : (to base : A.Register) (delta : ℤ) (s : Core64)
+    → eqb (number to) 16 ≡ false → eqb (number base) 16 ≡ false → Ordinary to → Ordinary base
+    → read_sp base s < 2 ^ 64
+    → Leaves to (wrap (read_sp base s + immediate_word delta)) (touch to) s (run_code (add_offset to base delta) s)
+add_offset_runs to base (pos n) s ht hb ot ob hw =
+    elim (on_bool (eqb n 0)) [
+      | inl e ↦
+          elim (on_bool (same to base)) [
+            | inl es ↦
+                rw (e, es, run_nil s, same_register to base es)
+                  (leaves_value {v = s.register base} (grind_qf (read_sp_is base ob s)) (leaves_nothing base (touch base) s))
+            | inr es ↦
+                rw (e, es, run_cons _ _ s, run_nil)
+                  (leaves_value grind_qf (mov_leaves to base s (touch to) ot grind_qf))
+          ]
+      | inr e ↦
+          rw (e, is_positive_of n e)
+            (leaves_value grind_qf (add_by_runs add_sum to base n s ht hb ot ob))
+    ]
+add_offset_runs to base (negsuc n) s ht hb ot ob hw =
+    rw (successor_is_not_zero n) (leaves_value grind_qf (add_by_runs sub_sum to base (n + 1) s ht hb ot ob))
+
+-- ## Addresses
+
+-- What the code that reaches an address leaves: the address that `reach` names is the one that was asked
+-- for, and nothing but the scratch registers has changed.
+pub record Reached (w : A.Width) (at : A.Address) (s after : Core64) : Type 0 where
+  pub keeps : Keeps (touch A.X17) s after
+  pub same_address : effective (reach w at) after ≡ effective at s
+  pub stack_ok : StackOk at.base s → StackOk (reach w at).base after
+  pub base_free : eqb (number (reach w at).base) 16 ≡ false
+  pub base_ordinary : Ordinary (reach w at).base
+
+pub reach_fits : (w : A.Width) (at : A.Address) → fits w at ≡ true → reach w at ≡ at
+reach_fits w at e = rw e refl
+
+pub reach_far : (w : A.Width) (at : A.Address) → fits w at ≡ false → by_pages w at ≡ false
+    → reach w at ≡ at_address
+reach_far w at e f = rw (e, f) refl
+
+pub reach_paged : (w : A.Width) (at : A.Address) → fits w at ≡ false → by_pages w at ≡ true
+    → reach w at ≡ above_page at
+reach_paged w at e f = rw (e, f) refl
+
+pub reach_code_near : (w : A.Width) (at : A.Address) → fits w at ≡ true → reach_code w at ≡ []
+reach_code_near w at e = rw e refl
+
+pub reach_code_far : (w : A.Width) (at : A.Address) → fits w at ≡ false → by_pages w at ≡ false
+    → reach_code w at ≡ add_offset ADDRESS at.base at.offset
+reach_code_far w at e f = rw (e, f) refl
+
+pub reach_code_paged : (w : A.Width) (at : A.Address) → fits w at ≡ false → by_pages w at ≡ true
+    → reach_code w at ≡ add_offset ADDRESS at.base (negsuc (page_up (magnitude at.offset) - 1))
+reach_code_paged w at e f = rw (e, f) refl
+
+-- The pages below the base, and then the rest above them, are the offset.
+pub paged_sum : (b : ℕ) (offset : ℤ) → is_positive offset ≡ false → ltb 4095 (magnitude offset) ≡ true
+    → wrap (wrap (b + immediate_word (negsuc (page_up (magnitude offset) - 1)))
+              + immediate_word (pos (page_up (magnitude offset) - magnitude offset)))
+      ≡ wrap (b + immediate_word offset)
+paged_sum b (pos n) p h = absurd grind_qf
+paged_sum b (negsuc n) p h = grind_qf
+
+pub reach_code_runs : (w : A.Width) (at : A.Address) (s : Core64)
+    → eqb (number at.base) 16 ≡ false → Ordinary at.base → read_sp at.base s < 2 ^ 64
+    → Reached w at s (run_code (reach_code w at) s)
+reach_code_runs w at s hb ob hw =
+    elim (on_bool (fits w at)) [
+      | inl e ↦
+          rw (e, run_nil s)
+            (record {
+              keeps = keeps_refl (touch A.X17) s;
+              same_address = rw (reach_fits w at e) refl;
+              stack_ok = λ h. rw (reach_fits w at e) h;
+              base_free = rw (reach_fits w at e) hb;
+              base_ordinary = rw (reach_fits w at e) ob
+            })
+      | inr e ↦
+          elim (on_bool (by_pages w at)) [
+            | inr f ↦
+                let moved = add_offset_runs A.X17 at.base at.offset s refl hb refl ob hw in
+                rw (e, f)
+                  (record {
+                    keeps = moved.keeps;
+                    same_address = rw (reach_far w at e f, moved.has_value) grind_qf;
+                    stack_ok = λ h. rw (reach_far w at e f) tt;
+                    base_free = rw (reach_far w at e f) refl;
+                    base_ordinary = rw (reach_far w at e f) refl
+                  })
+            | inl f ↦
+                let pages = negsuc (page_up (magnitude at.offset) - 1) in
+                let moved = add_offset_runs A.X17 at.base pages s refl hb refl ob hw in
+                rw (e, f)
+                  (record {
+                    keeps = moved.keeps;
+                    same_address =
+                        rw (reach_paged w at e f, moved.has_value)
+                          (paged_sum (read_sp at.base s) at.offset grind_qf grind_qf);
+                    stack_ok = λ h. rw (reach_paged w at e f) tt;
+                    base_free = rw (reach_paged w at e f) refl;
+                    base_ordinary = rw (reach_paged w at e f) refl
+                  })
+          ]
+    ]
+
+-- ## The address of a virtual instruction
+
+-- None of the registers of the code is x16.
+pub real_is_not_scratch : (r : Register) → eqb (number (real r)) 16 ≡ false
+real_is_not_scratch r = grind_qf
+
+pub real_is_ordinary : (r : Register) → Ordinary (real r)
+real_is_ordinary r = grind_qf
+
+pub real_field : (r : Register) → reg_field (real r) ≡ number (real r)
+real_field r = grind_qf
+
+-- An offset of magnitude 0 is 0.
+pub magnitude_zero : (d : ℤ) → eqb (magnitude d) 0 ≡ true → d ≡ pos 0
+magnitude_zero (pos n) h = let z : n ≡ 0 = grind_qf in rw z refl
+magnitude_zero (negsuc n) h = grind_qf
+
+pub base_code_near : (a : Address) → eqb (magnitude a.offset) 0 ≡ true → base_code a ≡ []
+base_code_near a e = rw e refl
+
+pub base_only_near : (a : Address) → eqb (magnitude a.offset) 0 ≡ true → base_only a ≡ real a.base
+base_only_near a e = rw e refl
+
+pub base_code_far : (a : Address) → eqb (magnitude a.offset) 0 ≡ false
+    → base_code a ≡ add_offset ADDRESS (real a.base) a.offset
+base_code_far a e = rw e refl
+
+pub base_only_far : (a : Address) → eqb (magnitude a.offset) 0 ≡ false → base_only a ≡ ADDRESS
+base_only_far a e = rw e refl
+
+pub base_only_ordinary : (a : Address) → Ordinary (base_only a)
+base_only_ordinary a =
+    elim (on_bool (eqb (magnitude a.offset) 0)) [
+      | inl e ↦ rw (base_only_near a e) (real_is_ordinary a.base)
+      | inr e ↦ rw (base_only_far a e) refl
+    ]
+
+-- `base_code`: a register, `base_only`, holds the address.
+pub base_code_runs : (a : Address) (s : Core64) → read_sp (real a.base) s < 2 ^ 64
+    → Leaves (base_only a) (wrap (read_sp (real a.base) s + immediate_word a.offset)) (touch A.X17)
+        s (run_code (base_code a) s)
+base_code_runs a s hw =
+    elim (on_bool (eqb (magnitude a.offset) 0)) [
+      | inl e ↦
+          rw (base_code_near a e, base_only_near a e, run_nil s)
+            (leaves_value {v = s.register (real a.base)} (rw (magnitude_zero a.offset e) grind_qf)
+              (leaves_nothing (real a.base) (touch A.X17) s))
+      | inr e ↦
+          rw (base_code_far a e, base_only_far a e)
+            (add_offset_runs A.X17 (real a.base) a.offset s refl (real_is_not_scratch a.base) refl (real_is_ordinary a.base) hw)
+    ]
+
+-- ## Where an instruction ends, and the result it is given, make no difference
+
+-- The instructions of this lowering's address code: they ignore both.
+abbrev pub NoCarry : A.AluOp → Type 0
+NoCarry A.AddCarry = ⊥
+NoCarry A.AddCarryFlags = ⊥
+NoCarry A.SubBorrow = ⊥
+NoCarry A.SubBorrowFlags = ⊥
+NoCarry _ = Unit
+
+abbrev pub Plain : A.Instruction → Type 0
+Plain (A.Mov _ _) = Unit
+Plain (A.MovZero _ _ _) = Unit
+Plain (A.MovKeep _ _ _) = Unit
+Plain (A.MovNot _ _ _) = Unit
+Plain (A.Alu op _ _ _) = NoCarry op
+Plain (A.AluImm op _ _ _ _) = NoCarry op
+Plain (A.AluShifted op _ _ _ _) = NoCarry op
+Plain _ = ⊥
+
+pub plain_exec : (i : A.Instruction) → Plain i → (next result : ℕ) (s : Core64)
+    → execute64 i next result s ≡ execute64 i 0 0 s
+plain_exec i h next result s = grind_qf
+
+unfoldable pub AllPlain : List A.Instruction → Type 0
+AllPlain [] = Unit
+AllPlain (i ∷ rest) = Plain i × AllPlain rest
+
+pub plain_append : (xs : List A.Instruction) {ys : List A.Instruction} → AllPlain xs → AllPlain ys → AllPlain (xs ++ ys)
+unfolding AllPlain
+plain_append [] h k = k
+plain_append (x ∷ xs) h k = (h.0, plain_append xs h.1 k)
+
+pub keep_plain : (to : A.Register) (w i : ℕ) → AllPlain (keep to w i)
+unfolding AllPlain
+keep_plain to w i =
+    elim (on_bool (not (eqb i (first_chunk w)) && not (eqb (chunk w i) (usual w)))) [
+      | inl e ↦ rw e (tt, tt)
+      | inr e ↦ rw e tt
+    ]
+
+pub load_word_plain : (to : A.Register) (w : ℕ) → AllPlain (load_word to w)
+unfolding AllPlain
+load_word_plain to w =
+    (elim (on_bool (eqb (usual w) 0)) [ | inl e ↦ rw e tt | inr e ↦ rw e tt ],
+     plain_append (keep to w 0 ++ keep to w 1 ++ keep to w 2)
+       (plain_append (keep to w 0 ++ keep to w 1)
+         (plain_append (keep to w 0) (keep_plain to w 0) (keep_plain to w 1))
+         (keep_plain to w 2))
+       (keep_plain to w 3))
+
+-- What follows the load in the big case of `add_by`.
+pub large_tail_plain : (op : A.AluOp) → NoCarry op → (to base : A.Register)
+    → AllPlain
+        (cond (is_sp base)
+          ([ A.Mov ADDRESS A.Sp, A.Alu op (via to) ADDRESS SCRATCH ] ++ after_sp to)
+          ([ A.Alu op (via to) base SCRATCH ] ++ after_sp to))
+unfolding AllPlain
+large_tail_plain op hn to base =
+    elim (on_bool (is_sp base)) [
+      | inl eb ↦
+          elim (on_bool (is_sp to)) [
+            | inl et ↦ rw (eb, et) (tt, (hn, (tt, tt)))
+            | inr et ↦ rw (eb, et) (tt, (hn, tt))
+          ]
+      | inr eb ↦
+          elim (on_bool (is_sp to)) [
+            | inl et ↦ rw (eb, et) (hn, (tt, tt))
+            | inr et ↦ rw (eb, et) (hn, tt)
+          ]
+    ]
+
+pub add_by_plain : (op : A.AluOp) → NoCarry op → (to base : A.Register) (m : ℕ) → AllPlain (add_by op to base m)
+unfolding AllPlain
+add_by_plain op hn to base m =
+    elim (on_bool (ltb m 4096)) [
+      | inl e1 ↦ rw e1 (hn, tt)
+      | inr e1 ↦
+          elim (on_bool (ltb m (2 ^ 24))) [
+            | inl e2 ↦
+                elim (on_bool (eqb (m % 4096) 0)) [
+                  | inl e3 ↦ rw (e1, e2, e3) (hn, tt)
+                  | inr e3 ↦
+                      elim (on_bool (is_sp to)) [
+                        | inl e ↦ rw (e1, e2, e3, e) (hn, (hn, (tt, tt)))
+                        | inr e ↦ rw (e1, e2, e3, e) (hn, (hn, tt))
+                      ]
+                ]
+            | inr e2 ↦ rw (e1, e2) (plain_append (load_word A.X16 m) (load_word_plain A.X16 m) (large_tail_plain op hn to base))
+          ]
+    ]
+
+pub no_carry_add_sub : (b : Bool) → NoCarry (cond b A.Add A.Sub)
+no_carry_add_sub true = tt
+no_carry_add_sub false = tt
+
+pub add_offset_plain : (to base : A.Register) (delta : ℤ) → AllPlain (add_offset to base delta)
+unfolding AllPlain
+add_offset_plain to base delta =
+    elim (on_bool (eqb (magnitude delta) 0)) [
+      | inl e ↦
+          rw e
+            (elim (on_bool (same to base)) [ | inl es ↦ rw es tt | inr es ↦ rw es (tt, tt) ])
+      | inr e ↦ rw e (add_by_plain (cond (is_positive delta) A.Add A.Sub) (no_carry_add_sub (is_positive delta)) to base (magnitude delta))
+    ]
+
+pub reach_code_plain : (w : A.Width) (at : A.Address) → AllPlain (reach_code w at)
+unfolding AllPlain
+reach_code_plain w at =
+    elim (on_bool (fits w at)) [
+      | inl e ↦ rw (reach_code_near w at e) tt
+      | inr e ↦
+          elim (on_bool (by_pages w at)) [
+            | inl f ↦
+                rw (reach_code_paged w at e f)
+                  (add_offset_plain A.X17 at.base (negsuc (page_up (magnitude at.offset) - 1)))
+            | inr f ↦ rw (reach_code_far w at e f) (add_offset_plain A.X17 at.base at.offset)
+          ]
+    ]
+
+pub base_code_plain : (a : Address) → AllPlain (base_code a)
+unfolding AllPlain
+base_code_plain a =
+    elim (on_bool (eqb (magnitude a.offset) 0)) [
+      | inl e ↦ rw (base_code_near a e) tt
+      | inr e ↦ rw (base_code_far a e) (add_offset_plain A.X17 (real a.base) a.offset)
+    ]
+
+-- ## Straight
+
+-- The instructions that move and add also go straight on, and keep the memory's bytes small.
+pub straight_move_zero : (d : A.Register) (n shift : ℕ) → Straight (A.MovZero d n shift)
+straight_move_zero d n shift = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_move_keep : (d : A.Register) (n shift : ℕ) → Straight (A.MovKeep d n shift)
+straight_move_keep d n shift = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_move_not : (d : A.Register) (n shift : ℕ) → Straight (A.MovNot d n shift)
+straight_move_not d n shift = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_alu_imm : (op : A.AluOp) (d n : A.Register) (k : ℕ) (shifted : Bool) → Straight (A.AluImm op d n k shifted)
+straight_alu_imm op d n k shifted = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_alu_shifted : (op : A.AluOp) (d n m : A.Register) (amount : ℕ) → Straight (A.AluShifted op d n m amount)
+straight_alu_shifted op d n m amount = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind_qf (small address);
+}
+
+pub straight_of_plain : (j : A.Instruction) → Plain j → Straight j
+straight_of_plain (A.Mov d n) h = straight_mov d n
+straight_of_plain (A.MovZero d n shift) h = straight_move_zero d n shift
+straight_of_plain (A.MovKeep d n shift) h = straight_move_keep d n shift
+straight_of_plain (A.MovNot d n shift) h = straight_move_not d n shift
+straight_of_plain (A.Alu op d n m) h = straight_alu op d n m
+straight_of_plain (A.AluImm op d n k shifted) h = straight_alu_imm op d n k shifted
+straight_of_plain (A.AluShifted op d n m amount) h = straight_alu_shifted op d n m amount
+straight_of_plain (A.Shift _ _ _ _) h = elim h [ ]
+straight_of_plain (A.ShiftImm _ _ _ _) h = elim h [ ]
+straight_of_plain (A.Mul _ _ _ _) h = elim h [ ]
+straight_of_plain (A.MulAdd _ _ _ _) h = elim h [ ]
+straight_of_plain (A.MulSub _ _ _ _) h = elim h [ ]
+straight_of_plain (A.Bits _ _ _) h = elim h [ ]
+straight_of_plain (A.ZeroExtend _ _ _) h = elim h [ ]
+straight_of_plain (A.SignExtend _ _ _) h = elim h [ ]
+straight_of_plain (A.Set _ _) h = elim h [ ]
+straight_of_plain (A.Select _ _ _ _) h = elim h [ ]
+straight_of_plain (A.Load _ _ _) h = elim h [ ]
+straight_of_plain (A.Store _ _ _) h = elim h [ ]
+straight_of_plain (A.Atomic _ _ _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadAcquire _ _ _) h = elim h [ ]
+straight_of_plain (A.StorePair _ _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadPair _ _ _ _) h = elim h [ ]
+straight_of_plain A.Barrier h = elim h [ ]
+straight_of_plain (A.Alu32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.AluImm32 _ _ _ _ _) h = elim h [ ]
+straight_of_plain (A.Shift32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.ShiftImm32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.Mul32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.MulAdd32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.MulSub32 _ _ _ _) h = elim h [ ]
+straight_of_plain (A.BitsOn32 _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadSigned _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadIndexed _ _ _) h = elim h [ ]
+straight_of_plain (A.StoreIndexed _ _ _) h = elim h [ ]
+straight_of_plain (A.StoreRelease _ _ _) h = elim h [ ]
+straight_of_plain (A.BitfieldInsert _ _ _ _) h = elim h [ ]
+straight_of_plain (A.BitfieldExtract _ _ _ _ _) h = elim h [ ]
+straight_of_plain (A.ToFp _ _ _) h = elim h [ ]
+straight_of_plain (A.FromFp _ _ _) h = elim h [ ]
+straight_of_plain (A.Float _ _ _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatMulAdd _ _ _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatCompare _ _ _) h = elim h [ ]
+straight_of_plain (A.IntToFloat _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatToInt _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatToFloat _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatMove _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadFp _ _ _) h = elim h [ ]
+straight_of_plain (A.StoreFp _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadFpIndexed _ _ _) h = elim h [ ]
+straight_of_plain (A.StoreFpIndexed _ _ _) h = elim h [ ]
+straight_of_plain (A.LoadVector _ _) h = elim h [ ]
+straight_of_plain (A.StoreVector _ _) h = elim h [ ]
+straight_of_plain (A.MoveVector _ _) h = elim h [ ]
+straight_of_plain (A.VectorBits _ _ _ _) h = elim h [ ]
+straight_of_plain (A.IntToFloat32 _ _ _) h = elim h [ ]
+straight_of_plain (A.FloatToInt32 _ _ _) h = elim h [ ]
+straight_of_plain (A.CountBytes _ _) h = elim h [ ]
+straight_of_plain (A.AddBytes _ _) h = elim h [ ]
+straight_of_plain (A.Relative _ _) h = elim h [ ]
+straight_of_plain (A.CallIndirect _) h = elim h [ ]
+straight_of_plain (A.JumpIndirect _) h = elim h [ ]
+straight_of_plain A.Ret h = elim h [ ]
+straight_of_plain A.Undefined h = elim h [ ]
+straight_of_plain A.Breakpoint h = elim h [ ]
+straight_of_plain A.Syscall h = elim h [ ]
+straight_of_plain (A.SyscallNamed _) h = elim h [ ]
+straight_of_plain A.Pause h = elim h [ ]
+straight_of_plain A.Nop h = elim h [ ]
+straight_of_plain (A.ReadThreadPointer _) h = elim h [ ]
+straight_of_plain (A.WriteThreadPointer _) h = elim h [ ]
+
+pub all_straight_of_plain : (code : List A.Instruction) → AllPlain code → AllStraight code
+unfolding AllPlain AllStraight
+all_straight_of_plain [] h = tt
+all_straight_of_plain (j ∷ rest) h = (straight_of_plain j h.0, all_straight_of_plain rest h.1)
+
+pub load_word_straight : (to : A.Register) (w : ℕ) → AllStraight (load_word to w)
+load_word_straight to w = all_straight_of_plain _ (load_word_plain to w)
+
+pub add_offset_straight : (to base : A.Register) (delta : ℤ) → AllStraight (add_offset to base delta)
+add_offset_straight to base delta = all_straight_of_plain _ (add_offset_plain to base delta)
+
+pub reach_code_straight : (w : A.Width) (at : A.Address) → AllStraight (reach_code w at)
+reach_code_straight w at = all_straight_of_plain _ (reach_code_plain w at)
+
+pub base_code_straight : (a : Address) → AllStraight (base_code a)
+base_code_straight a = all_straight_of_plain _ (base_code_plain a)
+
+pub straight_append : (xs : List A.Instruction) {ys : List A.Instruction} → AllStraight xs → AllStraight ys
+    → AllStraight (xs ++ ys)
+unfolding AllStraight
+straight_append [] h k = k
+straight_append (x ∷ xs) h k = (h.0, straight_append xs h.1 k)
+
+
+-- ## What each step needs to run
+
+pub carry_ok : (op : A.AluOp) → NoCarry op → (s : Core64) → CarryOk op s
+carry_ok A.Add h s = tt
+carry_ok A.AddFlags h s = tt
+carry_ok A.Sub h s = tt
+carry_ok A.SubFlags h s = tt
+carry_ok A.AddCarry h s = elim h [ ]
+carry_ok A.AddCarryFlags h s = elim h [ ]
+carry_ok A.SubBorrow h s = elim h [ ]
+carry_ok A.SubBorrowFlags h s = elim h [ ]
+carry_ok A.And h s = tt
+carry_ok A.AndFlags h s = tt
+carry_ok A.Or h s = tt
+carry_ok A.Xor h s = tt
+
+-- A plain instruction makes no access, and can always execute.
+pub record PlainFacts (j : A.Instruction) : Type 0 where
+  pub no_access : makes_access j ≡ false
+  pub none_access : (s : Core64) → access_of64 j s ≡ none
+  pub can : (next : ℕ) (s : Core64) → CanExecute64 j next s
+
+pub plain_facts : (j : A.Instruction) → Plain j → PlainFacts j
+plain_facts (A.Mov d n) h = record { no_access = refl; none_access = λ s. refl; can = λ next s. tt }
+plain_facts (A.MovZero d n shift) h = record { no_access = refl; none_access = λ s. refl; can = λ next s. tt }
+plain_facts (A.MovKeep d n shift) h = record { no_access = refl; none_access = λ s. refl; can = λ next s. tt }
+plain_facts (A.MovNot d n shift) h = record { no_access = refl; none_access = λ s. refl; can = λ next s. tt }
+plain_facts (A.Alu op d n m) h = record { no_access = refl; none_access = λ s. refl; can = λ next s. carry_ok op h s }
+plain_facts (A.AluImm op d n k shifted) h =
+    record { no_access = refl; none_access = λ s. refl; can = λ next s. carry_ok op h s }
+plain_facts (A.AluShifted op d n m amount) h =
+    record { no_access = refl; none_access = λ s. refl; can = λ next s. carry_ok op h s }
+plain_facts (A.Shift _ _ _ _) h = elim h [ ]
+plain_facts (A.ShiftImm _ _ _ _) h = elim h [ ]
+plain_facts (A.Mul _ _ _ _) h = elim h [ ]
+plain_facts (A.MulAdd _ _ _ _) h = elim h [ ]
+plain_facts (A.MulSub _ _ _ _) h = elim h [ ]
+plain_facts (A.Bits _ _ _) h = elim h [ ]
+plain_facts (A.ZeroExtend _ _ _) h = elim h [ ]
+plain_facts (A.SignExtend _ _ _) h = elim h [ ]
+plain_facts (A.Set _ _) h = elim h [ ]
+plain_facts (A.Select _ _ _ _) h = elim h [ ]
+plain_facts (A.Load _ _ _) h = elim h [ ]
+plain_facts (A.Store _ _ _) h = elim h [ ]
+plain_facts (A.Atomic _ _ _ _ _) h = elim h [ ]
+plain_facts (A.LoadAcquire _ _ _) h = elim h [ ]
+plain_facts (A.StorePair _ _ _ _) h = elim h [ ]
+plain_facts (A.LoadPair _ _ _ _) h = elim h [ ]
+plain_facts A.Barrier h = elim h [ ]
+plain_facts (A.Alu32 _ _ _ _) h = elim h [ ]
+plain_facts (A.AluImm32 _ _ _ _ _) h = elim h [ ]
+plain_facts (A.Shift32 _ _ _ _) h = elim h [ ]
+plain_facts (A.ShiftImm32 _ _ _ _) h = elim h [ ]
+plain_facts (A.Mul32 _ _ _ _) h = elim h [ ]
+plain_facts (A.MulAdd32 _ _ _ _) h = elim h [ ]
+plain_facts (A.MulSub32 _ _ _ _) h = elim h [ ]
+plain_facts (A.BitsOn32 _ _ _) h = elim h [ ]
+plain_facts (A.LoadSigned _ _ _) h = elim h [ ]
+plain_facts (A.LoadIndexed _ _ _) h = elim h [ ]
+plain_facts (A.StoreIndexed _ _ _) h = elim h [ ]
+plain_facts (A.StoreRelease _ _ _) h = elim h [ ]
+plain_facts (A.BitfieldInsert _ _ _ _) h = elim h [ ]
+plain_facts (A.BitfieldExtract _ _ _ _ _) h = elim h [ ]
+plain_facts (A.ToFp _ _ _) h = elim h [ ]
+plain_facts (A.FromFp _ _ _) h = elim h [ ]
+plain_facts (A.Float _ _ _ _ _) h = elim h [ ]
+plain_facts (A.FloatMulAdd _ _ _ _ _) h = elim h [ ]
+plain_facts (A.FloatCompare _ _ _) h = elim h [ ]
+plain_facts (A.IntToFloat _ _ _) h = elim h [ ]
+plain_facts (A.FloatToInt _ _ _) h = elim h [ ]
+plain_facts (A.FloatToFloat _ _ _) h = elim h [ ]
+plain_facts (A.FloatMove _ _ _) h = elim h [ ]
+plain_facts (A.LoadFp _ _ _) h = elim h [ ]
+plain_facts (A.StoreFp _ _ _) h = elim h [ ]
+plain_facts (A.LoadFpIndexed _ _ _) h = elim h [ ]
+plain_facts (A.StoreFpIndexed _ _ _) h = elim h [ ]
+plain_facts (A.LoadVector _ _) h = elim h [ ]
+plain_facts (A.StoreVector _ _) h = elim h [ ]
+plain_facts (A.MoveVector _ _) h = elim h [ ]
+plain_facts (A.VectorBits _ _ _ _) h = elim h [ ]
+plain_facts (A.IntToFloat32 _ _ _) h = elim h [ ]
+plain_facts (A.FloatToInt32 _ _ _) h = elim h [ ]
+plain_facts (A.CountBytes _ _) h = elim h [ ]
+plain_facts (A.AddBytes _ _) h = elim h [ ]
+plain_facts (A.Relative _ _) h = elim h [ ]
+plain_facts (A.CallIndirect _) h = elim h [ ]
+plain_facts (A.JumpIndirect _) h = elim h [ ]
+plain_facts (A.ReadThreadPointer _) h = elim h [ ]
+plain_facts (A.WriteThreadPointer _) h = elim h [ ]
+plain_facts A.Ret h = elim h [ ]
+plain_facts A.Undefined h = elim h [ ]
+plain_facts A.Breakpoint h = elim h [ ]
+plain_facts A.Syscall h = elim h [ ]
+plain_facts (A.SyscallNamed _) h = elim h [ ]
+plain_facts A.Pause h = elim h [ ]
+plain_facts A.Nop h = elim h [ ]
+
+-- The steps of plain code can run, whatever the rights: they have none, and need none.
+pub ready_of_plain : (virtual : Rights) (code : List A.Instruction) → AllPlain code → (from : ℕ) (s : Core64)
+    → Ready virtual code from s
+unfolding AllPlain Ready
+ready_of_plain virtual [] h from s = tt
+ready_of_plain virtual (j ∷ rest) h from s =
+    let f = plain_facts j h.0 in
+    (f.can (from + 4) s,
+     rw (f.no_access, f.none_access s) tt,
+     rw f.no_access tt,
+     ready_of_plain virtual rest h.1 (from + 4) (execute64 j 0 0 s))

@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- One instruction of AArch64 as a tree of requests to the machine: fetch the word at `pc`, translate
+-- what it touches, load what it reads, and let the model of the processor (`A64.State`) compute the
+-- rest. The registers are saved when the whole instruction has run, so a fault leaves them as they
+-- were.
+--
+-- ASSUMPTION: the memory of this machine is that of x86-64, which orders more than AArch64 does. A
+-- plain store is buffered, a `dmb` drains the buffer, an atomic access is one locked access.
+from A64.State use Access as Touched, Nzcv, Outcome, State, Trap, nzcv_number, nzcv_of
+from A64.Step use access_of, decode, run_word
+use X86.Base.Address.{Loc, Loc-Value}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Size.{Size32Up}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqNat, modNat, mulNat, none, some, subNat, true,
+  if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌,
+}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel}
+use X86.Machine.Memory.{Fence, RmwKind, StoreKind}
+use X86.Machine.Processor.{EntryPoint, Isa}
+use X86.Machine.Prog.{Exit, Prog, Unmodelled, bind, mapM, pure, request, ◌>>=◌, ◌>>◌}
+use X86.Machine.Request.{Req}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Gpr-number, Gpr-ofNumber, Regs, UserRegs}
+use X86.State.Translation.{Access, AccessKind, Privilege, Translation}
+use X86.Std.List
+
+-- ## The registers of a thread and the state of the model
+
+-- x0 to x30. No instruction reads or writes a register beyond them, so these are 0: the state of the
+-- same registers is then the same function, whatever an instruction writes.
+abbrev pub UserRegs-x : (u : UserRegs) (n : Nat) → Nat
+UserRegs-x u n = if n <ᵇ 31 then Bits.toNat (Table.get u.gpr (Gpr-ofNumber n)) else 0
+
+-- v0 to v31, and 0 beyond them.
+abbrev pub UserRegs-vec : (u : UserRegs) (n : Nat) → Nat
+UserRegs-vec u n = if n <ᵇ 32 then Bits.toNat (Table.get u.vec (Bits.ofNat 5 n)) else 0
+
+unfoldable pub UserRegs-toState : (u : UserRegs) (bytes : Nat → Nat) → State
+UserRegs-toState u bytes = record {
+  x = UserRegs-x u;
+  sp = Bits.toNat u.sp;
+  pc = Bits.toNat u.pc;
+  nzcv = nzcv_of (Bits.toNat u.nzcv);
+  vec = UserRegs-vec u;
+  tpidr = Bits.toNat u.tpidr;
+  fpcr = Bits.toNat u.fpcr;
+  fpsr = Bits.toNat u.fpsr;
+  bytes = bytes;
+}
+
+unfoldable pub UserRegs-ofState : (s : State) → UserRegs
+UserRegs-ofState s = record {
+  gpr = Table.ofFn λ g. Bits.ofNat 64 (s.x (Gpr-number g));
+  sp = Bits.ofNat 64 s.sp;
+  pc = Bits.ofNat 64 s.pc;
+  nzcv = Bits.ofNat 4 (nzcv_number s.nzcv);
+  vec = Table.ofFn λ v. Bits.ofNat 128 (s.vec (Bits.toNat v));
+  tpidr = Bits.ofNat 64 s.tpidr;
+  fpcr = Bits.ofNat 64 s.fpcr;
+  fpsr = Bits.ofNat 64 s.fpsr;
+}
+
+-- ## One instruction
+
+unfoldable pub fault : {α : Type 0} → Exception → Prog α
+fault e = Prog.exit (Exit.raise e)
+
+unfoldable pub unknown : {α : Type 0} → Unmodelled → Prog α
+unknown why = Prog.exit (Exit.stuck why)
+
+unfoldable pub userAccess : (kind : AccessKind) → Access
+userAccess kind = record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }
+
+unfoldable pub translated : (la : Bits 64) (acc : Access) → Translation → Prog Nat
+translated la acc (Translation.ok a) = pure a
+translated la acc (Translation.pageFault cause) = fault (Exception.accessFault la acc cause)
+translated la acc Translation.unmodelled = unknown Unmodelled.memory
+
+-- Where the bytes at `address` and the `size - 1` after it are.
+unfoldable pub locate : (kind : AccessKind) (address size : Nat) → Prog Loc
+locate kind address size =
+    mapM (λ k.
+      let la = Bits.ofNat 64 (address + k) in
+      ◌>>=◌ (request (Req.translate la (userAccess kind))) (translated la (userAccess kind)))
+      (List.range' 0 size)
+
+-- The memory that the model of the processor sees: the bytes of one access, and zero elsewhere.
+unfoldable pub bytesAt : (address : Nat) (bytes : List Byte) → Nat → Nat
+bytesAt address bytes la =
+    if address ≤ᵇ la then Bits.toNat (List.getD bytes (la - address) (Bits.ofNat 8 0)) else 0
+
+unfoldable pub bytesOf : {n : Nat} (v : Bits n) (count : Nat) → List Byte
+bytesOf v count = List.map (λ k. Bits.lane v 8 k) (List.range' 0 count)
+
+-- The registers after the instruction. A system call ends it above user mode.
+unfoldable pub finish : (r : Regs) → Outcome → Prog Regs
+finish r (Outcome.stepped s) = pure (record r { user = UserRegs-ofState s })
+finish r (Outcome.trapped Trap.syscall s) =
+    pure (record r { user = UserRegs-ofState s; system = record { el = Bits.ofNat 2 1; svc = Bits.ofNat 16 0 } })
+finish r (Outcome.trapped (Trap.named n) s) =
+    pure (record r {
+      user = UserRegs-ofState s;
+      system = record { el = Bits.ofNat 2 1; svc = Bits.ofNat 16 n };
+    })
+finish r (Outcome.trapped Trap.breakpoint _) = fault Exception.breakpoint
+finish r (Outcome.trapped Trap.undefined _) = fault Exception.undefined
+finish r (Outcome.faulted _) = unknown Unmodelled.instruction
+
+-- What a store writes, at the places of the access.
+unfoldable pub written : (loc : Loc) (address : Nat) (s : State) → List (Nat × Byte)
+written loc address s =
+    List.map (λ x. (x.0, Bits.ofNat 8 (s.bytes (address + x.1)))) (List.zipIdx loc)
+
+unfoldable pub store : (r : Regs) (loc : Loc) (address : Nat) → Outcome → Prog Regs
+store r loc address (Outcome.stepped s) =
+    ◌>>◌ (request (Req.store StoreKind.plain (written loc address s))) (finish r (Outcome.stepped s))
+store r loc address o = finish r o
+
+-- What an atomic access leaves in memory, given what was there.
+unfoldable pub updated :
+    (r : Regs) (word address : Nat) (loc : Loc) (old : Loc-Value loc) → Loc-Value loc
+updated r word address loc old =
+    elim (run_word word
+        (UserRegs-toState r.user (bytesAt address (bytesOf old (List.length loc))))) [
+      | Outcome.stepped s ↦ Bits.ofBytes (8 * List.length loc)
+          (List.map (λ k. Bits.ofNat 8 (s.bytes (address + k))) (List.range' 0 (List.length loc)))
+      | Outcome.trapped _ _ ↦ old
+      | Outcome.faulted _ ↦ old
+    ]
+
+unfoldable pub perform : (r : Regs) (word : Nat) → Option Touched → Prog Regs
+perform r word none = finish r (run_word word (UserRegs-toState r.user (λ _. 0)))
+perform r word (some Touched.fence) =
+    ◌>>◌ (request (Req.fence Fence.drain))
+      (finish r (run_word word (UserRegs-toState r.user (λ _. 0))))
+perform r word (some (Touched.reads _ a n)) =
+    ◌>>=◌ (locate AccessKind.read a n) λ loc.
+    ◌>>=◌ (request (Req.load loc)) λ v.
+    finish r (run_word word (UserRegs-toState r.user (bytesAt a (bytesOf v (List.length loc)))))
+perform r word (some (Touched.writes _ a n)) =
+    ◌>>=◌ (locate AccessKind.write a n) λ loc.
+    store r loc a (run_word word (UserRegs-toState r.user (λ _. 0)))
+perform r word (some (Touched.updates _ a n)) =
+    ◌>>=◌ (locate AccessKind.read a n) λ _.
+    ◌>>=◌ (locate AccessKind.write a n) λ loc.
+    ◌>>=◌ (request (Req.rmw RmwKind.lock loc (updated r word a loc))) λ old.
+    finish r (run_word word (UserRegs-toState r.user (bytesAt a (bytesOf old (List.length loc)))))
+
+unfoldable pub execute : (r : Regs) (word : Nat) → Prog Regs
+execute r word =
+    elim (decode word) [
+      | some i ↦ perform r word (access_of i (UserRegs-toState r.user (λ _. 0)))
+      | none ↦ unknown Unmodelled.instruction
+    ]
+
+unfoldable pub fetched : (r : Regs) → Option (List Byte) → Prog Regs
+fetched r (some code) = execute r (Bits.toNat (Bits.ofBytes 32 code))
+fetched r none = unknown Unmodelled.staleCode
+
+unfoldable pub instruction : (r : Regs) → Prog Regs
+instruction r =
+    if Bits.toNat r.user.pc % 4 != 0 then fault (Exception.pcAlignment r.user.pc) else
+    ◌>>=◌ (locate AccessKind.execute (Bits.toNat r.user.pc) 4) λ loc.
+    ◌>>=◌ (request (Req.fetch loc)) (fetched r)
+
+unfoldable pub a64Isa : Isa
+a64Isa cpu r EntryPoint.instruction = instruction r

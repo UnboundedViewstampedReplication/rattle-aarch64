@@ -1,0 +1,1209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An attempt at an instruction that may run is safe, and retires to a step: what x86-64's
+-- `lemmas/Attempt` and `lemmas/Rows` come to over AArch64. `X86.Isa` runs the model's own `exec`, on a
+-- memory that has the bytes of the access and nothing else, so `A64.Proofs.Frame` gives its outcome
+-- from the processor's, and `A64Processor.Sizes` that the registers are read back as they are. What is
+-- left is the translations, what the instruction fetches, and the bytes that it writes.
+
+use A64.Proofs.Frame as Frame
+use A64.Step as Model
+from A64.State use Access as Touched, Nzcv, Outcome, State, nzcv_number, nzcv_of
+from A64Processor.Instruction use seen_access
+use A64Processor.Keeps as Keeps
+use A64Processor.Sizes as Sizes
+from A64Processor.Registers use state_of
+from A64Native.Chip64 use Allows
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use Instruction
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAccess, IsAllowed, IsAtomic, IsGranted, IsSafe, MayRun,
+    Progress, Registers, Retries, Step, Translates, after_fault, at_first, begins, continues,
+    control_state, fences, fetches, grants, grants_write, is_access, is_default_control, left_by,
+    loads, location, modifies, physical, registers_of, stores, translates
+from Rattle.x86_processor.specs.Lemmas.SystemCall use same_word
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+use RattleFunction.Processor as P
+from RattleLanguage.Bytes use in_range, range
+from X86.Base.Address use
+    Bytes, Contents, Contents-read, Contents-write, Loc, Loc-place, PAddr, Bytes-loc
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use eqNat, ◌∈◌
+from X86.Isa use
+    UserRegs-ofState, UserRegs-toState, UserRegs-x, UserRegs-vec, bytesAt, bytesOf, execute,
+    fetched, finish, instruction, locate, perform, store, translated, updated, userAccess, written
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog, bind, mapM
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Gpr-number, Gpr-ofNumber, Regs, UserRegs
+from X86.State.Translation use
+    Access as PageAccess, Access-isShadow, Access-isUser, AccessKind, Translation
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+use X86.Std.List
+from X86User.Machine.UserConfig use UserConfig, UserMode
+from native.Nat use
+    div-div-eq-div-mul, div-eq_of_lt, div-le_self, min-eq_left, min-eq_right, mod-eq_of_lt,
+    pow-le-pow_right, zero-mod
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The processor
+
+pub is_in_user_mode : {config : UserConfig} (r : Regs) → UserMode config r.system → Regs-inUserMode r ≡ true
+unfolding Regs-inUserMode BitVec.toNat BitVec.ofNat
+is_in_user_mode r in_user = rw (in_user.level) refl
+
+-- ## Lists
+
+length_places : (f : ℕ → PAddr) (count from : ℕ) → List.length (List.map f (List.range' from count)) ≡ count
+length_places f zero from = refl
+length_places f (suc count) from = ap suc (length_places f count (suc from))
+
+get_places : {α : Type 0} (f : ℕ → α) (d : α) (count from k : ℕ) → k < count →
+    List.getD (List.map f (List.range' from count)) k d ≡ f (from + k)
+get_places f d zero from k less = absurd (omega less)
+get_places f d (suc count) from zero less = ap f (omega)
+get_places f d (suc count) from (suc k) less =
+    get_places f d count (suc from) k (omega less) ∙ ap f (omega)
+
+member_places : (f : ℕ → PAddr) (count from : ℕ) (it : PAddr) → it ∈ List.map f (List.range' from count) →
+    (k : ℕ) × (from ≤ k) × (k < from + count) × (f k ≡ it)
+member_places f zero from it inside = elim inside [ ]
+member_places f (suc count) from it ◌∈◌.head = (from, omega, omega, refl)
+member_places f (suc count) from it (◌∈◌.tail inside) =
+    let (k, low, high, same) = member_places f count (suc from) it inside in
+    (k, omega low, omega high, same)
+
+from_start : (f : ℕ → PAddr) (a count from : ℕ) →
+    List.map (λ k. f (a + k)) (List.range' from count) ≡ List.map f (List.range' (a + from) count)
+from_start f a zero from = refl
+from_start f a (suc count) from =
+    let step : a + suc from ≡ suc (a + from) = omega in
+    λ i. f (a + from) ∷ (from_start f a count (suc from) ∙ ap (λ n. List.map f (List.range' n count)) step) i
+
+zip_places : (f : ℕ → PAddr) (count from : ℕ) →
+    List.zipIdxFrom (List.map f (List.range' from count)) from ≡ List.map (λ k. (f k, k)) (List.range' from count)
+zip_places f zero from = refl
+zip_places f (suc count) from = λ i. (f from, from) ∷ zip_places f count (suc from) i
+
+map_map : {α β γ : Type 0} (g : β → γ) (h : α → β) (l : List α) → List.map g (List.map h l) ≡ List.map (λ a. g (h a)) l
+map_map g h [] = refl
+map_map g h (a ∷ l) = λ i. g (h a) ∷ map_map g h l i
+
+map_length : {α β : Type 0} (f : α → β) (l : List α) → List.length (List.map f l) ≡ List.length l
+map_length f [] = refl
+map_length f (a ∷ l) = ap suc (map_length f l)
+
+-- ## Bytes
+
+value_of : List Byte → ℕ
+value_of [] = 0
+value_of (x ∷ xs) = toNat x + 256 * value_of xs
+
+value_small : (xs : List Byte) → value_of xs < 256 ^ List.length xs
+unfolding value_of
+value_small [] = grind
+value_small (x ∷ xs) = grind (value_small xs, toNat_lt x)
+
+is_value : (xs : List Byte) → List.foldr (λ x v. toNat x + 2 ^ 8 * v) 0 xs ≡ value_of xs
+unfolding value_of
+is_value [] = refl
+is_value (x ∷ xs) = ap (λ v. toNat x + 256 * v) (is_value xs)
+
+pow_two : (k : ℕ) → 2 ^ (8 * k) ≡ 256 ^ k
+pow_two zero = refl
+pow_two (suc k) =
+    let e : 8 * suc k ≡ 8 * k + 8 = omega in
+    grind (pow_two k, e)
+
+digit : (xs : List Byte) (k : ℕ) → k < List.length xs →
+    value_of xs / 256 ^ k % 256 ≡ toNat (List.getD xs k (Bits.ofNat 8 0))
+unfolding BitVec.toNat value_of
+digit [] k less = absurd (omega less)
+digit (x ∷ xs) zero less = grind (toNat_lt x)
+digit (x ∷ xs) (suc k) less =
+    let down : (toNat x + 256 * value_of xs) / 256 ≡ value_of xs = omega (toNat_lt x) in
+    let split : 256 ^ suc k ≡ 256 * 256 ^ k = grind in
+    let e : (toNat x + 256 * value_of xs) / 256 ^ suc k ≡ value_of xs / 256 ^ k =
+      ap (λ d. (toNat x + 256 * value_of xs) / d) split
+      ∙ sym (div-div-eq-div-mul (toNat x + 256 * value_of xs) 256 (256 ^ k))
+      ∙ ap (λ v. v / 256 ^ k) down in
+    ap (λ v. v % 256) e ∙ digit xs k (omega less)
+
+shift_value : (n v k : ℕ) → v < 2 ^ n → v / 2 ^ min k n % 2 ^ n ≡ v / 2 ^ k
+shift_value n v k less =
+    elim (holds_or k n) [
+      | inl le ↦
+        let small : v / 2 ^ k < 2 ^ n = omega (div-le_self v (2 ^ k)) in
+        rw (min-eq_left le, mod-eq_of_lt small)
+      | inr gt ↦
+        let big : v < 2 ^ k = omega (pow-le-pow_right {n = 2} omega (le_of gt)) in
+        rw (min-eq_right (le_of gt), div-eq_of_lt big, div-eq_of_lt less) (zero-mod _)
+    ]
+  where
+  holds_or : (k n : ℕ) → (k ≤ n) ⊎ (n < k)
+  holds_or k n = grind
+  le_of : n < k → n ≤ k
+  le_of less = omega
+
+lane_value : (n : ℕ) (x : Bits n) (j : ℕ) → toNat (Bits.lane x 8 j) ≡ toNat x / 256 ^ j % 256
+unfolding BitVec.toNat BitVec.ofNat BitVec.setWidth BitVec.◌>>>◌ Bits.zext Bits.slice Bits.lane
+lane_value n x j =
+    ap (λ v. v % 256) (shift_value n (toNat x) (8 * j) (toNat_lt x)) ∙ ap (λ p. toNat x / p % 256) (pow_two j)
+
+-- A lane of the word that bytes make is the byte.
+lane_of : (n : ℕ) (xs : List Byte) → n ≡ 8 * List.length xs → (k : ℕ) → k < List.length xs →
+    toNat (Bits.lane (Bits.ofBytes n xs) 8 k) ≡ toNat (List.getD xs k (Bits.ofNat 8 0))
+unfolding Bits.ofBytes Bits.ofList
+lane_of n xs size k less =
+    let whole : toNat (Bits.ofBytes n xs) ≡ value_of xs =
+      toNat_ofNat n _
+      ∙ ap (λ v. v % 2 ^ n) (is_value xs)
+      ∙ ap (λ m. value_of xs % m) (ap (λ m. 2 ^ m) size ∙ pow_two (List.length xs))
+      ∙ mod-eq_of_lt (value_small xs) in
+    lane_value n (Bits.ofBytes n xs) k ∙ ap (λ v. v / 256 ^ k % 256) whole ∙ digit xs k less
+
+-- ## Writing bytes
+
+other_byte : (t : Contents) (key other : PAddr) (byte : Byte) → (other ≡ key → ⊥) →
+    Table.get (Table.set t key byte) other ≡ Table.get t other
+other_byte t key other byte apart = rw (Table.get_set t key other byte) (grind (apart))
+
+same_byte : (t : Contents) (key : PAddr) (byte : Byte) → Table.get (Table.set t key byte) key ≡ byte
+same_byte t key byte = rw (Table.get_set t key key byte) (grind)
+
+abbrev put : (f : ℕ → PAddr) (v : ℕ → Byte) → ℕ → PAddr × Byte
+put f v k = (f k, v k)
+
+missed : (f : ℕ → PAddr) (v : ℕ → Byte) (count from : ℕ) (t : Contents) (key : PAddr)
+    → ((j : ℕ) → from ≤ j → j < from + count → f j ≡ key → ⊥)
+    → Table.get (Contents-write t (List.map (put f v) (List.range' from count))) key ≡ Table.get t key
+unfolding Contents-write
+missed f v zero from t key apart = refl
+missed f v (suc count) from t key apart =
+    missed f v count (suc from) (Table.set t (f from) (v from)) key
+      (λ j low high same. apart j (omega low) (omega high) same)
+    ∙ other_byte t (f from) key (v from) (λ same. apart from omega omega (sym same))
+
+hit : (f : ℕ → PAddr) (v : ℕ → Byte) (count from : ℕ) (t : Contents) (k : ℕ) → from ≤ k → k < from + count
+    → ((i j : ℕ) → from ≤ i → i < from + count → from ≤ j → j < from + count → f i ≡ f j → i ≡ j)
+    → Table.get (Contents-write t (List.map (put f v) (List.range' from count))) (f k) ≡ v k
+unfolding Contents-write
+hit f v zero from t k low high apart = absurd (omega (low, high))
+hit f v (suc count) from t k low high apart =
+    elim (same_or_after from k low) [
+      | inl first ↦
+        subst (λ n. Table.get (Contents-write (Table.set t (f from) (v from))
+            (List.map (put f v) (List.range' (suc from) count))) (f n) ≡ v n) first
+          (missed f v count (suc from) (Table.set t (f from) (v from)) (f from)
+              (λ j a b same.
+                let equal : j ≡ from = apart j from (omega a) (omega b) omega omega same in
+                absurd (omega (a, equal)))
+            ∙ same_byte t (f from) (v from))
+      | inr later ↦
+        hit f v count (suc from) (Table.set t (f from) (v from)) k later (omega high)
+          (λ i j a b c d same. apart i j (omega a) (omega b) (omega c) (omega d) same)
+    ]
+  where
+  same_or_after : (from k : ℕ) → from ≤ k → (from ≡ k) ⊎ (suc from ≤ k)
+  same_or_after from k low = grind
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (may : MayRun host image rights cpu) (attempt : Attempt host image rights cpu) where
+
+  -- ## What the instruction may access
+
+  abbrev st : State
+  st = state_of cpu
+
+  abbrev u : UserRegs
+  u = attempt.start.user
+
+  abbrev it : Instruction
+  it = may.instruction
+
+  abbrev place : (a : ℕ) → ℕ → PAddr
+  place a k = physical attempt.frame_of (a + k)
+
+  places : (a count : ℕ) → Loc
+  places a count = List.map (place a) (List.range' 0 count)
+
+  abbrev Granted : AccessKind → (address : ℕ) → Type 0
+  Granted kind address = grants image rights kind address ≡ true
+
+  fits : (address : ℕ) → Granted AccessKind.read address → address < 2 ^ 48
+  fits address may_read = omega (attempt.has_bytes address may_read).2
+
+  held : (address : ℕ) → Granted AccessKind.read address →
+      toNat (Table.get attempt.contents (physical attempt.frame_of address)) ≡ cpu.bytes address
+  held address may_read = (attempt.has_bytes address may_read).0
+
+  byte_below : (address : ℕ) → Granted AccessKind.read address → cpu.bytes address < 256
+  byte_below address may_read =
+      subst (λ n. n < 256) (held address may_read) (toNat_lt (Table.get attempt.contents (physical attempt.frame_of address)))
+
+  written_is_read : (address : ℕ) → grants_write rights address ≡ true → Granted AccessKind.read address
+  written_is_read address writes = grind (writes)
+
+  apart : (a b : ℕ) → Granted AccessKind.read a → Granted AccessKind.read b
+      → physical attempt.frame_of a ≡ physical attempt.frame_of b → a ≡ b
+  apart a b ra rb same = attempt.has_no_aliases a b ra rb same
+
+  read_passes : (address size k : ℕ) → k < size → (access : Option Touched)
+      → (order : A64.State.Order) → (access ≡ some (Touched.reads order address size)) ⊎ (access ≡ some (Touched.updates order address size))
+      → Allows rights (seen_access access) → Granted AccessKind.read (address + k)
+  read_passes address size k less access order (inl is) allowed =
+      reading rights (subst (λ a. Allows rights (seen_access a)) is allowed)
+    where
+    reading : (r : Rights) → Allows r (some (P.Access.reads (range address size))) →
+        grants image r AccessKind.read (address + k) ≡ true
+    reading (plain readable writable) pass = grind (pass.each (address + k) omega omega)
+    reading (atomic only) pass = grind (pass.0, less)
+  read_passes address size k less access order (inr is) allowed =
+      updating rights (subst (λ a. Allows rights (seen_access a)) is allowed)
+    where
+    updating : (r : Rights) → Allows r (some (P.Access.updates (range address size))) →
+        grants image r AccessKind.read (address + k) ≡ true
+    updating (plain readable writable) pass = elim pass [ ]
+    updating (atomic only) pass = grind (pass.0, less)
+
+  write_passes : (address size k : ℕ) → k < size → (access : Option Touched)
+      → (order : A64.State.Order) → (access ≡ some (Touched.writes order address size)) ⊎ (access ≡ some (Touched.updates order address size))
+      → Allows rights (seen_access access) → grants_write rights (address + k) ≡ true
+  write_passes address size k less access order (inl is) allowed =
+      writing rights (subst (λ a. Allows rights (seen_access a)) is allowed)
+    where
+    writing : (r : Rights) → Allows r (some (P.Access.writes (range address size))) →
+        grants_write r (address + k) ≡ true
+    writing (plain readable writable) pass = pass.each (address + k) omega omega
+    writing (atomic only) pass = grind (pass.0, less)
+  write_passes address size k less access order (inr is) allowed =
+      updating rights (subst (λ a. Allows rights (seen_access a)) is allowed)
+    where
+    updating : (r : Rights) → Allows r (some (P.Access.updates (range address size))) →
+        grants_write r (address + k) ≡ true
+    updating (plain readable writable) pass = elim pass [ ]
+    updating (atomic only) pass = grind (pass.0, less)
+
+  -- ## The model on a thread's registers
+
+  control_same : toNat u.fpcr ≡ Rattle.x86_processor.specs.Instruction.control_of u
+  unfolding Rattle.x86_processor.specs.Instruction.control_of
+  control_same = rw (attempt.is_ordinary.0.has_default_floats) refl
+
+  state_eq : (b : ℕ → ℕ) → UserRegs-toState u b ≡ Frame.with_bytes b st
+  unfolding UserRegs-toState
+  state_eq b =
+      let view : Registers → State = λ r. state_of (record { registers = r; bytes = b }) in
+      let first : UserRegs-toState u b ≡ view (registers_of u) =
+        ap (λ fpcr. record (view (registers_of u)) { fpcr = fpcr }) control_same in
+      first ∙ ap view attempt.has_registers
+
+  -- The memory that the sizes are asked of: the thread's, with each byte below 256.
+  abbrev low : ℕ → ℕ
+  low a = cpu.bytes a % 256
+
+  agrees_from : (b : ℕ → ℕ)
+      → ((address size : ℕ) → (order : A64.State.Order)
+          → (Model.access_of it st ≡ some (Touched.reads order address size))
+            ⊎ (Model.access_of it st ≡ some (Touched.updates order address size))
+          → (k : ℕ) → k < size → b (address + k) ≡ cpu.bytes (address + k))
+      → (access : Option Touched) → Model.access_of it st ≡ access → Frame.Agrees b cpu.bytes access
+  agrees_from b same none is = tt
+  agrees_from b same (some Touched.fence) is = tt
+  agrees_from b same (some (Touched.writes _ _ _)) is = tt
+  agrees_from b same (some (Touched.reads order address size)) is = λ k less. same address size order (inl is) k less
+  agrees_from b same (some (Touched.updates order address size)) is = λ k less. same address size order (inr is) k less
+
+  low_agrees : Frame.Agrees low cpu.bytes (Model.access_of it st)
+  low_agrees =
+      agrees_from low
+        (λ address size order is k less.
+          mod-eq_of_lt (byte_below (address + k)
+            (read_passes address size k less (Model.access_of it st) order is may.allowed)))
+        (Model.access_of it st) refl
+
+  own_agrees : Frame.Agrees cpu.bytes cpu.bytes (Model.access_of it st)
+  own_agrees = agrees_from cpu.bytes (λ _ _ _ _ _ _. refl) (Model.access_of it st) refl
+
+  ran : (b : ℕ → ℕ) → Frame.Agrees b cpu.bytes (Model.access_of it st)
+      → Model.exec it (Frame.with_bytes b st)
+        ≡ Outcome.stepped (Frame.with_bytes (Frame.after it st b) may.after)
+  ran b agrees = Frame.frame b it st agrees ∙ ap (Frame.rebase (Frame.after it st b)) may.steps
+
+  -- The bytes that the processor's step leaves.
+  after_bytes : may.after.bytes ≡ Frame.after it st cpu.bytes
+  after_bytes =
+      let e : Outcome.stepped may.after ≡ Outcome.stepped (Frame.with_bytes (Frame.after it st cpu.bytes) may.after) =
+        sym may.steps ∙ ran cpu.bytes own_agrees in
+      ap bytes_of e
+    where
+    bytes_of : Outcome → ℕ → ℕ
+    bytes_of (Outcome.stepped s) = s.bytes
+    bytes_of _ = may.after.bytes
+
+  start_fine : Sizes.Fine (Frame.with_bytes low st)
+  start_fine =
+      let regs : registers_of u ≡ cpu.registers = attempt.has_registers in
+      record {
+        wf = record {
+          x_words = cpu.registers.x_small;
+          sp_word = cpu.registers.sp_small;
+          pc_word = subst (λ r. r.pc < 2 ^ 64) regs (toNat_lt u.pc);
+          vec_words = cpu.registers.vec_small;
+          tpidr_word = cpu.registers.tpidr_small;
+          fpcr_word = cpu.registers.fpcr_small;
+          fpsr_word = cpu.registers.fpsr_small;
+          byte_values = λ a. grind;
+        };
+        zeros = record {
+          x_zero = λ n big. subst (λ r. r.x n ≡ 0) regs (beyond_x n big);
+          vec_zero = λ n big. subst (λ r. r.vec n ≡ 0) regs (beyond_vec n big);
+        };
+      }
+    where
+    beyond_x : (n : ℕ) → 31 ≤ n → UserRegs-x u n ≡ 0
+    beyond_x n big =
+        let no : (n <ᵇ 31) ≡ false = grind (big) in
+        rw (no) refl
+    beyond_vec : (n : ℕ) → 32 ≤ n → UserRegs-vec u n ≡ 0
+    beyond_vec n big =
+        let no : (n <ᵇ 32) ≡ false = grind (big) in
+        rw (no) refl
+
+  fine : Sizes.Fine (Frame.with_bytes (Frame.after it st low) may.after)
+  fine = subst Sizes.Sized (ran low low_agrees) (Sizes.sizes it (Frame.with_bytes low st) start_fine)
+
+  -- ## The registers that it retires to
+
+  abbrev done : Regs
+  done = record attempt.start { user = UserRegs-ofState may.after }
+
+  number_below : (n : ℕ) → n < 31 → Gpr-number (Gpr-ofNumber n) ≡ n
+  unfolding Gpr-ofNumber Gpr-number
+  number_below zero _ = refl
+  number_below (suc zero) _ = refl
+  number_below (suc (suc zero)) _ = refl
+  number_below (suc (suc (suc zero))) _ = refl
+  number_below (suc (suc (suc (suc zero)))) _ = refl
+  number_below (suc (suc (suc (suc (suc zero))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))))) _ = refl
+  number_below (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc k))))))))))))))))))))))))))))))) less = absurd (omega only less)
+
+  same_fpcr : may.after.fpcr ≡ cpu.registers.fpcr
+  same_fpcr = subst (Keeps.Kept st) may.steps (Keeps.kept it st)
+
+  flags_back : (f : Nzcv) → nzcv_of (toNat (Bits.ofNat 4 (nzcv_number f))) ≡ f
+  unfolding nzcv_number nzcv_of
+  flags_back f =
+      rw (toNat_ofNat 4 (nzcv_number f)) (grind)
+
+  word_back : (n value : ℕ) → value < 2 ^ n → toNat (Bits.ofNat n value) ≡ value
+  word_back n value small = toNat_ofNat n value ∙ mod-eq_of_lt small
+
+  x_back : (n : ℕ) → UserRegs-x (UserRegs-ofState may.after) n ≡ may.after.x n
+  unfolding UserRegs-ofState done Table.ofFn
+  x_back n = go (n <ᵇ 31) refl
+    where
+    go : (below : Bool) → (n <ᵇ 31) ≡ below → UserRegs-x (UserRegs-ofState may.after) n ≡ may.after.x n
+    go true is =
+        let less : n < 31 = grind (is) in
+        let got : Table.get done.user.gpr (Gpr-ofNumber n) ≡ Bits.ofNat 64 (may.after.x n) =
+          Table.get_ofFn _ (Gpr-ofNumber n) ∙ ap (λ m. Bits.ofNat 64 (may.after.x m)) (number_below n less) in
+        rw (is, got) (word_back 64 (may.after.x n) (fine.wf.x_words n))
+    go false is =
+        let big : 31 ≤ n = grind (is) in
+        rw (is) (sym (fine.zeros.x_zero n big))
+
+  vec_back : (n : ℕ) → UserRegs-vec (UserRegs-ofState may.after) n ≡ may.after.vec n
+  unfolding UserRegs-ofState done Table.ofFn
+  vec_back n = go (n <ᵇ 32) refl
+    where
+    go : (below : Bool) → (n <ᵇ 32) ≡ below → UserRegs-vec (UserRegs-ofState may.after) n ≡ may.after.vec n
+    go true is =
+        let less : n < 32 = grind (is) in
+        let index : toNat (Bits.ofNat 5 n) ≡ n = word_back 5 n less in
+        let got : Table.get done.user.vec (Bits.ofNat 5 n) ≡ Bits.ofNat 128 (may.after.vec n) =
+          Table.get_ofFn _ (Bits.ofNat 5 n) ∙ ap (λ m. Bits.ofNat 128 (may.after.vec m)) index in
+        rw (is, got) (word_back 128 (may.after.vec n) (fine.wf.vec_words n))
+    go false is =
+        let big : 32 ≤ n = grind (is) in
+        rw (is) (sym (fine.zeros.vec_zero n big))
+
+  default_fpcr : is_default_control may.after.fpcr ≡ true
+  default_fpcr =
+      subst⁻¹ (λ n. is_default_control n ≡ true) same_fpcr cpu.registers.fpcr_default
+
+  registers_back : (bytes : ℕ → ℕ) → bytes ≡ may.after.bytes
+      → state_of (record { registers = registers_of done.user; bytes = bytes }) ≡ may.after
+  unfolding UserRegs-ofState Rattle.x86_processor.specs.Instruction.control_of done
+  registers_back bytes same =
+      let fpcr : toNat done.user.fpcr ≡ may.after.fpcr = word_back 64 may.after.fpcr fine.wf.fpcr_word in
+      let control : Rattle.x86_processor.specs.Instruction.control_of done.user ≡ may.after.fpcr =
+        rw (fpcr, default_fpcr) refl in
+      λ i. record {
+        x = λ n. x_back n i;
+        sp = word_back 64 may.after.sp fine.wf.sp_word i;
+        pc = word_back 64 may.after.pc fine.wf.pc_word i;
+        nzcv = flags_back may.after.nzcv i;
+        vec = λ n. vec_back n i;
+        tpidr = word_back 64 may.after.tpidr fine.wf.tpidr_word i;
+        fpcr = control i;
+        fpsr = word_back 64 may.after.fpsr fine.wf.fpsr_word i;
+        bytes = same i;
+      }
+
+  keeps_control : control_state done ≡ control_state attempt.start
+  unfolding control_state UserRegs-ofState done BitVec.ofNat
+  keeps_control =
+      let there : toNat u.fpcr ≡ may.after.fpcr =
+        control_same ∙ ap (λ r. r.fpcr) attempt.has_registers ∙ sym same_fpcr in
+      let word : Bits.ofNat 64 may.after.fpcr ≡ u.fpcr =
+        ap (Bits.ofNat 64) (sym there) ∙ same_word 64 u.fpcr in
+      ap (λ f. record (control_state attempt.start) {
+          user = record (control_state attempt.start).user { fpcr = f } }) word
+
+  step_to : (contents : Contents)
+      → ((a : ℕ) → (left_by attempt done contents).bytes a ≡ may.after.bytes a)
+      → Step host image rights cpu (left_by attempt done contents)
+  step_to contents same = record {
+    word = may.word;
+    fetches = may.fetches;
+    instruction = may.instruction;
+    decodes = may.decodes;
+    in_subset = may.in_subset;
+    steps = may.steps ∙ ap (Outcome.stepped) (sym (registers_back (left_by attempt done contents).bytes (λ i a. same a i)));
+  }
+
+  -- ## The bytes that it leaves
+
+  unchanged : (a : ℕ) → (left_by attempt done attempt.contents).bytes a ≡ cpu.bytes a
+  unchanged a = go (grants_write rights a) refl
+    where
+    go : (w : Bool) → grants_write rights a ≡ w → (left_by attempt done attempt.contents).bytes a ≡ cpu.bytes a
+    go true is = rw (is) (held a (written_is_read a is))
+    go false is = rw (is) refl
+
+  -- Without a store, the step leaves the memory as it was.
+  kept_bytes : ((a : ℕ) → Frame.Outside (Model.access_of it st) a)
+      → (a : ℕ) → (left_by attempt done attempt.contents).bytes a ≡ may.after.bytes a
+  kept_bytes outside a =
+      unchanged a ∙ sym (ap (λ f. f a) after_bytes ∙ Frame.outside cpu.bytes it st a (outside a))
+
+  -- With one, at the places of the access, what `exec` stored from a memory `b` that stands for the
+  -- thread's.
+  left_bytes : (address size : ℕ) (b : ℕ → ℕ) (bytes : ℕ → Byte)
+      → ((k : ℕ) → k < size → grants_write rights (address + k) ≡ true)
+      → ((k : ℕ) → k < size → toNat (bytes k) ≡ Frame.after it st b (address + k) % 256)
+      → ((k : ℕ) → k < size → Frame.after it st b (address + k) ≡ Frame.after it st cpu.bytes (address + k))
+      → ((k : ℕ) → k < size → Frame.after it st low (address + k) ≡ Frame.after it st cpu.bytes (address + k))
+      → ((a : ℕ) → (a < address) ⊎ (address + size ≤ a) → Frame.after it st cpu.bytes a ≡ cpu.bytes a)
+      → (a : ℕ) →
+        (left_by attempt done
+          (Contents-write attempt.contents (List.map (put (place address) bytes) (List.range' 0 size)))).bytes a
+          ≡ may.after.bytes a
+  unfolding place
+  left_bytes address size b bytes writes stored same low_same outside a =
+      at (split a) ∙ sym (ap (λ f. f a) after_bytes)
+    where
+    after_write : Contents
+    after_write = Contents-write attempt.contents (List.map (put (place address) bytes) (List.range' 0 size))
+
+    split : (a : ℕ) → ((address ≤ a) × (a < address + size)) ⊎ ((a < address) ⊎ (address + size ≤ a))
+    split a = grind
+
+    readable : (k : ℕ) → k < size → Granted AccessKind.read (address + k)
+    readable k less = written_is_read (address + k) (writes k less)
+
+    inside : (k : ℕ) → k < size →
+        (left_by attempt done after_write).bytes (address + k) ≡ Frame.after it st cpu.bytes (address + k)
+    inside k less =
+        let got : Table.get after_write (place address k) ≡ bytes k =
+          hit (place address) bytes size 0 attempt.contents k omega (omega less)
+            (λ i j _ hi _ hj eq.
+              omega (apart (address + i) (address + j) (readable i (omega hi)) (readable j (omega hj)) eq)) in
+        let small : Frame.after it st cpu.bytes (address + k) < 256 =
+          subst (λ n. n < 256) (low_same k less) (fine.wf.byte_values (address + k)) in
+        rw (writes k less)
+          (ap toNat got ∙ stored k less ∙ ap (λ n. n % 256) (same k less) ∙ mod-eq_of_lt small)
+
+    away : (a : ℕ) → (a < address) ⊎ (address + size ≤ a) →
+        (left_by attempt done after_write).bytes a ≡ Frame.after it st cpu.bytes a
+    away a out = go (grants_write rights a) refl
+      where
+      go : (w : Bool) → grants_write rights a ≡ w →
+          (left_by attempt done after_write).bytes a ≡ Frame.after it st cpu.bytes a
+      go true is =
+          let got : Table.get after_write (physical attempt.frame_of a)
+              ≡ Table.get attempt.contents (physical attempt.frame_of a) =
+            missed (place address) bytes size 0 attempt.contents (physical attempt.frame_of a)
+              (λ j _ hj eq.
+                let there : address + j ≡ a =
+                  apart (address + j) a (readable j (omega hj)) (written_is_read a is) eq in
+                elim out [ inl low ↦ omega (there, low) | inr high ↦ omega (there, high, hj) ]) in
+          rw (is) (ap toNat got ∙ held a (written_is_read a is) ∙ sym (outside a out))
+      go false is = rw (is) (sym (outside a out))
+
+    at : ((address ≤ a) × (a < address + size)) ⊎ ((a < address) ⊎ (address + size ≤ a)) →
+        (left_by attempt done after_write).bytes a ≡ Frame.after it st cpu.bytes a
+    at (inl (low_end, high_end)) =
+        let index : address + (a - address) ≡ a = omega (low_end) in
+        subst (λ n. (left_by attempt done after_write).bytes n ≡ Frame.after it st cpu.bytes n) index
+          (inside (a - address) (omega (low_end, high_end)))
+    at (inr out) = away a out
+
+  -- ## Safety
+
+  pub data Ends : Contents → Bool → Exit → Type 0 where
+    faults : {address : Bits 64} {access : PageAccess} {cause : X86.State.Translation.PageFaultCause}
+        → grants image rights access.kind (toNat address) ≡ true
+        → attempt.may_page ≡ true
+        → Ends attempt.contents false (Exit.raise (Exception.accessFault address access cause))
+
+  unfoldable pub Atomically : Bool → Prog Regs → Type 0
+  Atomically has p = (access : P.Access) → rights ≡ atomic access → IsAtomic attempt access has p
+
+  unfoldable pub Done : Contents → Bool → Regs → Type 0
+  Done contents has r =
+      (control_state r ≡ control_state attempt.start)
+      × ((access : P.Access) → rights ≡ atomic access → has ≡ true)
+      × Step host image rights cpu (left_by attempt r contents)
+
+  unfoldable pub Good : Contents → Bool → Prog Regs → Type 0
+  Good contents has (Prog.ret r) = Done contents has r
+  Good contents has (Prog.exit e) = Ends contents has e
+  Good contents has (Prog.ask request next) =
+      IsAllowed attempt (Prog.ask request next)
+      × Atomically has (Prog.ask request next)
+      × ((answer : Req-Ans request) → (saved : Regs) → (other : Contents)
+          → Answers attempt attempt.start contents request answer saved other
+          → (saved ≡ attempt.start) × Good other (is_access request || has) (next answer))
+
+  -- ## Translation
+
+  translation : {address : Bits 64} {access : PageAccess} {found : Translation} {saved : Regs}
+      {contents other : Contents}
+      → Answers attempt attempt.start contents (Req.translate address access) found saved other
+      → (saved ≡ attempt.start) × (other ≡ contents) × Translates attempt address access found
+  translation (translates says) = (refl, refl, says)
+
+  bind_assoc : {α β γ : Type 0} (m : Prog α) (f : α → Prog β) (g : β → Prog γ)
+      → bind (bind m f) g ≡ bind m (λ a. bind (f a) g)
+  unfolding bind
+  bind_assoc (Prog.ret a) f g = refl
+  bind_assoc (Prog.exit x) f g = refl
+  bind_assoc (Prog.ask q k) f g = λ i. Prog.ask q (λ a. bind_assoc (k a) f g i)
+
+  abbrev translating : AccessKind → (address : ℕ) → ℕ → Prog PAddr
+  translating kind address k =
+      let la = Bits.ofNat 64 (address + k) in
+      X86.Machine.Prog.◌>>=◌ (X86.Machine.Prog.request (Req.translate la (userAccess kind)))
+        (translated la (userAccess kind))
+
+  direct_read : Access-isShadow (userAccess AccessKind.read) ≡ false
+  unfolding userAccess Access-isShadow
+  direct_read = refl
+
+  direct_write : Access-isShadow (userAccess AccessKind.write) ≡ false
+  unfolding userAccess Access-isShadow
+  direct_write = refl
+
+  direct_execute : Access-isShadow (userAccess AccessKind.execute) ≡ false
+  unfolding userAccess Access-isShadow
+  direct_execute = refl
+
+  walks : (kind : AccessKind) → Access-isShadow (userAccess kind) ≡ false
+      → (address count from : ℕ) (cont : List PAddr → Prog Regs)
+      → ((k : ℕ) → from ≤ k → k < from + count → Granted kind (address + k) × (address + k < 2 ^ 48))
+      → Good attempt.contents false (cont (List.map (place address) (List.range' from count)))
+      → Good attempt.contents false (bind (mapM (translating kind address) (List.range' from count)) cont)
+  unfolding mapM bind List.range' X86.Machine.Prog.request translated userAccess X86.Isa.fault X86.Isa.unknown Access-isUser Access-isShadow is_access Good Done Atomically
+  walks kind direct address zero from cont may_all good = good
+  walks kind direct address (suc count) from cont may_all good =
+      let la = Bits.ofNat 64 (address + from) in
+      let rest = mapM (translating kind address) (List.range' (suc from) count) in
+      let here = may_all from omega omega in
+      let index : toNat la ≡ address + from = word_back 64 (address + from) (omega here.1) in
+      let granted_here : grants image rights kind (toNat la) ≡ true = rw (index) here.0 in
+      let then_on : PAddr → Prog (List PAddr) =
+        λ found. bind rest (λ others. Prog.ret (found ∷ others)) in
+      subst⁻¹ (Good attempt.contents false) (bind_assoc (translating kind address from) then_on cont) (
+        (refl, direct, granted_here),
+        (λ access _. (refl, λ is. absurd (grind only (is)))),
+        λ answer saved other answered.
+          let (s, c, says) = translation answered in
+          (s, rw (c) (after_answer (λ found good_. walks kind direct address count (suc from) (λ others. cont (found ∷ others))
+            (λ k lo hi. may_all k (omega lo) (omega hi)) good_) answer says)))
+    where
+    after_answer : ((found : PAddr) → Good attempt.contents false (cont (found ∷ List.map (place address) (List.range' (suc from) count)))
+          → Good attempt.contents false (bind (mapM (translating kind address) (List.range' (suc from) count)) (λ others. bind (Prog.ret (found ∷ others)) cont)))
+        → (answer : Translation)
+        → Translates attempt (Bits.ofNat 64 (address + from)) (userAccess kind) answer
+        → Good attempt.contents false
+            (bind (translated (Bits.ofNat 64 (address + from)) (userAccess kind) answer)
+              (λ found. bind (bind (mapM (translating kind address) (List.range' (suc from) count))
+                  (λ others. Prog.ret (found ∷ others))) cont))
+    after_answer tail_ (Translation.ok found) says =
+        let here = may_all from omega omega in
+        let index : toNat (Bits.ofNat 64 (address + from)) ≡ address + from =
+          word_back 64 (address + from) (omega here.1) in
+        let there : found ≡ place address from =
+          says (rw (index) here.0) ∙ ap (physical attempt.frame_of) index in
+        subst⁻¹ (Good attempt.contents false) (bind_assoc (mapM (translating kind address) (List.range' (suc from) count))
+          (λ others. Prog.ret (found ∷ others)) cont)
+          (tail_ found (subst⁻¹ (λ p. Good attempt.contents false
+              (cont (p ∷ List.map (place address) (List.range' (suc from) count)))) there good))
+    after_answer tail_ (Translation.pageFault cause) says =
+        let here = may_all from omega omega in
+        let index : toNat (Bits.ofNat 64 (address + from)) ≡ address + from =
+          word_back 64 (address + from) (omega here.1) in
+        let granted_here : grants image rights kind (toNat (Bits.ofNat 64 (address + from))) ≡ true =
+          rw (index) here.0 in
+        faults granted_here (says granted_here)
+    after_answer _ Translation.unmodelled says = elim says [ ]
+
+  located : (kind : AccessKind) → Access-isShadow (userAccess kind) ≡ false
+      → (address count : ℕ) (cont : Loc → Prog Regs)
+      → ((k : ℕ) → k < count → Granted kind (address + k) × (address + k < 2 ^ 48))
+      → Good attempt.contents false (cont (places address count))
+      → Good attempt.contents false (bind (locate kind address count) cont)
+  unfolding locate places
+  located kind direct address count cont may_all good =
+      walks kind direct address count 0 cont (λ k _ hi. may_all k (omega hi)) good
+
+  granted_places : (kind : AccessKind) (address count : ℕ)
+      → ((k : ℕ) → k < count → Granted kind (address + k))
+      → IsGranted attempt kind (places address count)
+  unfolding places member_places place
+  granted_places kind address count may_all found inside =
+      let (k, _, less, same) = member_places (place address) count 0 found inside in
+      (address + k, same, may_all k (omega less))
+
+  is_location : (address count : ℕ) → places address count ≡ location attempt (range address count)
+  unfolding places place
+  is_location address count =
+      let zero_add : address + 0 ≡ address = omega in
+      from_start (physical attempt.frame_of) address count 0
+      ∙ ap (λ n. List.map (physical attempt.frame_of) (List.range' n count)) zero_add
+
+  -- ## The instruction
+
+  -- Whatever memory `exec` is given, the instruction retires.
+  finishes : (b : ℕ → ℕ) → (r : Regs) × (finish attempt.start (Model.exec it (UserRegs-toState u b)) ≡ Prog.ret r)
+  unfolding finish
+  finishes b =
+      let stepped : Frame.is_stepped (Model.exec it (UserRegs-toState u b)) ≡ true =
+        ap (λ s. Frame.is_stepped (Model.exec it s)) (state_eq b)
+        ∙ Frame.steps_alike b it st
+        ∙ ap Frame.is_stepped may.steps in
+      any (Model.exec it (UserRegs-toState u b)) stepped
+    where
+    any : (o : Outcome) → Frame.is_stepped o ≡ true → (r : Regs) × (finish attempt.start o ≡ Prog.ret r)
+    any (Outcome.stepped s) _ = (record attempt.start { user = UserRegs-ofState s }, refl)
+    any (Outcome.trapped _ _) not_ = absurd (grind only (not_))
+    any (Outcome.faulted _) not_ = absurd (grind only (not_))
+
+  run_is : (s : State) → A64.Step.run_word may.word s ≡ Model.exec it s
+  unfolding A64.Step.run_word
+  run_is s = rw (may.decodes) refl
+
+  ran_word : (b : ℕ → ℕ) → Frame.Agrees b cpu.bytes (Model.access_of it st)
+      → A64.Step.run_word may.word (UserRegs-toState u b)
+        ≡ Outcome.stepped (Frame.with_bytes (Frame.after it st b) may.after)
+  ran_word b agrees = run_is _ ∙ ap (Model.exec it) (state_eq b) ∙ ran b agrees
+
+  retires : (b : ℕ → ℕ) → Frame.Agrees b cpu.bytes (Model.access_of it st)
+      → finish attempt.start (A64.Step.run_word may.word (UserRegs-toState u b)) ≡ Prog.ret done
+  unfolding finish done UserRegs-ofState
+  retires b agrees = ap (finish attempt.start) (ran_word b agrees)
+
+  retires_any : (b : ℕ → ℕ)
+      → (r : Regs) × (finish attempt.start (A64.Step.run_word may.word (UserRegs-toState u b)) ≡ Prog.ret r)
+  retires_any b =
+      let (r, is) = finishes b in
+      (r, ap (finish attempt.start) (run_is _) ∙ is)
+
+  no_atomic : (p : Option P.Access) → p ≡ none → Allows rights p → (access : P.Access) → rights ≡ atomic access → ⊥
+  no_atomic p is allowed access atom =
+      elim (subst (λ r. Allows r none) atom (subst (λ q. Allows rights q) is allowed)) [ ]
+
+  one_atomic : (made : P.Access) → Allows rights (some made) → (access : P.Access) → rights ≡ atomic access
+      → made ≡ access
+  one_atomic made allowed access atom = (subst (λ r. Allows r (some made)) atom allowed).0
+
+  performs_none : Model.access_of it st ≡ none
+      → Good attempt.contents false (finish attempt.start (A64.Step.run_word may.word (UserRegs-toState u (λ _. 0))))
+  unfolding Good Done Atomically
+  performs_none is =
+      let agrees : Frame.Agrees (λ _. 0) cpu.bytes (Model.access_of it st) =
+        subst⁻¹ (Frame.Agrees (λ _. 0) cpu.bytes) is tt in
+      subst⁻¹ (Good attempt.contents false) (retires (λ _. 0) agrees) (
+        keeps_control,
+        (λ access atom. absurd (no_atomic _ (ap seen_access is) may.allowed access atom)),
+        step_to attempt.contents
+          (kept_bytes (λ a. subst⁻¹ (λ acc. Frame.Outside acc a) is tt)))
+
+  performs_fence : Model.access_of it st ≡ some Touched.fence
+      → Good attempt.contents false
+          (bind (X86.Machine.Prog.request (Req.fence Fence.drain))
+            (λ _. finish attempt.start (A64.Step.run_word may.word (UserRegs-toState u (λ _. 0)))))
+  unfolding bind X86.Machine.Prog.request Good Done Atomically
+  performs_fence is =
+      let never : (access : P.Access) → rights ≡ atomic access → ⊥ =
+        λ access atom. no_atomic _ (ap seen_access is) may.allowed access atom in
+      let agrees : Frame.Agrees (λ _. 0) cpu.bytes (Model.access_of it st) =
+        subst⁻¹ (Frame.Agrees (λ _. 0) cpu.bytes) is tt in
+      (tt, (λ access atom. absurd (never access atom)),
+        λ answer saved other answered.
+          let (s, c) = fenced answered in
+          (s, rw (c, retires (λ _. 0) agrees) (
+            keeps_control,
+            (λ access atom. refl),
+            step_to attempt.contents
+              (kept_bytes (λ a. subst⁻¹ (λ acc. Frame.Outside acc a) is tt)))))
+    where
+    fenced : {fence : Fence} {answer : Unit} {saved : Regs} {contents other : Contents}
+        → Answers attempt attempt.start contents (Req.fence fence) answer saved other
+        → (saved ≡ attempt.start) × (other ≡ contents)
+    fenced fences = (refl, refl)
+
+  -- What a load of the places gives `exec` is what the memory holds there.
+  read_back : (address size k : ℕ) → k < size →
+      bytesAt address (bytesOf (Contents-read attempt.contents (8 * List.length (places address size)) (places address size))
+          (List.length (places address size))) (address + k)
+        ≡ toNat (Table.get attempt.contents (place address k))
+  unfolding bytesAt bytesOf Contents-read places
+  read_back address size k less =
+      let loc = places address size in
+      let count : List.length loc ≡ size = length_places (place address) size 0 in
+      let held_list = List.map (Table.get attempt.contents) loc in
+      let value = Bits.ofBytes (8 * List.length loc) held_list in
+      let above : (address ≤ᵇ address + k) ≡ true = grind in
+      let offset : address + k - address ≡ k = omega in
+      let inner : k < List.length held_list = grind (map_length (Table.get attempt.contents) loc, count, less) in
+      let lanes : List.getD (List.map (λ j. Bits.lane value 8 j) (List.range' 0 (List.length loc))) k (Bits.ofNat 8 0)
+          ≡ Bits.lane value 8 k =
+        get_places _ _ (List.length loc) 0 k (grind (count, less)) ∙ ap (Bits.lane value 8) (omega) in
+      let byte : List.getD held_list k (Bits.ofNat 8 0) ≡ Table.get attempt.contents (place address k) =
+        ap (λ l. List.getD l k (Bits.ofNat 8 0)) (map_map (Table.get attempt.contents) (place address) (List.range' 0 size))
+        ∙ get_places _ _ size 0 k less
+        ∙ ap (λ j. Table.get attempt.contents (place address j)) (omega) in
+      rw (above, offset, lanes)
+        (lane_of (8 * List.length loc) held_list (grind (map_length (Table.get attempt.contents) loc)) k inner
+          ∙ ap toNat byte)
+
+  performs_load : (order : A64.State.Order) (address size : ℕ)
+      → Model.access_of it st ≡ some (Touched.reads order address size)
+      → Good attempt.contents false
+          (bind (locate AccessKind.read address size) (λ loc.
+            bind (X86.Machine.Prog.request (Req.load loc)) (λ v.
+              finish attempt.start (A64.Step.run_word may.word
+                (UserRegs-toState u (bytesAt address (bytesOf v (List.length loc))))))))
+  unfolding bind X86.Machine.Prog.request Good Done Atomically
+  performs_load order address size is =
+      let readable : (k : ℕ) → k < size → Granted AccessKind.read (address + k) =
+        λ k less. read_passes address size k less _ order (inl is) may.allowed in
+      located AccessKind.read direct_read address size _ (λ k less. (readable k less, fits _ (readable k less))) (
+        granted_places AccessKind.read address size readable,
+        (λ access atom. (refl, λ _.
+          let only : P.Access.reads (range address size) ≡ access =
+            one_atomic _ (subst (λ a. Allows rights (seen_access a)) is may.allowed) access atom in
+          subst (λ only. IsAccess attempt only (Req.load (places address size))
+              × ((answer : Req-Ans (Req.load (places address size)))
+                → (r : Regs) × (finish attempt.start (A64.Step.run_word may.word
+                    (UserRegs-toState u (bytesAt address (bytesOf answer (List.length (places address size))))))
+                  ≡ Prog.ret r))) only
+            (is_location address size, λ answer. retires_any _))),
+        λ answer saved other answered.
+          let (s, c, got) = loaded answered in
+          (s, rw (c, got, retires _ (agrees readable)) (
+            keeps_control,
+            (λ access atom. refl),
+            step_to attempt.contents
+              (kept_bytes (λ a. subst⁻¹ (λ acc. Frame.Outside acc a) is tt)))))
+    where
+    loaded : {loc : Loc} {contents other : Contents} {answer : X86.Base.Address.Loc-Value loc} {saved : Regs}
+        → Answers attempt attempt.start contents (Req.load loc) answer saved other
+        → (saved ≡ attempt.start) × (other ≡ contents) × (answer ≡ Contents-read contents (8 * List.length loc) loc)
+    loaded loads = (refl, refl, refl)
+
+    agrees : ((k : ℕ) → k < size → Granted AccessKind.read (address + k))
+        → Frame.Agrees
+            (bytesAt address (bytesOf (Contents-read attempt.contents (8 * List.length (places address size)) (places address size))
+              (List.length (places address size))))
+            cpu.bytes (Model.access_of it st)
+    agrees readable =
+        subst⁻¹ (Frame.Agrees
+            (bytesAt address (bytesOf (Contents-read attempt.contents (8 * List.length (places address size))
+              (places address size)) (List.length (places address size)))) cpu.bytes) is
+          (λ k less. read_back address size k less ∙ held (address + k) (readable k less))
+
+  written_places : (address size : ℕ) (s : State) →
+      written (places address size) address s
+        ≡ List.map (put (place address) (λ k. Bits.ofNat 8 (s.bytes (address + k)))) (List.range' 0 size)
+  unfolding written places
+  written_places address size s =
+      ap (List.map (λ x. (x.0, Bits.ofNat 8 (s.bytes (address + x.1))))) (zip_places (place address) size 0)
+      ∙ map_map _ _ (List.range' 0 size)
+
+  firsts : (f : ℕ → PAddr) (v : ℕ → Byte) (l : List ℕ) → Bytes-loc (List.map (put f v) l) ≡ List.map f l
+  unfolding Bytes-loc
+  firsts f v l = map_map _ _ l
+
+  performs_store : (order : A64.State.Order) (address size : ℕ)
+      → Model.access_of it st ≡ some (Touched.writes order address size)
+      → Good attempt.contents false
+          (bind (locate AccessKind.write address size) (λ loc.
+            store attempt.start loc address (A64.Step.run_word may.word (UserRegs-toState u (λ _. 0)))))
+  unfolding store finish bind X86.Machine.Prog.request places UserRegs-ofState Good Done Atomically
+  performs_store order address size is =
+      let writes : (k : ℕ) → k < size → grants_write rights (address + k) ≡ true =
+        λ k less. write_passes address size k less _ order (inl is) may.allowed in
+      let readable : (k : ℕ) → k < size → Granted AccessKind.read (address + k) =
+        λ k less. written_is_read _ (writes k less) in
+      let agrees : Frame.Agrees (λ _. 0) cpu.bytes (Model.access_of it st) =
+        subst⁻¹ (Frame.Agrees (λ _. 0) cpu.bytes) is tt in
+      located AccessKind.write direct_write address size _
+        (λ k less. (writes k less, fits _ (readable k less)))
+        (rw (ran_word (λ _. 0) agrees) (stored writes agrees))
+    where
+    stored : ((k : ℕ) → k < size → grants_write rights (address + k) ≡ true)
+        → Frame.Agrees (λ _. 0) cpu.bytes (Model.access_of it st)
+        → Good attempt.contents false
+            (store attempt.start (places address size) address
+              (Outcome.stepped (Frame.with_bytes (Frame.after it st (λ _. 0)) may.after)))
+    stored writes agrees =
+        let bytes : ℕ → Byte = λ k. Bits.ofNat 8 (Frame.after it st (λ _. 0) (address + k)) in
+        let list = List.map (put (place address) bytes) (List.range' 0 size) in
+        let same : written (places address size) address
+              (Frame.with_bytes (Frame.after it st (λ _. 0)) may.after) ≡ list =
+          written_places address size _ in
+        let loc_is : Bytes-loc list ≡ places address size = firsts (place address) bytes (List.range' 0 size) in
+        let inside : (b : ℕ → ℕ) (k : ℕ) → k < size → Frame.Inside (Model.access_of it st) b cpu.bytes (address + k) =
+          λ b k less. subst⁻¹ (λ acc. Frame.Inside acc b cpu.bytes (address + k)) is (omega, omega less) in
+        rw (same) (
+          subst⁻¹ (IsGranted attempt AccessKind.write) loc_is
+            (granted_places AccessKind.write address size writes),
+          (λ access atom. (refl, λ _.
+            let only : P.Access.writes (range address size) ≡ access =
+              one_atomic _ (subst (λ a. Allows rights (seen_access a)) is may.allowed) access atom in
+            subst (λ only. IsAccess attempt only (Req.store StoreKind.plain list)
+                × ((answer : Unit) → (r : Regs) × (Prog.ret done ≡ Prog.ret r))) only
+              ((refl, loc_is ∙ is_location address size), λ _. (done, refl)))),
+          λ answer saved other answered.
+            let (s, c) = written_by answered in
+            (s, rw (c) (
+              keeps_control,
+              (λ access atom. refl),
+              step_to (Contents-write attempt.contents list)
+                (left_bytes address size (λ _. 0) bytes writes
+                  (λ k less. toNat_ofNat 8 _)
+                  (λ k less. Frame.inside (λ _. 0) cpu.bytes it st (address + k) (inside _ k less))
+                  (λ k less. Frame.inside low cpu.bytes it st (address + k) (inside _ k less))
+                  (λ a out. Frame.outside cpu.bytes it st a
+                    (subst⁻¹ (λ acc. Frame.Outside acc a) is out))))))
+      where
+      written_by : {kind : StoreKind} {bytes : Bytes} {answer : Unit} {saved : Regs} {contents other : Contents}
+          → Answers attempt attempt.start contents (Req.store kind bytes) answer saved other
+          → (saved ≡ attempt.start) × (other ≡ Contents-write contents bytes)
+      written_by stores = (refl, refl)
+
+  performs_update : (order : A64.State.Order) (address size : ℕ)
+      → Model.access_of it st ≡ some (Touched.updates order address size)
+      → Good attempt.contents false
+          (bind (locate AccessKind.read address size) (λ _.
+            bind (locate AccessKind.write address size) (λ loc.
+              bind (X86.Machine.Prog.request (Req.rmw RmwKind.lock loc (updated attempt.start may.word address loc)))
+                (λ old. finish attempt.start (A64.Step.run_word may.word
+                  (UserRegs-toState u (bytesAt address (bytesOf old (List.length loc)))))))))
+  unfolding bind X86.Machine.Prog.request updated Loc-place Good Done Atomically places
+  performs_update order address size is =
+      let writes : (k : ℕ) → k < size → grants_write rights (address + k) ≡ true =
+        λ k less. write_passes address size k less _ order (inr is) may.allowed in
+      let readable : (k : ℕ) → k < size → Granted AccessKind.read (address + k) =
+        λ k less. read_passes address size k less _ order (inr is) may.allowed in
+      located AccessKind.read direct_read address size _ (λ k less. (readable k less, fits _ (readable k less))) (
+        located AccessKind.write direct_write address size _ (λ k less. (writes k less, fits _ (readable k less))) (
+          granted_places AccessKind.write address size writes,
+          (λ access atom. (refl, λ _.
+            let only : P.Access.updates (range address size) ≡ access =
+              one_atomic _ (subst (λ a. Allows rights (seen_access a)) is may.allowed) access atom in
+            subst (λ only. IsAccess attempt only
+                  (Req.rmw RmwKind.lock (places address size)
+                    (updated attempt.start may.word address (places address size)))
+                × ((answer : X86.Base.Address.Loc-Value (places address size))
+                  → (r : Regs) × (finish attempt.start (A64.Step.run_word may.word
+                      (UserRegs-toState u (bytesAt address (bytesOf answer (List.length (places address size))))))
+                    ≡ Prog.ret r))) only
+              (is_location address size, λ answer. retires_any _))),
+          λ answer saved other answered.
+            let (s, c, got) = modified answered in
+            (s, rw (c, got) (finished readable writes))))
+    where
+    modified : {who : RmwKind} {loc : Loc}
+        {f : X86.Base.Address.Loc-Value loc → X86.Base.Address.Loc-Value loc}
+        {contents other : Contents} {answer : X86.Base.Address.Loc-Value loc} {saved : Regs}
+        → Answers attempt attempt.start contents (Req.rmw who loc f) answer saved other
+        → (saved ≡ attempt.start)
+          × (other ≡ Contents-write contents (Loc-place loc (f (Contents-read contents (8 * List.length loc) loc))))
+          × (answer ≡ Contents-read contents (8 * List.length loc) loc)
+    modified modifies = (refl, refl, refl)
+
+    finished : ((k : ℕ) → k < size → Granted AccessKind.read (address + k))
+        → ((k : ℕ) → k < size → grants_write rights (address + k) ≡ true)
+        → Good
+            (Contents-write attempt.contents (Loc-place (places address size)
+              (updated attempt.start may.word address (places address size)
+                (Contents-read attempt.contents (8 * List.length (places address size)) (places address size)))))
+            true
+            (finish attempt.start (A64.Step.run_word may.word (UserRegs-toState u
+              (bytesAt address (bytesOf (Contents-read attempt.contents (8 * List.length (places address size)) (places address size))
+                (List.length (places address size)))))))
+    finished readable writes =
+        let loc = places address size in
+        let old = Contents-read attempt.contents (8 * List.length loc) loc in
+        let b = bytesAt address (bytesOf old (List.length loc)) in
+        let same_at : (k : ℕ) → k < size → b (address + k) ≡ cpu.bytes (address + k) =
+          λ k less. read_back address size k less ∙ held (address + k) (readable k less) in
+        let agrees : Frame.Agrees b cpu.bytes (Model.access_of it st) =
+          subst⁻¹ (Frame.Agrees b cpu.bytes) is same_at in
+        let count : List.length loc ≡ size = length_places (place address) size 0 in
+        let news : List Byte =
+          List.map (λ k. Bits.ofNat 8 (Frame.after it st b (address + k))) (List.range' 0 (List.length loc)) in
+        let value = Bits.ofBytes (8 * List.length loc) news in
+        let bytes : ℕ → Byte = λ k. Bits.lane value 8 k in
+        let list = List.map (put (place address) bytes) (List.range' 0 size) in
+        let new_is : updated attempt.start may.word address loc old ≡ value =
+          ap (λ o. elim o [
+              | Outcome.stepped s ↦ Bits.ofBytes (8 * List.length loc)
+                  (List.map (λ k. Bits.ofNat 8 (s.bytes (address + k))) (List.range' 0 (List.length loc)))
+              | Outcome.trapped _ _ ↦ old
+              | Outcome.faulted _ ↦ old
+            ]) (ran_word b agrees) in
+        let placed : List.map (λ x. (x.0, Bits.lane value 8 x.1)) (List.zipIdx loc) ≡ list =
+          ap (List.map (λ x. (x.0, Bits.lane value 8 x.1))) (zip_places (place address) size 0)
+          ∙ map_map _ _ (List.range' 0 size) in
+        let news_length : List.length news ≡ List.length loc =
+          map_length _ (List.range' 0 (List.length loc)) ∙ grind in
+        let byte : (k : ℕ) → k < size → toNat (bytes k) ≡ Frame.after it st b (address + k) % 256 =
+          λ k less.
+            let inner : k < List.length news = grind (news_length, count, less) in
+            let got : List.getD news k (Bits.ofNat 8 0) ≡ Bits.ofNat 8 (Frame.after it st b (address + k)) =
+              get_places _ _ (List.length loc) 0 k (grind (count, less))
+              ∙ ap (λ j. Bits.ofNat 8 (Frame.after it st b (address + j))) (omega) in
+            lane_of (8 * List.length loc) news (grind (news_length)) k inner
+            ∙ ap toNat got
+            ∙ toNat_ofNat 8 _ in
+        let inside : (other : ℕ → ℕ) (k : ℕ) → k < size → other (address + k) ≡ cpu.bytes (address + k)
+            → Frame.Inside (Model.access_of it st) other cpu.bytes (address + k) =
+          λ other k less same.
+            subst⁻¹ (λ acc. Frame.Inside acc other cpu.bytes (address + k)) is (omega, omega less, same) in
+        rw (new_is, placed, retires b agrees) (
+          keeps_control,
+          (λ access atom. refl),
+          step_to (Contents-write attempt.contents list)
+            (left_bytes address size b bytes writes byte
+              (λ k less. Frame.inside b cpu.bytes it st (address + k) (inside b k less (same_at k less)))
+              (λ k less. Frame.inside low cpu.bytes it st (address + k)
+                (inside low k less (mod-eq_of_lt (byte_below _ (readable k less)))))
+              (λ a out. Frame.outside cpu.bytes it st a (subst⁻¹ (λ acc. Frame.Outside acc a) is out))))
+
+  performs : (access : Option Touched) → Model.access_of it st ≡ access
+      → Good attempt.contents false (perform attempt.start may.word access)
+  unfolding perform X86.Machine.Prog.◌>>=◌ Good Done Atomically
+  performs none is = performs_none is
+  performs (some Touched.fence) is = performs_fence is
+  performs (some (Touched.reads order address size)) is = performs_load order address size is
+  performs (some (Touched.writes order address size)) is = performs_store order address size is
+  performs (some (Touched.updates order address size)) is = performs_update order address size is
+
+  executes : Good attempt.contents false (execute attempt.start may.word)
+  unfolding execute Good Done Atomically
+  executes =
+      let same : Model.access_of it (UserRegs-toState u (λ _. 0)) ≡ Model.access_of it st =
+        ap (Model.access_of it) (state_eq (λ _. 0)) ∙ Frame.access_frame (λ _. 0) it st in
+      rw (may.decodes, same) (performs (Model.access_of it st) refl)
+
+  -- ## The fetch
+
+  pc_is : toNat u.pc ≡ cpu.registers.pc
+  pc_is = ap (λ r. r.pc) attempt.has_registers
+
+  code_at : (k : ℕ) → k < 4 → Granted AccessKind.execute (cpu.registers.pc + k)
+  code_at k less = go k less
+    where
+    code : (address byte : ℕ) → image.bytes address ≡ some byte → in_range image.code address ≡ true
+        → grants image rights AccessKind.execute address ≡ true
+    code address byte has inside = grind (has, inside)
+    go : (k : ℕ) → k < 4 → Granted AccessKind.execute (cpu.registers.pc + k)
+    go zero _ =
+        let zero_add : cpu.registers.pc + 0 ≡ cpu.registers.pc = omega in
+        rw (zero_add) (code _ _ may.fetches.has0 may.fetches.first_is_code)
+    go (suc zero) _ =
+        code _ _ may.fetches.has1 (grind (may.fetches.first_is_code, may.fetches.last_is_code))
+    go (suc (suc zero)) _ =
+        code _ _ may.fetches.has2 (grind (may.fetches.first_is_code, may.fetches.last_is_code))
+    go (suc (suc (suc zero))) _ = code _ _ may.fetches.has3 may.fetches.last_is_code
+    go (suc (suc (suc (suc _)))) less = absurd (omega only less)
+
+  code_read : (k : ℕ) → k < 4 → Granted AccessKind.read (cpu.registers.pc + k)
+  code_read k less = grind (code_at k less)
+
+  code_byte : (k byte : ℕ) → k < 4 → image.bytes (cpu.registers.pc + k) ≡ some byte
+      → toNat (Table.get attempt.contents (place cpu.registers.pc k)) ≡ byte
+  unfolding place
+  code_byte k byte less has =
+      let in_code : in_range image.code (cpu.registers.pc + k) ≡ true = grind (code_at k less) in
+      held _ (code_read k less) ∙ (attempt.has_image _ byte has in_code).0
+
+  fetched_word : toNat (Bits.ofBytes 32 (List.map (Table.get attempt.contents) (places cpu.registers.pc 4)))
+      ≡ may.word
+  unfolding Bits.ofBytes Bits.ofList places BitVec.toNat value_of
+  fetched_word =
+      let pc = cpu.registers.pc in
+      let xs = List.map (Table.get attempt.contents) (places pc 4) in
+      let zero_add : pc + 0 ≡ pc = omega in
+      let whole : toNat (Bits.ofBytes 32 xs) ≡ value_of xs =
+        toNat_ofNat 32 _ ∙ ap (λ v. v % 2 ^ 32) (is_value xs) ∙ mod-eq_of_lt (value_small xs) in
+      let b0 : toNat (Table.get attempt.contents (place pc 0)) ≡ may.fetches.byte0 =
+        code_byte 0 _ omega (rw (zero_add) may.fetches.has0) in
+      let b1 = code_byte 1 may.fetches.byte1 omega may.fetches.has1 in
+      let b2 = code_byte 2 may.fetches.byte2 omega may.fetches.has2 in
+      let b3 = code_byte 3 may.fetches.byte3 omega may.fetches.has3 in
+      let value : value_of xs ≡ may.fetches.byte0 + 256 * (may.fetches.byte1 + 256 * (may.fetches.byte2
+            + 256 * (may.fetches.byte3 + 256 * 0))) =
+        λ i. b0 i + 256 * (b1 i + 256 * (b2 i + 256 * (b3 i + 256 * 0))) in
+      whole ∙ value ∙ omega (may.fetches.is_word)
+
+  begins_well : Good attempt.contents false (instruction attempt.start)
+  unfolding instruction fetched bind X86.Machine.Prog.request X86.Machine.Prog.◌>>=◌ Good Done Atomically
+  begins_well =
+      let pc = cpu.registers.pc in
+      let aligned : toNat u.pc % 4 ≡ 0 = ap (λ n. n % 4) pc_is ∙ may.fetches.is_aligned in
+      rw (aligned, pc_is) (
+        located AccessKind.execute direct_execute pc 4 _ (λ k less. (code_at k less, fits _ (code_read k less))) (
+          granted_places AccessKind.execute pc 4 code_at,
+          (λ access _. (refl, λ is. absurd (grind only (is)))),
+          λ answer saved other answered.
+            let (s, c, got) = fetched_answer answered in
+            (s, rw (c, got, fetched_word) executes)))
+    where
+    fetched_answer : {loc : Loc} {contents other : Contents} {answer : Option (List Byte)} {saved : Regs}
+        → Answers attempt attempt.start contents (Req.fetch loc) answer saved other
+        → (saved ≡ attempt.start) × (other ≡ contents)
+          × (answer ≡ some (List.map (Table.get contents) loc))
+    fetched_answer fetches = (refl, refl, refl)
+
+  -- ## Every point of the attempt
+
+  reached : (now : Progress) → GetsTo attempt now
+      → (now.saved ≡ attempt.start) × Good now.contents now.has_accessed now.rest
+  unfolding X86.Isa.a64Isa Good Done Atomically
+  reached _ begins = (refl, begins_well)
+  reached _ (continues before answered) =
+      let (saved, good) = reached _ before in
+      let (s, after_) = good.2 _ _ _ (subst (λ r. Answers attempt r _ _ _ _ _) saved answered) in
+      (s, after_)
+
+  safe_here : (saved : Regs) (contents : Contents) (has : Bool) (p : Prog Regs)
+      → saved ≡ attempt.start → Good contents has p → IsAllowed attempt p × Atomically has p
+  unfolding Good Done Atomically
+  safe_here saved contents has (Prog.ret r) _ good = (good.0, λ access atom. good.1 access atom)
+  safe_here saved contents has (Prog.exit _) _ (faults granted paged) = ((granted, paged), λ _ _. refl)
+  safe_here saved contents has (Prog.ask request next) _ good = (good.0, good.1)
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (may : MayRun host image rights cpu) where
+
+  pub attempt_is_safe : (attempt : Attempt host image rights cpu) (now : Progress)
+      → GetsTo attempt now → IsSafe attempt now
+  unfolding Atomically
+  attempt_is_safe attempt now gets =
+      let (saved, good) = reached may attempt now gets in
+      let (allowed, atom) = safe_here may attempt now.saved now.contents now.has_accessed now.rest saved good in
+      (ap control_state saved, allowed, atom)
+
+  pub attempt_steps : (attempt : Attempt host image rights cpu) (now : Progress) (r : Regs)
+      → GetsTo attempt now → now.rest ≡ Prog.ret r
+      → Step host image rights cpu (left_by attempt r now.contents)
+  unfolding Good Done Atomically
+  attempt_steps attempt now r gets is =
+      let (_, good) = reached may attempt now gets in
+      (subst (Good may attempt now.contents now.has_accessed) is good).2
+
+  pub fault_changes_nothing : (attempt : Attempt host image rights cpu) (now : Progress) (fault : Exception)
+      → GetsTo attempt now → now.rest ≡ Prog.exit (Exit.raise fault)
+      → left_by attempt now.saved now.contents ≡ cpu
+  unfolding Good Done Atomically
+  fault_changes_nothing attempt now fault gets is =
+      let (saved, good) = reached may attempt now gets in
+      let ends = subst (Good may attempt now.contents now.has_accessed) is good in
+      let contents : now.contents ≡ attempt.contents = same_contents ends in
+      λ i. record {
+        registers = (ap (λ r. registers_of r.user) saved ∙ attempt.has_registers) i;
+        bytes = λ a. (ap (λ c. (left_by attempt now.saved c).bytes a) contents ∙ unchanged_at a) i;
+      }
+    where
+    same_contents : {contents : Contents} {has : Bool} {e : Exit} → Ends may attempt contents has e
+        → contents ≡ attempt.contents
+    same_contents (faults _ _) = refl
+    unchanged_at : (a : ℕ) → (left_by attempt now.saved attempt.contents).bytes a ≡ cpu.bytes a
+    unchanged_at a = unchanged may attempt a
+
+pub retries_change_nothing : {host : Host} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
+    → MayRun host image rights cpu → Retries host image rights cpu last → last ≡ cpu
+retries_change_nothing may at_first = refl
+retries_change_nothing {host = host} {image = image} {rights = rights} may (after_fault attempt now before gets is) =
+    let same = retries_change_nothing may before in
+    fault_changes_nothing (subst⁻¹ (MayRun host image rights) same may) attempt now _ gets is ∙ same
+
+pub safe_after_faults : {host : Host} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
+    → MayRun host image rights cpu → Retries host image rights cpu last
+    → (attempt : Attempt host image rights last) (now : Progress) → GetsTo attempt now → IsSafe attempt now
+safe_after_faults {host = host} {image = image} {rights = rights} may retries attempt now gets =
+    let same = retries_change_nothing may retries in
+    attempt_is_safe (subst⁻¹ (MayRun host image rights) same may) attempt now gets
+
+pub steps_after_faults : {host : Host} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
+    → MayRun host image rights cpu → Retries host image rights cpu last
+    → (attempt : Attempt host image rights last) (now : Progress) (r : Regs)
+    → GetsTo attempt now → now.rest ≡ Prog.ret r
+    → Step host image rights cpu (left_by attempt r now.contents)
+steps_after_faults {host = host} {image = image} {rights = rights} may retries attempt now r gets is =
+    let same = retries_change_nothing may retries in
+    subst (λ c. Step host image rights c (left_by attempt r now.contents)) same
+      (attempt_steps (subst⁻¹ (MayRun host image rights) same may) attempt now r gets is)

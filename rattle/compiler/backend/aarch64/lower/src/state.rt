@@ -1,0 +1,350 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the lowering knows between instructions: what the flags mean, which registers hold 0, and
+//! whether `rdx` is the sign of `rax`. `after` says what each instruction leaves, and the lowering
+//! uses it as the caller does, so the two cannot differ. At a label the caller joins the states of
+//! everything that reaches it.
+
+use crate::flags::{Flags, meet};
+use machine::{Reg, Size, Width};
+use x64::{AluOp, BitOp, Long, Mem, Op, Rm, ShiftOp, ThreeOp, UnaryOp, WideOp};
+
+/// Whether `rdx` is `rax` spread by `cdq` or `cqo`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spread {
+    No,
+    S32,
+    S64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub flags: Flags,
+    /// The registers that hold 0, one bit for each of x86-64's numbers.
+    pub zero: u16,
+    pub spread: Spread,
+}
+
+const RAX_BIT: u16 = 1;
+const RDX_BIT: u16 = 4;
+
+impl State {
+    /// The start of a function, and any place that code reaches from elsewhere.
+    pub fn unknown() -> State {
+        State { flags: Flags::Unknown, zero: 0, spread: Spread::No }
+    }
+
+    /// What holds at a label that two places reach, one with this state and one with that.
+    pub fn join(self, other: State) -> State {
+        State {
+            flags: meet(self.flags, other.flags),
+            zero: self.zero & other.zero,
+            spread: if self.spread == other.spread { self.spread } else { Spread::No },
+        }
+    }
+
+    pub fn is_zero(self, r: Reg) -> bool {
+        r.n < 16 && (self.zero >> r.n) & 1 == 1
+    }
+
+    /// What holds after the instruction. `wanted` is false where nothing reads the flags that it
+    /// sets, before the next instruction that sets them: then the lowering needn't make them.
+    pub fn after(self, op: &Op, wanted: bool) -> State {
+        let op = *op;
+        let written = written_by(op);
+        let mut zero = self.zero & !written;
+        let mut spread = if written & (RAX_BIT | RDX_BIT) == 0 { self.spread } else { Spread::No };
+        let mut flags = flags_after(self.flags, op, wanted);
+        match op {
+            Op::Const { dst, value } => {
+                if value == 0 && dst.n < 16 {
+                    zero |= 1u16 << dst.n;
+                }
+            }
+            Op::Alu { op: AluOp::Xor, w, dst, src: Rm::Reg { reg } } => {
+                if reg.n == dst.n && dst.n < 16 && (w == Width::W32 || w == Width::W64) {
+                    zero |= 1u16 << dst.n;
+                }
+            }
+            Op::Cdq { s } => {
+                spread = if s == Size::S64 { Spread::S64 } else { Spread::S32 };
+            }
+            _ => {}
+        }
+        // Nothing is known of the flags after a stack adjustment that doesn't set them.
+        if !wanted && to_sp(op) {
+            flags = Flags::Unknown;
+        }
+        State { flags, zero, spread }
+    }
+}
+
+/// What an instruction does to the flags, for a pass that walks the code backward to find which
+/// instructions have flags that something reads (`flags_wanted`). The flags are live before an
+/// instruction that reads them, and not before one that sets all of them but reads none; before the
+/// others they are as live as after.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlagUse {
+    /// Reads some flag, and then writes them or not: `setcc`, `cmovcc`, `adc` and `sbb`. A jump, a
+    /// label and a conditional jump are this too, since what comes after them may read the flags.
+    Reads,
+    /// Writes every flag that anything reads, and reads none: an add, a compare, a product, and
+    /// a call or a return, after which the flags are not those of the code before.
+    Kills,
+    /// Leaves them, or changes some and keeps the carry, as `inc` does.
+    Passes,
+}
+
+/// For each instruction, in order, whether the flags that it leaves are read before the next that
+/// sets them. The end of the code is taken as reading them, so the last instruction is wanted.
+pub fn flags_wanted(uses: &[FlagUse]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::with_capacity(uses.len());
+    for _ in 0..uses.len() {
+        out.push(true);
+    }
+    let mut live = true;
+    let mut k = uses.len();
+    while k > 0 {
+        k -= 1;
+        out[k] = live;
+        match uses[k] {
+            FlagUse::Reads => live = true,
+            FlagUse::Kills => live = false,
+            FlagUse::Passes => {}
+        }
+    }
+    out
+}
+
+pub fn flag_use(op: &Op) -> FlagUse {
+    match *op {
+        Op::Set { .. } | Op::Cmov { .. } => FlagUse::Reads,
+        Op::Alu { op: o, .. } | Op::AluTo { op: o, .. } | Op::AluImm { op: o, .. } => {
+            if o == AluOp::Adc || o == AluOp::Sbb { FlagUse::Reads } else { FlagUse::Kills }
+        }
+        Op::Test { .. } | Op::TestImm { .. } => FlagUse::Kills,
+        Op::Unary { op: o, .. } => {
+            if o == UnaryOp::Neg { FlagUse::Kills } else { FlagUse::Passes }
+        }
+        // A shift by 0 leaves them, and so does a shift by `cl` that is 0.
+        Op::Shift { s, count, .. } => {
+            if count as u32 % bits_of(s) == 0 { FlagUse::Passes } else { FlagUse::Kills }
+        }
+        Op::Imul { .. } | Op::ImulImm { .. } | Op::Wide { .. } | Op::Bits { .. } | Op::Bit { .. } | Op::Ucomis { .. } => {
+            FlagUse::Kills
+        }
+        Op::Three { op: o, .. } => {
+            if o == ThreeOp::Andn { FlagUse::Kills } else { FlagUse::Passes }
+        }
+        _ => FlagUse::Passes,
+    }
+}
+
+/// Whether the instruction is an add or a subtract into `rsp`, which the lowering does without flags
+/// where they aren't wanted.
+pub fn to_sp(op: Op) -> bool {
+    match op {
+        Op::Alu { op: o, dst, .. } => dst.n == 4 && (o == AluOp::Add || o == AluOp::Sub),
+        Op::AluTo { op: o, dst: Rm::Reg { reg }, .. } => reg.n == 4 && (o == AluOp::Add || o == AluOp::Sub),
+        Op::AluImm { op: o, dst: Rm::Reg { reg }, .. } => reg.n == 4 && (o == AluOp::Add || o == AluOp::Sub),
+        _ => false,
+    }
+}
+
+fn bits_of(s: Size) -> u32 {
+    if s == Size::S32 { 32 } else { 64 }
+}
+
+fn flags_after(before: Flags, op: Op, wanted: bool) -> Flags {
+    match op {
+        Op::Alu { op: o, .. } | Op::AluTo { op: o, .. } | Op::AluImm { op: o, .. } => alu_flags(o, wanted),
+        Op::Test { .. } | Op::TestImm { .. } => Flags::Logical,
+        Op::Unary { op: o, .. } => match o {
+            UnaryOp::Not | UnaryOp::Swap => before,
+            UnaryOp::Neg => Flags::Subtracted,
+            UnaryOp::Inc | UnaryOp::Dec => Flags::NoCarry,
+        },
+        Op::Shift { op: o, s, count, .. } => {
+            if count as u32 % bits_of(s) == 0 {
+                before
+            } else if o == ShiftOp::Rol || !wanted {
+                Flags::Unknown
+            } else {
+                Flags::Result
+            }
+        }
+        Op::ShiftCl { .. } => Flags::Unknown,
+        Op::Imul { .. } | Op::ImulImm { .. } => {
+            if wanted { Flags::Product } else { Flags::Unknown }
+        }
+        Op::Wide { op: o, .. } => match o {
+            WideOp::Mul | WideOp::Imul => {
+                if wanted { Flags::Product } else { Flags::Unknown }
+            }
+            _ => Flags::Unknown,
+        },
+        Op::Bits { .. } => {
+            if wanted { Flags::Result } else { Flags::Unknown }
+        }
+        Op::Three { op: o, .. } => {
+            if o == ThreeOp::Andn { Flags::Logical } else { before }
+        }
+        Op::Bit { .. } => Flags::Carried,
+        Op::Ucomis { .. } => Flags::Floats,
+        // A float to integer conversion may be lowered to code that sets flags. Whoever lowers it
+        // says otherwise here.
+        Op::FloatToInt { .. } => Flags::Unknown,
+        _ => before,
+    }
+}
+
+fn alu_flags(op: AluOp, wanted: bool) -> Flags {
+    match op {
+        AluOp::Add | AluOp::Adc => Flags::Added,
+        AluOp::Sub | AluOp::Cmp | AluOp::Sbb => Flags::Subtracted,
+        AluOp::And => Flags::Logical,
+        // These two give no flags of AArch64's, so the lowering makes them only if they are wanted.
+        AluOp::Or | AluOp::Xor => {
+            if wanted { Flags::Logical } else { Flags::Unknown }
+        }
+    }
+}
+
+fn bit(n: u32) -> u16 {
+    if n < 16 { 1u16 << n } else { 0 }
+}
+
+fn rm_written(p: Rm) -> u16 {
+    match p {
+        Rm::Reg { reg } => bit(reg.n),
+        Rm::Mem { .. } => 0,
+    }
+}
+
+/// The registers that the instruction may write, one bit for each of x86-64's numbers.
+pub fn written_by(op: Op) -> u16 {
+    match op {
+        Op::Mov { dst, .. }
+        | Op::Const { dst, .. }
+        | Op::Movzx { dst, .. }
+        | Op::Movsx { dst, .. }
+        | Op::Movsxd { dst, .. }
+        | Op::Lea { dst, .. }
+        | Op::Imul { dst, .. }
+        | Op::ImulImm { dst, .. }
+        | Op::Cmov { dst, .. }
+        | Op::Bits { dst, .. }
+        | Op::Three { dst, .. }
+        | Op::Rorx { dst, .. }
+        | Op::FromXmm { dst, .. }
+        | Op::FloatToInt { dst, .. }
+        | Op::Signs { dst, .. } => bit(dst.n),
+        Op::Alu { op: o, dst, .. } => {
+            if o == AluOp::Cmp { 0 } else { bit(dst.n) }
+        }
+        Op::AluTo { op: o, dst, .. } => {
+            if o == AluOp::Cmp { 0 } else { rm_written(dst) }
+        }
+        Op::AluImm { op: o, dst, .. } => {
+            if o == AluOp::Cmp { 0 } else { rm_written(dst) }
+        }
+        Op::Unary { dst, .. } | Op::Shift { dst, .. } | Op::ShiftCl { dst, .. } | Op::Set { dst, .. } => {
+            rm_written(dst)
+        }
+        Op::Bit { op: o, dst, .. } => {
+            if o == BitOp::Test { 0 } else { bit(dst.n) }
+        }
+        Op::Wide { .. } => RAX_BIT | RDX_BIT,
+        Op::Cdq { .. } => RDX_BIT,
+        Op::Mulx { high, low, .. } => bit(high.n) | bit(low.n),
+        Op::Long { op: Long::Signs { dst, .. } } => bit(dst.n),
+        _ => 0,
+    }
+}
+
+fn named_bit(n: u32) -> u64 {
+    if n < 16 { 1u64 << n } else { 1u64 << 63 }
+}
+
+fn mem_named(m: Mem) -> u64 {
+    match m {
+        Mem::Base { base, .. } => named_bit(base.n),
+        Mem::Indexed { base, index, .. } => named_bit(base.n) | named_bit(index.n),
+        Mem::Scaled { index, .. } => named_bit(index.n),
+    }
+}
+
+fn rm_named(p: Rm) -> u64 {
+    match p {
+        Rm::Reg { reg } => named_bit(reg.n),
+        Rm::Mem { mem } => mem_named(mem),
+    }
+}
+
+/// The registers that a scalar instruction names, one bit for each of x86-64's numbers, and bit 63 if
+/// one is past the processor's last. The other instructions name none here.
+pub fn named_by(op: Op) -> u64 {
+    match op {
+        Op::Mov { dst, src, .. } | Op::Movzx { dst, src, .. } | Op::Movsx { dst, src, .. } => {
+            named_bit(dst.n) | rm_named(src)
+        }
+        Op::Movsxd { dst, src } => named_bit(dst.n) | rm_named(src),
+        Op::Const { dst, .. } => named_bit(dst.n),
+        Op::Store { dst, src, .. } => mem_named(dst) | named_bit(src.n),
+        Op::StoreImm { dst, .. } => mem_named(dst),
+        Op::Lea { dst, src, .. } => named_bit(dst.n) | mem_named(src),
+        Op::Prefetch { at } => mem_named(at),
+        Op::Alu { dst, src, .. } => named_bit(dst.n) | rm_named(src),
+        Op::AluTo { dst, src, .. } => rm_named(dst) | named_bit(src.n),
+        Op::AluImm { dst, .. } => rm_named(dst),
+        Op::Test { a, b, .. } => rm_named(a) | named_bit(b.n),
+        Op::TestImm { a, .. } => rm_named(a),
+        Op::Unary { dst, .. } => rm_named(dst),
+        Op::Shift { dst, .. } | Op::ShiftCl { dst, .. } => rm_named(dst),
+        Op::Imul { dst, src, .. } | Op::ImulImm { dst, src, .. } => named_bit(dst.n) | rm_named(src),
+        Op::Wide { src, .. } => rm_named(src),
+        Op::Set { dst, .. } => rm_named(dst),
+        Op::Cmov { dst, src, .. } => named_bit(dst.n) | rm_named(src),
+        Op::Bits { dst, src, .. } | Op::Rorx { dst, src, .. } => named_bit(dst.n) | rm_named(src),
+        Op::Three { dst, src, by, .. } => named_bit(dst.n) | rm_named(src) | named_bit(by.n),
+        Op::Mulx { high, low, src, .. } => named_bit(high.n) | named_bit(low.n) | rm_named(src),
+        Op::Bit { dst, at, .. } => named_bit(dst.n) | named_bit(at.n),
+        _ => 0,
+    }
+}
+
+/// Whether this crate lowers the instruction in `ints`, `alu`, `shifts`, `products` and `choices`.
+pub fn is_scalar(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Mov { .. }
+            | Op::Const { .. }
+            | Op::Store { .. }
+            | Op::StoreImm { .. }
+            | Op::Movzx { .. }
+            | Op::Movsx { .. }
+            | Op::Movsxd { .. }
+            | Op::Lea { .. }
+            | Op::Prefetch { .. }
+            | Op::Alu { .. }
+            | Op::AluTo { .. }
+            | Op::AluImm { .. }
+            | Op::Test { .. }
+            | Op::TestImm { .. }
+            | Op::Unary { .. }
+            | Op::Shift { .. }
+            | Op::ShiftCl { .. }
+            | Op::Imul { .. }
+            | Op::ImulImm { .. }
+            | Op::Wide { .. }
+            | Op::Cdq { .. }
+            | Op::Set { .. }
+            | Op::Cmov { .. }
+            | Op::Bits { .. }
+            | Op::Three { .. }
+            | Op::Rorx { .. }
+            | Op::Mulx { .. }
+            | Op::Bit { .. }
+    )
+}

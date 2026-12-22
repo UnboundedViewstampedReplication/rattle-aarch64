@@ -1,0 +1,238 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A1. The arithmetic of the integer instructions, on numbers and not on registers: what an
+-- operation gives for two numbers of `bits` bits (64 or 32), and the flags that it sets. `Int` reads
+-- the registers, calls these, and writes the result.
+--
+-- A number of `bits` bits is a natural number below `2 ^ bits`, and a signed one is in two's
+-- complement. Every function here takes its arguments modulo `2 ^ bits`, so a 32-bit instruction may
+-- hand it a register whose upper half is anything.
+
+from A64.Base use bit, field, is_negative, negate, rotate_right, shift_right_signed, wrap
+from A64.State use Nzcv
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Add, AddCarry, AddCarryFlags, AddFlags, AluOp, And, AndFlags, Below,
+    BelowOrEqual, BitsOp, Condition, Divide, DivideSigned, Equal, Greater, GreaterOrEqual,
+    LeadingZeros, Left, Less, LessOrEqual, MulOp, Multiply, MultiplyHigh, MultiplyHighSigned,
+    Negative, NotEqual, NotNegative, Or, Ordered, ReverseBits, ReverseBytes, Right, RightSigned,
+    Rotate, ShiftOp, Sub, SubBorrow, SubBorrowFlags, SubFlags, Unordered, Xor
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Sums and flags
+
+-- The digits of a number of `bits` bits turned over.
+abbrev pub complement : (bits a : ℕ) → ℕ
+complement bits a = 2 ^ bits - 1 - a % 2 ^ bits
+
+-- The flags of the sum of two numbers and a carry in of 0 or 1, on `bits` bits. Negative is the top bit
+-- of the sum, zero is that it is 0, carry is the bit that is carried out, and overflow is that two
+-- numbers of one sign made one of the other (the carry in cannot change that, since it is at most 1).
+abbrev pub sum_flags : (bits a b carry_in : ℕ) → Nzcv
+sum_flags bits left right carry_in =
+    let a = left % 2 ^ bits in
+    let b = right % 2 ^ bits in
+    let total = a + b + carry_in in
+    let result = total % 2 ^ bits in
+    record {
+      negative = is_negative bits result;
+      zero = eqb result 0;
+      carry = leb (2 ^ bits) total;
+      overflow =
+          beq (is_negative bits a) (is_negative bits b)
+          && not (beq (is_negative bits result) (is_negative bits a));
+    }
+
+-- The flags of a logical result: carry and overflow are cleared.
+abbrev pub logic_flags : (bits result : ℕ) → Nzcv
+logic_flags bits result = record {
+  negative = is_negative bits result;
+  zero = eqb (result % 2 ^ bits) 0;
+  carry = false;
+  overflow = false;
+}
+
+-- ## Two registers
+
+-- Whether the operation sets the flags.
+abbrev pub sets_flags : AluOp → Bool
+sets_flags Add = false
+sets_flags AddFlags = true
+sets_flags Sub = false
+sets_flags SubFlags = true
+sets_flags AddCarry = false
+sets_flags AddCarryFlags = true
+sets_flags SubBorrow = false
+sets_flags SubBorrowFlags = true
+sets_flags And = false
+sets_flags AndFlags = true
+sets_flags Or = false
+sets_flags Xor = false
+
+-- Whether the operation takes the carry flag in.
+abbrev pub reads_carry : AluOp → Bool
+reads_carry AddCarry = true
+reads_carry AddCarryFlags = true
+reads_carry SubBorrow = true
+reads_carry SubBorrowFlags = true
+reads_carry _ = false
+
+-- Whether the operation has a form with a 12-bit number: only the adds and subtracts.
+abbrev pub has_immediate : AluOp → Bool
+has_immediate Add = true
+has_immediate AddFlags = true
+has_immediate Sub = true
+has_immediate SubFlags = true
+has_immediate _ = false
+
+-- What the operation gives for `a` and `b`, which are numbers of `bits` bits. `carry` is the carry flag,
+-- as 0 or 1, which only the operations that read it use. A subtraction adds the negative of `b`. With
+-- borrow, it adds the complement of `b` and the carry flag, which is a subtraction of 1 less if the
+-- flag is clear.
+abbrev pub alu_value : (bits : ℕ) → AluOp → (a b carry : ℕ) → ℕ
+alu_value bits Add a b _ = (a + b) % 2 ^ bits
+alu_value bits AddFlags a b _ = (a + b) % 2 ^ bits
+alu_value bits Sub a b _ = (a + (2 ^ bits - b % 2 ^ bits)) % 2 ^ bits
+alu_value bits SubFlags a b _ = (a + (2 ^ bits - b % 2 ^ bits)) % 2 ^ bits
+alu_value bits AddCarry a b carry = (a + b + carry) % 2 ^ bits
+alu_value bits AddCarryFlags a b carry = (a + b + carry) % 2 ^ bits
+alu_value bits SubBorrow a b carry = (a + complement bits b + carry) % 2 ^ bits
+alu_value bits SubBorrowFlags a b carry = (a + complement bits b + carry) % 2 ^ bits
+alu_value bits And a b _ = bit_and a b
+alu_value bits AndFlags a b _ = bit_and a b
+alu_value bits Or a b _ = bit_or a b
+alu_value bits Xor a b _ = bit_xor a b
+
+-- The flags after the operation, given the flags before it: the operations that don't set them keep them.
+abbrev pub alu_flags : (bits : ℕ) → AluOp → (a b : ℕ) → Nzcv → Nzcv
+alu_flags bits AddFlags a b _ = sum_flags bits a b 0
+alu_flags bits SubFlags a b _ = sum_flags bits a (complement bits b) 1
+alu_flags bits AddCarryFlags a b f = sum_flags bits a b (bit f.carry)
+alu_flags bits SubBorrowFlags a b f = sum_flags bits a (complement bits b) (bit f.carry)
+alu_flags bits AndFlags a b _ = logic_flags bits (bit_and a b)
+alu_flags _ _ _ _ f = f
+
+-- ## Shifts
+
+-- The amount counts modulo `bits`.
+abbrev pub shift_value : (bits : ℕ) → ShiftOp → (a amount : ℕ) → ℕ
+shift_value bits Left a amount = a * 2 ^ (amount % bits) % 2 ^ bits
+shift_value bits Right a amount = a / 2 ^ (amount % bits)
+shift_value bits RightSigned a amount = shift_right_signed bits a amount
+shift_value bits Rotate a amount = rotate_right bits a amount
+
+-- ## Multiply and divide
+
+-- The negative of a number of `bits` bits, in `bits` bits.
+abbrev pub negate_in : (bits word : ℕ) → ℕ
+negate_in bits word = (2 ^ bits - word % 2 ^ bits) % 2 ^ bits
+
+abbrev pub negate_if : (bits : ℕ) → Bool → ℕ → ℕ
+negate_if bits flips word = cond flips (negate_in bits word) word
+
+-- The size of a signed number, as a number of its own.
+abbrev pub magnitude : (bits word : ℕ) → ℕ
+magnitude bits word = negate_if bits (is_negative bits word) word
+
+-- The signed quotient, which rounds toward zero: the quotient of the sizes, with the sign that the
+-- operands' make. The least number divided by -1 is the least number again, and a divisor of 0 gives 0.
+abbrev pub signed_div : (bits a b : ℕ) → ℕ
+signed_div bits a b =
+    negate_if bits (is_negative bits a)
+      (negate_if bits (is_negative bits b) (magnitude bits a / magnitude bits b))
+
+-- The upper 64 bits of the product of two signed numbers: those of the unsigned product, less one
+-- operand for each that is negative.
+abbrev pub signed_high : (a b : ℕ) → ℕ
+signed_high a b =
+    wrap
+      (a * b / 2 ^ 64 + cond (is_negative 64 a) (negate b) 0 + cond (is_negative 64 b) (negate a) 0)
+
+-- What the operation gives for two numbers of `bits` bits. The multiply-high forms are of 64 bits
+-- only, and a division by 0 is 0.
+abbrev pub mul_value : (bits : ℕ) → MulOp → (a b : ℕ) → ℕ
+mul_value bits Multiply a b = a * b % 2 ^ bits
+mul_value bits MultiplyHigh a b = a * b / 2 ^ bits
+mul_value bits MultiplyHighSigned a b = signed_high a b
+mul_value bits Divide a b = a / b
+mul_value bits DivideSigned a b = signed_div bits a b
+
+-- The 32-bit forms have only these three.
+abbrev pub has_32 : MulOp → Bool
+has_32 Multiply = true
+has_32 Divide = true
+has_32 DivideSigned = true
+has_32 _ = false
+
+-- ## Bit counts
+
+-- The number of zeros above the highest one, in `width` bits.
+abbrev pub count_leading_zeros : (width a : ℕ) → ℕ
+count_leading_zeros zero _ = 0
+count_leading_zeros (suc width) a = cond (eqb a 0) (suc width) (count_leading_zeros width (a / 2))
+
+-- The low `width` bits, the other way round.
+abbrev pub reverse_bits : (width a : ℕ) → ℕ
+reverse_bits zero a = 0
+reverse_bits (suc k) a = a % 2 * 2 ^ k + reverse_bits k (a / 2)
+
+-- The low `count` bytes, the other way round.
+abbrev pub reverse_bytes : (count a : ℕ) → ℕ
+reverse_bytes zero a = 0
+reverse_bytes (suc k) a = a % 256 * 256 ^ k + reverse_bytes k (a / 256)
+
+-- The result of the operation on a number of `bits` bits.
+abbrev pub bits_value : (bits : ℕ) → BitsOp → ℕ → ℕ
+bits_value bits LeadingZeros a = count_leading_zeros bits a
+bits_value bits ReverseBits a = reverse_bits bits a
+bits_value bits ReverseBytes a = reverse_bytes (bits / 8) a
+
+-- ## Bit fields
+
+-- `old` with its bits from `lsb`, `width` of them, replaced by the low bits of `new`.
+abbrev pub insert_field : (old new lsb width : ℕ) → ℕ
+insert_field old new lsb width =
+    old % 2 ^ lsb + old / 2 ^ (lsb + width) * 2 ^ (lsb + width) + new % 2 ^ width * 2 ^ lsb
+
+-- ## Conditions, by number
+
+-- The condition that has this number in the architecture's encoding, if the compiler uses it.
+abbrev pub condition_of : ℕ → Option Condition
+condition_of n =
+    get_or
+      [ some Equal, some NotEqual, some AboveOrEqual, some Below, some Negative, some NotNegative,
+        some Unordered, some Ordered, some Above, some BelowOrEqual, some GreaterOrEqual, some Less,
+        some Greater, some LessOrEqual ]
+      n none
+
+-- ## Operations, by number
+
+-- The add or subtract that has this number, which is bits 30 and 29 of its word.
+abbrev pub add_sub_of : ℕ → Option AluOp
+add_sub_of n = get_or [ some Add, some AddFlags, some Sub, some SubFlags ] n none
+
+-- The logical operation that has this number, which is bits 30 and 29 of its word.
+abbrev pub logic_of : ℕ → Option AluOp
+logic_of n = get_or [ some And, some Or, some Xor, some AndFlags ] n none
+
+-- The add or subtract with carry that has this number, which is bits 30 and 29 of its word.
+abbrev pub carry_of : ℕ → Option AluOp
+carry_of n = get_or [ some AddCarry, some AddCarryFlags, some SubBorrow, some SubBorrowFlags ] n none
+
+-- The shift that has this number, which is the low two bits of its operation field.
+abbrev pub shift_of : ℕ → Option ShiftOp
+shift_of n = get_or [ some Left, some Right, some RightSigned, some Rotate ] n none
+
+-- The first of two options that has an answer.
+abbrev pub or_else : {A : Type 0} → Option A → Option A → Option A
+or_else (some it) _ = some it
+or_else none other = other
+
+-- Whether the bits of `word` from `low`, `width` of them, are this number.
+abbrev pub has : (word low width value : ℕ) → Bool
+has word low width value = eqb (field word low width) value

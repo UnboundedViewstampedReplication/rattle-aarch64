@@ -1,0 +1,345 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Values of any type, as words. Both readers are built on this.
+
+mod chains;
+mod counting;
+pub mod doubles;
+pub mod halves;
+pub mod listing;
+pub mod memory;
+pub mod parts;
+pub mod several;
+pub mod vectors;
+
+use crate::builder::Builder;
+use crate::fold::address;
+use crate::table::Table;
+use flat_ir::*;
+use layout::{Layouts, ShapeId};
+use limits::{MAX_FLAT_VALUE_BYTES, MAX_FLAT_PROMOTED_BYTES};
+use mir::{Format, IntTy, Ty};
+use x64_backend::Passing;
+
+/// A larger value is kept in memory.
+const LARGEST_SPLIT: u32 = 64;
+
+/// Where a function works on vectors, one of this size is words too, and so is an array that it
+/// may be read as.
+const LARGEST_VECTOR: u32 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Bool,
+    Unsigned,
+    Signed,
+    Float,
+    Words,
+    Memory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Type {
+    pub form: Form,
+    pub size: u32,
+}
+
+pub const EMPTY: Type = Type {
+    form: Form::Words,
+    size: 0,
+};
+
+pub const WORD: Type = Type {
+    form: Form::Unsigned,
+    size: 8,
+};
+
+pub const FLAG: Type = Type {
+    form: Form::Bool,
+    size: 1,
+};
+
+pub const ORDERING: Type = Type {
+    form: Form::Signed,
+    size: 1,
+};
+
+impl Type {
+    #[inline(always)]
+    pub fn is_scalar(self) -> bool {
+        (self.form as u8) < Form::Words as u8
+    }
+
+    /// Whether it can be an address.
+    #[inline(always)]
+    pub fn is_word(self) -> bool {
+        self.is_scalar() && self.size == 8 && self.form != Form::Float
+    }
+
+    #[inline(always)]
+    pub fn is_byte(self) -> bool {
+        self.form == Form::Unsigned && self.size == 1
+    }
+
+    #[inline(always)]
+    pub fn is_float(self) -> bool {
+        matches!(self.form, Form::Float)
+    }
+
+    #[inline(always)]
+    pub fn is_signed(self) -> bool {
+        matches!(self.form, Form::Signed)
+    }
+
+    #[inline(always)]
+    pub fn width(self) -> u8 {
+        self.size as u8
+    }
+
+    #[inline(always)]
+    pub fn in_words(self) -> Type {
+        Type {
+            form: Form::Words,
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    pub fn at(self, at: u32) -> Datum {
+        Datum { ty: self, at }
+    }
+}
+
+/// A scalar is `at` a value, and words are at that index of `words`. Memory is at that address, and
+/// whoever holds it has to know that nothing writes there. `NONE` means that it is uninitialized.
+///
+/// As a variable, it has the first of the builder's variables or else an address.
+#[derive(Clone, Copy)]
+pub struct Datum {
+    pub ty: Type,
+    pub at: u32,
+}
+
+#[derive(Drop)]
+pub struct Lowerer {
+    pub b: Builder,
+    pub words: Table<Value>,
+    /// For the next `construct`, in order of their offsets.
+    fields: Table<(u32, Datum)>,
+    /// For the next call, or from `receive_parameters`.
+    pub arguments: Table<(Datum, Passing)>,
+    pub outgoing: Table<Op>,
+
+    pub result: Type,
+    pub result_address: Value,
+    /// Where `room` puts the next one: in the innermost room that is open, or in a scope.
+    pub inner: Object,
+    pub is_supported: bool,
+    /// Also storage that might have moved into variables gets padding.
+    pub pads_all: bool,
+    /// Whether the function works on vectors.
+    pub has_lanes: bool,
+}
+
+impl Lowerer {
+    pub fn new() -> Lowerer {
+        Lowerer {
+            b: Builder::new(),
+            words: Table::new(),
+            fields: Table::new(),
+            arguments: Table::new(),
+            outgoing: Table::new(),
+            result: EMPTY,
+            result_address: ANY,
+            inner: LASTING,
+            is_supported: true,
+            pads_all: false,
+            has_lanes: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.b.clear();
+        self.words.clear();
+        self.fields.clear();
+        self.arguments.clear();
+        self.result_address = ANY;
+        self.inner = LASTING;
+        self.is_supported = true;
+    }
+
+    /// Padded storage stays in memory.
+    pub fn pads(&self, size: u32) -> bool {
+        self.pads_all || size > MAX_FLAT_PROMOTED_BYTES
+    }
+
+    pub fn decline(&mut self) -> Value {
+        self.is_supported = false;
+        ANY
+    }
+
+    /// Whether the function has been read, and its numbers don't wrap.
+    pub fn has_succeeded(&self) -> bool {
+        if !self.is_supported || self.words.len() == NONE {
+            return false;
+        }
+        self.b.is_small()
+    }
+
+    /// The value itself, which has to be a scalar.
+    #[inline(always)]
+    pub fn scalar(&mut self, value: Datum) -> Datum {
+        if value.ty.is_scalar() {
+            value
+        } else {
+            WORD.at(self.decline())
+        }
+    }
+
+    /// The value itself, which has to be a number that keys can be compared with.
+    #[inline(always)]
+    pub fn tested(&mut self, value: Datum) -> Datum {
+        let is_word = value.ty.is_scalar() && value.ty.form != Form::Float;
+        self.is_supported &= is_word || value.ty == vectors::TWO_WORDS;
+        value
+    }
+
+    #[inline(always)]
+    pub fn scalar_type(&mut self, ty: Ty) -> Type {
+        let (form, size) = match ty {
+            Ty::Bool => (Form::Bool, 1),
+            Ty::Int(IntTy::U8) => (Form::Unsigned, 1),
+            Ty::Int(IntTy::U16) => (Form::Unsigned, 2),
+            Ty::Int(IntTy::U32) => (Form::Unsigned, 4),
+            Ty::Int(IntTy::U64) | Ty::Usize | Ty::RawPointer | Ty::NonNull => (Form::Unsigned, 8),
+            Ty::Int(IntTy::I8) => (Form::Signed, 1),
+            Ty::Int(IntTy::I16) => (Form::Signed, 2),
+            Ty::Int(IntTy::I32) => (Form::Signed, 4),
+            Ty::Int(IntTy::I64) | Ty::Isize => (Form::Signed, 8),
+            Ty::Int(IntTy::U128 | IntTy::I128) => (Form::Words, 16),
+            Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => (Form::Float, 4),
+            Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => (Form::Float, 8),
+            _ => {
+                self.is_supported &= matches!(ty, Ty::Unit);
+                return EMPTY;
+            }
+        };
+        Type { form, size }
+    }
+
+    pub fn shaped_type(&mut self, layouts: &Layouts<'_>, shape: Option<ShapeId>) -> Type {
+        if let Some(shape) = shape {
+            let size = layouts.layout(shape).size();
+            if let layout::Kind::Scalar(scalar) = layouts.kind(shape) {
+                return self.scalar_type(scalar);
+            } else if size <= MAX_FLAT_VALUE_BYTES {
+                let form = if size as u32 <= LARGEST_SPLIT
+                    || self.has_lanes && is_long_vector(layouts, shape, size)
+                {
+                    Form::Words
+                } else {
+                    Form::Memory
+                };
+                return Type {
+                    form,
+                    size: size as u32,
+                };
+            }
+        }
+        self.decline();
+        EMPTY
+    }
+
+    /// Some bytes that later rooms are inside of, unless they last.
+    #[inline(always)]
+    pub fn room(&mut self, size: u32) -> Value {
+        self.room_in(self.inner, size)
+    }
+
+    fn room_in(&mut self, outer: Object, size: u32) -> Value {
+        let scope = std::mem::replace(&mut self.b.scope, outer);
+        let start = self.b.object(padded(size), 8);
+        let made = std::mem::replace(&mut self.b.scope, scope);
+        if outer != LASTING {
+            self.inner = made;
+        }
+        start
+    }
+
+    pub fn variable(&mut self, ty: Type) -> Datum {
+        if ty.form == Form::Memory {
+            return ty.at(self.room_in(LASTING, ty.size));
+        }
+        let first = self.b.variables.len();
+        for _turn in 0..ty.size.div_ceil(8) {
+            self.b.variable(ty.form == Form::Float);
+        }
+        ty.at(first)
+    }
+
+    /// Memory isn't copied.
+    #[inline(always)]
+    pub fn get(&mut self, variable: Datum) -> Datum {
+        let (ty, first) = (variable.ty, self.words.len());
+        if ty.is_scalar() {
+            return ty.at(self.b.get(variable.at));
+        } else if ty.form == Form::Memory {
+            return variable;
+        }
+        for index in 0..ty.size.div_ceil(8) {
+            let word = self.b.get(self.b.variables.after(variable.at, index));
+            self.words.push(word);
+        }
+        ty.at(first)
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, variable: Datum, value: Datum) {
+        if variable.ty != value.ty {
+            self.is_supported = false;
+            return;
+        } else if variable.ty.is_scalar() {
+            return self.b.set(variable.at, value.at, false);
+        } else if variable.ty.form == Form::Memory {
+            let to = address::address(&self.b, variable.at);
+            return memory::store(self, to, value);
+        }
+        for index in 0..variable.ty.size.div_ceil(8) {
+            let word = self.word(value, index);
+            self.b
+                .set(self.b.variables.after(variable.at, index), word, false);
+        }
+    }
+
+    #[inline(always)]
+    pub fn word(&self, whole: Datum, index: u32) -> Value {
+        if whole.at == NONE {
+            ANY
+        } else {
+            self.words.later(whole.at, index)
+        }
+    }
+}
+
+fn is_long_vector(layouts: &Layouts<'_>, shape: ShapeId, size: u64) -> bool {
+    size == LARGEST_VECTOR as u64
+        && match layouts.kind(shape) {
+            layout::Kind::Simd(_) => true,
+            layout::Kind::Array(count) => count >= 16,
+            _ => false,
+        }
+}
+
+/// Whether it may be a scalar's shape.
+pub fn names_scalar(layouts: &Layouts<'_>, shape: Option<ShapeId>) -> bool {
+    match shape {
+        Some(shape) => matches!(layouts.kind(shape), layout::Kind::Scalar(_)),
+        None => true,
+    }
+}
+
+#[inline(always)]
+pub fn padded(size: u32) -> u32 {
+    (size + 7) & !7
+}

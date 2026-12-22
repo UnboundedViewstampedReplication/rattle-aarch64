@@ -1,0 +1,779 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every instruction that has a lowering has a word for each of its AArch64 instructions: four bytes
+-- each. (An x86-64 instruction has from one byte to 15. An AArch64 one may have none, since a move
+-- of a register to itself is not written.)
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use encode as encode_native
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Encoding use AllEncode, InRange, encode, encode_all
+from Rattle.assembler.specs.Instructions use
+    Address, Alu, Alu32, Test, Unary, StoreImm, UnaryOp, Neg, Not, Swap, Inc, Dec, Bits8, Bits16, Bits32, Bits64, AluOp, Bits, BitsOp, Call, CallIndirect, ClearFloat, Cmov, Cqo, Div, EnterFrame, Extend, ExtractBits, Fence, Float, FloatOp, FloatToFloat, FloatToInt, FloatToInt32, FromXmm, Idiv, Imm, Imul, Imul32, Indexed, InsertBits, Instruction, IntToFloat, IntToFloat32, Jump, JumpIf, JumpIndirect, Lea, LeaIndexed, LeaWide, LeaveFrame, Load, LoadAcquire, LoadAddress, LoadFloat, LoadFloatIndexed, LoadIndexed, LoadVector, Locked, LockedOp, Lzcnt, Mem, Mov, Mov32, MovAbs, MoveFloat, MoveVector, Mul, MulAdd, Pause, Popcnt, Precision, Rax, Reg, Register, Relative, RelativeOp, Ret, Rorx, Rorx32, Set, Shift, Shift32, ShiftImm, ShiftImm32, SignExtend, Source, Store, StoreFloat, StoreFloatIndexed, StoreIndexed, StoreRelease, StoreVector, ToXmm, Trap, Tzcnt, Ucomis, Ud2, Width, Xmm, ZeroExtend, Rdx
+from Rattle.assembler.specs.Lowering use
+    test_code, test_bits, narrow_test, negate, complement, step, swap_code, store_imm,
+    ADDRESS, SCRATCH, adds, add_by, add_offset, after_sp, alu, alu32, alu32_registers, alu_registers,
+    at_address, base_code, base_only, bits, by_pages, fits, page_up, bits32, copy, extend, float, float_op, float_width,
+    immediate,
+    immediate_with, is_compare, is_positive, is_sp, keep, lea_indexed, load, load_const,
+    load_float_indexed_code, load_indexed_code, load_word, locked, lower_spec, machine_op, magnitude,
+    mov, mov32, operand, operand32_code, operand_code, place, precision_of, reach, reach_code,
+    reach_vector, reach_vector_code, real, relative, sets_test, store, store_float_indexed_code, store_indexed_code, sum_code, via,
+    width_of, word_of,
+    add_or_nop, is_form, is_lowered, is_number, is_rsp, same, stop_if_zero, stop_if_overflows
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.types use instruction-Indexed as IndexedAddress
+from native.List use length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+pub length-encode_all : (l : List A.Instruction)
+    → AllEncode l
+    → length (encode_all l) ≡ 4 * length l
+length-encode_all [] _ = refl
+length-encode_all (a ∷ rest) (word, rest_words) =
+    omega only (length-append (encode_native a) (encode_all rest), word,
+      length-encode_all rest rest_words)
+
+pub length-encode : (i : Instruction) → InRange i → length (encode i) ≡ 4 * length (lower_spec i)
+unfolding encode
+length-encode i in_range = length-encode_all (lower_spec i) in_range.2
+
+-- ## The most that an instruction takes
+
+-- A test chooses between two lists, each of which is short.
+by_test_length : {A : Type 0} (b : Bool) (x y : List A) (n : ℕ)
+    → length x ≤ n
+    → length y ≤ n
+    → length (cond b x y) ≤ n
+by_test_length true x y n short _ = short
+by_test_length false x y n _ short = short
+
+length-keep : (to : A.Register) (word index : ℕ) → length (keep to word index) ≤ 1
+length-keep to word index = grind_qf
+
+length-load_word : (to : A.Register) (word : ℕ) → length (load_word to word) ≤ 5
+length-load_word to word =
+    omega only (length-keep to word 0, length-keep to word 1, length-keep to word 2,
+      length-keep to word 3,
+      length-append (keep to word 0 ++ keep to word 1 ++ keep to word 2) (keep to word 3),
+      length-append (keep to word 0 ++ keep to word 1) (keep to word 2),
+      length-append (keep to word 0) (keep to word 1))
+
+length-after_sp : (to : A.Register) → length (after_sp to) ≤ 1
+length-after_sp to = grind_qf
+
+length-add_by : (op : A.AluOp) (to base : A.Register) (m : ℕ) → length (add_by op to base m) ≤ 8
+length-add_by op to base m =
+    grind_qf only (length-load_word SCRATCH m, length-after_sp to,
+      length-append (load_word SCRATCH m)
+        (cond (is_sp base)
+          ([ A.Mov ADDRESS A.Sp, A.Alu op (via to) ADDRESS SCRATCH ] ++ after_sp to)
+          ([ A.Alu op (via to) base SCRATCH ] ++ after_sp to)))
+
+length-add_offset : (to base : A.Register) (delta : ℤ) → length (add_offset to base delta) ≤ 8
+length-add_offset to base delta =
+    grind_qf only (length-add_by (cond (is_positive delta) A.Add A.Sub) to base (magnitude delta))
+
+length-add_or_nop : (to base : A.Register) (delta : ℤ) → length (add_or_nop to base delta) ≤ 8
+length-add_or_nop to base delta = grind_qf only (length-add_offset to base delta)
+
+length-reach_code : (w : A.Width) (at : A.Address) → length (reach_code w at) ≤ 8
+length-reach_code w at =
+    by_test_length (fits w at) [] _ 8 omega
+      (length-add_offset ADDRESS at.base
+        (cond (by_pages w at) (negsuc (page_up (magnitude at.offset) - 1)) at.offset))
+
+length-base_code : (a : Address) → length (base_code a) ≤ 8
+length-base_code a = grind_qf only (length-add_offset ADDRESS (real a.base) a.offset)
+
+length-sum_code : (ix : IndexedAddress) → length (sum_code ix) ≤ 10
+length-sum_code ix =
+    grind_qf only (length-add_offset ADDRESS ADDRESS ix.offset,
+      length-append (cond (is_sp (real ix.base)) [ A.Mov ADDRESS (real ix.base) ] [])
+        [ A.AluShifted A.Add ADDRESS (cond (is_sp (real ix.base)) ADDRESS (real ix.base))
+            (real ix.index) ix.scale ],
+      length-append
+        (cond (is_sp (real ix.base)) [ A.Mov ADDRESS (real ix.base) ] []
+          ++ [ A.AluShifted A.Add ADDRESS (cond (is_sp (real ix.base)) ADDRESS (real ix.base))
+                (real ix.index) ix.scale ])
+        (cond (eqb (magnitude ix.offset) 0) [] (add_offset ADDRESS ADDRESS ix.offset)))
+
+length-load_indexed_code : (w : A.Width) (to : A.Register) (ix : IndexedAddress)
+    → length (load_indexed_code w to ix) ≤ 11
+length-load_indexed_code w to ix =
+    grind_qf only (length-sum_code ix, length-append (sum_code ix) [ A.Load w to at_address ])
+
+length-store_indexed_code : (w : A.Width) (ix : IndexedAddress) (from : A.Register)
+    → length (store_indexed_code w ix from) ≤ 11
+length-store_indexed_code w ix from =
+    grind_qf only (length-sum_code ix, length-append (sum_code ix) [ A.Store w at_address from ])
+
+length-load_float_indexed_code : (p : A.Precision) (to : A.Fp) (ix : IndexedAddress)
+    → length (load_float_indexed_code p to ix) ≤ 11
+length-load_float_indexed_code p to ix =
+    grind_qf only (length-sum_code ix, length-append (sum_code ix) [ A.LoadFp p to at_address ])
+
+length-store_float_indexed_code : (p : A.Precision) (ix : IndexedAddress) (from : A.Fp)
+    → length (store_float_indexed_code p ix from) ≤ 11
+length-store_float_indexed_code p ix from =
+    grind_qf only (length-sum_code ix, length-append (sum_code ix) [ A.StoreFp p at_address from ])
+
+length-operand_code : (s : Source) → length (operand_code s) ≤ 11
+length-operand_code (Reg r) = grind_qf
+length-operand_code (Mem a) =
+    grind_qf only (length-reach_code A.Bits64 (place a),
+      length-append (reach_code A.Bits64 (place a)) [ A.Load A.Bits64 SCRATCH (reach A.Bits64 (place a)) ])
+length-operand_code (Imm n) = grind_qf only (length-load_word SCRATCH (word_of n))
+length-operand_code (Indexed ix) = length-load_indexed_code A.Bits64 SCRATCH ix
+
+length-operand32_code : (s : Source) → length (operand32_code s) ≤ 11
+length-operand32_code (Reg r) = grind_qf
+length-operand32_code (Mem a) =
+    grind_qf only (length-reach_code A.Bits32 (place a),
+      length-append (reach_code A.Bits32 (place a)) [ A.Load A.Bits32 SCRATCH (reach A.Bits32 (place a)) ])
+length-operand32_code (Imm n) = grind_qf only (length-load_word SCRATCH (word_of n % 4294967296))
+length-operand32_code (Indexed ix) = length-load_indexed_code A.Bits32 SCRATCH ix
+
+length-load_const : (d : A.Register) (word : ℕ) → length (load_const d word) ≤ 6
+length-load_const d word = grind_qf only (length-load_word SCRATCH word, length-load_word d word)
+
+length-mov : (to : Register) (from : Source) → length (mov to from) ≤ 12
+length-mov to (Reg r) = grind_qf
+length-mov to (Mem a) =
+    grind_qf only (length-reach_code A.Bits64 (place a),
+      length-append (reach_code A.Bits64 (place a))
+        (cond (is_sp (real to))
+          [ A.Load A.Bits64 SCRATCH (reach A.Bits64 (place a)), A.Mov (real to) SCRATCH ]
+          [ A.Load A.Bits64 (real to) (reach A.Bits64 (place a)) ]))
+length-mov to (Imm n) = grind_qf only (length-load_const (real to) (word_of n))
+length-mov to (Indexed ix) =
+    grind_qf only (length-load_indexed_code A.Bits64 SCRATCH ix,
+      length-load_indexed_code A.Bits64 (real to) ix,
+      length-append (load_indexed_code A.Bits64 SCRATCH ix) [ A.Mov (real to) SCRATCH ])
+
+length-load : (to : Register) (w : Width) (a : Address) → length (load to w a) ≤ 10
+length-load to w a =
+    grind_qf only (length-reach_code (width_of w) (place a),
+      length-append (reach_code (width_of w) (place a))
+        (cond (is_sp (real to))
+          [ A.Load (width_of w) SCRATCH (reach (width_of w) (place a)), A.Mov (real to) SCRATCH ]
+          [ A.Load (width_of w) (real to) (reach (width_of w) (place a)) ]))
+
+length-store : (w : Width) (a : Address) (from : Register) → length (store w a from) ≤ 10
+length-store w a from =
+    grind_qf only (length-reach_code (width_of w) (place a),
+      length-append (reach_code (width_of w) (place a))
+        (cond (is_sp (real from))
+          [ A.Mov SCRATCH (real from), A.Store (width_of w) (reach (width_of w) (place a)) SCRATCH ]
+          [ A.Store (width_of w) (reach (width_of w) (place a)) (real from) ]))
+
+length-immediate_with : (wide : Bool) (op : AluOp) (d : A.Register) (is_add : Bool) (n : ℤ)
+    (code : List A.Instruction)
+    → immediate_with wide op d is_add n ≡ some code
+    → length code ≤ 1
+length-immediate_with wide op d is_add n code is_some = grind_qf only is_some
+
+length-immediate : (wide : Bool) (op : AluOp) (d : A.Register) (n : ℤ) (code : List A.Instruction)
+    → immediate wide op d n ≡ some code
+    → length code ≤ 1
+length-immediate wide op d n code is_some = go (adds op) is_some
+  where
+    go : (o : Option Bool)
+        → (elim o [ none ↦ none | some is_add ↦ immediate_with wide op d is_add n ]) ≡ some code
+        → length code ≤ 1
+    go none never = absurd (cc only never)
+    go (some is_add) found = length-immediate_with wide op d is_add n code found
+
+length-alu_registers : (op : AluOp) (left : Register) (source : Source)
+    → length (alu_registers op left source) ≤ 15
+length-alu_registers op left source =
+    grind_qf only (length-operand_code source,
+      length-append (operand_code source ++ cond (is_sp (real left)) [ A.Mov ADDRESS (real left) ] [])
+        (cond (is_compare op)
+          [ A.Alu A.SubFlags A.Zr (copy (real left)) (operand source) ]
+          ([ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+            ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ]
+            ++ cond (is_sp (real left)) [ A.Mov (real left) ADDRESS ] [])),
+      length-append (operand_code source) (cond (is_sp (real left)) [ A.Mov ADDRESS (real left) ] []),
+      length-append [ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+        (sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ]),
+      length-append
+        ([ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+          ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ])
+        (cond (is_sp (real left)) [ A.Mov (real left) ADDRESS ] []))
+
+length-alu : (op : AluOp) (left : Register) (source : Source) → length (alu op left source) ≤ 15
+length-alu op left (Reg r) = length-alu_registers op left (Reg r)
+length-alu op left (Mem a) = length-alu_registers op left (Mem a)
+length-alu op left (Indexed ix) = length-alu_registers op left (Indexed ix)
+length-alu op left (Imm n) = go (immediate true op (real left) n) refl
+  where
+    go : (o : Option (List A.Instruction))
+        → immediate true op (real left) n ≡ o
+        → length
+            (elim o [ some code ↦ code | none ↦ alu_registers op left (Imm n) ])
+          ≤ 15
+    go none _ = length-alu_registers op left (Imm n)
+    go (some code) found = omega only (length-immediate true op (real left) n code found)
+
+length-alu32_registers : (op : AluOp) (left : Register) (source : Source)
+    → length (alu32_registers op left source) ≤ 13
+length-alu32_registers op left source =
+    grind_qf only (length-operand32_code source,
+      length-append (operand32_code source)
+        (cond (is_compare op)
+          [ A.Alu32 A.SubFlags A.Zr (real left) (operand source) ]
+          ([ A.Alu32 (machine_op op) (real left) (real left) (operand source) ]
+            ++ sets_test op [ A.Alu32 A.AndFlags A.Zr (real left) (real left) ])),
+      length-append [ A.Alu32 (machine_op op) (real left) (real left) (operand source) ]
+        (sets_test op [ A.Alu32 A.AndFlags A.Zr (real left) (real left) ]))
+
+length-alu32 : (op : AluOp) (left : Register) (source : Source) → length (alu32 op left source) ≤ 13
+length-alu32 op left (Reg r) = length-alu32_registers op left (Reg r)
+length-alu32 op left (Mem a) = length-alu32_registers op left (Mem a)
+length-alu32 op left (Indexed ix) = length-alu32_registers op left (Indexed ix)
+length-alu32 op left (Imm n) = go (immediate false op (real left) n) refl
+  where
+    go : (o : Option (List A.Instruction))
+        → immediate false op (real left) n ≡ o
+        → length
+            (elim o [ some code ↦ code | none ↦ alu32_registers op left (Imm n) ])
+          ≤ 13
+    go none _ = length-alu32_registers op left (Imm n)
+    go (some code) found = omega only (length-immediate false op (real left) n code found)
+
+length-test_bits : (w : Width) (n m : A.Register) → length (test_bits w n m) ≤ 3
+length-test_bits Bits8 n m = grind_qf
+length-test_bits Bits16 n m = grind_qf
+length-test_bits Bits32 n m = grind_qf
+length-test_bits Bits64 n m = grind_qf
+
+some-test_bits : (w : Width) (n m : A.Register) → 0 < length (test_bits w n m)
+some-test_bits Bits8 n m = omega
+some-test_bits Bits16 n m = omega
+some-test_bits Bits32 n m = omega
+some-test_bits Bits64 n m = omega
+
+length-negate : (w : Width) (d : A.Register) → length (negate w d) ≤ 4
+length-negate Bits8 d = grind_qf
+length-negate Bits16 d = grind_qf
+length-negate Bits32 d = grind_qf
+length-negate Bits64 d = grind_qf
+
+length-complement : (w : Width) (d : A.Register) → length (complement w d) ≤ 2
+length-complement Bits8 d = grind_qf
+length-complement Bits16 d = grind_qf
+length-complement Bits32 d = grind_qf
+length-complement Bits64 d = grind_qf
+
+length-step : (op : A.AluOp) (w : Width) (d : A.Register) → length (step op w d) ≤ 5
+length-step op Bits8 d = grind_qf
+length-step op Bits16 d = grind_qf
+length-step op Bits32 d = grind_qf
+length-step op Bits64 d = grind_qf
+
+length-swap_code : (w : Width) (d : A.Register) → length (swap_code w d) ≤ 1
+length-swap_code Bits8 d = grind_qf
+length-swap_code Bits16 d = grind_qf
+length-swap_code Bits32 d = grind_qf
+length-swap_code Bits64 d = grind_qf
+
+some-negate : (w : Width) (d : A.Register) → 0 < length (negate w d)
+some-negate Bits8 d = omega
+some-negate Bits16 d = omega
+some-negate Bits32 d = omega
+some-negate Bits64 d = omega
+
+some-complement : (w : Width) (d : A.Register) → 0 < length (complement w d)
+some-complement Bits8 d = omega
+some-complement Bits16 d = omega
+some-complement Bits32 d = omega
+some-complement Bits64 d = omega
+
+some-step : (op : A.AluOp) (w : Width) (d : A.Register) → 0 < length (step op w d)
+some-step op Bits8 d = omega
+some-step op Bits16 d = omega
+some-step op Bits32 d = omega
+some-step op Bits64 d = omega
+
+some-swap_code : (w : Width) (d : A.Register) → 0 < length (swap_code w d)
+some-swap_code Bits8 d = omega
+some-swap_code Bits16 d = omega
+some-swap_code Bits32 d = omega
+some-swap_code Bits64 d = omega
+
+length-store_imm : (w : Width) (a : Address) (n : ℤ) → length (store_imm w a n) ≤ 13
+length-store_imm w a n =
+    grind_qf only (length-reach_code (width_of w) (place a), length-load_word SCRATCH (word_of n),
+      length-append (load_word SCRATCH (word_of n))
+        [ A.Store (width_of w) (reach (width_of w) (place a)) SCRATCH ],
+      length-append (reach_code (width_of w) (place a))
+        (load_word SCRATCH (word_of n) ++ [ A.Store (width_of w) (reach (width_of w) (place a)) SCRATCH ]))
+
+length-mov32 : (to : Register) (from : Source) → length (mov32 to from) ≤ 11
+length-mov32 to (Reg r) = grind_qf
+length-mov32 to (Mem a) =
+    grind_qf only (length-reach_code A.Bits32 (place a),
+      length-append (reach_code A.Bits32 (place a)) [ A.Load A.Bits32 (real to) (reach A.Bits32 (place a)) ])
+length-mov32 to (Imm n) = grind_qf only (length-load_word (real to) (word_of n % 4294967296))
+length-mov32 to (Indexed ix) = length-load_indexed_code A.Bits32 (real to) ix
+
+length-extend : (to : Register) (w : Width) (from : Source) (signed : Bool)
+    → length (extend to w from signed) ≤ 11
+length-extend to w (Reg r) signed = grind_qf
+length-extend to w (Mem a) signed =
+    grind_qf only (length-reach_code (width_of w) (place a),
+      length-append (reach_code (width_of w) (place a))
+        [ cond signed (A.LoadSigned (width_of w) (real to) (reach (width_of w) (place a)))
+            (A.Load (width_of w) (real to) (reach (width_of w) (place a))) ])
+length-extend to w (Indexed ix) signed =
+    grind_qf only (length-sum_code ix, length-load_indexed_code (width_of w) (real to) ix,
+      length-append (sum_code ix) [ A.LoadSigned (width_of w) (real to) at_address ])
+length-extend to w (Imm _) signed = grind_qf
+
+length-lea_indexed : (to : Register) (ix : IndexedAddress) → length (lea_indexed to ix) ≤ 10
+length-lea_indexed to ix =
+    grind_qf only (length-add_offset (real to) (real to) ix.offset,
+      length-append (cond (is_sp (real ix.base)) [ A.Mov ADDRESS (real ix.base) ] [])
+        [ A.AluShifted A.Add (real to) (cond (is_sp (real ix.base)) ADDRESS (real ix.base))
+            (real ix.index) ix.scale ],
+      length-append
+        (cond (is_sp (real ix.base)) [ A.Mov ADDRESS (real ix.base) ] []
+          ++ [ A.AluShifted A.Add (real to) (cond (is_sp (real ix.base)) ADDRESS (real ix.base))
+                (real ix.index) ix.scale ])
+        (cond (eqb (magnitude ix.offset) 0) [] (add_offset (real to) (real to) ix.offset)))
+
+length-reach_vector_code : (at : A.Address) → length (reach_vector_code at) ≤ 8
+length-reach_vector_code at = grind_qf only (length-add_offset ADDRESS at.base at.offset)
+
+length-locked : (op : LockedOp) (w : Width) (a : Address) (r : Register)
+    → length (locked op w a r) ≤ 13
+length-locked LockedOp.Swap w a r =
+    grind_qf only (length-base_code a,
+      length-append (base_code a)
+        [ A.Atomic A.Swap (width_of w) (real r) (real r)
+            (record { base = base_only a; offset = pos 0 }) ])
+length-locked LockedOp.Add w a r =
+    grind_qf only (length-base_code a,
+      length-append (base_code a)
+        [ A.Atomic A.FetchAdd (width_of w) (real r) (real r)
+            (record { base = base_only a; offset = pos 0 }) ])
+length-locked LockedOp.CompareSwap w a r =
+    grind_qf only (length-base_code a,
+      length-append (base_code a)
+        [
+          A.ZeroExtend SCRATCH (real Rax) (width_of w),
+          A.Atomic A.CompareSwap (width_of w) SCRATCH (real r)
+            (record { base = base_only a; offset = pos 0 }),
+          A.ZeroExtend ADDRESS (real Rax) (width_of w),
+          A.Alu A.SubFlags A.Zr SCRATCH ADDRESS,
+          A.Mov (real Rax) SCRATCH,
+        ])
+
+-- No instruction takes more than fifteen words.
+pub length-lower_spec : (i : Instruction) → length (lower_spec i) ≤ 15
+unfolding lower_spec
+length-lower_spec (Mov to from) = omega only (length-mov to from)
+length-lower_spec (MovAbs to word) = omega only (length-load_const (real to) word)
+length-lower_spec (Lea to a) = omega only (length-add_or_nop (real to) (real a.base) a.offset)
+length-lower_spec (LeaWide to n) =
+    omega only
+      (length-add_or_nop (real to) (real to) (cond (ltb n (2 ^ 31)) (pos n) (negsuc (2 ^ 32 - n - 1))))
+length-lower_spec (Load to w a) = omega only (length-load to w a)
+length-lower_spec (Store w a from) = omega only (length-store w a from)
+length-lower_spec (ZeroExtend r w) = omega
+length-lower_spec (SignExtend r w) = omega
+length-lower_spec (Alu op left source) = length-alu op left source
+length-lower_spec (Imul to source) =
+    grind_qf only (length-operand_code source,
+      length-append (operand_code source) [ A.Mul A.Multiply (real to) (real to) (operand source) ])
+length-lower_spec Cqo = omega
+length-lower_spec (Mul r) = grind_qf
+length-lower_spec (Div r) = grind_qf
+length-lower_spec (Idiv r) = grind_qf
+length-lower_spec (Shift op r) = omega
+length-lower_spec (ShiftImm op r count) = omega
+length-lower_spec (Rorx r count) = omega
+length-lower_spec (Set c r) = omega
+length-lower_spec (Cmov c to from) = grind_qf
+length-lower_spec (Bits op to from) = bits_short op to from
+  where
+    bits_short : (op : BitsOp) (to from : Register) → length (bits op to from) ≤ 15
+    bits_short Popcnt to from = omega
+    bits_short Lzcnt to from = omega
+    bits_short Tzcnt to from = omega
+length-lower_spec (Locked op w a r) = omega only (length-locked op w a r)
+length-lower_spec (ToXmm x r) = omega
+length-lower_spec (FromXmm p r x) = omega
+length-lower_spec (Float op p to from) = float_short op p to from
+  where
+    float_short : (op : FloatOp) (p : Precision) (to from : Xmm) → length (float_op op p to from) ≤ 15
+    float_short FloatOp.Add p to from = omega
+    float_short FloatOp.Sub p to from = omega
+    float_short FloatOp.Mul p to from = omega
+    float_short FloatOp.Div p to from = omega
+    float_short FloatOp.Sqrt p to from = omega
+    float_short (FloatOp.Round w) p to from = omega
+length-lower_spec (MulAdd p a b c) = omega
+length-lower_spec (Ucomis p a b) = omega
+length-lower_spec (IntToFloat p x r) = omega
+length-lower_spec (FloatToInt p r x) = omega
+length-lower_spec (FloatToFloat p to from) = omega
+length-lower_spec (Relative op d) = relative_short op d
+  where
+    relative_short : (op : RelativeOp) (d : ℕ) → length (relative op d) ≤ 15
+    relative_short Jump d = omega
+    relative_short Call d = omega
+    relative_short (JumpIf c) d = omega
+    relative_short (LoadAddress r) d = omega
+length-lower_spec (CallIndirect r) = omega
+length-lower_spec (JumpIndirect r) = omega
+length-lower_spec Ret = omega
+length-lower_spec Ud2 = omega
+length-lower_spec Trap = omega
+length-lower_spec Pause = omega
+length-lower_spec (Mov32 to from) = omega only (length-mov32 to from)
+length-lower_spec (Unary Neg w r) = omega only (length-negate w (real r))
+length-lower_spec (Unary Not w r) = omega only (length-complement w (real r))
+length-lower_spec (Unary Swap w r) = omega only (length-swap_code w (real r))
+length-lower_spec (Unary Inc w r) = omega only (length-step A.AddFlags w (real r))
+length-lower_spec (Unary Dec w r) = omega only (length-step A.SubFlags w (real r))
+length-lower_spec (StoreImm w a n) = omega only (length-store_imm w a n)
+length-lower_spec (Test w left source) =
+    grind_qf only (length-operand_code source, length-test_bits w (real left) (operand source),
+      length-append (operand_code source) (test_bits w (real left) (operand source)))
+length-lower_spec (Alu32 op left source) = omega only (length-alu32 op left source)
+length-lower_spec (Imul32 to source) =
+    grind_qf only (length-operand32_code source,
+      length-append (operand32_code source) [ A.Mul32 A.Multiply (real to) (real to) (operand source) ])
+length-lower_spec (Shift32 op r) = omega
+length-lower_spec (ShiftImm32 op r count) = omega
+length-lower_spec (Rorx32 r count) = omega
+length-lower_spec (Instruction.Bits32 op to from) = bits32_short op to from
+  where
+    bits32_short : (op : BitsOp) (to from : Register) → length (bits32 op to from) ≤ 15
+    bits32_short Popcnt to from = omega
+    bits32_short Lzcnt to from = omega
+    bits32_short Tzcnt to from = omega
+length-lower_spec (Extend to w from signed) = omega only (length-extend to w from signed)
+length-lower_spec (LoadIndexed to w ix) =
+    omega only (length-load_indexed_code (width_of w) (real to) ix)
+length-lower_spec (StoreIndexed w ix from) =
+    omega only (length-store_indexed_code (width_of w) ix (real from))
+length-lower_spec (LeaIndexed to ix) = omega only (length-lea_indexed to ix)
+length-lower_spec (InsertBits d n lsb width) = omega
+length-lower_spec (ExtractBits d n lsb width signed) = omega
+length-lower_spec (StoreRelease w a from) =
+    grind_qf only (length-base_code a,
+      length-append (base_code a)
+        [ A.StoreRelease (width_of w) (record { base = base_only a; offset = pos 0 }) (real from) ])
+length-lower_spec (LoadFloat p x a) =
+    grind_qf only (length-reach_code (float_width (precision_of p)) (place a),
+      length-append (reach_code (float_width (precision_of p)) (place a))
+        [ A.LoadFp (precision_of p) (float x)
+            (reach (float_width (precision_of p)) (place a)) ])
+length-lower_spec (StoreFloat p a x) =
+    grind_qf only (length-reach_code (float_width (precision_of p)) (place a),
+      length-append (reach_code (float_width (precision_of p)) (place a))
+        [ A.StoreFp (precision_of p) (reach (float_width (precision_of p)) (place a))
+            (float x) ])
+length-lower_spec (LoadFloatIndexed p x ix) =
+    omega only (length-load_float_indexed_code (precision_of p) (float x) ix)
+length-lower_spec (StoreFloatIndexed p ix x) =
+    omega only (length-store_float_indexed_code (precision_of p) ix (float x))
+length-lower_spec (LoadVector x a) =
+    grind_qf only (length-reach_vector_code (place a),
+      length-append (reach_vector_code (place a)) [ A.LoadVector (float x) (reach_vector (place a)) ])
+length-lower_spec (StoreVector a x) =
+    grind_qf only (length-reach_vector_code (place a),
+      length-append (reach_vector_code (place a)) [ A.StoreVector (reach_vector (place a)) (float x) ])
+length-lower_spec (MoveVector to from) = omega
+length-lower_spec (MoveFloat to from) = omega
+length-lower_spec (ClearFloat x) = omega
+length-lower_spec (IntToFloat32 p x r) = omega
+length-lower_spec (FloatToInt32 p r x) = omega
+length-lower_spec EnterFrame = omega
+length-lower_spec LeaveFrame = omega
+length-lower_spec Fence = omega
+length-lower_spec (LoadAcquire w to a) =
+    grind_qf only (length-base_code a,
+      length-append (base_code a)
+        [ A.LoadAcquire (width_of w) (real to) (record { base = base_only a; offset = pos 0 }) ])
+
+-- And so no instruction takes more than 60 bytes. (x86-64's most is 15.)
+pub is_brief : (i : Instruction) → InRange i → length (encode i) ≤ 60
+is_brief i in_range =
+    omega only (length-encode i in_range, length-lower_spec i)
+
+-- ## Each instruction that has a lowering has a word
+
+-- A test chooses between two lists, each of which has something in it.
+some_by_test : {A : Type 0} (b : Bool) (x y : List A)
+    → 0 < length x
+    → 0 < length y
+    → 0 < length (cond b x y)
+some_by_test true x y has _ = has
+some_by_test false x y _ has = has
+
+some_append : {A : Type 0} (x y : List A) → 0 < length y → 0 < length (x ++ y)
+some_append x y has = omega only (length-append x y, has)
+
+some_before : {A : Type 0} (x y : List A) → 0 < length x → 0 < length (x ++ y)
+some_before x y has = omega only (length-append x y, has)
+
+some-load_word : (to : A.Register) (word : ℕ) → 0 < length (load_word to word)
+some-load_word to word = omega
+
+some-add_by : (op : A.AluOp) (to base : A.Register) (m : ℕ) → 0 < length (add_by op to base m)
+some-add_by op to base m =
+    some_by_test (ltb m 4096) _ _ omega
+      (some_by_test (ltb m (2 ^ 24)) _ _
+        (some_by_test (eqb (m % 4096) 0) _ _ omega omega)
+        (some_before (load_word SCRATCH m) _ (some-load_word SCRATCH m)))
+
+some-add_or_nop : (to base : A.Register) (delta : ℤ) → 0 < length (add_or_nop to base delta)
+some-add_or_nop to base delta = go (eqb (magnitude delta) 0) (same to base) refl refl
+  where
+    go : (zero_delta stays : Bool)
+        → eqb (magnitude delta) 0 ≡ zero_delta
+        → same to base ≡ stays
+        → 0 < length (add_or_nop to base delta)
+    go true true is_zero is_same = rw (is_zero, is_same) omega
+    go true false is_zero is_same = rw (is_zero, is_same) omega
+    go false stays is_zero _ =
+        rw is_zero (some-add_by (cond (is_positive delta) A.Add A.Sub) to base (magnitude delta))
+
+some-load_const : (d : A.Register) (word : ℕ) → 0 < length (load_const d word)
+some-load_const d word =
+    some_by_test (is_sp d) _ _ (some_before (load_word SCRATCH word) _ (some-load_word SCRATCH word))
+      (some-load_word d word)
+
+some-load_indexed_code : (w : A.Width) (to : A.Register) (ix : IndexedAddress)
+    → 0 < length (load_indexed_code w to ix)
+some-load_indexed_code w to ix =
+    some_by_test (is_form w ix) _ _ omega (some_append (sum_code ix) _ omega)
+
+some-mov : (to : Register) (from : Source) → 0 < length (mov to from)
+some-mov to (Reg r) = some_by_test (same (real to) (real r)) _ _ omega omega
+some-mov to (Mem a) =
+    some_append (reach_code A.Bits64 (place a)) _ (some_by_test (is_sp (real to)) _ _ omega omega)
+some-mov to (Imm n) = some-load_const (real to) (word_of n)
+some-mov to (Indexed ix) =
+    some_by_test (is_sp (real to)) _ _
+      (some_before (load_indexed_code A.Bits64 SCRATCH ix) _
+        (some-load_indexed_code A.Bits64 SCRATCH ix))
+      (some-load_indexed_code A.Bits64 (real to) ix)
+
+some-immediate_with : (wide : Bool) (op : AluOp) (d : A.Register) (is_add : Bool) (n : ℤ)
+    (code : List A.Instruction)
+    → immediate_with wide op d is_add n ≡ some code
+    → 0 < length code
+some-immediate_with wide op d is_add n code is_some = grind_qf only is_some
+
+some-immediate : (wide : Bool) (op : AluOp) (d : A.Register) (n : ℤ) (code : List A.Instruction)
+    → immediate wide op d n ≡ some code
+    → 0 < length code
+some-immediate wide op d n code is_some = go (adds op) is_some
+  where
+    go : (o : Option Bool)
+        → (elim o [ none ↦ none | some is_add ↦ immediate_with wide op d is_add n ]) ≡ some code
+        → 0 < length code
+    go none never = absurd (cc only never)
+    go (some is_add) found = some-immediate_with wide op d is_add n code found
+
+some-alu_registers : (op : AluOp) (left : Register) (source : Source)
+    → 0 < length (alu_registers op left source)
+some-alu_registers op left source =
+    some_append (operand_code source ++ cond (is_sp (real left)) [ A.Mov ADDRESS (real left) ] []) _
+      (some_by_test (is_compare op)
+        [ A.Alu A.SubFlags A.Zr (copy (real left)) (operand source) ]
+        ([ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+          ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ]
+          ++ cond (is_sp (real left)) [ A.Mov (real left) ADDRESS ] [])
+        omega
+        (some_before
+          ([ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+            ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ])
+          (cond (is_sp (real left)) [ A.Mov (real left) ADDRESS ] [])
+          (some_before
+            [ A.Alu (machine_op op) (copy (real left)) (copy (real left)) (operand source) ]
+            (sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ])
+            omega)))
+
+some-alu : (op : AluOp) (left : Register) (source : Source) → 0 < length (alu op left source)
+some-alu op left (Reg r) = some-alu_registers op left (Reg r)
+some-alu op left (Mem a) = some-alu_registers op left (Mem a)
+some-alu op left (Indexed ix) = some-alu_registers op left (Indexed ix)
+some-alu op left (Imm n) = go (immediate true op (real left) n) refl
+  where
+    go : (o : Option (List A.Instruction))
+        → immediate true op (real left) n ≡ o
+        → 0 < length (elim o [ some code ↦ code | none ↦ alu_registers op left (Imm n) ])
+    go none _ = some-alu_registers op left (Imm n)
+    go (some code) found = some-immediate true op (real left) n code found
+
+some-alu32_registers : (op : AluOp) (left : Register) (source : Source)
+    → 0 < length (alu32_registers op left source)
+some-alu32_registers op left source =
+    some_append (operand32_code source) _
+      (some_by_test (is_compare op)
+        [ A.Alu32 A.SubFlags A.Zr (real left) (operand source) ]
+        ([ A.Alu32 (machine_op op) (real left) (real left) (operand source) ]
+          ++ sets_test op [ A.Alu32 A.AndFlags A.Zr (real left) (real left) ])
+        omega
+        (some_before [ A.Alu32 (machine_op op) (real left) (real left) (operand source) ]
+          (sets_test op [ A.Alu32 A.AndFlags A.Zr (real left) (real left) ]) omega))
+
+some-alu32 : (op : AluOp) (left : Register) (source : Source) → 0 < length (alu32 op left source)
+some-alu32 op left (Reg r) = some-alu32_registers op left (Reg r)
+some-alu32 op left (Mem a) = some-alu32_registers op left (Mem a)
+some-alu32 op left (Indexed ix) = some-alu32_registers op left (Indexed ix)
+some-alu32 op left (Imm n) = go (immediate false op (real left) n) refl
+  where
+    go : (o : Option (List A.Instruction))
+        → immediate false op (real left) n ≡ o
+        → 0 < length (elim o [ some code ↦ code | none ↦ alu32_registers op left (Imm n) ])
+    go none _ = some-alu32_registers op left (Imm n)
+    go (some code) found = some-immediate false op (real left) n code found
+
+some-mov32 : (to : Register) (from : Source) → 0 < length (mov32 to from)
+some-mov32 to (Reg r) = some_by_test (is_sp (real r)) _ _ omega omega
+some-mov32 to (Mem a) = some_append (reach_code A.Bits32 (place a)) _ omega
+some-mov32 to (Imm n) = some-load_word (real to) (word_of n % 4294967296)
+some-mov32 to (Indexed ix) = some-load_indexed_code A.Bits32 (real to) ix
+
+no_number : (to : Register) (n : ℤ) → not (is_rsp to) && not (is_number (Imm n)) ≡ true → ⊥
+no_number to n lowered = grind_qf only lowered
+
+some-extend : (to : Register) (w : Width) (from : Source) (signed : Bool)
+    → is_lowered (Instruction.Extend to w from signed) ≡ true
+    → 0 < length (extend to w from signed)
+some-extend to w (Reg r) signed _ = omega
+some-extend to w (Mem a) signed _ = some_append (reach_code (width_of w) (place a)) _ omega
+some-extend to w (Indexed ix) signed _ =
+    some_by_test signed _ _ (some_append (sum_code ix) _ omega)
+      (some-load_indexed_code (width_of w) (real to) ix)
+some-extend to w (Imm n) signed lowered = absurd (grind_qf only lowered)
+
+-- Every instruction that is lowered has a word, so each takes room, and a step of the chip.
+pub written : (i : Instruction) → is_lowered i ≡ true → 0 < length (lower_spec i)
+unfolding lower_spec
+written (Mov to from) _ = some-mov to from
+written (MovAbs to word) _ = some-load_const (real to) word
+written (Lea to a) _ = some-add_or_nop (real to) (real a.base) a.offset
+written (LeaWide to n) _ =
+    some-add_or_nop (real to) (real to) (cond (ltb n (2 ^ 31)) (pos n) (negsuc (2 ^ 32 - n - 1)))
+written (Load to w a) _ =
+    some_append (reach_code (width_of w) (place a)) _
+      (some_by_test (is_sp (real to)) _ _ omega omega)
+written (Store w a from) _ =
+    some_append (reach_code (width_of w) (place a)) _
+      (some_by_test (is_sp (real from)) _ _ omega omega)
+written (ZeroExtend r w) _ = omega
+written (SignExtend r w) _ = omega
+written (Alu op left source) _ = some-alu op left source
+written (Imul to source) _ = some_append (operand_code source) _ omega
+written Cqo _ = omega
+written (Mul r) _ =
+    some_append (cond (same (real r) (real Rdx)) [ A.Mov SCRATCH (real r) ] []) _ omega
+written (Div r) _ =
+    some_before (stop_if_zero (real r))
+      [ A.Mul A.Divide SCRATCH (real Rax) (real r), A.MulSub (real Rdx) SCRATCH (real r) (real Rax),
+        A.Mov (real Rax) SCRATCH ] omega
+written (Idiv r) _ =
+    some_before (stop_if_zero (real r) ++ stop_if_overflows (real r))
+      [ A.Mul A.DivideSigned SCRATCH (real Rax) (real r), A.MulSub (real Rdx) SCRATCH (real r) (real Rax),
+        A.Mov (real Rax) SCRATCH ] omega
+written (Shift op r) _ = omega
+written (ShiftImm op r count) _ = omega
+written (Rorx r count) _ = omega
+written (Set c r) _ = omega
+written (Cmov c to from) _ =
+    some_by_test (is_sp (real to)) _ _ omega (some_by_test (is_sp (real from)) _ _ omega omega)
+written (Bits BitsOp.Popcnt to from) _ = omega
+written (Bits BitsOp.Lzcnt to from) _ = omega
+written (Bits BitsOp.Tzcnt to from) _ = omega
+written (Locked LockedOp.Swap w a r) _ = some_append (base_code a) _ omega
+written (Locked LockedOp.Add w a r) _ = some_append (base_code a) _ omega
+written (Locked LockedOp.CompareSwap w a r) _ = some_append (base_code a) _ omega
+written (ToXmm x r) _ = omega
+written (FromXmm p r x) _ = omega
+written (Float FloatOp.Add p to from) _ = omega
+written (Float FloatOp.Sub p to from) _ = omega
+written (Float FloatOp.Mul p to from) _ = omega
+written (Float FloatOp.Div p to from) _ = omega
+written (Float FloatOp.Sqrt p to from) _ = omega
+written (Float (FloatOp.Round w) p to from) _ = omega
+written (MulAdd p a b c) _ = omega
+written (Ucomis p a b) _ = omega
+written (IntToFloat p x r) _ = omega
+written (FloatToInt p r x) _ = omega
+written (FloatToFloat p to from) _ = omega
+written (Relative Jump d) _ = omega
+written (Relative Call d) _ = omega
+written (Relative (JumpIf c) d) _ = omega
+written (Relative (LoadAddress r) d) _ = omega
+written (CallIndirect r) _ = omega
+written (JumpIndirect r) _ = omega
+written Ret _ = omega
+written Ud2 _ = omega
+written Trap _ = omega
+written Pause _ = omega
+written (Mov32 to from) _ = some-mov32 to from
+written (Alu32 op left source) _ = some-alu32 op left source
+written (Unary Neg w r) _ = some-negate w (real r)
+written (Unary Not w r) _ = some-complement w (real r)
+written (Unary Swap w r) _ = some-swap_code w (real r)
+written (Unary Inc w r) _ = some-step A.AddFlags w (real r)
+written (Unary Dec w r) _ = some-step A.SubFlags w (real r)
+written (StoreImm w a n) _ =
+    some_append (reach_code (width_of w) (place a)) _
+      (some_append (load_word SCRATCH (word_of n)) _ omega)
+written (Test w left source) _ =
+    some_append (operand_code source) _ (some-test_bits w (real left) (operand source))
+written (Imul32 to source) _ = some_append (operand32_code source) _ omega
+written (Shift32 op r) _ = omega
+written (ShiftImm32 op r count) _ = omega
+written (Rorx32 r count) _ = omega
+written (Instruction.Bits32 BitsOp.Popcnt to from) _ = omega
+written (Instruction.Bits32 BitsOp.Lzcnt to from) _ = omega
+written (Instruction.Bits32 BitsOp.Tzcnt to from) _ = omega
+written (Extend to w from signed) lowered = some-extend to w from signed lowered
+written (LoadIndexed to w ix) _ = some-load_indexed_code (width_of w) (real to) ix
+written (StoreIndexed w ix from) _ =
+    some_by_test (is_form (width_of w) ix) _ _ omega (some_append (sum_code ix) _ omega)
+written (LeaIndexed to ix) _ =
+    some_before _ _ (some_append (cond (is_sp (real ix.base)) [ A.Mov ADDRESS (real ix.base) ] [])
+      _ omega)
+written (InsertBits d n lsb width) _ = omega
+written (ExtractBits d n lsb width signed) _ = omega
+written (StoreRelease w a from) _ = some_append (base_code a) _ omega
+written (LoadFloat p x a) _ = some_append (reach_code (float_width (precision_of p)) (place a)) _ omega
+written (StoreFloat p a x) _ = some_append (reach_code (float_width (precision_of p)) (place a)) _ omega
+written (LoadFloatIndexed p x ix) _ =
+    some_by_test (is_form (float_width (precision_of p)) ix) _ _ omega
+      (some_append (sum_code ix) _ omega)
+written (StoreFloatIndexed p ix x) _ =
+    some_by_test (is_form (float_width (precision_of p)) ix) _ _ omega
+      (some_append (sum_code ix) _ omega)
+written (LoadVector x a) _ = some_append (reach_vector_code (place a)) _ omega
+written (StoreVector a x) _ = some_append (reach_vector_code (place a)) _ omega
+written (MoveVector to from) _ = omega
+written (MoveFloat to from) _ = omega
+written (ClearFloat x) _ = omega
+written (IntToFloat32 p x r) _ = omega
+written (FloatToInt32 p r x) _ = omega
+written EnterFrame _ = omega
+written LeaveFrame _ = omega
+written Fence _ = omega
+written (LoadAcquire w to a) _ = some_append (base_code a) _ omega
+
+pub takes_room : {i : Instruction} {at : Placement} {from to : ℕ} → Is i at from to → from < to
+takes_room {i} code =
+    omega only (code.ends, length-encode i code.in_range, written i code.in_range.0)

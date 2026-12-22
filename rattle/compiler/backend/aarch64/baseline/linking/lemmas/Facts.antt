@@ -1,0 +1,621 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The facts of the compiler that follow from what `link` accepts (`CanLink`), of the definitions that
+-- it was given: no code is a thread local's, no reference is to Linux's stack, a descriptor has its
+-- thunk, what code refers to is defined, and the list of pointers that the start code fills in.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES
+from Rattle.link.specs.Memory use HasItem, HasProgram
+from Rattle.link.specs.Placement use IsInRange, end_of_item, start_of_item
+from X86User.Linux.Execve.Loaded use ProcessImage
+from Rattle.link.specs.Link use
+    CanLink, definitions_of, declared_symbols, is_code, is_from_linux, is_from_runtime
+use Rattle.link.specs.Link as Link
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Contents use pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Declaration, Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.specs.Veneers use in_veneers, is_branch, kept, start_of, takes_veneers, veneer_size
+from Rattle.object.types use
+    contents-Pointer as Pointer, symbol-Runtime as Runtime, contents-Contents as Kinds, LocalsEnd, Low12, Marker, Page21,
+    relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.x64_linking.specs.Lemmas.Image use is_entry
+from Rattle.x64_linking.specs.Lemmas.Loading use veneer_reach, laid, laid_code, laid_contents, laid_is
+from Rattle.x64_linking.specs.Lemmas.Veneered use unveneered, veneers_taken
+from Rattle.x64_linking.specs.Objects use Defines, DefinesDescriptor
+from X86.Init use ◌∈◌
+from X86.Std.List use head, tail
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleTables.Table use IsIn
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A symbol that code can be at: not one on Linux's stack, and not a thread local's.
+abbrev pub IsOwn : Symbol → Type 0
+IsOwn symbol =
+    (is_from_linux symbol ≡ false) × ¬ ((id : ℕ) × (symbol ≡ Symbols.ThreadLocal id))
+
+-- ## Lists
+
+in_appended : {A : Type 0} (x : A) (first rest : List A) → IsIn x (first ++ rest)
+    → (IsIn x first) ⊎ (IsIn x rest)
+in_appended _ [] _ found = inr found
+in_appended x (_ ∷ _) _ (inl same) = inl (inl same)
+in_appended x (_ ∷ others) rest (inr later) =
+    elim (in_appended x others rest later) [
+      | inl early ↦ inl (inr early)
+      | inr late ↦ inr late
+    ]
+
+among_first : {A : Type 0} (x : A) (first rest : List A) → IsIn x first → IsIn x (first ++ rest)
+among_first _ [] _ never = absurd never
+among_first _ (_ ∷ _) _ (inl same) = inl same
+among_first x (_ ∷ others) rest (inr later) = inr (among_first x others rest later)
+
+among_rest : {A : Type 0} (x : A) (first rest : List A) → IsIn x rest → IsIn x (first ++ rest)
+among_rest _ [] _ found = found
+among_rest x (_ ∷ others) rest found = inr (among_rest x others rest found)
+
+out_of_flat : {A B : Type 0} (f : A → List B) (y : B) (xs : List A) → IsIn y (flat_map f xs)
+    → (x : A) × IsIn x xs × IsIn y (f x)
+out_of_flat _ _ [] never = absurd never
+out_of_flat f y (first ∷ rest) found =
+    elim (in_appended y (f first) (flat_map f rest) found) [
+      | inl here ↦ (first, inl refl, here)
+      | inr later ↦
+          let (x, listed, at) = out_of_flat f y rest later in
+          (x, inr listed, at)
+    ]
+
+into_mapped : {A B : Type 0} (f : A → B) (x : A) (xs : List A) → IsIn x xs → IsIn (f x) (map f xs)
+into_mapped _ _ [] never = absurd never
+into_mapped f _ (_ ∷ _) (inl same) = inl (ap f same)
+into_mapped f x (_ ∷ rest) (inr later) = inr (into_mapped f x rest later)
+
+out_of_mapped : {A B : Type 0} (f : A → B) (y : B) (xs : List A) → IsIn y (map f xs)
+    → (x : A) × IsIn x xs × (f x ≡ y)
+out_of_mapped _ _ [] never = absurd never
+out_of_mapped _ _ (first ∷ _) (inl same) = (first, inl refl, sym same)
+out_of_mapped f y (_ ∷ rest) (inr later) =
+    let (x, listed, same) = out_of_mapped f y rest later in
+    (x, inr listed, same)
+
+at_index : {A : Type 0} (all : List A) (k : ℕ) (default : A) → k < length all
+    → IsIn (get_or all k default) all
+at_index [] _ _ inside = absurd (omega only inside)
+at_index (_ ∷ _) zero _ _ = inl refl
+at_index (_ ∷ rest) (suc k) default inside = inr (at_index rest k default (omega only inside))
+
+each_of : {A : Type 0} (P : A → Type 0) (all : List A) → All P all
+    → (it : A) → IsIn it all → P it
+each_of _ [] _ _ never = absurd never
+each_of P (first ∷ rest) each it (inl same) = subst P (sym same) (All-head P first rest each)
+each_of P (first ∷ rest) each it (inr later) =
+    each_of P rest (All-tail P first rest each) it later
+
+all_of : {A : Type 0} (P : A → Type 0) (all : List A) → ((it : A) → IsIn it all → P it)
+    → All P all
+all_of _ all holds = λ i default inside. holds (get_or all i default) (at_index all i default inside)
+
+-- What `false ≡ true` would make of this is `⊥`.
+abbrev Tag : Bool → Type 0
+Tag true = ⊥
+Tag false = Unit {0}
+
+clash : false ≡ true → ⊥
+clash same = subst Tag same tt
+
+void : {A : Type 0} → ⊥ → A
+void never = elim never [ ]
+
+abbrev Listed : (ℕ × ℕ) → List (ℕ × ℕ) → Type 0
+Listed x xs = ◌∈◌ {A = ℕ × ℕ} x xs
+
+-- ## Which symbols a veneer pass keeps
+
+-- Each target is still one: of a relocation that stays, or of its veneer's.
+targets_kept : (P : Symbol → Type 0) (start : ℕ) (rs : List (Relocation Symbol))
+    → ((r : Relocation Symbol) → IsIn r (kept rs) → P r.target)
+    → ((r : Relocation Symbol) → IsIn r (in_veneers start rs) → P r.target)
+    → (r : Relocation Symbol) → IsIn r rs → P r.target
+targets_kept _ _ [] _ _ _ never = absurd never
+targets_kept P start (first ∷ rest) stay moved r found =
+    elim (split (is_branch first.field)) [
+      | inl branch ↦
+          let stays : kept (first ∷ rest) ≡ kept rest =
+            ap (λ (b : Bool). cond b (kept rest) (first ∷ kept rest)) branch in
+          let moves : in_veneers start (first ∷ rest)
+              ≡ record first { offset = start; field = Page21 }
+                ∷ record first { offset = start + 4; field = Low12 }
+                ∷ in_veneers (start + veneer_size) rest =
+            ap
+              (λ (b : Bool).
+                cond b
+                  (record first { offset = start; field = Page21 }
+                    ∷ record first { offset = start + 4; field = Low12 }
+                    ∷ in_veneers (start + veneer_size) rest)
+                  (in_veneers start rest))
+              branch in
+          elim found [
+            | inl same ↦
+                subst (λ (it : Relocation Symbol). P it.target) (sym same)
+                  (moved (record first { offset = start; field = Page21 })
+                    (subst⁻¹
+                      (IsIn (record first { offset = start; field = Page21 }))
+                      moves (inl refl)))
+            | inr later ↦
+                targets_kept P (start + veneer_size) rest
+                  (λ it inside. stay it (subst⁻¹ (IsIn it) stays inside))
+                  (λ it inside. moved it (subst⁻¹ (IsIn it) moves (inr (inr inside))))
+                  r later
+          ]
+      | inr plain ↦
+          let stays : kept (first ∷ rest) ≡ first ∷ kept rest =
+            ap (λ (b : Bool). cond b (kept rest) (first ∷ kept rest)) plain in
+          let moves : in_veneers start (first ∷ rest) ≡ in_veneers start rest =
+            ap
+              (λ (b : Bool).
+                cond b
+                  (record first { offset = start; field = Page21 }
+                    ∷ record first { offset = start + 4; field = Low12 }
+                    ∷ in_veneers (start + veneer_size) rest)
+                  (in_veneers start rest))
+              plain in
+          elim found [
+            | inl same ↦
+                subst (λ (it : Relocation Symbol). P it.target) (sym same)
+                  (stay first (subst⁻¹ (IsIn first) stays (inl refl)))
+            | inr later ↦
+                targets_kept P start rest
+                  (λ it inside. stay it (subst⁻¹ (IsIn it) stays (inr inside)))
+                  (λ it inside. moved it (subst⁻¹ (IsIn it) moves inside))
+                  r later
+          ]
+    ]
+  where
+    split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    split true = inl refl
+    split false = inr refl
+
+-- A veneer pass loses no target.
+laid_targets : (P : Symbol → Type 0) (small : Bool) (code : Code)
+    → ((r : Relocation Symbol) → IsIn r (laid_code small code).relocations → P r.target)
+    → (r : Relocation Symbol) → IsIn r code.relocations → P r.target
+laid_targets _ true _ holds r found = holds r found
+laid_targets P false code holds r found =
+    elim (split (takes_veneers veneer_reach code)) [
+      | inl takes ↦
+          let veneered_are = ap (λ (it : Code). it.relocations) (veneers_taken veneer_reach code takes) in
+          targets_kept P (start_of (length code.bytes)) code.relocations
+            (λ it inside.
+              holds it
+                (subst⁻¹ (IsIn it) veneered_are (among_first it (kept code.relocations) _ inside)))
+            (λ it inside.
+              holds it
+                (subst⁻¹ (IsIn it) veneered_are (among_rest it (kept code.relocations) _ inside)))
+            r found
+      | inr takes_none ↦
+          let same = ap (λ (it : Code). it.relocations) (unveneered veneer_reach code takes_none) in
+          holds r (subst⁻¹ (IsIn r) same found)
+    ]
+  where
+    split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    split true = inl refl
+    split false = inr refl
+
+-- ## From `CanLink`
+
+mod _ (objects : List Object) (can_link : CanLink objects) (small : Bool)
+    (definitions : List Definition)
+    (laid_same : definitions_of objects ≡ map (laid small) definitions) where
+  abbrev pub IsDefined : Symbol → Type 0
+  IsDefined symbol =
+      (to : Definition) × IsIn to (definitions_of objects) × (symbol_of to ≡ symbol)
+
+  pub well_formed : All Link.IsWellFormed (definitions_of objects)
+  well_formed =
+      all_of Link.IsWellFormed (definitions_of objects)
+        λ it listed.
+          (each_of Link.IsPlaceable (definitions_of objects) can_link.can_lay_out.are_placeable it
+            listed).0
+
+  suits_it : (it : Definition) → IsIn it (definitions_of objects)
+      → Link.suits (symbol_of it) it.contents ≡ true
+  suits_it it listed =
+      (each_of Link.IsPlaceable (definitions_of objects) can_link.can_lay_out.are_placeable it
+        listed).0.0
+
+  -- What a definition suits is not on Linux's stack.
+  not_from_linux : (symbol : Symbol) (contents : Contents)
+      → Link.suits symbol contents ≡ true
+      → is_from_linux symbol ≡ false
+  not_from_linux (Symbols.Function _) _ _ = refl
+  not_from_linux (Symbols.ThreadLocal _) _ _ = refl
+  not_from_linux (Symbols.Runtime _) _ _ = refl
+  not_from_linux (Symbols.Marker _) _ _ = refl
+  not_from_linux (Symbols.Recipe _) _ _ = refl
+  not_from_linux (Symbols.Thunk _) _ _ = refl
+  not_from_linux (Symbols.Descriptors _) _ _ = refl
+  not_from_linux (Symbols.Shortcut _) _ _ = refl
+  not_from_linux (Symbols.Static id) contents suited = split (is_from_linux (Symbols.Static id)) refl
+    where
+      split : (b : Bool) → is_from_linux (Symbols.Static id) ≡ b
+          → is_from_linux (Symbols.Static id) ≡ false
+      split false same = same
+      split true same =
+          absurd
+            (clash
+              (sym (ap (λ (b : Bool). not b && not (Link.is_thread_local contents)) same)
+                ∙ suited))
+
+  -- Code is no thread local.
+  not_local : (symbol : Symbol) (contents : Contents) → is_code contents ≡ true
+      → Link.suits symbol contents ≡ true
+      → (id : ℕ) → symbol ≡ Symbols.ThreadLocal id → ⊥
+  not_local symbol (Kinds.Code code) _ suited id is_local =
+      clash (sym (ap (λ (it : Symbol). Link.suits it (Kinds.Code code)) is_local) ∙ suited)
+  not_local _ (Kinds.Constant _) code _ _ _ = void (clash code)
+  not_local _ (Kinds.Variable _) code _ _ _ = void (clash code)
+  not_local _ (Kinds.Zeroed _ _) code _ _ _ = void (clash code)
+  not_local _ (Kinds.ThreadLocal _ _) code _ _ _ = void (clash code)
+  not_local _ (Kinds.Cache _ _) code _ _ _ = void (clash code)
+
+  pub code_symbols : (it : Definition) → IsIn it (definitions_of objects)
+      → is_code it.contents ≡ true
+      → IsOwn (symbol_of it)
+  code_symbols it listed code =
+      (not_from_linux (symbol_of it) it.contents (suits_it it listed),
+        λ (id, same). not_local (symbol_of it) it.contents code (suits_it it listed) id same)
+
+  object_of : (all : List Object) (it : Definition)
+      → IsIn it (definitions_of all)
+      → (object : Object) × IsIn object all × IsIn it object.definitions
+  object_of all it found = out_of_flat (λ (o : Object). o.definitions) it all found
+
+  in_all : (all : List Object) (object : Object) → IsIn object all
+      → (it : Definition) → IsIn it object.definitions
+      → IsIn it (definitions_of all)
+  in_all [] _ never _ _ = absurd never
+  in_all (first ∷ rest) _ (inl same) it found =
+      among_first it first.definitions (definitions_of rest)
+        (subst (λ (o : Object). IsIn it o.definitions) same found)
+  in_all (first ∷ rest) object (inr later) it found =
+      among_rest it first.definitions (definitions_of rest) (in_all rest object later it found)
+
+  -- An import is defined, so each symbol that an object declares is.
+  declared_is_defined : (object : Object) → IsIn object objects
+      → (symbol : Symbol)
+      → (k : ℕ) → k < length (declared_symbols object)
+      → get_or (declared_symbols object) k symbol ≡ symbol
+      → IsDefined symbol
+  declared_is_defined object listed symbol k inside same =
+      let found : IsIn symbol (declared_symbols object) =
+        subst (λ (s : Symbol). IsIn s (declared_symbols object)) same
+          (at_index (declared_symbols object) k symbol inside) in
+      elim (in_appended symbol (map symbol_of object.definitions)
+          (map (λ (d : Declaration). d.symbol) object.imports) found) [
+        | inl own ↦
+            let (to, at, is_symbol) = out_of_mapped symbol_of symbol object.definitions own in
+            (to, in_all objects object listed to at, is_symbol)
+        | inr imported ↦
+            let (declaration, at, is_symbol) =
+              out_of_mapped (λ (d : Declaration). d.symbol) symbol object.imports imported in
+            let imports =
+              each_of (λ (o : Object). All (Link.IsDefined objects) o.imports) objects
+                can_link.has_imports object listed in
+            let (i, x, below_end, is_x, is_it) =
+              each_of (Link.IsDefined objects) object.imports imports declaration at in
+            (x,
+              subst (λ (d : Definition). IsIn d (definitions_of objects)) is_x
+                (at_index (definitions_of objects) i x below_end),
+              ap (λ (d : Declaration). d.symbol) is_it ∙ is_symbol)
+      ]
+
+  -- What a definition may use, unless it is the linker's own.
+  used_is_defined : (object : Object) → IsIn object objects
+      → (symbol : Symbol)
+      → elim (is_from_runtime symbol) [
+          | true ↦ Link.Defines objects symbol
+          | false ↦ Contains (declared_symbols object) symbol
+        ]
+      → IsDefined symbol
+  used_is_defined object listed symbol may = split (is_from_runtime symbol) refl may
+    where
+      split : (b : Bool) → is_from_runtime symbol ≡ b
+          → elim b [
+              | true ↦ Link.Defines objects symbol
+              | false ↦ Contains (declared_symbols object) symbol
+            ]
+          → IsDefined symbol
+      split true _ (i, x, below_end, is_x, is_it) =
+          (x,
+            subst (λ (d : Definition). IsIn d (definitions_of objects)) is_x
+              (at_index (definitions_of objects) i x below_end),
+            is_it)
+      split false _ (k, inside, same) = declared_is_defined object listed symbol k inside same
+
+  may_use : (object : Object) → IsIn object objects
+      → (symbol : Symbol) → Link.MayUse objects object symbol
+      → ((marker : _) × (symbol ≡ Symbols.Marker marker)) ⊎ IsDefined symbol
+  may_use _ _ (Symbols.Marker marker) _ = inl (marker, refl)
+  may_use o at (Symbols.Function id) may = inr (used_is_defined o at (Symbols.Function id) may)
+  may_use o at (Symbols.Static id) may = inr (used_is_defined o at (Symbols.Static id) may)
+  may_use o at (Symbols.ThreadLocal id) may = inr (used_is_defined o at (Symbols.ThreadLocal id) may)
+  may_use o at (Symbols.Runtime name) may = inr (used_is_defined o at (Symbols.Runtime name) may)
+  may_use o at (Symbols.Recipe id) may = inr (used_is_defined o at (Symbols.Recipe id) may)
+  may_use o at (Symbols.Thunk id) may = inr (used_is_defined o at (Symbols.Thunk id) may)
+  may_use o at (Symbols.Descriptors id) may = inr (used_is_defined o at (Symbols.Descriptors id) may)
+  may_use o at (Symbols.Shortcut id) may = inr (used_is_defined o at (Symbols.Shortcut id) may)
+
+  laid_listed : (it : Definition) → IsIn it definitions
+      → IsIn (laid small it) (definitions_of objects)
+  laid_listed it found =
+      subst⁻¹ (IsIn (laid small it)) laid_same (into_mapped (laid small) it definitions found)
+
+  unlaid : (to : Definition) → IsIn to (definitions_of objects)
+      → (it : Definition) × IsIn it definitions × (laid small it ≡ to)
+  unlaid to found =
+      out_of_mapped (laid small) to definitions (subst (IsIn to) laid_same found)
+
+  -- Each target of the compiler's code is a marker of the linker's or a definition.
+  pub code_targets : (it : Definition) → IsIn it definitions
+      → (code : Code) → it.contents ≡ Kinds.Code code
+      → (r : Relocation Symbol) → IsIn r code.relocations
+      → ((marker : _) × (r.target ≡ Symbols.Marker marker)) ⊎ IsDefined r.target
+  code_targets it found code contents =
+      laid_targets
+        (λ symbol. ((marker : _) × (symbol ≡ Symbols.Marker marker)) ⊎ IsDefined symbol)
+        small code
+        λ r inside.
+          let is_laid = laid_listed it found in
+          let (object, listed, at) = object_of objects (laid small it) is_laid in
+          let uses =
+            each_of (λ (o : Object). All (Link.AllTargets (Link.MayUse objects o)) o.definitions)
+              objects can_link.has_targets object listed in
+          let (in_code, _) =
+            each_of (Link.AllTargets (Link.MayUse objects object)) object.definitions uses
+              (laid small it) at in
+          let relocations : relocations_of (laid small it).contents
+              ≡ (laid_code small code).relocations =
+            ap relocations_of (ap (laid_contents small) contents ∙ laid_is small code) in
+          may_use object listed r.target
+            (each_of (λ (r : Relocation Symbol). Link.MayUse objects object r.target)
+              (laid_code small code).relocations
+              (subst
+                (All (λ (r : Relocation Symbol). Link.MayUse objects object r.target))
+                relocations in_code)
+              r inside)
+
+  pub targets_are_own : (symbol : Symbol) (code : Code)
+      → Defines definitions symbol (Kinds.Code code)
+      → All (λ (r : Relocation Symbol). is_from_linux r.target ≡ false) code.relocations
+  targets_are_own _ code defines =
+      all_of (λ (r : Relocation Symbol). is_from_linux r.target ≡ false) code.relocations
+        λ r inside.
+          elim (code_targets defines.it defines.is_listed code defines.has_contents r inside) [
+            | inl (marker, is_marker) ↦ ap is_from_linux is_marker
+            | inr (to, listed, is_target) ↦
+                sym (ap is_from_linux is_target)
+                ∙ not_from_linux (symbol_of to) to.contents (suits_it to listed)
+          ]
+
+  laid_constant : (word : _)
+      → laid_contents small (Kinds.Constant word) ≡ Kinds.Constant word
+  laid_constant word = either small
+    where
+      either : (b : Bool)
+          → laid_contents b (Kinds.Constant word) ≡ Kinds.Constant word
+      either true = refl
+      either false = refl
+
+  -- A descriptor's word points at the thunk, so the thunk is defined.
+  pub thunks_are_defined : (id : ℕ)
+      → DefinesDescriptor definitions id
+      → (thunk : Definition) × IsIn thunk definitions × (symbol_of thunk ≡ Symbols.Thunk id)
+  thunks_are_defined id descriptor =
+      let defines = descriptor.is_defined in
+      let is_laid = laid_listed defines.it defines.is_listed in
+      let (object, listed, at) = object_of objects (laid small defines.it) is_laid in
+      let uses =
+        each_of (λ (o : Object). All (Link.AllTargets (Link.MayUse objects o)) o.definitions)
+          objects can_link.has_targets object listed in
+      let (_, pointers) =
+        each_of (Link.AllTargets (Link.MayUse objects object)) object.definitions uses
+          (laid small defines.it) at in
+      let word = descriptor.is_descriptor.word in
+      let contents : pointers_of (laid small defines.it).contents ≡ word.pointers =
+        ap (λ (c : Contents). pointers_of (laid_contents small c))
+          (defines.has_contents ∙ descriptor.is_descriptor.is_constant)
+        ∙ ap pointers_of (laid_constant word) in
+      let has : pointers_of (laid small defines.it).contents
+          ≡ [ record { offset = 0; target = Symbols.Thunk id; addend = 0 } ] =
+        contents ∙ descriptor.is_descriptor.has_pointer in
+      let may =
+        each_of (λ (p : Pointer). Link.MayUse objects object p.target)
+          [ record { offset = 0; target = Symbols.Thunk id; addend = 0 } ]
+          (subst (All (λ (p : Pointer). Link.MayUse objects object p.target)) has pointers)
+          (record { offset = 0; target = Symbols.Thunk id; addend = 0 }) (inl refl) in
+      elim (may_use object listed (Symbols.Thunk id) may) [
+        | inl (_, is_marker) ↦ void (clash (sym (ap is_entry is_marker)))
+        | inr (to, to_listed, is_thunk) ↦
+            let (thunk, thunk_listed, same) = unlaid to to_listed in
+            (thunk, thunk_listed, ap symbol_of same ∙ is_thunk)
+      ]
+
+  -- ## The list that the start code fills in
+
+  mod _ (offset : Symbol → ℕ) where
+    abbrev pub places_of : Definition → List (ℕ × ℕ)
+    places_of it =
+        map
+          (λ (pointer : Pointer).
+            (offset (symbol_of it) + pointer.offset, offset pointer.target + pointer.addend))
+          (pointers_of it.contents)
+
+    abbrev pub listed_pointers : List (ℕ × ℕ)
+    listed_pointers = flat_map places_of (definitions_of objects)
+
+    pub pointers_are : (it : Definition) → IsIn it (definitions_of objects)
+        → (pointer : Pointer) → pointer ∈ pointers_of it.contents
+        → Listed (offset (symbol_of it) + pointer.offset, offset pointer.target + pointer.addend)
+          listed_pointers
+    pointers_are it listed pointer found =
+        in_flat (definitions_of objects) listed
+      where
+        here_in : (all : List Pointer) → pointer ∈ all
+            → Listed (offset (symbol_of it) + pointer.offset, offset pointer.target + pointer.addend)
+              (map
+                (λ (p : Pointer).
+                  (offset (symbol_of it) + p.offset, offset p.target + p.addend))
+                all)
+        here_in [] never = elim never [ ]
+        here_in (_ ∷ _) head = head
+        here_in (_ ∷ rest) (tail later) = tail (here_in rest later)
+
+        before : (first rest : List (ℕ × ℕ)) (x : ℕ × ℕ) → Listed x first → Listed x (first ++ rest)
+        before [] _ _ never = elim never [ ]
+        before (_ ∷ _) _ _ head = head
+        before (_ ∷ others) rest x (tail later) = tail (before others rest x later)
+
+        after : (first rest : List (ℕ × ℕ)) (x : ℕ × ℕ) → Listed x rest → Listed x (first ++ rest)
+        after [] _ _ later = later
+        after (_ ∷ others) rest x later = tail (after others rest x later)
+
+        in_flat : (all : List Definition) → IsIn it all
+            → Listed (offset (symbol_of it) + pointer.offset, offset pointer.target + pointer.addend)
+              (flat_map places_of all)
+        in_flat [] never = absurd never
+        in_flat (first ∷ rest) (inl same) =
+            before (places_of first) (flat_map places_of rest) _
+              (subst
+                (λ (d : Definition).
+                  Listed
+                    (offset (symbol_of it) + pointer.offset, offset pointer.target + pointer.addend)
+                    (places_of d))
+                same (here_in (pointers_of it.contents) found))
+        in_flat (first ∷ rest) (inr later) =
+            after (places_of first) (flat_map places_of rest) _ (in_flat rest later)
+
+    pub pointers_listed : (place target : ℕ) → Listed (place, target) listed_pointers
+        → (it : Definition) × IsIn it (definitions_of objects)
+          × ((pointer : Pointer) × (pointer ∈ pointers_of it.contents)
+            × (place ≡ offset (symbol_of it) + pointer.offset)
+            × (pointer.offset + 8 ≤ size_of it.contents))
+    pointers_listed place target found =
+        walk (definitions_of objects) (λ it inside. inside) found
+      where
+        fits : (it : Definition) → IsIn it (definitions_of objects)
+            → (pointer : Pointer) → pointer ∈ pointers_of it.contents
+            → pointer.offset + 8 ≤ size_of it.contents
+        fits it listed pointer found =
+            let (_, each) =
+              (each_of Link.IsPlaceable (definitions_of objects)
+                can_link.can_lay_out.are_placeable it listed).0 in
+            (among (pointers_of it.contents) each found).0
+          where
+            among : (all : List Pointer)
+                → All
+                  (λ (p : Pointer).
+                    (p.offset + 8 ≤ size_of it.contents) × (p.addend ≤ MAX_IMAGE_BYTES))
+                  all
+                → pointer ∈ all
+                → (pointer.offset + 8 ≤ size_of it.contents)
+                  × (pointer.addend ≤ MAX_IMAGE_BYTES)
+            among [] _ never = elim never [ ]
+            among (first ∷ rest) every head = All-head
+                  (λ (p : Pointer).
+                      (p.offset + 8 ≤ size_of it.contents) × (p.addend ≤ MAX_IMAGE_BYTES))
+                  first rest every
+            among (first ∷ rest) every (tail later) =
+                among rest
+                  (All-tail
+                    (λ (p : Pointer).
+                      (p.offset + 8 ≤ size_of it.contents) × (p.addend ≤ MAX_IMAGE_BYTES))
+                    first rest every)
+                  later
+
+        split_at : (first rest : List (ℕ × ℕ)) → Listed (place, target) (first ++ rest)
+            → (Listed (place, target) first) ⊎ (Listed (place, target) rest)
+        split_at [] _ found = inr found
+        split_at (_ ∷ _) _ head = inl head
+        split_at (_ ∷ others) rest (tail later) =
+            elim (split_at others rest later) [
+              | inl early ↦ inl (tail early)
+              | inr late ↦ inr late
+            ]
+
+        out_of_pairs : (f : Pointer → ℕ × ℕ) (y : ℕ × ℕ) (all : List Pointer)
+            → Listed y (map f all)
+            → (pointer : Pointer) × (pointer ∈ all) × (y ≡ f pointer)
+        out_of_pairs _ _ [] never = elim never [ ]
+        out_of_pairs _ _ (first ∷ _) head = (first, head, refl)
+        out_of_pairs f y (_ ∷ rest) (tail later) =
+            let (pointer, found, is) = out_of_pairs f y rest later in
+            (pointer, tail found, is)
+
+        one : (it : Definition) → (all : List Pointer)
+            → Listed (place, target)
+              (map
+                (λ (p : Pointer).
+                  (offset (symbol_of it) + p.offset, offset p.target + p.addend))
+                all)
+            → (pointer : Pointer) × (pointer ∈ all)
+              × (place ≡ offset (symbol_of it) + pointer.offset)
+        one it all listed =
+            let (pointer, found, is) =
+              out_of_pairs
+                (λ (p : Pointer).
+                  (offset (symbol_of it) + p.offset, offset p.target + p.addend))
+                (place, target) all listed in
+            (pointer, found, ap (λ (x : ℕ × ℕ). x.0) is)
+
+        walk : (all : List Definition)
+            → ((it : Definition) → IsIn it all → IsIn it (definitions_of objects))
+            → Listed (place, target) (flat_map places_of all)
+            → (it : Definition) × IsIn it (definitions_of objects)
+              × ((pointer : Pointer) × (pointer ∈ pointers_of it.contents)
+                × (place ≡ offset (symbol_of it) + pointer.offset)
+                × (pointer.offset + 8 ≤ size_of it.contents))
+        walk [] _ never = elim never [ ]
+        walk (first ∷ rest) listed found =
+            elim (split_at (places_of first) (flat_map places_of rest) found) [
+              | inl here ↦
+                  let (pointer, is_pointer, at) = one first (pointers_of first.contents) here in
+                  let is_listed = listed first (inl refl) in
+                  (first, is_listed,
+                    (pointer, is_pointer, at, fits first is_listed pointer is_pointer))
+              | inr later ↦ walk rest (λ it inside. listed it (inr inside)) later
+            ]
+
+-- ## The settings
+
+-- The runtime's settings are zeroed data of at least 112 bytes, so those lie in the program.
+pub settings_fit : {objects : List Object} {mapped : ProcessImage} (program : HasProgram objects mapped)
+    (it : Definition) → IsIn it (definitions_of objects)
+    → symbol_of it ≡ Symbols.Runtime Runtime.Settings
+    → (size align : ℕ) → it.contents ≡ Kinds.Zeroed size align
+    → 112 ≤ size
+    → program.offset (Symbols.Runtime Runtime.Settings) + 112
+      ≤ program.offset (Symbols.Marker LocalsEnd)
+settings_fit {objects} {mapped} program it listed named size align contents enough =
+    let item =
+      each_of (HasItem program.offset mapped program.base) (definitions_of objects)
+        program.has_items it listed in
+    let (_, below) =
+      subst
+        (IsInRange program.offset (start_of_item program.offset it)
+          (end_of_item program.offset it))
+        contents item.is_in_range in
+    let sized : size_of it.contents ≡ size = ap size_of contents in
+    let at : start_of_item program.offset it
+        ≡ program.offset (Symbols.Runtime Runtime.Settings) =
+      ap program.offset named in
+    omega only (below, sized, at, enough, program.has_bounds.has_locals)

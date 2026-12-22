@@ -1,0 +1,410 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The arithmetic and logic of two operands, and of one: `add`, `or`, `adc`, `sbb`, `and`, `sub`,
+//! `xor`, `cmp`, `test`, `not`, `neg`, `bswap`, `inc` and `dec`, on a register or memory, at each width.
+//!
+//! The flags are those of x86-64 as `flags.rt` says. A width of 32 or 64 bits is one instruction (two
+//! with a memory operand). A narrower one shifts both operands to the top of a register, where the
+//! flags of a 64-bit operation are those of the narrow one, and shifts the result back.
+
+use crate::flags::Flags;
+use crate::memory::{bits_of, imm_value, imm_width, load, store};
+use crate::operands::operand;
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{LEFT, SCRATCH, ZERO, is_sp, real};
+use crate::state::State;
+use crate::words::{add_offset, load_word};
+use a64_assembler::{
+    Assembler, AluOp as Machine, BitsOp as Count, Condition as C, Instruction as A, Register as Phys, ShiftOp as Shifting,
+};
+use machine::{Reg, Width};
+use x64::{AluOp, Imm, Mem, Rm, UnaryOp};
+
+/// The operand on the right: a register, or a number, sign-extended from the instruction's width.
+#[derive(Clone, Copy)]
+pub enum Right {
+    Reg(Phys),
+    Imm(i64),
+}
+
+/// Where the left operand lives, and so where the result goes.
+#[derive(Clone, Copy)]
+pub enum Home {
+    Reg(Phys),
+    Sp,
+    Mem(Mem),
+}
+
+fn is_full(w: Width) -> bool {
+    w == Width::W64 || w == Width::W32
+}
+
+fn mask_of(w: Width) -> u64 {
+    if w == Width::W64 { u64::MAX } else { (1u64 << bits_of(w)) - 1 }
+}
+
+fn writes_of(op: AluOp) -> bool {
+    op != AluOp::Cmp
+}
+
+fn machine_op(op: AluOp) -> Machine {
+    match op {
+        AluOp::Add => Machine::AddFlags,
+        AluOp::Or => Machine::Or,
+        AluOp::Adc => Machine::AddCarryFlags,
+        AluOp::Sbb => Machine::SubBorrowFlags,
+        AluOp::And => Machine::AndFlags,
+        AluOp::Sub => Machine::SubFlags,
+        AluOp::Xor => Machine::Xor,
+        AluOp::Cmp => Machine::SubFlags,
+    }
+}
+
+/// `dst = dst op src`.
+pub fn alu(asm: &mut Assembler, st: State, op: AluOp, w: Width, dst: Reg, src: Rm, wanted: bool) -> Result<(), Refusal> {
+    let r = operand(asm, w, src, SCRATCH);
+    binary(asm, st, op, w, Rm::Reg { reg: dst }, Right::Reg(r), writes_of(op), wanted)
+}
+
+/// `dst = dst op src`, with the destination in memory or a register.
+pub fn alu_to(asm: &mut Assembler, st: State, op: AluOp, w: Width, dst: Rm, src: Reg, wanted: bool) -> Result<(), Refusal> {
+    let r = operand(asm, w, Rm::Reg { reg: src }, SCRATCH);
+    binary(asm, st, op, w, dst, Right::Reg(r), writes_of(op), wanted)
+}
+
+pub fn alu_imm(asm: &mut Assembler, st: State, op: AluOp, dst: Rm, imm: Imm, wanted: bool) -> Result<(), Refusal> {
+    binary(asm, st, op, imm_width(imm), dst, Right::Imm(imm_value(imm)), writes_of(op), wanted)
+}
+
+/// `test`, which is an `and` that keeps nothing.
+pub fn test(asm: &mut Assembler, st: State, w: Width, a: Rm, b: Reg, wanted: bool) -> Result<(), Refusal> {
+    let r = operand(asm, w, Rm::Reg { reg: b }, SCRATCH);
+    binary(asm, st, AluOp::And, w, a, Right::Reg(r), false, wanted)
+}
+
+pub fn test_imm(asm: &mut Assembler, st: State, a: Rm, imm: Imm, wanted: bool) -> Result<(), Refusal> {
+    binary(asm, st, AluOp::And, imm_width(imm), a, Right::Imm(imm_value(imm)), false, wanted)
+}
+
+pub fn unary(asm: &mut Assembler, st: State, op: UnaryOp, w: Width, dst: Rm) -> Result<(), Refusal> {
+    match op {
+        UnaryOp::Not => not(asm, w, dst),
+        UnaryOp::Neg => negate(asm, w, dst),
+        UnaryOp::Swap => swap(asm, w, dst),
+        // The flags are those of an add or a subtract, but for the carry.
+        UnaryOp::Inc => binary(asm, st, AluOp::Add, w, dst, Right::Imm(1), true, true),
+        UnaryOp::Dec => binary(asm, st, AluOp::Sub, w, dst, Right::Imm(1), true, true),
+    }
+}
+
+/// The left operand in a register, and where it goes back. It is `x15` if it is in memory, or is
+/// the stack pointer.
+pub fn fetch(asm: &mut Assembler, w: Width, left: Rm) -> (Phys, Home) {
+    match left {
+        Rm::Reg { reg } => {
+            let p = real(reg);
+            if is_sp(p) {
+                asm.emit(A::Mov(LEFT, p));
+                (LEFT, Home::Sp)
+            } else {
+                (p, Home::Reg(p))
+            }
+        }
+        Rm::Mem { mem } => {
+            load(asm, w, LEFT, mem);
+            (LEFT, Home::Mem(mem))
+        }
+    }
+}
+
+/// Puts the result in `l` where the left operand was.
+pub fn put(asm: &mut Assembler, w: Width, home: Home, l: Phys) {
+    match home {
+        Home::Reg(_) => {}
+        Home::Sp => asm.emit(A::Mov(Phys::Sp, l)),
+        Home::Mem(mem) => store(asm, w, mem, l),
+    }
+}
+
+/// The left operand of a narrow instruction, shifted to the top of `x15`.
+fn fetch_top(asm: &mut Assembler, w: Width, left: Rm) -> Result<Home, Refusal> {
+    let k = (64 - bits_of(w)) as u8;
+    match left {
+        Rm::Reg { reg } => {
+            let p = real(reg);
+            if is_sp(p) {
+                return refuse(Why::Operand);
+            }
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, p, k));
+            Ok(Home::Reg(p))
+        }
+        Rm::Mem { mem } => {
+            load(asm, w, LEFT, mem);
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, k));
+            Ok(Home::Mem(mem))
+        }
+    }
+}
+
+/// Brings the result in the top of `x15` down and puts it where the left operand was. A register keeps
+/// its other bits, as on x86-64.
+fn put_top(asm: &mut Assembler, w: Width, home: Home) {
+    let k = (64 - bits_of(w)) as u8;
+    asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, k));
+    match home {
+        Home::Reg(p) => asm.emit(A::BitfieldInsert(p, LEFT, 0, bits_of(w) as u8)),
+        Home::Sp => {}
+        Home::Mem(mem) => store(asm, w, mem, LEFT),
+    }
+}
+
+fn binary(
+    asm: &mut Assembler,
+    st: State,
+    op: AluOp,
+    w: Width,
+    left: Rm,
+    right: Right,
+    writes: bool,
+    wanted: bool,
+) -> Result<(), Refusal> {
+    if !wanted && writes && (op == AluOp::Add || op == AluOp::Sub) {
+        if let Rm::Reg { reg } = left {
+            if reg.n == 4 {
+                return adjust_sp(asm, op, w, right);
+            }
+        }
+    }
+    if op == AluOp::Adc || op == AluOp::Sbb {
+        if !is_full(w) {
+            return refuse(Why::CarryIn);
+        }
+        carry_in(asm, st.flags, op)?;
+    }
+    if is_full(w) {
+        full(asm, op, w, left, right, writes, wanted);
+        Ok(())
+    } else {
+        narrow(asm, op, w, left, right, writes, wanted)
+    }
+}
+
+/// An add or a subtract on `rsp` that sets no flags, where nothing reads them.
+fn adjust_sp(asm: &mut Assembler, op: AluOp, w: Width, right: Right) -> Result<(), Refusal> {
+    if w != Width::W64 {
+        return refuse(Why::Operand);
+    }
+    match right {
+        Right::Imm(v) => {
+            let delta = if op == AluOp::Add { v } else { 0 - v };
+            add_offset(asm, Phys::Sp, Phys::Sp, delta);
+        }
+        Right::Reg(r) => {
+            asm.emit(A::Mov(LEFT, Phys::Sp));
+            let m = if op == AluOp::Add { Machine::Add } else { Machine::Sub };
+            asm.emit(A::Alu(m, LEFT, LEFT, r));
+            asm.emit(A::Mov(Phys::Sp, LEFT));
+        }
+    }
+    Ok(())
+}
+
+/// Takes the carry in as AArch64 wants it: `adc` reads `C` as `CF`, and `sbb` reads it as the absence
+/// of `CF`. Where the last instruction left it the other way, or somewhere else, it is made in `x15`
+/// and put back.
+fn carry_in(asm: &mut Assembler, flags: Flags, op: AluOp) -> Result<(), Refusal> {
+    let carry = match flags {
+        Flags::Subtracted => Some(C::Below),
+        Flags::Added | Flags::Carried => Some(C::AboveOrEqual),
+        Flags::Product => Some(C::NotEqual),
+        Flags::Floats => Some(C::Less),
+        // `CF` is clear.
+        Flags::Logical => None,
+        _ => return refuse(Why::CarryIn),
+    };
+    if op == AluOp::Adc {
+        match flags {
+            // `C` is `CF` already.
+            Flags::Added | Flags::Carried | Flags::Logical => {}
+            _ => {
+                if let Some(c) = carry {
+                    asm.emit(A::Set(c, LEFT));
+                    // `x15 - 1` has no borrow if `x15` is 1.
+                    asm.emit(A::AluImm(Machine::SubFlags, ZERO, LEFT, 1, false));
+                }
+            }
+        }
+        return Ok(());
+    }
+    match flags {
+        // `C` is the absence of `CF` already.
+        Flags::Subtracted => {}
+        Flags::Logical => asm.emit(A::Alu(Machine::SubFlags, ZERO, ZERO, ZERO)),
+        _ => {
+            if let Some(c) = carry {
+                // Where `CF` is `C`, or a condition that is only that.
+                let held = if flags == Flags::Added || flags == Flags::Carried { C::AboveOrEqual } else { c };
+                asm.emit(A::Set(held, LEFT));
+                // `0 - x15` has no borrow if `x15` is 0.
+                asm.emit(A::Alu(Machine::SubFlags, ZERO, ZERO, LEFT));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An add or a subtract of a number that one instruction holds: 12 bits, shifted by 12 or not. A
+/// negative number turns an add into a subtract and the other way around, which leaves each flag as
+/// the x86-64 instruction has it: the carry of an add is the carry here, and of a subtract is its
+/// absence, whichever way it is written.
+fn immediate(asm: &mut Assembler, op: AluOp, out: Phys, l: Phys, number: i64, wide: bool) -> bool {
+    let adds = match op {
+        AluOp::Add => true,
+        AluOp::Sub | AluOp::Cmp => false,
+        _ => return false,
+    };
+    let negative = number < 0;
+    let magnitude: u64 = if negative { (0 - number) as u64 } else { number as u64 };
+    let (field, shifted) = if magnitude < 4096 {
+        (magnitude, false)
+    } else if magnitude % 4096 == 0 && magnitude / 4096 < 4096 {
+        (magnitude / 4096, true)
+    } else {
+        return false;
+    };
+    let machine = if adds != negative { Machine::AddFlags } else { Machine::SubFlags };
+    if wide {
+        asm.emit(A::AluImm(machine, out, l, field as u16, shifted));
+    } else {
+        asm.emit(A::AluImm32(machine, out, l, field as u16, shifted));
+    }
+    true
+}
+
+/// A number as the register has it for a 32 or 64-bit instruction.
+fn number_bits(v: i64, w: Width) -> u64 {
+    if w == Width::W64 { v as u64 } else { (v as u32) as u64 }
+}
+
+/// A width of 32 or 64 bits.
+fn full(asm: &mut Assembler, op: AluOp, w: Width, left: Rm, right: Right, writes: bool, wanted: bool) {
+    let wide = w == Width::W64;
+    let (l, home) = fetch(asm, w, left);
+    let out = if writes { l } else { ZERO };
+    let done = match right {
+        Right::Imm(v) => immediate(asm, op, out, l, v, wide),
+        Right::Reg(_) => false,
+    };
+    if !done {
+        let r = match right {
+            Right::Reg(r) => r,
+            Right::Imm(v) => {
+                load_word(asm, SCRATCH, number_bits(v, w));
+                SCRATCH
+            }
+        };
+        let m = machine_op(op);
+        if wide {
+            asm.emit(A::Alu(m, out, l, r));
+        } else {
+            asm.emit(A::Alu32(m, out, l, r));
+        }
+        // `or` and `xor` set no flags here: `Z` and `N` are those of the result.
+        if writes && wanted && (op == AluOp::Or || op == AluOp::Xor) {
+            if wide {
+                asm.emit(A::Alu(Machine::AndFlags, ZERO, l, l));
+            } else {
+                asm.emit(A::Alu32(Machine::AndFlags, ZERO, l, l));
+            }
+        }
+    }
+    if writes {
+        put(asm, w, home, l);
+    }
+}
+
+/// A width of 8 or 16 bits.
+fn narrow(asm: &mut Assembler, op: AluOp, w: Width, left: Rm, right: Right, writes: bool, wanted: bool) -> Result<(), Refusal> {
+    let k = (64 - bits_of(w)) as u8;
+    let home = fetch_top(asm, w, left)?;
+    match right {
+        Right::Reg(r) => asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, r, k)),
+        Right::Imm(v) => load_word(asm, SCRATCH, ((v as u64) & mask_of(w)) << k),
+    }
+    let out = if writes { LEFT } else { ZERO };
+    asm.emit(A::Alu(machine_op(op), out, LEFT, SCRATCH));
+    if writes && wanted && (op == AluOp::Or || op == AluOp::Xor) {
+        asm.emit(A::Alu(Machine::AndFlags, ZERO, LEFT, LEFT));
+    }
+    if writes {
+        put_top(asm, w, home);
+    }
+    Ok(())
+}
+
+fn not(asm: &mut Assembler, w: Width, dst: Rm) -> Result<(), Refusal> {
+    if is_full(w) {
+        let (l, home) = fetch(asm, w, dst);
+        // All ones.
+        asm.emit(A::MovNot(SCRATCH, 0, 0));
+        if w == Width::W64 {
+            asm.emit(A::Alu(Machine::Xor, l, l, SCRATCH));
+        } else {
+            asm.emit(A::Alu32(Machine::Xor, l, l, SCRATCH));
+        }
+        put(asm, w, home, l);
+        return Ok(());
+    }
+    // The other bits of a register stay, so the low ones are flipped by an exclusive or.
+    load_word(asm, SCRATCH, mask_of(w));
+    match dst {
+        Rm::Reg { reg } => {
+            let p = real(reg);
+            if is_sp(p) {
+                return refuse(Why::Operand);
+            }
+            asm.emit(A::Alu(Machine::Xor, p, p, SCRATCH));
+        }
+        Rm::Mem { mem } => {
+            load(asm, w, LEFT, mem);
+            asm.emit(A::Alu(Machine::Xor, LEFT, LEFT, SCRATCH));
+            store(asm, w, mem, LEFT);
+        }
+    }
+    Ok(())
+}
+
+fn negate(asm: &mut Assembler, w: Width, dst: Rm) -> Result<(), Refusal> {
+    if is_full(w) {
+        let (l, home) = fetch(asm, w, dst);
+        if w == Width::W64 {
+            asm.emit(A::Alu(Machine::SubFlags, l, ZERO, l));
+        } else {
+            asm.emit(A::Alu32(Machine::SubFlags, l, ZERO, l));
+        }
+        put(asm, w, home, l);
+        return Ok(());
+    }
+    let home = fetch_top(asm, w, dst)?;
+    asm.emit(A::Alu(Machine::SubFlags, LEFT, ZERO, LEFT));
+    put_top(asm, w, home);
+    Ok(())
+}
+
+/// `bswap`, of a register of 32 or 64 bits.
+fn swap(asm: &mut Assembler, w: Width, dst: Rm) -> Result<(), Refusal> {
+    let p = match dst {
+        Rm::Reg { reg } => real(reg),
+        Rm::Mem { .. } => return refuse(Why::Operand),
+    };
+    if is_sp(p) {
+        return refuse(Why::Operand);
+    }
+    match w {
+        Width::W64 => asm.emit(A::Bits(Count::ReverseBytes, p, p)),
+        Width::W32 => asm.emit(A::BitsOn32(Count::ReverseBytes, p, p)),
+        _ => return refuse(Why::Operand),
+    }
+    Ok(())
+}

@@ -1,0 +1,315 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The instructions that the generator writes, in the shape of x86-64's. `lower` turns each into
+//! AArch64's.
+//!
+//! A register is named by its role (`Rax` holds a result, `Rdi` the first argument, and so on), and
+//! `real` in `lower.rt` says which AArch64 register has that role. An explicit discriminant is the
+//! number that x86-64's register has.
+
+pub use a64_assembler::{Label, Precision, Rounding, TooLarge, Unbound, Width};
+
+#[derive(Clone, Copy)]
+pub enum Register {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+/// A float register, `v0` to `v7`.
+#[derive(Clone, Copy)]
+pub enum Xmm {
+    Xmm0 = 0,
+    Xmm1 = 1,
+    Xmm2 = 2,
+    Xmm3 = 3,
+    Xmm4 = 4,
+    Xmm5 = 5,
+    Xmm6 = 6,
+    Xmm7 = 7,
+    /// These are `v20` to `v27`, since `v8` to `v15` are callee-saved and nothing here writes them.
+    Xmm8 = 8,
+    Xmm9 = 9,
+    Xmm10 = 10,
+    Xmm11 = 11,
+    Xmm12 = 12,
+    Xmm13 = 13,
+    Xmm14 = 14,
+    Xmm15 = 15,
+}
+
+#[derive(Clone, Copy)]
+pub struct Address {
+    pub base: Register,
+    pub offset: i32,
+}
+
+/// Why an instruction can't be written so that it does what x86-64's does. `why` names the case.
+#[derive(Clone, Copy)]
+pub struct Unfaithful {
+    pub why: &'static str,
+}
+
+/// `base + (index << scale) + offset`, with a scale from 0 to 3.
+#[derive(Clone, Copy)]
+pub struct Indexed {
+    pub base: Register,
+    pub index: Register,
+    pub scale: u8,
+    pub offset: i32,
+}
+
+/// An operand that an instruction reads. A memory operand is read with the width of the instruction:
+/// 64 bits, or 32 for those that end in `32`.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Reg(Register),
+    Mem(Address),
+    Imm(i32),
+    Indexed(Indexed),
+}
+
+#[derive(Clone, Copy)]
+pub enum AluOp {
+    Add = 0,
+    Or = 1,
+    Adc = 2,
+    Sbb = 3,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
+
+#[derive(Clone, Copy)]
+pub enum ShiftOp {
+    Shl = 4,
+    Shr = 5,
+    Sar = 7,
+}
+
+#[derive(Clone, Copy)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Swap,
+    Inc,
+    Dec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitsOp {
+    Popcnt,
+    Lzcnt,
+    Tzcnt,
+}
+
+/// The old value of a narrow one comes back zero-extended, in the register of `Swap` and `Add` and in
+/// `rax` for `CompareSwap`.
+#[derive(Clone, Copy)]
+pub enum LockedOp {
+    Swap,
+    /// Also leaves the old value in the register.
+    Add,
+    /// Stores if the old value equals `rax`, and otherwise leaves it in `rax`. `Equal` holds after it
+    /// if it stored.
+    CompareSwap,
+}
+
+/// `Sqrt` and `Round` read only their second operand.
+#[derive(Clone, Copy)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    Round(Rounding),
+}
+
+/// A test of the flags. "Below" and "above" are unsigned. Which ones an instruction before it allows
+/// is in the table in `lib.rt`, and the assembler refuses the others.
+#[derive(Clone, Copy)]
+pub enum Condition {
+    Below = 2,
+    AboveOrEqual = 3,
+    Equal = 4,
+    NotEqual = 5,
+    BelowOrEqual = 6,
+    Above = 7,
+    Parity = 10,
+    NoParity = 11,
+    Less = 12,
+    GreaterOrEqual = 13,
+    LessOrEqual = 14,
+    Greater = 15,
+    /// After `Ucomis`: the first is below the second, and neither is a NaN.
+    FloatLess = 16,
+    FloatLessOrEqual = 17,
+    FloatGreater = 18,
+    FloatGreaterOrEqual = 19,
+    /// After `Ucomis`: the two are equal, and neither is a NaN.
+    FloatEqual = 20,
+    /// After `Ucomis`: they differ, or one is a NaN.
+    FloatNotEqual = 21,
+    /// After `Add` and `Adc`: there was a carry. After `Cmp`, `Sub` and `Sbb` use `Below` for that.
+    Carry = 22,
+    NoCarry = 23,
+}
+
+/// An instruction that names an address by its distance from itself.
+#[derive(Clone, Copy)]
+pub enum RelativeOp {
+    Jump,
+    JumpIf(Condition),
+    Call,
+    LoadAddress(Register),
+}
+
+/// As in Intel's syntax, the destination comes first. Each works on all 64 bits unless it has a
+/// width or a precision.
+#[derive(Clone, Copy)]
+pub enum Instruction {
+    Mov(Register, Source),
+    MovAbs(Register, u64),
+    Lea(Register, Address),
+    /// Adds a signed 32-bit number and keeps the flags.
+    LeaWide(Register, u32),
+    /// Zero-extends what it reads.
+    Load(Register, Width, Address),
+    Store(Width, Address, Register),
+    ZeroExtend(Register, Width),
+    SignExtend(Register, Width),
+
+    /// It sets the flags, but `Or` and `Xor` set only what `And` does, no flag of an `Alu` on `Rsp`
+    /// holds but `Cmp`'s, and `Below` after an `Add` or `Adc` doesn't mean a carry: see `lib.rt`.
+    Alu(AluOp, Register, Source),
+    Imul(Register, Source),
+    /// Sign-extends `rax` into `rdx`.
+    Cqo,
+    /// Multiplies `rax` by the register as unsigned, and leaves the product in `rdx:rax`.
+    Mul(Register),
+    /// Divides `rax` by the register, as unsigned, and leaves the quotient in `rax` and the
+    /// remainder in `rdx`. The assembler refuses it unless the instruction before it set `rdx` to 0.
+    /// A divisor of 0 stops the process with `SIGTRAP`, where x86-64 faults with `SIGFPE`.
+    Div(Register),
+    /// The same as signed. The assembler refuses it unless `Cqo` came right before, with no write to
+    /// `rax` between. A divisor of 0, and the most negative number divided by -1, stop the process
+    /// with `SIGTRAP`, where x86-64 faults with `SIGFPE`.
+    Idiv(Register),
+    /// Shifts by `cl`, modulo 64.
+    Shift(ShiftOp, Register),
+    ShiftImm(ShiftOp, Register, u8),
+    /// Rotates right, and keeps the flags.
+    Rorx(Register, u8),
+    /// Sets the low byte of the register to 1 or 0, and leaves the rest.
+    Set(Condition, Register),
+    Cmov(Condition, Register, Register),
+    Bits(BitsOp, Register, Register),
+    Locked(LockedOp, Width, Address, Register),
+
+    ToXmm(Xmm, Register),
+    /// Zero-extends the float's bits.
+    FromXmm(Precision, Register, Xmm),
+    Float(FloatOp, Precision, Xmm, Xmm),
+    /// Adds the product of the last two to the first, and rounds once.
+    MulAdd(Precision, Xmm, Xmm, Xmm),
+    /// Compares, as `fcmp` does: see `lib.rt` for what the conditions mean after it.
+    Ucomis(Precision, Xmm, Xmm),
+    /// The integer is signed.
+    IntToFloat(Precision, Xmm, Register),
+    /// Rounds toward zero, to a signed integer. A NaN, and a number out of range, give the most
+    /// negative number. It sets the flags, which x86-64's doesn't.
+    FloatToInt(Precision, Register, Xmm),
+    /// Converts to this precision from the other.
+    FloatToFloat(Precision, Xmm, Xmm),
+
+    /// The distance is in two's complement, from the end of x86-64's instruction. It is here for the
+    /// specs that both machines share; the AArch64 generators may never build it.
+    Relative(RelativeOp, u32),
+    CallIndirect(Register),
+    JumpIndirect(Register),
+    /// Returns to `x30`. A function that has a frame leaves it with `LeaveFrame` instead.
+    Ret,
+    /// Permanently undefined: the process gets `SIGILL`, as for a panic.
+    Ud2,
+    /// A breakpoint: the process gets `SIGTRAP`, as for code that isn't compiled.
+    Trap,
+    Pause,
+    // ---- For the quick generator, which works on 32 bits too, and indexes.
+    /// Loads or moves the low 32 bits, and zeroes the rest.
+    Mov32(Register, Source),
+    /// On the low 32 bits, which zero the rest of the register. The flags are those of 32 bits, and
+    /// `Cmp` sets them and writes nothing. A register of `Rsp` is refused.
+    Alu32(AluOp, Register, Source),
+    Imul32(Register, Source),
+    /// Shifts by `cl`, modulo 32.
+    Shift32(ShiftOp, Register),
+    ShiftImm32(ShiftOp, Register, u8),
+    Rorx32(Register, u8),
+    Bits32(BitsOp, Register, Register),
+    /// `movzx`, `movsx` or `movsxd`: the low `width` bytes of the operand, extended to 64 bits. The
+    /// operand is a register, or memory of `width` bytes.
+    Extend(Register, Width, Source, bool),
+    LoadIndexed(Register, Width, Indexed),
+    StoreIndexed(Width, Indexed, Register),
+    /// The address, in the register.
+    LeaIndexed(Register, Indexed),
+    /// The low `width` bits of the second go in the first at bit `lsb`, and its other bits stay.
+    InsertBits(Register, Register, u8, u8),
+    /// `width` bits of the second from bit `lsb`, as the low bits of the first, sign-extended if the flag
+    /// is set and zero-extended if not.
+    ExtractBits(Register, Register, u8, u8, bool),
+    /// Writes with release ordering. The address has to be aligned.
+    StoreRelease(Width, Address, Register),
+    LoadFloat(Precision, Xmm, Address),
+    StoreFloat(Precision, Address, Xmm),
+    LoadFloatIndexed(Precision, Xmm, Indexed),
+    StoreFloatIndexed(Precision, Indexed, Xmm),
+    MoveFloat(Xmm, Xmm),
+    /// All 16 bytes of the register.
+    LoadVector(Xmm, Address),
+    StoreVector(Address, Xmm),
+    MoveVector(Xmm, Xmm),
+    /// Zeroes the float register.
+    ClearFloat(Xmm),
+    /// Converts a signed 32-bit integer.
+    IntToFloat32(Precision, Xmm, Register),
+    /// Rounds toward zero, to a signed 32-bit integer, which it zero-extends. A NaN, and a number out
+    /// of range, give 0x8000_0000. It sets the flags, which x86-64's doesn't.
+    FloatToInt32(Precision, Register, Xmm),
+
+    /// `stp x29, x30, [sp, #-16]!` and `mov x29, sp`: the old frame is at `[rbp]`, the return address
+    /// at `[rbp + 8]`, and the seventh argument at `[rbp + 16]`, as on x86-64 after `push rbp`.
+    EnterFrame,
+    /// `mov sp, x29`, `ldp x29, x30, [sp], #16` and `ret`.
+    LeaveFrame,
+    /// A full barrier, `dmb ish`: no load or store moves across it, as for `mfence` or a locked
+    /// instruction on x86-64. A locked instruction here orders only its own address.
+    Fence,
+    /// A load that no later load or store moves before (`ldar`). The address may have any offset.
+    LoadAcquire(Width, Register, Address),
+    /// `test`: the flags of the low `width` bytes of the first and the second, which is a register or
+    /// a number. It writes no register.
+    Test(Width, Register, Source),
+    /// `neg`, `not`, `bswap`, `inc` or `dec` of the low `width` bytes of a register. `inc` and `dec`
+    /// keep x86-64's carry, which AArch64 can't at no cost: after them the unsigned conditions are
+    /// refused. `bswap` is at 4 or 8 bytes.
+    Unary(UnaryOp, Width, Register),
+    /// Stores a number's low `width` bytes; at 8 bytes it is sign-extended first.
+    StoreImm(Width, Address, i32),
+}

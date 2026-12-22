@@ -1,0 +1,551 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The operations on the lanes of 128 bits, as x86-64's SSE and VEX give them (`x86/inst/specs`), written
+//! with Advanced SIMD. Where NEON differs the lowering adds what makes it the same: the byte of `pshufb`
+//! that is 16 or more but below 128 names a byte, a count of a shift by lane is the whole lane, and the
+//! conversions that overflow give the most negative number.
+//!
+//! `x16` and `x17` may be overwritten, and `v16` to `v19` and `v28` to `v31`. `v16` holds an operand that
+//! was loaded from memory.
+//!
+//! What differs from x86-64 and can't be refused: a NaN that an arithmetic operation makes has AArch64's
+//! bits.
+
+use crate::floats::load_vector;
+use crate::memory::address_of;
+use crate::neon::{self, B, D, H, S};
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{ADDRESS, SCRATCH, ZERO, fp, is_sp, real};
+use crate::words::load_word;
+use a64_assembler::{Address as Place, Assembler, AluOp as Machine, Fp, Instruction as A, Register as Phys};
+use machine::{Float, FloatUn, Reg, Vreg, Width};
+use x64::{FloatLaneOp, LaneOp, Mem, Mix, Op, PackedOp, ShiftOp, Whole, Xm};
+
+/// An operand that was loaded from memory.
+const LOADED: Fp = Fp::V16;
+const T0: Fp = Fp::V17;
+const T1: Fp = Fp::V18;
+const T2: Fp = Fp::V19;
+const T3: Fp = Fp::V28;
+
+fn size_of(w: Width) -> u32 {
+    match w {
+        Width::W8 => B,
+        Width::W16 => H,
+        Width::W32 => S,
+        Width::W64 => D,
+    }
+}
+
+fn bits_of(w: Width) -> u32 {
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 16,
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+/// 0 for floats of 32 bits and 1 for 64.
+fn sz_of(f: Float) -> u32 {
+    match f {
+        Float::F32 => 0,
+        Float::F64 => 1,
+    }
+}
+
+fn reg(v: Vreg) -> Result<Fp, Refusal> {
+    if v.n >= 16 {
+        return refuse(Why::Register);
+    }
+    Ok(fp(v))
+}
+
+/// The register that holds the operand: its own, or `v16`, into which 16 bytes were loaded.
+fn operand(asm: &mut Assembler, src: Xm) -> Result<Fp, Refusal> {
+    match src {
+        Xm::Xmm { xmm } => reg(xmm),
+        Xm::Mem { mem } => {
+            match mem {
+                Mem::Base { .. } => load_vector(asm, LOADED, mem)?,
+                _ => {
+                    address_of(asm, ADDRESS, mem);
+                    asm.emit(A::LoadVector(LOADED, Place { base: ADDRESS, offset: 0 }));
+                }
+            }
+            Ok(LOADED)
+        }
+    }
+}
+
+/// For an operation that reads less than 16 bytes, and has no memory operand.
+fn register_only(src: Xm) -> Result<Fp, Refusal> {
+    match src {
+        Xm::Xmm { xmm } => reg(xmm),
+        Xm::Mem { .. } => refuse(Why::Operand),
+    }
+}
+
+/// Every lane of the register is this number.
+fn splat(asm: &mut Assembler, size: u32, to: Fp, value: u64) {
+    load_word(asm, SCRATCH, value);
+    neon::dup_general(asm, size, to, SCRATCH);
+}
+
+pub fn lower_whole(asm: &mut Assembler, by: Whole, dst: Vreg, first: Vreg, src: Xm) -> Result<(), Refusal> {
+    let d = reg(dst)?;
+    let n = reg(first)?;
+    match by {
+        Whole::Lanes { op, w } => lanes(asm, op, w, d, n, src),
+        Whole::Floats { op, f } => floats(asm, op, f, d, n, src),
+        Whole::Packed { op } => packed(asm, op, d, n, src),
+        Whole::Align { skip } => align(asm, skip as u32, d, n, src),
+        Whole::ShiftBy { op, w } => shift_by(asm, op, w, d, n, src),
+        Whole::ShiftAll { op, w } => shift_all(asm, op, w, d, n, src),
+        Whole::Spread { w } => {
+            let m = register_only(src)?;
+            neon::dup_lane(asm, size_of(w), 0, d, m);
+            Ok(())
+        }
+    }
+}
+
+fn lanes(asm: &mut Assembler, op: LaneOp, w: Width, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    let z = size_of(w);
+    // The forms that x86-64 has no instruction for are not written.
+    let no_64 = w == Width::W64;
+    match op {
+        LaneOp::Magnitude => {
+            let m = operand(asm, src)?;
+            neon::abs(asm, z, d, m);
+            return Ok(());
+        }
+        LaneOp::Extend => {
+            if no_64 {
+                return refuse(Why::NoForm);
+            }
+            let m = register_only(src)?;
+            neon::sxtl(asm, z, d, m);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let m = operand(asm, src)?;
+    match op {
+        LaneOp::Add => neon::add(asm, z, d, n, m),
+        LaneOp::Sub => neon::sub(asm, z, d, n, m),
+        LaneOp::Mul => {
+            if w != Width::W16 && w != Width::W32 {
+                return refuse(Why::NoForm);
+            }
+            neon::mul(asm, z, d, n, m);
+        }
+        LaneOp::Eq => neon::cmeq(asm, z, d, n, m),
+        LaneOp::Gt => neon::cmgt(asm, z, d, n, m),
+        LaneOp::MinSigned | LaneOp::MaxSigned | LaneOp::MinUnsigned | LaneOp::MaxUnsigned => {
+            if no_64 {
+                return refuse(Why::NoForm);
+            }
+            match op {
+                LaneOp::MinSigned => neon::smin(asm, z, d, n, m),
+                LaneOp::MaxSigned => neon::smax(asm, z, d, n, m),
+                LaneOp::MinUnsigned => neon::umin(asm, z, d, n, m),
+                _ => neon::umax(asm, z, d, n, m),
+            }
+        }
+        LaneOp::UnpackLow => neon::zip1(asm, z, d, n, m),
+        LaneOp::UnpackHigh => neon::zip2(asm, z, d, n, m),
+        LaneOp::AddClamped | LaneOp::SubClamped | LaneOp::AddClampedSigned | LaneOp::SubClampedSigned => {
+            if w != Width::W8 && w != Width::W16 {
+                return refuse(Why::NoForm);
+            }
+            match op {
+                LaneOp::AddClamped => neon::uqadd(asm, z, d, n, m),
+                LaneOp::SubClamped => neon::uqsub(asm, z, d, n, m),
+                LaneOp::AddClampedSigned => neon::sqadd(asm, z, d, n, m),
+                _ => neon::sqsub(asm, z, d, n, m),
+            }
+        }
+        LaneOp::Magnitude | LaneOp::Extend => {}
+    }
+    Ok(())
+}
+
+fn floats(asm: &mut Assembler, op: FloatLaneOp, f: Float, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    let sz = sz_of(f);
+    let m = operand(asm, src)?;
+    match op {
+        FloatLaneOp::Add => neon::fadd(asm, sz, d, n, m),
+        FloatLaneOp::Sub => neon::fsub(asm, sz, d, n, m),
+        FloatLaneOp::Mul => neon::fmul(asm, sz, d, n, m),
+        FloatLaneOp::Div => neon::fdiv(asm, sz, d, n, m),
+        // A NaN is not equal, nor below, and a compare is true or false for all of a lane.
+        FloatLaneOp::Eq => neon::fcmeq(asm, sz, d, n, m),
+        FloatLaneOp::Lt => neon::fcmgt(asm, sz, d, m, n),
+        FloatLaneOp::Le => neon::fcmge(asm, sz, d, m, n),
+        // A NaN is not equal, so this holds for it.
+        FloatLaneOp::Ne => {
+            neon::fcmeq(asm, sz, T0, n, m);
+            neon::not(asm, d, T0);
+        }
+        FloatLaneOp::Of { op } => match op {
+            FloatUn::Sqrt => neon::fsqrt(asm, sz, d, m),
+            FloatUn::Trunc => neon::frintz(asm, sz, d, m),
+            FloatUn::Floor => neon::frintm(asm, sz, d, m),
+            FloatUn::Ceil => neon::frintp(asm, sz, d, m),
+            FloatUn::Round => neon::frinta(asm, sz, d, m),
+            FloatUn::RoundEven => neon::frintn(asm, sz, d, m),
+        },
+        // `minps` gives its second operand where the first is not below it, or either is a NaN.
+        FloatLaneOp::Min => {
+            neon::fcmgt(asm, sz, T0, m, n);
+            neon::bsl(asm, T0, n, m);
+            neon::mov(asm, d, T0);
+        }
+        FloatLaneOp::Max => {
+            neon::fcmgt(asm, sz, T0, n, m);
+            neon::bsl(asm, T0, n, m);
+            neon::mov(asm, d, T0);
+        }
+    }
+    Ok(())
+}
+
+fn packed(asm: &mut Assembler, op: PackedOp, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    match op {
+        PackedOp::Cvtps2pd | PackedOp::Cvtpd2ps | PackedOp::Cvtdq2pd | PackedOp::Cvttpd2dq => {
+            let m = register_only(src)?;
+            return convert_halves(asm, op, d, m);
+        }
+        _ => {}
+    }
+    let m = operand(asm, src)?;
+    match op {
+        PackedOp::Andps => neon::and(asm, d, n, m),
+        PackedOp::Andnps => neon::bic(asm, d, m, n),
+        PackedOp::Orps => neon::orr(asm, d, n, m),
+        PackedOp::Xorps => neon::eor(asm, d, n, m),
+        PackedOp::Packsswb => {
+            neon::sqxtn(asm, B, T0, n);
+            neon::sqxtn2(asm, B, T0, m);
+            neon::mov(asm, d, T0);
+        }
+        PackedOp::Packssdw => {
+            neon::sqxtn(asm, H, T0, n);
+            neon::sqxtn2(asm, H, T0, m);
+            neon::mov(asm, d, T0);
+        }
+        PackedOp::Packuswb => {
+            neon::sqxtun(asm, B, T0, n);
+            neon::sqxtun2(asm, B, T0, m);
+            neon::mov(asm, d, T0);
+        }
+        PackedOp::Packusdw => {
+            neon::sqxtun(asm, H, T0, n);
+            neon::sqxtun2(asm, H, T0, m);
+            neon::mov(asm, d, T0);
+        }
+        // `n` is the table and `m` the indexes. An index with its top bit set is 0, and the others use
+        // their low four bits: NEON reads 16 or more as 0, so the bits between are cleared.
+        PackedOp::Pshufb => {
+            neon::movi_bytes(asm, 0x8F, T0);
+            neon::and(asm, T1, m, T0);
+            neon::tbl(asm, d, n, T1);
+        }
+        PackedOp::Pmulhuw => {
+            neon::umull(asm, 0, H, T0, n, m);
+            neon::umull(asm, 1, H, T1, n, m);
+            neon::uzp2(asm, H, d, T0, T1);
+        }
+        PackedOp::Pmulhw => {
+            neon::smull(asm, 0, H, T0, n, m);
+            neon::smull(asm, 1, H, T1, n, m);
+            neon::uzp2(asm, H, d, T0, T1);
+        }
+        // The low word of each 64 bits.
+        PackedOp::Pmuludq => {
+            neon::uzp1(asm, S, T0, n, n);
+            neon::uzp1(asm, S, T1, m, m);
+            neon::umull(asm, 0, S, d, T0, T1);
+        }
+        PackedOp::Pmuldq => {
+            neon::uzp1(asm, S, T0, n, n);
+            neon::uzp1(asm, S, T1, m, m);
+            neon::smull(asm, 0, S, d, T0, T1);
+        }
+        PackedOp::Pmaddwd => {
+            neon::smull(asm, 0, H, T0, n, m);
+            neon::smull(asm, 1, H, T1, n, m);
+            neon::addp(asm, S, d, T0, T1);
+        }
+        // The bytes of `n` are unsigned and those of `m` signed, and each pair's sum saturates.
+        PackedOp::Pmaddubsw => {
+            neon::uxtl(asm, B, T0, n);
+            neon::uxtl2(asm, B, T1, n);
+            neon::sxtl(asm, B, T2, m);
+            neon::sxtl2(asm, B, T3, m);
+            neon::mul(asm, H, T0, T0, T2);
+            neon::mul(asm, H, T1, T1, T3);
+            neon::uzp1(asm, H, T2, T0, T1);
+            neon::uzp2(asm, H, T3, T0, T1);
+            neon::sqadd(asm, H, d, T2, T3);
+        }
+        PackedOp::Psadbw => {
+            neon::uabd(asm, B, T0, n, m);
+            neon::uaddlp(asm, B, T0, T0);
+            neon::uaddlp(asm, H, T0, T0);
+            neon::uaddlp(asm, S, T0, T0);
+            neon::mov(asm, d, T0);
+        }
+        PackedOp::Cvtdq2ps => neon::scvtf(asm, 0, d, m),
+        // x86-64 gives the most negative number for a NaN and for what doesn't fit, and AArch64's
+        // conversion gives 0, and the most positive number.
+        PackedOp::Cvttps2dq => {
+            neon::fcvtzs(asm, 0, T0, m);
+            neon::fcmeq(asm, 0, T1, m, m);
+            neon::mvni_top(asm, 0x80, T2);
+            neon::cmeq(asm, S, T2, T0, T2);
+            neon::orn(asm, T2, T2, T1);
+            neon::movi_top(asm, 0x80, T1);
+            neon::bsl(asm, T2, T1, T0);
+            neon::mov(asm, d, T2);
+        }
+        PackedOp::Cvtps2pd | PackedOp::Cvtpd2ps | PackedOp::Cvtdq2pd | PackedOp::Cvttpd2dq => {}
+    }
+    Ok(())
+}
+
+/// The conversions that read 64 bits or make them.
+fn convert_halves(asm: &mut Assembler, op: PackedOp, d: Fp, m: Fp) -> Result<(), Refusal> {
+    match op {
+        PackedOp::Cvtps2pd => neon::fcvtl(asm, d, m),
+        PackedOp::Cvtpd2ps => neon::fcvtn(asm, d, m),
+        PackedOp::Cvtdq2pd => {
+            neon::sxtl(asm, S, T0, m);
+            neon::scvtf(asm, 1, d, T0);
+        }
+        _ => {
+            // Two doubles to two words in the low half. A number that doesn't fit, and a NaN, is the most
+            // negative word: the number as 64 bits is made first, and kept where it is the same as the
+            // narrowed one.
+            neon::fcvtzs(asm, 1, T0, m);
+            neon::sqxtn(asm, S, T1, T0);
+            neon::sxtl(asm, S, T1, T1);
+            neon::cmeq(asm, D, T1, T1, T0);
+            neon::fcmeq(asm, 1, T2, m, m);
+            neon::and(asm, T1, T1, T2);
+            neon::movi_top(asm, 0x80, T2);
+            neon::bsl(asm, T1, T0, T2);
+            neon::xtn(asm, S, d, T1);
+        }
+    }
+    Ok(())
+}
+
+/// `palignr`: 16 bytes from byte `skip` of `n` over `m`, then zeros.
+fn align(asm: &mut Assembler, skip: u32, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    let m = operand(asm, src)?;
+    if skip < 16 {
+        neon::ext(asm, skip, d, m, n);
+    } else if skip < 32 {
+        neon::zero(asm, T0);
+        neon::ext(asm, skip - 16, d, n, T0);
+    } else {
+        neon::zero(asm, d);
+    }
+    Ok(())
+}
+
+/// Each lane of `n` by the count in the lane of `src`, which is all of the lane: a count past the width
+/// gives 0, or the sign for an arithmetic shift.
+fn shift_by(asm: &mut Assembler, op: ShiftOp, w: Width, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    if op == ShiftOp::Rol {
+        return refuse(Why::NoForm);
+    }
+    let z = size_of(w);
+    let m = operand(asm, src)?;
+    // T0 is the widest count there is, and T1 holds the lanes whose count is more.
+    splat(asm, z, T0, (bits_of(w) - 1) as u64);
+    neon::cmhi(asm, z, T1, m, T0);
+    match op {
+        ShiftOp::Shl => {
+            neon::ushl(asm, z, T2, n, m);
+            neon::bic(asm, T2, T2, T1);
+        }
+        ShiftOp::Shr => {
+            neon::neg(asm, z, T3, m);
+            neon::ushl(asm, z, T2, n, T3);
+            neon::bic(asm, T2, T2, T1);
+        }
+        _ => {
+            // The count is the widest one where it is more.
+            neon::bsl(asm, T1, T0, m);
+            neon::neg(asm, z, T1, T1);
+            neon::sshl(asm, z, T2, n, T1);
+        }
+    }
+    neon::mov(asm, d, T2);
+    Ok(())
+}
+
+/// Every lane of `n` by the count in the low 64 bits of `src`.
+fn shift_all(asm: &mut Assembler, op: ShiftOp, w: Width, d: Fp, n: Fp, src: Xm) -> Result<(), Refusal> {
+    if op == ShiftOp::Rol {
+        return refuse(Why::NoForm);
+    }
+    let m = register_only(src)?;
+    let z = size_of(w);
+    // The count is the low 64 bits. A count of the width gives the same as a larger one, so it is kept
+    // from going past, and its low byte is in every byte, where each lane's shift reads it.
+    splat(asm, D, T2, bits_of(w) as u64);
+    neon::cmhi(asm, D, T1, m, T2);
+    neon::bsl(asm, T1, T2, m);
+    neon::dup_lane(asm, B, 0, T0, T1);
+    if op != ShiftOp::Shl {
+        neon::neg(asm, B, T0, T0);
+    }
+    if op == ShiftOp::Sar {
+        neon::sshl(asm, z, T1, n, T0);
+    } else {
+        neon::ushl(asm, z, T1, n, T0);
+    }
+    neon::mov(asm, d, T1);
+    Ok(())
+}
+
+pub fn shift_lanes(asm: &mut Assembler, op: ShiftOp, w: Width, dst: Vreg, src: Vreg, count: u8) -> Result<(), Refusal> {
+    let d = reg(dst)?;
+    let s = reg(src)?;
+    let z = size_of(w);
+    let width = bits_of(w);
+    let by = count as u32;
+    match op {
+        ShiftOp::Rol => return refuse(Why::NoForm),
+        ShiftOp::Shl | ShiftOp::Shr => {
+            if by >= width {
+                neon::zero(asm, d);
+            } else if by == 0 {
+                neon::mov(asm, d, s);
+            } else if op == ShiftOp::Shl {
+                neon::shl(asm, z, by, d, s);
+            } else {
+                neon::ushr(asm, z, by, d, s);
+            }
+        }
+        ShiftOp::Sar => {
+            if by == 0 {
+                neon::mov(asm, d, s);
+            } else if by >= width {
+                neon::sshr(asm, z, width, d, s);
+            } else {
+                neon::sshr(asm, z, by, d, s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `pshufd`: lane `i` of the result is lane `(order >> 2i) & 3` of `src`.
+pub fn pshufd(asm: &mut Assembler, dst: Vreg, src: Vreg, order: u8) -> Result<(), Refusal> {
+    let d = reg(dst)?;
+    let s = reg(src)?;
+    let o = order as u32;
+    let a = o & 3;
+    let b = (o >> 2) & 3;
+    let c = (o >> 4) & 3;
+    let e = (o >> 6) & 3;
+    if a == b && b == c && c == e {
+        neon::dup_lane(asm, S, a, d, s);
+    } else if o == 0xE4 {
+        neon::mov(asm, d, s);
+    } else if o == 0x44 {
+        neon::dup_lane(asm, D, 0, d, s);
+    } else if o == 0xEE {
+        neon::dup_lane(asm, D, 1, d, s);
+    } else if o == 0xB1 {
+        neon::rev64(asm, S, d, s);
+    } else if o == 0x4E {
+        neon::ext(asm, 8, d, s, s);
+    } else if o == 0x50 {
+        neon::zip1(asm, S, d, s, s);
+    } else if o == 0xFA {
+        neon::zip2(asm, S, d, s, s);
+    } else if o == 0x88 {
+        neon::uzp1(asm, S, d, s, s);
+    } else if o == 0xDD {
+        neon::uzp2(asm, S, d, s, s);
+    } else if o == 0xA0 {
+        neon::trn1(asm, S, d, s, s);
+    } else if o == 0xF5 {
+        neon::trn2(asm, S, d, s, s);
+    } else {
+        neon::ins_lane(asm, S, 0, a, T0, s);
+        neon::ins_lane(asm, S, 1, b, T0, s);
+        neon::ins_lane(asm, S, 2, c, T0, s);
+        neon::ins_lane(asm, S, 3, e, T0, s);
+        neon::mov(asm, d, T0);
+    }
+    Ok(())
+}
+
+/// The sign bit of each lane of `src`, as the low bits of the general register.
+pub fn signs(asm: &mut Assembler, w: Width, dst: Reg, src: Vreg) -> Result<(), Refusal> {
+    let s = reg(src)?;
+    if dst.n >= 16 {
+        return refuse(Why::Register);
+    }
+    let to: Phys = real(dst);
+    if is_sp(to) {
+        return refuse(Why::Operand);
+    }
+    match w {
+        Width::W8 => {
+            // Each byte that is negative is its weight, 1 to 128 in each half, and the halves are summed.
+            neon::cmlt_zero(asm, B, T0, s);
+            load_word(asm, SCRATCH, 0x8040_2010_0804_0201);
+            neon::dup_general(asm, D, T1, SCRATCH);
+            neon::and(asm, T0, T0, T1);
+            neon::ext(asm, 8, T1, T0, T0);
+            neon::zip1(asm, B, T0, T0, T1);
+            neon::addv(asm, H, T0, T0);
+            neon::umov(asm, H, 0, to, T0);
+        }
+        Width::W32 => {
+            neon::ushr(asm, S, 31, T0, s);
+            neon::umov(asm, S, 0, to, T0);
+            neon::umov(asm, S, 1, SCRATCH, T0);
+            asm.emit(A::AluShifted(Machine::Or, to, to, SCRATCH, 1));
+            neon::umov(asm, S, 2, SCRATCH, T0);
+            asm.emit(A::AluShifted(Machine::Or, to, to, SCRATCH, 2));
+            neon::umov(asm, S, 3, SCRATCH, T0);
+            asm.emit(A::AluShifted(Machine::Or, to, to, SCRATCH, 3));
+        }
+        Width::W64 => {
+            neon::ushr(asm, D, 63, T0, s);
+            neon::umov(asm, D, 0, to, T0);
+            neon::umov(asm, D, 1, SCRATCH, T0);
+            asm.emit(A::AluShifted(Machine::Or, to, to, SCRATCH, 1));
+        }
+        Width::W16 => return refuse(Why::NoForm),
+    }
+    Ok(())
+}
+
+/// `first * src + dst` of floats, or the byte of `src` where the byte of `dst` is negative, and else of
+/// `first`.
+pub fn mix(asm: &mut Assembler, f: Mix, dst: Vreg, first: Vreg, src: Xm) -> Result<(), Refusal> {
+    let d = reg(dst)?;
+    let n = reg(first)?;
+    let m = operand(asm, src)?;
+    match f {
+        Mix::Singles => neon::fmla(asm, 0, d, n, m),
+        Mix::Doubles => neon::fmla(asm, 1, d, n, m),
+        Mix::Tops => {
+            neon::cmlt_zero(asm, B, T0, d);
+            neon::bsl(asm, T0, m, n);
+            neon::mov(asm, d, T0);
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,712 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Follows.antt`'s `Lowers` for arithmetic, shifts, multiplies, divides, conditions and bit counts: the
+-- lowerings of `Alu.antt`, `Shifts.antt`, `Multiply.antt` and `Conditions.antt`, as `Runs` of the native
+-- chip to a state that represents the one that `Machine.antt` gives.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64.Base as B
+use A64Small.Core64 as C
+use A64Small.Flags64 as Fl
+use A64Small.Machine64 as N64
+from A64Small.Core64 use Core64, StackOk, IsUserAddress, set_register, set_flags, read_zr
+from A64Small.Machine64 use CanExecute64, IsTarget, access_of64, destination64, execute64
+from A64Native.Chip64 use Allows, Suits
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use fp_number, number, reg_field
+from Rattle.a64_assembler.specs.Loaded use displace
+from Rattle.assembler.specs.Encoding use InRange, IsI32, SourceInRange
+from Rattle.assembler.specs.Instructions use
+    Adc, Add, Address, Alu, AluOp, And, Below, Bits, BitsOp, Carry, Cmov, Cmp, Condition, Div, Idiv,
+    Imm, Imul, Indexed, Instruction, Lzcnt, Mem, Mul, Or, Popcnt, Rax, Rcx, Rdx, Reg, Register, Rorx,
+    Rsp, Sar, Sbb, Set, Shift, ShiftImm, ShiftOp, Shl, Shr, Source, Sub, Tzcnt, Xmm, Xor
+from Rattle.assembler.specs.Lowering use is_rsp, is_sp, real, shifting, operand, operand_code
+from RattleFunction.Processor use plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from VirtualTheory.Addressing use on_bool, read_sp_is, real_is_not_scratch, real_is_ordinary, run_cons, run_nil, touch
+from VirtualTheory.Alu use
+    CarryKnown, Flagged, SourceSmall, alu_executes, field_of_real, held, read_zr_of
+from VirtualTheory.Conditions use cmov_lowered, set_lowered
+from VirtualTheory.Flags use FlagsAgree, agree_known, agree_test, agree_unknown
+from VirtualTheory.Moves use Lowered, Matches, Words
+from VirtualTheory.MovesRuns use base_ok_of, not_sp_of, small_of_i32
+from VirtualTheory.Multiply use
+    BitCounted, div_lowered, idiv_lowered, imul_lowered, lzcnt_lowered, matches_checked, minimum,
+    minus_one, minus_one_test, popcnt_lowered, tzcnt_lowered
+from VirtualTheory.Runs use Nonempty, matches_of, run_nonempty, run_then, words_of
+from VirtualTheory.Shifts use mul_lowered, rorx_lowered, shift_imm_lowered, shift_lowered, touch_two
+from VirtualTheory.Skeleton use AllStraight, Ready, run_code
+from VirtualTheory.Steps use
+    SourceMay, StackFine, alu_facts, cmov_facts, imul_facts, mul_facts, popcnt_facts,
+    quotient_facts, set_facts, shift_facts, shift_imm_facts
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ## What represents what
+
+pub agrees_of : {virtual : V.Flags} {native : Fl.Flags64} → FlagsAgree virtual native
+    → F.Agrees virtual native
+agrees_of h = record { tests = λ c known. (agree_known h c known, agree_test h c known) }
+
+pub flags_of_rep : {s : V.Core} {n : Core64} → F.Represents s n → FlagsAgree s.flags n.flags
+unfolding FlagsAgree
+flags_of_rep rep = λ c known. rep.flags.tests c known
+
+-- A state that matches, with `x30` and the vector registers as they were and flags that agree.
+pub represents_new : {s s' : V.Core} {n n' : Core64} → F.Represents s n → Matches s' n'
+    → n'.register A.X30 ≡ n.register A.X30 → ((x : Xmm) → n'.vector (L.float x) ≡ n.vector (L.float x))
+    → FlagsAgree s'.flags n'.flags → s'.xmm ≡ s.xmm → s'.link ≡ s.link
+    → F.Represents s' n'
+represents_new rep matches keeps_link keeps_vector agree xmm link = record {
+  registers = matches.registers;
+  xmm = λ x. keeps_vector x ∙ rep.xmm x ∙ rw (xmm) refl;
+  link = keeps_link ∙ rep.link ∙ rw (link) refl;
+  flags = agrees_of agree;
+  bytes = matches.bytes;
+}
+
+pub not_link : (r : Register) → eqb (number (real r)) 30 ≡ false
+not_link r = grind_qf
+
+pub untouched_link : (r : Register) → touch (real r) (number A.X30) ≡ false
+untouched_link r = grind_qf (not_link r)
+
+pub after_flagged : (left : Register) {s s' : V.Core} {n n' : Core64} → F.Represents s n
+    → Flagged (touch (real left)) s' n n' → s'.xmm ≡ s.xmm → s'.link ≡ s.link
+    → F.Represents s' n'
+after_flagged left rep done xmm link =
+    represents_new rep done.matches (done.registers A.X30 (untouched_link left))
+      (λ x. rw (done.vector) refl) done.flags xmm link
+
+-- The flags are those that were, and the virtual ones are either those or unknown.
+pub after_lowered : {touched : ℕ → Bool} {s s' : V.Core} {n n' : Core64} → F.Represents s n
+    → Lowered touched s' n n' → touched (number A.X30) ≡ false → FlagsAgree s'.flags n.flags
+    → s'.xmm ≡ s.xmm → s'.link ≡ s.link
+    → F.Represents s' n'
+after_lowered rep done keeps_link agree xmm link =
+    represents_new rep done.matches (done.outside.registers A.X30 keeps_link)
+      (λ x. rw (done.outside.vector) refl) (rw (done.outside.flags) agree) xmm link
+
+pub index_not_sp : (r : Register) → is_rsp r ≡ false → is_sp (real r) ≡ false
+index_not_sp r h =
+    let other : not (is_rsp r) ≡ true = rw (h) refl in
+    not_sp_of r other
+
+pub small_source : (src : Source) → SourceInRange src → SourceSmall src
+small_source (Reg r) h = tt
+small_source (Mem a) h = small_of_i32 a.offset h
+small_source (Imm d) h = small_of_i32 d h
+small_source (Indexed ix) h = (small_of_i32 ix.offset h.0, index_not_sp ix.index h.2)
+
+pub source_fine : (src : Source) {s : V.Core} {n : Core64} → F.Represents s n → s.register Rsp % 16 ≡ 0
+    → StackFine src n
+source_fine (Reg r) rep stack = tt
+source_fine (Mem a) rep stack = base_ok_of a.base rep stack
+source_fine (Imm d) rep stack = tt
+source_fine (Indexed ix) rep stack = base_ok_of ix.base rep stack
+
+-- What `CanExecute` asks of an instruction whose destination is `rsp`, without the alignment of the
+-- new value.
+pub base_of : (b : Bool) {Base : Type 0} {word : ℕ} → V.OnStack b Base word → Base
+base_of false h = h
+base_of true h = h.0
+
+pub source_may : (src : Source) (s : V.Core) (readable writable : (address : ℕ) → Bool)
+    → Allows (plain readable writable) (V.source_access src s)
+    → SourceMay (plain readable writable) src s
+source_may (Reg r) s readable writable h = tt
+source_may (Mem a) s readable writable h = h
+source_may (Imm d) s readable writable h = tt
+source_may (Indexed ix) s readable writable h = (h, tt)
+
+-- ## `Alu`
+
+pub nonempty_after : (xs : List A.Instruction) {ys : List A.Instruction} → Nonempty ys → Nonempty (xs ++ ys)
+nonempty_after [] h = h
+nonempty_after (x ∷ xs) h = tt
+
+pub registers_nonempty : (op : AluOp) (left : Register) (src : Source) → Nonempty (L.alu_registers op left src)
+registers_nonempty op left src = nonempty_after _ (last_nonempty (L.is_compare op))
+  where
+    last_nonempty : (b : Bool)
+        → Nonempty (cond b [ A.Alu A.SubFlags A.Zr (L.copy (real left)) (operand src) ]
+            ([ A.Alu (L.machine_op op) (L.copy (real left)) (L.copy (real left)) (operand src) ]
+              ++ L.sets_test op [ A.Alu A.AndFlags A.Zr (L.copy (real left)) (L.copy (real left)) ]
+              ++ cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []))
+    last_nonempty true = tt
+    last_nonempty false = tt
+
+pub of_code : (code : List A.Instruction) {j : A.Instruction} → code ≡ j ∷ [] → Nonempty code
+of_code code e = rw (e) tt
+
+pub held_nonempty : (op : AluOp) (d : A.Register) (number : ℤ) (code : List A.Instruction)
+    → L.immediate true op d number ≡ some code → Nonempty code
+held_nonempty AluOp.Add d number code found = of_code _ (held AluOp.Add d true number code found).is_code
+held_nonempty AluOp.Sub d number code found = of_code _ (held AluOp.Sub d false number code found).is_code
+held_nonempty AluOp.Cmp d number code found = of_code _ (held AluOp.Cmp d false number code found).is_code
+held_nonempty Adc d number code found = absurd (grind found)
+held_nonempty Sbb d number code found = absurd (grind found)
+held_nonempty AluOp.And d number code found = absurd (grind found)
+held_nonempty AluOp.Or d number code found = absurd (grind found)
+held_nonempty AluOp.Xor d number code found = absurd (grind found)
+
+pub alu_nonempty : (op : AluOp) (left : Register) (src : Source) → Nonempty (L.alu op left src)
+alu_nonempty op left (Imm d) =
+    elim (on_option (L.immediate true op (real left) d)) [
+      | inl h ↦ rw (h.1) (held_nonempty op (real left) d h.0 h.1)
+      | inr h ↦ rw (h) (registers_nonempty op left (Imm d))
+    ]
+  where
+    on_option : (o : Option (List A.Instruction))
+        → ((code : List A.Instruction) × (o ≡ some code)) ⊎ (o ≡ none)
+    on_option none = inr refl
+    on_option (some code) = inl (code, refl)
+alu_nonempty op left (Reg r) = registers_nonempty op left (Reg r)
+alu_nonempty op left (Mem a) = registers_nonempty op left (Mem a)
+alu_nonempty op left (Indexed ix) = registers_nonempty op left (Indexed ix)
+
+pub carry_known : (op : AluOp) (left : Register) (src : Source) (next : ℕ) (s : V.Core)
+    → V.CanExecute (Alu op left src) next s → CarryKnown op s.flags
+carry_known AluOp.Add left src next s can = tt
+carry_known Adc left src next s can = base_of (is_rsp left) can
+carry_known AluOp.Sub left src next s can = tt
+carry_known Sbb left src next s can = base_of (is_rsp left) can
+carry_known AluOp.And left src next s can = tt
+carry_known AluOp.Or left src next s can = tt
+carry_known AluOp.Xor left src next s can = tt
+carry_known AluOp.Cmp left src next s can = tt
+
+pub alu_keeps : (op : AluOp) (left : Register) (src : Source) (next result : ℕ) (s : V.Core)
+    → ((V.execute (Alu op left src) next result s).xmm ≡ s.xmm)
+      × ((V.execute (Alu op left src) next result s).link ≡ s.link)
+alu_keeps AluOp.Add left src next result s = (refl, refl)
+alu_keeps Adc left src next result s = (refl, refl)
+alu_keeps AluOp.Sub left src next result s = (refl, refl)
+alu_keeps Sbb left src next result s = (refl, refl)
+alu_keeps AluOp.And left src next result s = (refl, refl)
+alu_keeps AluOp.Or left src next result s = (refl, refl)
+alu_keeps AluOp.Xor left src next result s = (refl, refl)
+alu_keeps AluOp.Cmp left src next result s = (refl, refl)
+
+pub alu_on : (op : AluOp) (next : ℕ) (s : V.Core) (left : Register) (src : Source)
+    → V.destination (Alu op left src) next s ≡ next
+alu_on op next s left src = refl
+
+pub alu_runs : (op : AluOp) (left : Register) (src : Source) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Alu op left src)
+    → F.Placed at (L.lower_spec (Alu op left src)) from end → F.Starts s n
+    → V.CanExecute (Alu op left src) end s
+    → Allows (plain readable writable) (V.access_of (Alu op left src) s)
+    → F.Runs at (plain readable writable) (F.After (Alu op left src) end s) true from n
+unfolding L.lower_spec
+alu_runs op left src at from end readable writable s n in_range placed starts can allows =
+    let rep = starts.represents in
+    let small = small_source src in_range.1 in
+    let agree = flags_of_rep rep in
+    let carry = carry_known op left src end s can in
+    let done = alu_executes op left src end 0 s n (matches_of rep) (words_of starts) agree small carry in
+    let facts = alu_facts (plain readable writable) op left src s n (matches_of rep) (words_of starts) agree
+                  small carry (source_may src s readable writable allows) (source_fine src rep starts.stack) in
+    let keeps = alu_keeps op left src end 0 s in
+    run_nonempty at readable writable (L.alu op left src) (alu_nonempty op left src) from end n placed facts.0
+      (facts.1 from)
+      (F.arrived (0, tt, refl, after_flagged left rep done keeps.0 keeps.1))
+
+-- ## `Imul`, `Mul`
+
+pub imul_runs : (to : Register) (src : Source) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Imul to src)
+    → F.Placed at (L.lower_spec (Imul to src)) from end → F.Starts s n
+    → Allows (plain readable writable) (V.access_of (Imul to src) s)
+    → F.Runs at (plain readable writable) (F.After (Imul to src) end s) true from n
+unfolding L.lower_spec
+imul_runs to src at from end readable writable s n in_range placed starts allows =
+    let rep = starts.represents in
+    let small = small_source src in_range.1 in
+    let done = imul_lowered to src s n (matches_of rep) (words_of starts) small (not_sp_of to (grind_qf only in_range.0)) in
+    let facts = imul_facts (plain readable writable) to src s n (matches_of rep) (words_of starts) small
+                  (source_may src s readable writable allows) (source_fine src rep starts.stack) in
+    run_nonempty at readable writable _ (nonempty_after (operand_code src) tt) from end n placed facts.0
+      (facts.1 from)
+      (F.arrived (0, tt, refl,
+        after_lowered rep done (untouched_link to) (agree_unknown _) refl refl))
+
+pub mul_nonempty : (r : Register) → Nonempty (L.multiply r)
+mul_nonempty r = elim (on_bool (L.same (real r) (real Rdx))) [ | inl e ↦ rw (e) tt | inr e ↦ rw (e) tt ]
+
+pub mul_runs : (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Mul r) → F.Placed at (L.lower_spec (Mul r)) from end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Mul r) end s) true from n
+unfolding L.lower_spec
+mul_runs r at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let done = mul_lowered r s n (matches_of rep) (words_of starts) (not_sp_of r in_range.0) in
+    let facts = mul_facts (plain readable writable) r n in
+    run_nonempty at readable writable _ (mul_nonempty r) from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, after_lowered rep done refl (agree_unknown _) refl refl))
+
+-- ## Shifts and rotates
+
+pub shift_runs : (op : ShiftOp) (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Shift op r) → F.Placed at (L.lower_spec (Shift op r)) from end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Shift op r) end s) true from n
+unfolding L.lower_spec
+shift_runs op r at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let done = shift_lowered op r s n (matches_of rep) (words_of starts) (not_sp_of r in_range.0) in
+    let facts = shift_facts (plain readable writable) (shifting op) (real r) (real r) (real Rcx) n in
+    run_nonempty at readable writable _ tt from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, shifted op (after_lowered rep done (untouched_link r) (agree_unknown _) refl refl)))
+  where
+    shifted : (o : ShiftOp) {m : Core64}
+        → F.Represents (V.compute r (VirtualTheory.Shifts.shift_word o (s.register r) (s.register Rcx)) s) m
+        → F.Represents (V.execute (Shift o r) end 0 s) m
+    shifted Shl h = h
+    shifted Shr h = h
+    shifted Sar h = h
+
+pub shift_imm_runs : (op : ShiftOp) (r : Register) (count : ℕ) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (ShiftImm op r count) → F.Placed at (L.lower_spec (ShiftImm op r count)) from end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (ShiftImm op r count) end s) true from n
+unfolding L.lower_spec
+shift_imm_runs op r count at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let done = shift_imm_lowered op r count s n (matches_of rep) (words_of starts) (not_sp_of r in_range.0) in
+    let facts = shift_imm_facts (plain readable writable) (shifting op) (real r) (real r) count n in
+    run_nonempty at readable writable _ tt from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, shifted op (after_lowered rep done (untouched_link r) (agree_unknown _) refl refl)))
+  where
+    shifted : (o : ShiftOp) {m : Core64}
+        → F.Represents (V.compute r (VirtualTheory.Shifts.shift_word o (s.register r) count) s) m
+        → F.Represents (V.execute (ShiftImm o r count) end 0 s) m
+    shifted Shl h = h
+    shifted Shr h = h
+    shifted Sar h = h
+
+pub rorx_runs : (r : Register) (count : ℕ) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Rorx r count) → F.Placed at (L.lower_spec (Rorx r count)) from end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Rorx r count) end s) true from n
+unfolding L.lower_spec
+rorx_runs r count at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let done = rorx_lowered r count s n (matches_of rep) (words_of starts) (not_sp_of r in_range.0) in
+    let facts = shift_imm_facts (plain readable writable) A.Rotate (real r) (real r) count n in
+    run_nonempty at readable writable _ tt from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, after_lowered rep done (untouched_link r) (flags_of_rep rep) refl refl))
+
+-- ## `Set` and `Cmov`
+
+pub set_runs : (c : Condition) (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Set c r) → F.Placed at (L.lower_spec (Set c r)) from end → F.Starts s n
+    → V.CanExecute (Set c r) end s
+    → F.Runs at (plain readable writable) (F.After (Set c r) end s) true from n
+unfolding L.lower_spec
+set_runs c r at from end readable writable s n in_range placed starts can =
+    let rep = starts.represents in
+    let agree = flags_of_rep rep in
+    let done = set_lowered c r s n (matches_of rep) agree can (not_sp_of r in_range.0) in
+    let facts = set_facts (plain readable writable) c r s n agree can in
+    run_nonempty at readable writable _ tt from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, after_lowered rep done (untouched_link r) agree refl refl))
+
+pub cmov_nonempty : (c : Condition) (to from : Register) → Nonempty (L.cmov c to from)
+cmov_nonempty c to from =
+    elim (on_bool (is_sp (real to))) [
+      | inl e ↦ rw (e) tt
+      | inr e ↦
+          elim (on_bool (is_sp (real from))) [ | inl f ↦ rw (e, f) tt | inr f ↦ rw (e, f) tt ]
+    ]
+
+pub cmov_runs : (c : Condition) (to source : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (Cmov c to source)) from end → F.Starts s n
+    → V.CanExecute (Cmov c to source) end s
+    → F.Runs at (plain readable writable) (F.After (Cmov c to source) end s) true from n
+unfolding L.lower_spec
+cmov_runs c to source at from end readable writable s n placed starts can =
+    let rep = starts.represents in
+    let agree = flags_of_rep rep in
+    let known = base_of (is_rsp to) can in
+    let done = cmov_lowered c to source s n (matches_of rep) agree known in
+    let facts = cmov_facts (plain readable writable) c to source s n agree known in
+    run_nonempty at readable writable _ (cmov_nonempty c to source) from end n placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, after_lowered rep done (untouched_link to) agree refl refl))
+
+pub lowers_alu : (op : AluOp) (left : Register) (src : Source) → F.Lowers (Alu op left src)
+lowers_alu op left src = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      alu_runs op left src at from end readable writable s n in_range placed starts can allows;
+}
+
+pub lowers_imul : (to : Register) (src : Source) → F.Lowers (Imul to src)
+lowers_imul to src = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      imul_runs to src at from end readable writable s n in_range placed starts allows;
+}
+
+pub lowers_mul : (r : Register) → F.Lowers (Mul r)
+lowers_mul r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      mul_runs r at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_shift : (op : ShiftOp) (r : Register) → F.Lowers (Shift op r)
+lowers_shift op r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      shift_runs op r at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_shift_imm : (op : ShiftOp) (r : Register) (count : ℕ) → F.Lowers (ShiftImm op r count)
+lowers_shift_imm op r count = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      shift_imm_runs op r count at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_rorx : (r : Register) (count : ℕ) → F.Lowers (Rorx r count)
+lowers_rorx r count = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      rorx_runs r count at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_set : (c : Condition) (r : Register) → F.Lowers (Set c r)
+lowers_set c r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      set_runs c r at from end readable writable s n in_range placed starts can;
+}
+
+pub lowers_cmov : (c : Condition) (to source : Register) → F.Lowers (Cmov c to source)
+lowers_cmov c to source = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      cmov_runs c to source at from end readable writable s n placed starts can;
+}
+
+-- ## `Bits`
+
+pub both_not_rsp : (to source : Register) → not (is_rsp to) && not (is_rsp source) ≡ true
+    → (is_sp (real to) ≡ false) × (is_sp (real source) ≡ false)
+both_not_rsp to source h = (not_sp_of to (left_of _ _ h), not_sp_of source (right_of _ _ h))
+  where
+    left_of : (a b : Bool) → a && b ≡ true → a ≡ true
+    left_of true b h = refl
+    left_of false b h = absurd (false≢true h)
+
+    right_of : (a b : Bool) → a && b ≡ true → b ≡ true
+    right_of true b h = h
+    right_of false b h = absurd (false≢true h)
+
+pub float_is_not_v16 : (x : Xmm) → eqb (fp_number (L.float x)) 16 ≡ false
+float_is_not_v16 x = grind_qf
+
+pub popcnt_runs : (to source : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Bits Popcnt to source) → F.Placed at (L.lower_spec (Bits Popcnt to source)) from end
+    → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Bits Popcnt to source) end s) true from n
+unfolding L.lower_spec
+popcnt_runs to source at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let fine = both_not_rsp to source in_range.0 in
+    let done = popcnt_lowered to source s n (matches_of rep) (words_of starts) fine.0 fine.1 in
+    let facts = popcnt_facts (plain readable writable) to source n in
+    let after = represents_new rep done.matches (done.registers A.X30 (untouched_link to))
+                  (λ x. done.vector (L.float x) (float_is_not_v16 x)) (agree_unknown _) refl refl in
+    run_nonempty at readable writable _ tt from end n placed facts.0 (facts.1 from)
+      (F.arrived (count_low_ones 64 (s.register source), refl, refl, after))
+
+pub lzcnt_runs : (to source : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Bits Lzcnt to source) → F.Placed at (L.lower_spec (Bits Lzcnt to source)) from end
+    → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Bits Lzcnt to source) end s) true from n
+unfolding L.lower_spec F.Placed
+lzcnt_runs to source at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let fine = both_not_rsp to source in_range.0 in
+    F.step (A.Bits A.LeadingZeros (real to) (real source)) placed.0 tt tt tt
+      (λ result given.
+        let done = lzcnt_lowered to source (from + 4) result s n (matches_of rep) fine.0 fine.1 given in
+        let count : result ≡ count_leading_zeros 64 (s.register source) =
+            given ∙ rw (read_zr_of (real source) n (field_of_real source fine.1), rep.registers source) refl
+        in
+        let after = after_lowered rep done (untouched_link to) (agree_unknown _) refl refl in
+        rw (placed.1)
+          (F.arrived (count_leading_zeros 64 (s.register source), refl, refl, after)))
+
+pub tzcnt_runs : (to source : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Bits Tzcnt to source) → F.Placed at (L.lower_spec (Bits Tzcnt to source)) from end
+    → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (Bits Tzcnt to source) end s) true from n
+unfolding L.lower_spec F.Placed
+tzcnt_runs to source at from end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let fine = both_not_rsp to source in_range.0 in
+    F.step (A.Bits A.ReverseBits A.X16 (real source)) placed.0 tt tt tt
+      (λ first given.
+        F.step (A.Bits A.LeadingZeros (real to) A.X16) placed.1.0 tt tt tt
+          (λ second given2.
+            let done = tzcnt_lowered to source (from + 4) (from + 4 + 4) first second s n (matches_of rep)
+                         (words_of starts) fine.0 fine.1 given given2 in
+            let after = after_lowered rep done (untouched_link to) (agree_unknown _) refl refl in
+            rw (placed.1.1)
+              (F.arrived (count_trailing_zeros 64 (s.register source), refl, refl, after))))
+
+-- ## `Div` and `Idiv`
+
+pub eight_on : (a : ℕ) → a + 8 < 2 ^ 48 → displace a 8 ≡ a + 8
+unfolding displace Rattle.a64_assembler.specs.Loaded.sign_extend
+eight_on a h = grind
+
+pub twenty_on : (a : ℕ) → a + 20 < 2 ^ 48 → displace a 20 ≡ a + 20
+unfolding displace Rattle.a64_assembler.specs.Loaded.sign_extend
+twenty_on a h = grind
+
+pub placed_low : (j : A.Instruction) (at : N.Placement) (from : ℕ) → N.Is j at from (from + 4)
+    → from + 4 < 2 ^ 48
+placed_low j at from is = omega (is.has_text.in_user_space, is.ends)
+
+pub untouched_two : touch_two (real Rax) (real Rdx) (number A.X30) ≡ false
+untouched_two = refl
+
+pub nonzero : (w : ℕ) → ¬ (w ≡ 0) → 0 < w
+nonzero w h = omega
+
+pub cancel : (from : ℕ) → from + 4 - 4 ≡ from
+cancel from = omega
+
+pub nonzero_is : (w : ℕ) → 0 < w → eqb w 0 ≡ false
+nonzero_is w h = grind
+
+pub eight : (from : ℕ) → from + 8 ≡ from + 4 + 4
+eight from = omega
+
+pub is_negated : (w : ℕ) → eqb w (2 ^ 64 - 1) ≡ true → w ≡ V.negate 1
+is_negated w h = grind
+
+pub div_runs : (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Div r) → F.Placed at (L.lower_spec (Div r)) from end → F.Starts s n
+    → V.CanExecute (Div r) end s
+    → F.Runs at (plain readable writable) (F.After (Div r) end s) true from n
+unfolding L.lower_spec F.Placed
+div_runs r at from end readable writable s n in_range placed starts can =
+    let rep = starts.represents in
+    let fine = not_sp_of r in_range.0 in
+    let value = rep.registers r in
+    let next = placed.1.1.0 in
+    let low : from + 8 + 4 < 2 ^ 48 = omega (placed_low _ at (from + 4 + 4) next) in
+    let target : displace from 8 ≡ from + 8 = eight_on from (omega) in
+    let user : IsTarget (displace (from + 4 - 4) 8) =
+        rw (cancel from, target) (omega, omega (next.is_aligned))
+    in
+    let positive = nonzero (s.register r) can.1 in
+    F.step (A.Relative (A.BranchIfNonzero (real r)) 8) placed.0 user tt tt
+      (λ result given.
+        let goes : destination64 (A.Relative (A.BranchIfNonzero (real r)) 8) (from + 4) n ≡ from + 4 + 4 =
+            rw (read_zr_of (real r) n (field_of_real r fine), value, nonzero_is (s.register r) positive,
+                cancel from, target) (eight from)
+        in
+        let done = div_lowered r s n (matches_of rep) (words_of starts) fine can.0 positive in
+        let facts = quotient_facts (plain readable writable) A.Divide (real r) n in
+        let after = after_lowered rep done untouched_two (agree_unknown _) refl refl in
+        rw (goes)
+          (run_then at readable writable _ (from + 4 + 4) end n placed.1.1 facts.0 (facts.1 (from + 4 + 4))
+            (F.arrived (0, tt, refl, after))))
+
+-- What the checks before a signed division leave: `x16` and the flags changed, and nothing else.
+pub record Checked (n m : Core64) : Type 0 where
+  pub registers : (r : A.Register) → eqb (number r) 16 ≡ false → m.register r ≡ n.register r
+  pub words : (r : A.Register) → m.register r < 2 ^ 64
+  pub vector : m.vector ≡ n.vector
+  pub bytes : m.bytes ≡ n.bytes
+
+pub idiv_tail : (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n m : Core64)
+    → F.Represents s n → is_sp (real r) ≡ false → 0 < s.register r → Checked n m
+    → F.Placed at [ A.Mul A.DivideSigned A.X16 (real Rax) (real r),
+                    A.MulSub (real Rdx) A.X16 (real r) (real Rax),
+                    A.Mov (real Rax) A.X16 ] from end
+    → F.Runs at (plain readable writable) (F.After (Idiv r) end s) false from m
+idiv_tail r at from end readable writable s n m rep fine positive checked placed =
+    let matches : Matches s m =
+        record {
+          registers = λ x. checked.registers (real x) (real_is_not_scratch x) ∙ rep.registers x;
+          bytes = checked.bytes ∙ rep.bytes;
+        }
+    in
+    let done = idiv_lowered r s m matches checked.words fine positive in
+    let facts = quotient_facts (plain readable writable) A.DivideSigned (real r) m in
+    let after = represents_new rep done.matches
+                  (done.outside.registers A.X30 untouched_two ∙ checked.registers A.X30 refl)
+                  (λ x. rw (done.outside.vector, checked.vector) refl) (agree_unknown _) refl refl in
+    run_then at readable writable _ from end m placed facts.0 (facts.1 from)
+      (F.arrived (0, tt, refl, after))
+
+pub checked_flags : (n : Core64) (flags : Fl.Flags64) → ((r : A.Register) → n.register r < 2 ^ 64)
+    → Checked n (set_flags flags n)
+checked_flags n flags words = record {
+  registers = λ r h. refl;
+  words = words;
+  vector = refl;
+  bytes = refl;
+}
+
+pub checked_smallest : (n : Core64) (flags : Fl.Flags64) → ((r : A.Register) → n.register r < 2 ^ 64)
+    → Checked n (set_flags flags (set_register A.X16 (0x8000 * 2 ^ 48) n))
+checked_smallest n flags words = record {
+  registers = λ r h. grind_qf;
+  words = λ r. grind (words r);
+  vector = refl;
+  bytes = refl;
+}
+
+pub idiv_runs : (r : Register) (at : N.Placement) (from end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Idiv r) → F.Placed at (L.lower_spec (Idiv r)) from end → F.Starts s n
+    → V.CanExecute (Idiv r) end s
+    → F.Runs at (plain readable writable) (F.After (Idiv r) end s) true from n
+unfolding L.lower_spec F.Placed
+idiv_runs r at from end readable writable s n in_range placed starts can =
+    let rep = starts.represents in
+    let fine = not_sp_of r in_range.0 in
+    let field = field_of_real r fine in
+    let cbnz = placed.0 in
+    let cmn = placed.1.1.0 in
+    let branch = placed.1.1.1.0 in
+    let movz = placed.1.1.1.1.0 in
+    let cmp = placed.1.1.1.1.1.0 in
+    let again = placed.1.1.1.1.1.1.0 in
+    let divide = placed.1.1.1.1.1.1.1.1.0 in
+    let rest = placed.1.1.1.1.1.1.1.1 in
+    let p2 = from + 4 + 4 in
+    let p3 = p2 + 4 in
+    let p4 = p3 + 4 in
+    let p5 = p4 + 4 in
+    let p6 = p5 + 4 in
+    let p7 = p6 + 4 in
+    let p8 = p7 + 4 in
+    let low : p8 + 4 < 2 ^ 48 = placed_low _ at p8 divide in
+    let positive = nonzero (s.register r) can.1 in
+    let value = rep.registers r in
+    let divisor : C.read_sp (real r) n ≡ s.register r = read_sp_is (real r) (real_is_ordinary r) n ∙ value in
+    let skips : displace from 8 ≡ p2 = eight_on from (omega (low)) ∙ omega in
+    let first : IsTarget (displace (from + 4 - 4) 8) =
+        rw (cancel from, skips) (omega (low), omega (cmn.is_aligned))
+    in
+    F.step (A.Relative (A.BranchIfNonzero (real r)) 8) cbnz first tt tt
+      (λ result given.
+        let goes : destination64 (A.Relative (A.BranchIfNonzero (real r)) 8) (from + 4) n ≡ p2 =
+            rw (read_zr_of (real r) n field, value, nonzero_is (s.register r) positive, cancel from, skips) refl
+        in
+        let n1 = set_flags (Fl.Flags64.added 64 (s.register r) 1 0) n in
+        let compared : execute64 (A.AluImm A.AddFlags A.Zr (real r) 1 false) p3 0 n ≡ n1 =
+            rw (minus_one (real r) n field, divisor) refl
+        in
+        let far : displace p3 20 ≡ p8 = twenty_on p3 (omega (low)) ∙ omega in
+        let there : IsTarget (displace (p3 + 4 - 4) 20) =
+            rw (cancel p3, far) (omega (low), omega (divide.is_aligned))
+        in
+        let word : s.register r < 2 ^ 64 = rw (sym value) (starts.registers (real r)) in
+        rw (goes)
+          (F.step (A.AluImm A.AddFlags A.Zr (real r) 1 false) cmn tt tt tt
+            (λ result2 given2.
+              rw (compared)
+                (F.step (A.Relative (A.BranchIf A.NotEqual) 20) branch (there, refl) tt tt
+                  (λ result3 given3.
+                    elim (on_bool (eqb (s.register r) (2 ^ 64 - 1))) [
+                      | inl minus ↦
+                          let passed : destination64 (A.Relative (A.BranchIf A.NotEqual) 20) p4 n1 ≡ p4 =
+                              rw (minus_one_test (s.register r) word, minus) refl
+                          in
+                          let small = 0x8000 * 2 ^ 48 in
+                          let n2 = set_register A.X16 small n1 in
+                          let a = s.register Rax in
+                          let n3 = set_flags (Fl.Flags64.compared a small) n2 in
+                          let other : ¬ (a ≡ 2 ^ 63) =
+                              λ h. can.2 (h, is_negated (s.register r) minus)
+                          in
+                          let taken : eqb a (2 ^ 63) ≡ false = grind (other) in
+                          let near : displace p6 8 ≡ p8 = eight_on p6 (omega (low)) ∙ omega in
+                          let third : IsTarget (displace (p6 + 4 - 4) 8) =
+                              rw (cancel p6, near) (omega (low), omega (divide.is_aligned))
+                          in
+                          let moved : execute64 (A.MovZero A.X16 0x8000 3) p5 0 n1 ≡ n2 = refl in
+                          let ordered : execute64 (A.Alu A.SubFlags A.Zr (real Rax) A.X16) p6 0 n2 ≡ n3 =
+                              rw (rep.registers Rax) refl
+                          in
+                          rw (passed)
+                            (F.step (A.MovZero A.X16 0x8000 3) movz tt tt tt
+                              (λ result4 given4.
+                                rw (moved)
+                                  (F.step (A.Alu A.SubFlags A.Zr (real Rax) A.X16) cmp tt tt tt
+                                    (λ result5 given5.
+                                      rw (ordered)
+                                        (F.step (A.Relative (A.BranchIf A.NotEqual) 8) again (third, refl) tt tt
+                                          (λ result6 given6.
+                                            let jumps : destination64 (A.Relative (A.BranchIf A.NotEqual) 8) p7 n3
+                                                  ≡ p8 =
+                                                rw (minimum a, taken, cancel p6, near) refl
+                                            in
+                                            rw (jumps)
+                                              (idiv_tail r at p8 end readable writable s n n3 rep fine positive
+                                                (checked_smallest n _ starts.registers) rest)))))))
+                      | inr other ↦
+                          let jumps : destination64 (A.Relative (A.BranchIf A.NotEqual) 20) p4 n1 ≡ p8 =
+                              rw (minus_one_test (s.register r) word, other, cancel p3, far) refl
+                          in
+                          rw (jumps)
+                            (idiv_tail r at p8 end readable writable s n n1 rep fine positive
+                              (checked_flags n _ starts.registers) rest)
+                    ])))))
+
+pub lowers_popcnt : (to source : Register) → F.Lowers (Bits Popcnt to source)
+lowers_popcnt to source = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      popcnt_runs to source at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_lzcnt : (to source : Register) → F.Lowers (Bits Lzcnt to source)
+lowers_lzcnt to source = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      lzcnt_runs to source at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_tzcnt : (to source : Register) → F.Lowers (Bits Tzcnt to source)
+lowers_tzcnt to source = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      tzcnt_runs to source at from end readable writable s n in_range placed starts;
+}
+
+pub lowers_bits : (op : BitsOp) (to source : Register) → F.Lowers (Bits op to source)
+lowers_bits BitsOp.Popcnt to source = lowers_popcnt to source
+lowers_bits BitsOp.Lzcnt to source = lowers_lzcnt to source
+lowers_bits BitsOp.Tzcnt to source = lowers_tzcnt to source
+
+pub lowers_div : (r : Register) → F.Lowers (Div r)
+lowers_div r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      div_runs r at from end readable writable s n in_range placed starts can;
+}
+
+pub lowers_idiv : (r : Register) → F.Lowers (Idiv r)
+lowers_idiv r = record {
+  runs = λ at from end readable writable s n in_range placed user starts can allows.
+      idiv_runs r at from end readable writable s n in_range placed starts can;
+}

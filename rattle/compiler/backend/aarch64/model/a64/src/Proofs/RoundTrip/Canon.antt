@@ -1,0 +1,392 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instruction that comes back from a word, `canon i`, runs and accesses memory as `i` does.
+--
+-- This holds on a state whose general registers are 64-bit numbers. A shift right by a number needs it:
+-- it shares its word with a bit field extract, and the two agree only on such numbers.
+
+use A64.Step as Step
+use A64.Insn.Int as Int
+from A64.Insn.Int use alu_into
+use A64.Insn.Mem as Mem
+use A64.Insn.Atomic as Atomic
+use A64.Insn.Branch as Branch
+use A64.Insn.Float as Float
+use A64.Insn.Vector as Vector
+from A64.Insn.IntOps use shift_value
+from A64.Base use field, is_negative, shift_right_signed, sign_extend, update, wrap
+from A64.Registers use effective, read_sp, read_zr, read_vec, write_sp, write_zr
+from A64.State use Outcome, State, load_bytes, set_vec, advance, faulted, stepped, unmodelled
+from A64.Proofs.RoundTrip.Basics use bool_cases, fp_of_number
+from A64.Proofs.RoundTrip.Range use Fits, canon
+from A64.Proofs.RoundTrip.Places use Regs
+from Rattle.a64_assembler.specs.Encoding use fp_number, reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Add, AddFlags, Alu, AluOp, AluImm, AluShifted, Zr, AddCarry, AddCarryFlags, And, AndFlags, Bits16, Bits32, Bits64, Bits8, FAbs,
+    FAdd, FDiv, FMax, FMin, FMul, FNegate, FRound, FSqrt, FSub, Float, Fp, Instruction, Left, LoadSigned,
+    BitfieldExtract, Mov, MoveVector, MulAdd, MulAdd32, Load, Mul, Mul32, Multiply, Or, Register, Right, RightSigned, ShiftImm, ShiftImm32, SignExtend, Sub,
+    SubBorrow, SubBorrowFlags, Shift, SubFlags, VectorBits, VectorOr, Xor, ZeroExtend
+from Prim.Native.Nat use bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_or_self, two-pow-pos, zero-bit_or
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-add, mul-le-mul_right, mul-add-div, mul_comm, pow-add
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The general registers are 64-bit numbers.
+abbrev pub Words : State → Type 0
+Words s = (n : ℕ) → s.x n < 2 ^ 64
+
+-- ## A write takes the low 64 bits of the number
+
+pub sp_value : (r : Register) (u v : ℕ) (s : State) → wrap u ≡ wrap v → write_sp r u s ≡ write_sp r v s
+sp_value r u v s h =
+    ap (λ w. cond (eqb (reg_field r) 31) (record s { sp = w }) (record s { x = update s.x (reg_field r) w })) h
+
+pub zr_value : (r : Register) (u v : ℕ) (s : State) → wrap u ≡ wrap v → write_zr r u s ≡ write_zr r v s
+zr_value r u v s h =
+    ap (λ w. cond (eqb (reg_field r) 31) s (record s { x = update s.x (reg_field r) w })) h
+
+-- A read of a state of such registers is a 64-bit number.
+pub read_word : (r : Register) (s : State) → Words s → read_zr r s < 2 ^ 64
+read_word r s w = grind_qf (w (reg_field r))
+
+-- ## The shift right that keeps the sign is a bit field extract
+
+pub split : (s : ℕ) → s < 64 → 2 ^ 64 ≡ 2 ^ s * 2 ^ (64 - s)
+split s h =
+    let e : s + (64 - s) ≡ 64 = omega in
+    sym (ap (λ n. 2 ^ n) e) ∙ pow-add 2 s (64 - s)
+
+pub quotient_lt : (a s : ℕ) → a < 2 ^ 64 → s < 64 → a / 2 ^ s < 2 ^ (64 - s)
+quotient_lt a s ha hs =
+    (div-lt_iff_lt-mul (two-pow-pos s)).1 (omega only (ha, split s hs, mul_comm (2 ^ (64 - s)) (2 ^ s)))
+
+-- The complement of `a` in 64 bits, divided, is the complement of the quotient.
+pub complement_div : (a p r : ℕ) → 0 < p → p * r ≡ 2 ^ 64 → a / p < r → (2 ^ 64 - 1 - a) / p ≡ r - 1 - a / p
+complement_div a p r pos whole small =
+    let q = a / p in
+    let t = a % p in
+    let t_lt : t < p = mod-lt a pos in
+    let parts : p * q + t ≡ a = omega in
+    let rest : r ≡ (r - 1 - q) + (q + 1) = omega only (small) in
+    let spread : p * r ≡ p * (r - 1 - q) + (p * q + p * 1) =
+        ap (λ n. p * n) rest ∙ mul-add p (r - 1 - q) (q + 1) ∙ ap (λ n. p * (r - 1 - q) + n) (mul-add p q 1) in
+    let same : 2 ^ 64 - 1 - a ≡ p * (r - 1 - q) + (p - 1 - t) = omega only (parts, spread, whole, t_lt) in
+    ap (λ n. n / p) same ∙ mul-add-div pos (r - 1 - q) (p - 1 - t)
+      ∙ omega only (div-eq_of_lt {n = p - 1 - t} {m = p} (omega only (pos)))
+
+pub sar_extract : (a s : ℕ) → a < 2 ^ 64 → s < 64
+    → shift_right_signed 64 a s ≡ sign_extend (64 - s) (field a s (64 - s))
+unfolding shift_right_signed
+sar_extract a s ha hs =
+    let p = 2 ^ s in
+    let r = 2 ^ (64 - s) in
+    let h = 2 ^ (63 - s) in
+    let q = a / p in
+    let whole : p * r ≡ 2 ^ 64 = sym (split s hs) in
+    let q_lt : q < r = quotient_lt a s ha hs in
+    let le_whole : r ≤ 2 ^ 64 = omega only (mul-le-mul_right r (two-pow-pos s), whole) in
+    let e : suc (63 - s) ≡ 64 - s = omega in
+    let halves : r ≡ 2 * h = sym (ap (λ n. 2 ^ n) e) ∙ grind_qf in
+    let e2 : s + (63 - s) ≡ 63 = omega in
+    let half : h * p ≡ 2 ^ 63 = mul_comm h p ∙ sym (pow-add 2 s (63 - s)) ∙ ap (λ n. 2 ^ n) e2 in
+    let width : 64 - s - 1 ≡ 63 - s = omega in
+    let extracted : field a s (64 - s) ≡ q = mod-eq_of_lt q_lt in
+    let small : a % 2 ^ 64 ≡ a = mod-eq_of_lt ha in
+    let amount : s % 64 ≡ s = mod-eq_of_lt hs in
+    let sign : is_negative (64 - s) q ≡ is_negative 64 a =
+        let top : is_negative (64 - s) q ≡ leb h q =
+            ap (λ n. leb (2 ^ n) (q % r)) width ∙ ap (λ n. leb h n) (mod-eq_of_lt q_lt) in
+        let low : is_negative 64 a ≡ leb (2 ^ 63) a = ap (λ n. leb (2 ^ 63) n) small in
+        let iff = le-div_iff_mul-le {k = p} {x = h} {y = a} (two-pow-pos s) in
+        let both : leb h q ≡ leb (2 ^ 63) a = grind (iff.0, iff.1, half) in
+        top ∙ both ∙ sym low in
+    elim (bool_cases (is_negative 64 a)) [
+      | inl is_neg ↦
+          let left : shift_right_signed 64 a s ≡ 2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / p =
+              ap (λ b. cond b (2 ^ 64 - 1 - (2 ^ 64 - 1 - a % 2 ^ 64) / 2 ^ (s % 64)) ((a % 2 ^ 64) / 2 ^ (s % 64))) is_neg
+                ∙ (λ i. 2 ^ 64 - 1 - (2 ^ 64 - 1 - small i) / 2 ^ (amount i)) in
+          let right : sign_extend (64 - s) q ≡ wrap (q % r + 2 ^ 64 - r) =
+              ap (λ b. cond b (wrap (q % r + 2 ^ 64 - r)) (q % r)) (sign ∙ is_neg) in
+          let inside : q % r + 2 ^ 64 - r < 2 ^ 64 = omega only (mod-eq_of_lt q_lt, q_lt) in
+          left ∙ ap (λ n. 2 ^ 64 - 1 - n) (complement_div a p r (two-pow-pos s) whole q_lt)
+            ∙ omega only (q_lt, mod-eq_of_lt q_lt, mod-eq_of_lt inside, halves, two-pow-pos (64 - s), le_whole)
+            ∙ sym right ∙ ap (sign_extend (64 - s)) (sym extracted)
+      | inr not_neg ↦
+          let left : shift_right_signed 64 a s ≡ q =
+              ap (λ b. cond b (2 ^ 64 - 1 - (2 ^ 64 - 1 - a % 2 ^ 64) / 2 ^ (s % 64)) ((a % 2 ^ 64) / 2 ^ (s % 64))) not_neg
+                ∙ (λ i. small i / 2 ^ (amount i)) in
+          let right : sign_extend (64 - s) q ≡ q % r =
+              ap (λ b. cond b (wrap (q % r + 2 ^ 64 - r)) (q % r)) (sign ∙ not_neg) in
+          left ∙ sym (mod-eq_of_lt q_lt) ∙ sym right ∙ ap (sign_extend (64 - s)) (sym extracted)
+    ]
+
+-- ## The instructions that share a word
+
+-- ## The step of an instruction of `Insn/Int`
+
+pub int_step : (i : Instruction) (s : State) (o : Outcome) → Int.exec i s ≡ some o → Step.exec i s ≡ o
+int_step i s o h =
+    ap
+      (λ x. elim
+        (Step.orelse x (
+          Step.orelse (Mem.exec i s) (
+          Step.orelse (Atomic.exec i s) (
+          Step.orelse (Branch.exec i s) (
+          Step.orelse (Float.exec i s) (Vector.exec i s))))))
+        [
+          | some outcome ↦ outcome
+          | none ↦ faulted unmodelled
+        ])
+      h
+
+pub sign_extend_64 : (a : ℕ) → wrap (sign_extend 64 a) ≡ a % 2 ^ 64
+sign_extend_64 a =
+    elim (bool_cases (is_negative 64 a)) [
+      | inl is_neg ↦
+          ap (λ b. wrap (cond b (wrap (a % 2 ^ 64 + 2 ^ 64 - 2 ^ 64)) (a % 2 ^ 64))) is_neg ∙ omega
+      | inr not_neg ↦
+          ap (λ b. wrap (cond b (wrap (a % 2 ^ 64 + 2 ^ 64 - 2 ^ 64)) (a % 2 ^ 64))) not_neg ∙ omega
+    ]
+
+-- A shift of nothing is the operation on the registers as they are.
+pub shifted_zero : (op : AluOp) (d n m : Register) (s : State) → Words s
+    → Step.exec (AluShifted op d n m 0) s ≡ Step.exec (Alu op d n m) s
+shifted_zero Add d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 Add (write_zr d) (read_zr n s) v s))) same
+shifted_zero AddFlags d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 AddFlags (write_zr d) (read_zr n s) v s))) same
+shifted_zero Sub d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 Sub (write_zr d) (read_zr n s) v s))) same
+shifted_zero SubFlags d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 SubFlags (write_zr d) (read_zr n s) v s))) same
+shifted_zero AddCarry d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 AddCarry (write_zr d) (read_zr n s) v s))) same
+shifted_zero AddCarryFlags d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 AddCarryFlags (write_zr d) (read_zr n s) v s))) same
+shifted_zero SubBorrow d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 SubBorrow (write_zr d) (read_zr n s) v s))) same
+shifted_zero SubBorrowFlags d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 SubBorrowFlags (write_zr d) (read_zr n s) v s))) same
+shifted_zero And d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 And (write_zr d) (read_zr n s) v s))) same
+shifted_zero AndFlags d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 AndFlags (write_zr d) (read_zr n s) v s))) same
+shifted_zero Or d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 Or (write_zr d) (read_zr n s) v s))) same
+shifted_zero Xor d n m s w =
+    let same : wrap (read_zr m s * 2 ^ 0) ≡ read_zr m s = mod-eq_of_lt (omega only (read_word m s w)) ∙ omega in
+    ap (λ v. stepped (advance (alu_into 64 Xor (write_zr d) (read_zr n s) v s))) same
+
+-- The general case of a shift by a number: the two instructions write the two values.
+pub writes : (i j : Instruction) (d : Register) (u v : ℕ) (s : State)
+    → Int.exec i s ≡ some (stepped (advance (write_zr d u s)))
+    → Int.exec j s ≡ some (stepped (advance (write_zr d v s)))
+    → wrap u ≡ wrap v
+    → Step.exec i s ≡ Step.exec j s
+writes i j d u v s hi hj same =
+    int_step i s _ hi ∙ ap (λ t. stepped (advance t)) (zr_value d u v s same) ∙ sym (int_step j s _ hj)
+
+pub same_exec : (i : Instruction) → Fits i → Regs i → (s : State) → Words s
+    → Step.exec (canon i) s ≡ Step.exec i s
+same_exec (Mov d n) h hr s w =
+    elim (bool_cases (eqb (reg_field d) 31 || eqb (reg_field n) 31)) [
+      | inl sp ↦
+          let taken : canon (Mov d n) ≡ AluImm Add d n 0 false =
+              ap (λ b. cond b (AluImm Add d n 0 false) (Alu Or d Zr n)) sp in
+          ap (λ i. Step.exec i s) taken
+            ∙ ap (λ t. stepped (advance t)) (sp_value d ((read_sp n s + 0) % 2 ^ 64) (read_sp n s) s (omega))
+      | inr plain ↦
+          let taken : canon (Mov d n) ≡ Alu Or d Zr n =
+              ap (λ b. cond b (AluImm Add d n 0 false) (Alu Or d Zr n)) plain in
+          let not_d : eqb (reg_field d) 31 ≡ false = grind_qf only (plain) in
+          let not_n : eqb (reg_field n) 31 ≡ false = grind_qf only (plain) in
+          let read : read_zr n s ≡ read_sp n s = grind_qf only (not_n) in
+          let written : (v : ℕ) → write_zr d v s ≡ write_sp d v s = λ v. grind_qf only (not_d) in
+          ap (λ i. Step.exec i s) taken
+            ∙ ap (λ t. stepped (advance t))
+              (ap (λ v. write_zr d v s) (zero-bit_or (read_zr n s) ∙ read) ∙ written (read_sp n s))
+    ]
+same_exec (AluShifted op d n m amount) h hr s w =
+    elim (bool_cases (eqb amount 0)) [
+      | inl zero_amount ↦
+          let zero_is : amount ≡ 0 = grind_qf only (zero_amount) in
+          ap (λ i. Step.exec i s)
+              (ap (λ b. cond b (Alu op d n m) (AluShifted op d n m amount)) zero_amount)
+            ∙ sym (shifted_zero op d n m s w)
+            ∙ ap (λ k. Step.exec (AluShifted op d n m k) s) (sym zero_is)
+      | inr other ↦
+          ap (λ i. Step.exec i s)
+            (ap (λ b. cond b (Alu op d n m) (AluShifted op d n m amount)) other)
+    ]
+same_exec (Mul Multiply d n m) h hr s w =
+    ap (λ t. stepped (advance t))
+      (zr_value d (wrap (read_zr Zr s + read_zr n s * read_zr m s)) (read_zr n s * read_zr m s % 2 ^ 64) s (omega))
+same_exec (Mul32 Multiply d n m) h hr s w =
+    let a = read_zr n s % 2 ^ 32 in
+    let b = read_zr m s % 2 ^ 32 in
+    ap (λ t. stepped (advance t))
+      (zr_value d ((read_zr Zr s % 2 ^ 32 + a * b) % 2 ^ 32) (a * b % 2 ^ 32) s (omega))
+same_exec (ShiftImm Left d n amount) h hr s w =
+    elim (bool_cases (eqb amount 0)) [
+      | inl zero_amount ↦
+          let zero_is : amount ≡ 0 = grind_qf only (zero_amount) in
+          let a = read_zr n s in
+          ap (λ i. Step.exec i s)
+              (ap (λ b. cond b (BitfieldExtract d n 0 64 false) (ShiftImm Left d n amount)) zero_amount)
+            ∙ writes (BitfieldExtract d n 0 64 false) (ShiftImm Left d n 0) d (field a 0 64)
+                (shift_value 64 Left a 0) s refl refl (omega)
+            ∙ ap (λ k. Step.exec (ShiftImm Left d n k) s) (sym zero_is)
+      | inr other ↦
+          ap (λ i. Step.exec i s)
+            (ap (λ b. cond b (BitfieldExtract d n 0 64 false) (ShiftImm Left d n amount)) other)
+    ]
+same_exec (ShiftImm Right d n amount) h hr s w =
+    let a = read_zr n s in
+    let extracted : field a amount (64 - amount) ≡ a / 2 ^ amount =
+        mod-eq_of_lt (quotient_lt a amount (read_word n s w) h) in
+    let kept : amount % 64 ≡ amount = mod-eq_of_lt h in
+    let takes : Int.fits amount (64 - amount) ≡ true = grind_qf only (h) in
+    let shifts : ltb amount 64 ≡ true = grind_qf only (h) in
+    writes (BitfieldExtract d n amount (64 - amount) false) (ShiftImm Right d n amount) d
+      (field a amount (64 - amount)) (shift_value 64 Right a amount) s
+      (ap (λ c. cond c (Int.next (write_zr d (field a amount (64 - amount)) s)) Int.nonexistent) takes)
+      (ap (λ c. cond c (Int.next (write_zr d (shift_value 64 Right a amount) s)) Int.nonexistent) shifts)
+      (ap wrap (extracted ∙ ap (λ k. a / 2 ^ k) (sym kept)))
+same_exec (ShiftImm RightSigned d n amount) h hr s w =
+    let a = read_zr n s in
+    let x = sign_extend (64 - amount) (field a amount (64 - amount)) in
+    let takes : Int.fits amount (64 - amount) ≡ true = grind_qf only (h) in
+    let shifts : ltb amount 64 ≡ true = grind_qf only (h) in
+    writes (BitfieldExtract d n amount (64 - amount) true) (ShiftImm RightSigned d n amount) d
+      x (shift_value 64 RightSigned a amount) s
+      (ap (λ c. cond c (Int.next (write_zr d x s)) Int.nonexistent) takes)
+      (ap (λ c. cond c (Int.next (write_zr d (shift_value 64 RightSigned a amount) s)) Int.nonexistent) shifts)
+      (ap wrap (sym (sar_extract a amount (read_word n s w) h)))
+same_exec (ShiftImm32 Left d n amount) h hr s w =
+    elim (bool_cases (eqb amount 0)) [
+      | inl zero_amount ↦
+          let zero_is : amount ≡ 0 = grind_qf only (zero_amount) in
+          let a = read_zr n s % 2 ^ 32 in
+          ap (λ i. Step.exec i s)
+              (ap (λ b. cond b (ShiftImm32 Right d n 0) (ShiftImm32 Left d n amount)) zero_amount)
+            ∙ writes (ShiftImm32 Right d n 0) (ShiftImm32 Left d n 0) d (shift_value 32 Right a 0)
+                (shift_value 32 Left a 0) s refl refl (omega)
+            ∙ ap (λ k. Step.exec (ShiftImm32 Left d n k) s) (sym zero_is)
+      | inr other ↦
+          ap (λ i. Step.exec i s)
+            (ap (λ b. cond b (ShiftImm32 Right d n 0) (ShiftImm32 Left d n amount)) other)
+    ]
+same_exec (ZeroExtend d n Bits64) h hr s w =
+    let a = read_zr n s in
+    ap (λ t. stepped (advance t))
+      (zr_value d (bit_or 0 a) (a % 2 ^ 64) s (ap wrap (zero-bit_or a) ∙ omega))
+same_exec (ZeroExtend d n Bits32) h hr s w =
+    let a = read_zr n s % 2 ^ 32 in
+    ap (λ t. stepped (advance t)) (ap (λ v. write_zr d v s) (zero-bit_or a))
+same_exec (SignExtend d n Bits64) h hr s w =
+    let a = read_zr n s in
+    ap (λ t. stepped (advance t))
+      (zr_value d (bit_or 0 a) (sign_extend 64 a) s
+        (ap wrap (zero-bit_or a) ∙ sym (sign_extend_64 a)))
+same_exec (SignExtend d n Bits32) h hr s w =
+    let a = read_zr n s in
+    let low : field a 0 32 ≡ a % 2 ^ 32 = omega in
+    let twice : (a % 2 ^ 32) % 2 ^ 32 ≡ a % 2 ^ 32 = omega in
+    let again : sign_extend 32 (a % 2 ^ 32) ≡ sign_extend 32 a =
+        ap (λ x. cond (leb (2 ^ 31) x) (wrap (x + 2 ^ 64 - 2 ^ 32)) x) twice in
+    ap (λ t. stepped (advance t)) (ap (λ v. write_zr d v s) (ap (sign_extend 32) low ∙ again))
+same_exec (SignExtend d n Bits16) h hr s w =
+    let a = read_zr n s in
+    let low : field a 0 16 ≡ a % 2 ^ 16 = omega in
+    let twice : (a % 2 ^ 16) % 2 ^ 16 ≡ a % 2 ^ 16 = omega in
+    let again : sign_extend 16 (a % 2 ^ 16) ≡ sign_extend 16 a =
+        ap (λ x. cond (leb (2 ^ 15) x) (wrap (x + 2 ^ 64 - 2 ^ 16)) x) twice in
+    ap (λ t. stepped (advance t)) (ap (λ v. write_zr d v s) (ap (sign_extend 16) low ∙ again))
+same_exec (SignExtend d n Bits8) h hr s w =
+    let a = read_zr n s in
+    let low : field a 0 8 ≡ a % 2 ^ 8 = omega in
+    let twice : (a % 2 ^ 8) % 2 ^ 8 ≡ a % 2 ^ 8 = omega in
+    let again : sign_extend 8 (a % 2 ^ 8) ≡ sign_extend 8 a =
+        ap (λ x. cond (leb (2 ^ 7) x) (wrap (x + 2 ^ 64 - 2 ^ 8)) x) twice in
+    ap (λ t. stepped (advance t)) (ap (λ v. write_zr d v s) (ap (sign_extend 8) low ∙ again))
+same_exec (LoadSigned Bits64 t a) h hr s w =
+    let v = load_bytes 8 (effective a s) s in
+    ap (λ st. Mem.guarded a.base s (stepped (advance st)))
+      (zr_value t v (sign_extend 64 v) s (sym (sign_extend_64 v)))
+same_exec (Float FAbs p d n m) h hr s w = refl
+same_exec (Float FNegate p d n m) h hr s w = refl
+same_exec (Float FSqrt p d n m) h hr s w = refl
+same_exec (Float (FRound to) p d n m) h hr s w = refl
+same_exec (VectorBits VectorOr d n m) h hr s w =
+    elim (bool_cases (eqb (fp_number n) (fp_number m))) [
+      | inl one ↦
+          let numbers : fp_number n ≡ fp_number m = grind_qf only (one) in
+          let same : n ≡ m = grind_qf only (numbers, fp_of_number n, fp_of_number m) in
+          ap (λ i. Step.exec i s)
+              (ap (λ b. cond b (MoveVector d n) (VectorBits VectorOr d n m)) one)
+            ∙ ap (λ v. stepped (advance (set_vec (fp_number d) v s))) (sym (bit_or_self (read_vec n s)))
+            ∙ ap (λ k. Step.exec (VectorBits VectorOr d n k) s) same
+      | inr two ↦
+          ap (λ i. Step.exec i s)
+            (ap (λ b. cond b (MoveVector d n) (VectorBits VectorOr d n m)) two)
+    ]
+same_exec i h hr s w = refl
+
+pub same_access : (i : Instruction) → (s : State) → Step.access_of (canon i) s ≡ Step.access_of i s
+same_access (Mov d n) s =
+    elim (bool_cases (eqb (reg_field d) 31 || eqb (reg_field n) 31)) [
+      | inl yes_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (AluImm Add d n 0 false) (Alu Or d Zr n)) yes_case)
+      | inr no_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (AluImm Add d n 0 false) (Alu Or d Zr n)) no_case)
+    ]
+same_access (AluShifted op d n m amount) s =
+    elim (bool_cases (eqb amount 0)) [
+      | inl yes_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (Alu op d n m) (AluShifted op d n m amount)) yes_case)
+      | inr no_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (Alu op d n m) (AluShifted op d n m amount)) no_case)
+    ]
+same_access (ShiftImm Left d n amount) s =
+    elim (bool_cases (eqb amount 0)) [
+      | inl yes_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (BitfieldExtract d n 0 64 false) (ShiftImm Left d n amount)) yes_case)
+      | inr no_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (BitfieldExtract d n 0 64 false) (ShiftImm Left d n amount)) no_case)
+    ]
+same_access (ShiftImm32 Left d n amount) s =
+    elim (bool_cases (eqb amount 0)) [
+      | inl yes_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (ShiftImm32 Right d n 0) (ShiftImm32 Left d n amount)) yes_case)
+      | inr no_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (ShiftImm32 Right d n 0) (ShiftImm32 Left d n amount)) no_case)
+    ]
+same_access (VectorBits VectorOr d n m) s =
+    elim (bool_cases (eqb (fp_number n) (fp_number m))) [
+      | inl yes_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (MoveVector d n) (VectorBits VectorOr d n m)) yes_case)
+      | inr no_case ↦ ap (λ i. Step.access_of i s) (ap (λ b. cond b (MoveVector d n) (VectorBits VectorOr d n m)) no_case)
+    ]
+same_access (Mul Multiply d n m) s = refl
+same_access (Mul32 Multiply d n m) s = refl
+same_access (ShiftImm Right d n amount) s = refl
+same_access (ShiftImm RightSigned d n amount) s = refl
+same_access (ZeroExtend d n Bits64) s = refl
+same_access (ZeroExtend d n Bits32) s = refl
+same_access (SignExtend d n Bits64) s = refl
+same_access (SignExtend d n Bits32) s = refl
+same_access (SignExtend d n Bits16) s = refl
+same_access (SignExtend d n Bits8) s = refl
+same_access (LoadSigned Bits64 t a) s = refl
+same_access (Float FAbs p d n m) s = refl
+same_access (Float FNegate p d n m) s = refl
+same_access (Float FSqrt p d n m) s = refl
+same_access (Float (FRound to) p d n m) s = refl
+same_access i s = refl

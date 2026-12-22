@@ -1,0 +1,550 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What our AArch64 instructions do, on a machine that is much smaller than the model in `A64`.
+--
+-- It is the analogue of `x86/assembler/specs/Machine.antt`, and it isn't trusted: `Follows64` says what is
+-- proved of the model. `execute64`, `CanExecute64`, `MayGive64`, `access_of64` and `destination64` have
+-- the shapes of x86's `execute`, `CanExecute`, `MayGive`, `access_of` and `destination`. An instruction
+-- ends at `next`, so it starts at `next - 4`, which is where a distance in a branch is from.
+
+pub from A64.Insn.FloatLib use
+    direction, format_of, larger, other_precision, signed_of, smaller, word_of_integer
+from A64Small.Core64 use
+    Core64, IsUserAddress, StackOk, bit, bit_count, byte_count, displace, effective, float_bits,
+    float_bytes, index_address, is_negative, load, negate, read_sp, read_zr, rotate_right,
+    set_bytes, set_flags, set_halves, set_register, set_tpidr, set_vector, set_vector128,
+    shift_right_signed, sign_extend, vector128, wrap, write_sp, write_zr
+from A64.Insn.Vector use combined
+from A64Small.Flags64 use
+    Flags64, added, compared, compared32, compared_floats, invert_bits, is_known, masked, test
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use number as register_number
+from Rattle.a64_assembler.specs.Instructions use
+    LoadVector, MoveVector, StoreVector, VectorBits,
+    AboveOrEqual, Add, AddBytes, AddCarry, AddCarryFlags, AddFlags, Address, Alu, Alu32, AluImm,
+    AluImm32, AluOp, AluShifted, And, AndFlags, Atomic, AtomicOp, Barrier, BitfieldExtract,
+    BitfieldInsert, Bits, BitsOn32, Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink,
+    CallIndirect, CompareSwap, CountBytes, Divide, DivideSigned, FAbs, FAdd, FDiv, FMax,
+    FMin, FMul, FNegate, FRound, FSqrt, FSub, FetchAdd, FetchClear, FetchSet, FetchXor, Float,
+    FloatCompare, FloatMove, FloatMulAdd, FloatOp, FloatToFloat, FloatToInt, FloatToInt32, FromFp,
+    Instruction, IntToFloat, IntToFloat32, JumpIndirect, LeadingZeros, Left, Load, LoadAcquire,
+    LoadAddress, LoadFp, LoadFpIndexed, LoadIndexed, LoadPage, LoadPair, LoadSigned, Mov, MovKeep,
+    MovNot, MovZero, Mul, Mul32, MulAdd, MulAdd32, MulOp, MulSub, MulSub32, Multiply, MultiplyHigh,
+    MultiplyHighSigned, Nop, Offset, Or, PairMode, Pause, PostIndex, Precision, ReadThreadPointer,
+    Register, Relative, Ret, ReverseBits, ReverseBytes, Right, RightSigned, Rotate, Select, Set, Shift, Shift32, ShiftImm, ShiftImm32, ShiftOp, SignExtend, Store, StoreFp,
+    StoreFpIndexed, StoreIndexed, StorePair, StoreRelease, Sub, SubBorrow, SubBorrowFlags, SubFlags,
+    ToFp, WriteThreadPointer, X30,
+    Xor, ZeroExtend
+from RattleFunction.Processor use Access, reads, updates, writes
+use RattleIeee.Arithmetic
+use RattleIeee.Bits as FloatBits
+use RattleIeee.Convert
+use RattleIeee.Float as Ieee
+from RattleLanguage.Bytes use range
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Words
+
+-- The words of 64 bits, signed. A division gives 0 for a divisor of 0, and the most negative number
+-- for that number over -1, as the processor does.
+abbrev pub negate_in : (bits word : ℕ) → ℕ
+negate_in bits word = (2 ^ bits - word % 2 ^ bits) % 2 ^ bits
+
+abbrev pub negate_if : (bits : ℕ) → Bool → ℕ → ℕ
+negate_if bits flips word = cond flips (negate_in bits word) word
+
+abbrev pub magnitude : (bits word : ℕ) → ℕ
+magnitude bits word = negate_if bits (is_negative bits word) word
+
+unfoldable pub signed_div : (bits a b : ℕ) → ℕ
+signed_div bits a b =
+    negate_if bits (is_negative bits a)
+      (negate_if bits (is_negative bits b) (magnitude bits a / magnitude bits b))
+
+-- The high 64 bits of the product of two signed words: that of the unsigned product, less one
+-- operand for each that is negative.
+unfoldable pub signed_high : (a b : ℕ) → ℕ
+signed_high a b =
+    wrap
+      (a * b / 2 ^ 64 + cond (is_negative 64 a) (negate b) 0 + cond (is_negative 64 b) (negate a) 0)
+
+-- The bits of a word of this many, the other way round.
+unfoldable pub reverse_bits : (width word : ℕ) → ℕ
+reverse_bits zero _ = 0
+reverse_bits (suc width) word = word % 2 * 2 ^ width + reverse_bits width (word / 2)
+
+-- The bytes of a word of this many, the other way round.
+unfoldable pub reverse_bytes : (count word : ℕ) → ℕ
+reverse_bytes zero _ = 0
+reverse_bytes (suc count) word = word % 256 * 256 ^ count + reverse_bytes count (word / 256)
+
+-- The number of ones in each of the low bytes, in the byte's place.
+unfoldable pub count_each_byte : (count word : ℕ) → ℕ
+count_each_byte zero _ = 0
+count_each_byte (suc count) word =
+    count_low_ones 8 (word % 256) + 256 * count_each_byte count (word / 256)
+
+-- The sum of the low bytes.
+unfoldable pub sum_bytes : (count word : ℕ) → ℕ
+sum_bytes zero _ = 0
+sum_bytes (suc count) word = word % 256 + sum_bytes count (word / 256)
+
+-- The word of a bit field insert: the low `width` bits of `new` go at `lsb`, and the rest of `old` stays.
+abbrev pub inserted : (old new lsb width : ℕ) → ℕ
+inserted old new lsb width =
+    old % 2 ^ lsb + old / 2 ^ (lsb + width) * 2 ^ (lsb + width) + new % 2 ^ width * 2 ^ lsb
+
+-- The address of an instruction that ends at `next`.
+abbrev pub start_of : ℕ → ℕ
+start_of next = next - 4
+
+-- `adrp`: the 4096-byte page of the instruction, moved by a distance in pages.
+abbrev pub page_of : (start offset : ℕ) → ℕ
+page_of start offset = (start / 4096 * 4096 + sign_extend 32 offset * 4096) % 2 ^ 64
+
+-- ## Floats
+
+-- The low bits of a register that a float of this precision is.
+abbrev pub float_part : Precision → (word : ℕ) → ℕ
+float_part p word = word % 2 ^ float_bits p
+
+abbrev pub float_in : Precision → (word : ℕ) → Ieee.Float
+float_in p word = FloatBits.of_bits (format_of p) (float_part p word)
+
+-- A float register holds this float, in the bits of its format and zero above them, or any NaN if it
+-- is one.
+abbrev pub HasFloat : Precision → (word : ℕ) → Ieee.Float → Type 0
+HasFloat p word x =
+    (word < 2 ^ float_bits p)
+    × cond (Ieee.is_nan x) (FloatBits.nan_bits (format_of p) word ≡ true)
+        (word ≡ FloatBits.to_bits (format_of p) x)
+
+-- A NaN operand gives a NaN. Otherwise the lesser, or the greater, and of the two zeros it is the
+-- negative one if either is, or the positive one if either is: `smaller` and `larger` of the model.
+abbrev pub float_min : (left right : Ieee.Float) → Ieee.Float
+float_min x y = cond (Ieee.is_nan x || Ieee.is_nan y) Ieee.canonical_nan (smaller x y)
+
+abbrev pub float_max : (left right : Ieee.Float) → Ieee.Float
+float_max x y = cond (Ieee.is_nan x || Ieee.is_nan y) Ieee.canonical_nan (larger x y)
+
+-- `fsqrt`, `frint*`, `fabs` and `fneg` use the first operand only. `fabs` and `fneg` only touch the
+-- sign, so `execute64` does them on the bits, and the two here are for the reader.
+abbrev pub float_operation : FloatOp → Ieee.Format → (left right : Ieee.Float) → Ieee.Float
+float_operation FAdd format x y = Arithmetic.add format x y
+float_operation FSub format x y = Arithmetic.sub format x y
+float_operation FMul format x y = Arithmetic.mul format x y
+float_operation FDiv format x y = Arithmetic.div format x y
+float_operation FMin _ x y = float_min x y
+float_operation FMax _ x y = float_max x y
+float_operation FSqrt format x _ = Arithmetic.sqrt format x
+float_operation FAbs _ x _ = Ieee.with_sign false x
+float_operation FNegate _ x _ = Ieee.neg x
+float_operation (FRound way) format x _ = Arithmetic.to_whole (direction way) format x
+
+-- Rounds toward zero to a signed word of 64 bits, or of 32 bits, as `fcvtzs` does: a NaN gives 0, and
+-- a number out of range the nearest end.
+abbrev pub truncated64 : Ieee.Float → ℕ
+truncated64 x = word_of_integer 64 (Convert.to_signed 63 x)
+
+abbrev pub truncated32 : Ieee.Float → ℕ
+truncated32 x = word_of_integer 32 (Convert.to_signed 31 x)
+
+-- ## Instructions
+
+-- What `adc`, `sbc` and their flag setters add: the carry flag.
+abbrev pub carry_in : Core64 → ℕ
+carry_in s = bit (test AboveOrEqual s.flags)
+
+-- Whether the operation sets the flags.
+abbrev pub sets_flags : AluOp → Bool
+sets_flags AddFlags = true
+sets_flags AddCarryFlags = true
+sets_flags SubFlags = true
+sets_flags SubBorrowFlags = true
+sets_flags AndFlags = true
+sets_flags _ = false
+
+-- The word that an operation gives, on words of this many bits. `carry` is the flag, for those that
+-- add it.
+abbrev pub operate : (bits : ℕ) → AluOp → (left right carry : ℕ) → ℕ
+operate bits Add l r _ = (l + r) % 2 ^ bits
+operate bits AddFlags l r _ = (l + r) % 2 ^ bits
+operate bits AddCarry l r k = (l + r + k) % 2 ^ bits
+operate bits AddCarryFlags l r k = (l + r + k) % 2 ^ bits
+operate bits Sub l r _ = (l + (2 ^ bits - r % 2 ^ bits)) % 2 ^ bits
+operate bits SubFlags l r _ = (l + (2 ^ bits - r % 2 ^ bits)) % 2 ^ bits
+operate bits SubBorrow l r k = (l + invert_bits bits r + k) % 2 ^ bits
+operate bits SubBorrowFlags l r k = (l + invert_bits bits r + k) % 2 ^ bits
+operate bits And l r _ = bit_and l r
+operate bits AndFlags l r _ = bit_and l r
+operate bits Or l r _ = bit_or l r
+operate bits Xor l r _ = bit_xor l r
+
+-- The flags that an operation leaves, given those that were there.
+abbrev pub operate_flags : (bits : ℕ) → AluOp → (left right carry result : ℕ) → Flags64 → Flags64
+operate_flags bits AddFlags l r _ _ _ = added bits l r 0
+operate_flags bits AddCarryFlags l r k _ _ = added bits l r k
+operate_flags bits SubFlags l r _ _ _ = cond (eqb bits 64) (compared l r) (compared32 l r)
+operate_flags bits SubBorrowFlags l r k _ _ = added bits l (invert_bits bits r) k
+operate_flags bits AndFlags _ _ _ result _ = masked bits result
+operate_flags _ _ _ _ _ _ flags = flags
+
+-- `put` the word of an operation, and set the flags that it sets.
+abbrev pub alu_step :
+    (bits : ℕ) → AluOp → (put : ℕ → Core64 → Core64) (left right : ℕ) → Core64 → Core64
+alu_step bits op put left right s =
+    let result = operate bits op left right (carry_in s) in
+    set_flags (operate_flags bits op left right (carry_in s) result s.flags) (put result s)
+
+-- The destination of an add or subtract of an immediate is the stack pointer, unless it sets flags.
+abbrev pub put_immediate : AluOp → Register → ℕ → Core64 → Core64
+put_immediate op d word s = cond (sets_flags op) (write_zr d word s) (write_sp d word s)
+
+abbrev pub immediate : (k : ℕ) (shifted : Bool) → ℕ
+immediate k shifted = cond shifted (k * 4096) k
+
+-- A shift or rotate of a word of this many bits, by an amount that wraps.
+abbrev pub shifted_word : (bits : ℕ) → ShiftOp → (value amount : ℕ) → ℕ
+shifted_word bits Left v a = (v * 2 ^ (a % bits)) % 2 ^ bits
+shifted_word bits Right v a = v / 2 ^ (a % bits)
+shifted_word bits RightSigned v a = shift_right_signed bits v a
+shifted_word bits Rotate v a = rotate_right bits v a
+
+abbrev pub multiplied : (bits : ℕ) → MulOp → (left right : ℕ) → ℕ
+multiplied bits Multiply l r = (l * r) % 2 ^ bits
+multiplied bits MultiplyHigh l r = l * r / 2 ^ bits
+multiplied bits MultiplyHighSigned l r = signed_high l r
+multiplied bits Divide l r = l / r
+multiplied bits DivideSigned l r = signed_div bits l r
+
+-- What `ldadd` and the rest leave in memory, from the old word and the register's. A compare and swap
+-- is apart.
+abbrev pub fetched : AtomicOp → (bits old operand : ℕ) → ℕ
+fetched FetchAdd bits old k = (old + k) % 2 ^ bits
+fetched FetchClear bits old k = bit_and old (invert_bits bits k)
+fetched FetchXor bits old k = bit_xor old (k % 2 ^ bits)
+fetched FetchSet bits old k = bit_or old (k % 2 ^ bits)
+fetched _ bits _ k = k % 2 ^ bits
+
+-- Where a pair is, and what it does to its base register.
+abbrev pub pair_address : PairMode → Address → Core64 → ℕ
+pair_address PostIndex a s = read_sp a.base s
+pair_address _ a s = effective a s
+
+abbrev pub written_back : PairMode → Address → (before after : Core64) → Core64
+written_back Offset _ _ after = after
+written_back _ a before after = write_sp a.base (effective a before) after
+
+-- The state after an instruction that ends at `next`. A few give any `result` that `MayGive64` allows.
+abbrev pub execute64 : Instruction → (next result : ℕ) → Core64 → Core64
+execute64 (MovZero d n shift) _ _ s = write_zr d (n * 2 ^ (16 * shift)) s
+execute64 (MovKeep d n shift) _ _ s = write_zr d (inserted (read_zr d s) n (16 * shift) 16) s
+execute64 (MovNot d n shift) _ _ s = write_zr d (2 ^ 64 - 1 - n * 2 ^ (16 * shift)) s
+execute64 (Mov d n) _ _ s = write_sp d (read_sp n s) s
+execute64 (Alu op d n m) _ _ s = alu_step 64 op (write_zr d) (read_zr n s) (read_zr m s) s
+execute64 (AluImm op d n k shifted) _ _ s =
+    alu_step 64 op (put_immediate op d) (read_sp n s) (immediate k shifted) s
+execute64 (Alu32 op d n m) _ _ s =
+    alu_step 32 op (write_zr d) (read_zr n s % 2 ^ 32) (read_zr m s % 2 ^ 32) s
+execute64 (AluImm32 op d n k shifted) _ _ s =
+    alu_step 32 op (put_immediate op d) (read_sp n s % 2 ^ 32) (immediate k shifted) s
+execute64 (AluShifted op d n m amount) _ _ s =
+    alu_step 64 op (write_zr d) (read_zr n s) (wrap (read_zr m s * 2 ^ amount)) s
+execute64 (Shift op d n m) _ _ s = write_zr d (shifted_word 64 op (read_zr n s) (read_zr m s)) s
+execute64 (ShiftImm op d n amount) _ _ s = write_zr d (shifted_word 64 op (read_zr n s) amount) s
+execute64 (Shift32 op d n m) _ _ s =
+    write_zr d (shifted_word 32 op (read_zr n s % 2 ^ 32) (read_zr m s)) s
+execute64 (ShiftImm32 op d n amount) _ _ s =
+    write_zr d (shifted_word 32 op (read_zr n s % 2 ^ 32) amount) s
+execute64 (Mul op d n m) _ _ s = write_zr d (multiplied 64 op (read_zr n s) (read_zr m s)) s
+execute64 (Mul32 op d n m) _ _ s =
+    write_zr d (multiplied 32 op (read_zr n s % 2 ^ 32) (read_zr m s % 2 ^ 32)) s
+execute64 (MulAdd d n m a) _ _ s = write_zr d (wrap (read_zr a s + read_zr n s * read_zr m s)) s
+execute64 (MulSub d n m a) _ _ s =
+    write_zr d (wrap (read_zr a s + negate (read_zr n s * read_zr m s))) s
+execute64 (MulAdd32 d n m a) _ _ s =
+    write_zr d ((read_zr a s % 2 ^ 32 + read_zr n s % 2 ^ 32 * (read_zr m s % 2 ^ 32)) % 2 ^ 32) s
+execute64 (MulSub32 d n m a) _ _ s =
+    write_zr d
+      ((read_zr a s % 2 ^ 32 + (2 ^ 32 - read_zr n s % 2 ^ 32 * (read_zr m s % 2 ^ 32) % 2 ^ 32))
+        % 2 ^ 32)
+      s
+execute64 (Bits _ d _) _ result s = write_zr d result s
+execute64 (BitsOn32 _ d _) _ result s = write_zr d result s
+execute64 (ZeroExtend d n w) _ _ s = write_zr d (read_zr n s % 2 ^ bit_count w) s
+execute64 (SignExtend d n w) _ _ s = write_zr d (sign_extend (bit_count w) (read_zr n s)) s
+execute64 (Set c d) _ _ s = write_zr d (bit (test c s.flags)) s
+execute64 (Select c d n m) _ _ s = write_zr d (cond (test c s.flags) (read_zr n s) (read_zr m s)) s
+execute64 (BitfieldInsert d n lsb width) _ _ s =
+    write_zr d (inserted (read_zr d s) (read_zr n s) lsb width) s
+execute64 (BitfieldExtract d n lsb width signed) _ _ s =
+    let field = read_zr n s / 2 ^ lsb % 2 ^ width in
+    write_zr d (cond signed (sign_extend width field) field) s
+execute64 (Load w t a) _ _ s = write_zr t (load (byte_count w) (effective a s) s.bytes) s
+execute64 (LoadSigned w t a) _ _ s =
+    write_zr t (sign_extend (bit_count w) (load (byte_count w) (effective a s) s.bytes)) s
+execute64 (LoadIndexed w t a) _ _ s =
+    write_zr t (load (byte_count w) (index_address (byte_count w) a s) s.bytes) s
+execute64 (Store w a t) _ _ s = set_bytes (byte_count w) (effective a s) (read_zr t s) s
+execute64 (StoreIndexed w a t) _ _ s =
+    set_bytes (byte_count w) (index_address (byte_count w) a s) (read_zr t s) s
+execute64 (StoreRelease w a t) _ _ s = set_bytes (byte_count w) (effective a s) (read_zr t s) s
+execute64 (LoadAcquire w t a) _ _ s = write_zr t (load (byte_count w) (effective a s) s.bytes) s
+execute64 (LoadPair mode t t2 a) _ _ s = written_back mode a s (
+    write_zr t2 (load 8 (pair_address mode a s + 8) s.bytes)
+      (write_zr t (load 8 (pair_address mode a s) s.bytes) s))
+execute64 (StorePair mode t t2 a) _ _ s = written_back mode a s (
+    set_bytes 8 (pair_address mode a s + 8) (read_zr t2 s)
+      (set_bytes 8 (pair_address mode a s) (read_zr t s) s))
+execute64 (Atomic CompareSwap w r t a) _ _ s =
+    let old = load (byte_count w) (effective a s) s.bytes in
+    let same = eqb old (read_zr r s % 2 ^ bit_count w) in
+    write_zr r old (set_bytes (byte_count w) (effective a s) (cond same (read_zr t s) old) s)
+execute64 (Atomic op w r t a) _ _ s =
+    let old = load (byte_count w) (effective a s) s.bytes in
+    write_zr t old
+      (set_bytes (byte_count w) (effective a s) (fetched op (bit_count w) old (read_zr r s)) s)
+execute64 (ToFp p v r) _ _ s = set_vector v (float_part p (read_zr r s)) s
+execute64 (FromFp p r v) _ _ s = write_zr r (float_part p (s.vector v)) s
+execute64 (Float FAbs p d n _) _ _ s =
+    set_vector d (float_part p (s.vector n) % 2 ^ (float_bits p - 1)) s
+execute64 (Float FNegate p d n _) _ _ s =
+    set_vector d ((float_part p (s.vector n) + 2 ^ (float_bits p - 1)) % 2 ^ float_bits p) s
+execute64 (Float _ _ d _ _) _ result s = set_vector d result s
+execute64 (FloatMulAdd _ d _ _ _) _ result s = set_vector d result s
+execute64 (FloatCompare p n m) _ _ s =
+    set_flags (compared_floats (float_in p (s.vector n)) (float_in p (s.vector m))) s
+execute64 (IntToFloat _ d _) _ result s = set_vector d result s
+execute64 (IntToFloat32 _ d _) _ result s = set_vector d result s
+execute64 (FloatToInt p r v) _ _ s = write_zr r (truncated64 (float_in p (s.vector v))) s
+execute64 (FloatToInt32 p r v) _ _ s = write_zr r (truncated32 (float_in p (s.vector v))) s
+execute64 (FloatToFloat _ d _) _ result s = set_vector d result s
+execute64 (FloatMove p d n) _ _ s = set_vector d (float_part p (s.vector n)) s
+execute64 (LoadFp p v a) _ _ s = set_vector v (load (float_bytes p) (effective a s) s.bytes) s
+execute64 (LoadFpIndexed p v a) _ _ s =
+    set_vector v (load (float_bytes p) (index_address (float_bytes p) a s) s.bytes) s
+execute64 (StoreFp p a v) _ _ s = set_bytes (float_bytes p) (effective a s) (s.vector v) s
+execute64 (StoreFpIndexed p a v) _ _ s =
+    set_bytes (float_bytes p) (index_address (float_bytes p) a s) (s.vector v) s
+execute64 (CountBytes d n) _ _ s = set_vector d (count_each_byte 8 (s.vector n)) s
+execute64 (AddBytes d n) _ _ s = set_vector d (sum_bytes 8 (s.vector n) % 256) s
+execute64 (LoadVector v a) _ _ s = set_vector128 v (load 16 (effective a s) s.bytes) s
+execute64 (StoreVector a v) _ _ s = set_bytes 16 (effective a s) (vector128 v s) s
+execute64 (MoveVector d n) _ _ s = set_halves d (s.vector n) (s.upper n) s
+execute64 (VectorBits op d n m) _ _ s =
+    set_vector128 d (combined op (vector128 n s) (vector128 m s)) s
+execute64 (Relative BranchLink _) next _ s = set_register X30 next s
+execute64 (Relative (LoadAddress r) offset) next _ s =
+    write_zr r (displace (start_of next) offset) s
+execute64 (Relative (LoadPage r) offset) next _ s = write_zr r (page_of (start_of next) offset) s
+execute64 (CallIndirect _) next _ s = set_register X30 next s
+execute64 (ReadThreadPointer d) _ _ s = write_zr d s.tpidr s
+execute64 (WriteThreadPointer r) _ _ s = set_tpidr (read_zr r s) s
+execute64 _ _ _ s = s
+
+-- What the result of an instruction may be, where `execute64` takes it as an argument.
+abbrev pub MayGive64 : Instruction → Core64 → (result : ℕ) → Type 0
+MayGive64 (Bits LeadingZeros _ n) s result = result ≡ count_leading_zeros 64 (read_zr n s)
+MayGive64 (Bits ReverseBits _ n) s result = result ≡ reverse_bits 64 (read_zr n s)
+MayGive64 (Bits ReverseBytes _ n) s result = result ≡ reverse_bytes 8 (read_zr n s)
+MayGive64 (BitsOn32 LeadingZeros _ n) s result =
+    result ≡ count_leading_zeros 32 (read_zr n s % 2 ^ 32)
+MayGive64 (BitsOn32 ReverseBits _ n) s result = result ≡ reverse_bits 32 (read_zr n s % 2 ^ 32)
+MayGive64 (BitsOn32 ReverseBytes _ n) s result = result ≡ reverse_bytes 4 (read_zr n s % 2 ^ 32)
+MayGive64 (Float FAbs _ _ _ _) _ _ = Unit
+MayGive64 (Float FNegate _ _ _ _) _ _ = Unit
+MayGive64 (Float o p _ n m) s result =
+    HasFloat p result
+      (float_operation o (format_of p) (float_in p (s.vector n)) (float_in p (s.vector m)))
+MayGive64 (FloatMulAdd p _ n m a) s result = HasFloat p result (
+    Arithmetic.mul_add (format_of p) (float_in p (s.vector n)) (float_in p (s.vector m))
+      (float_in p (s.vector a)))
+MayGive64 (IntToFloat p _ r) s result =
+    HasFloat p result (Convert.of_int (format_of p) (signed_of 64 (read_zr r s)))
+MayGive64 (IntToFloat32 p _ r) s result =
+    HasFloat p result (Convert.of_int (format_of p) (signed_of 32 (read_zr r s)))
+MayGive64 (FloatToFloat p _ n) s result =
+    HasFloat p result (Convert.rounded (format_of p) (float_in (other_precision p) (s.vector n)))
+MayGive64 _ _ _ = Unit
+
+-- Where execution goes on.
+abbrev pub destination64 : Instruction → (next : ℕ) → Core64 → ℕ
+destination64 (Relative Branch offset) next _ = displace (start_of next) offset
+destination64 (Relative BranchLink offset) next _ = displace (start_of next) offset
+destination64 (Relative (BranchIf c) offset) next s =
+    cond (test c s.flags) (displace (start_of next) offset) next
+destination64 (Relative (BranchIfZero r) offset) next s =
+    cond (eqb (read_zr r s) 0) (displace (start_of next) offset) next
+destination64 (Relative (BranchIfNonzero r) offset) next s =
+    cond (eqb (read_zr r s) 0) next (displace (start_of next) offset)
+destination64 (CallIndirect r) _ s = read_zr r s
+destination64 (JumpIndirect r) _ s = read_zr r s
+destination64 Ret _ s = s.register X30
+destination64 _ next _ = next
+
+-- What it does to memory. A barrier does nothing to it, and the order of an access is not told here.
+abbrev pub access_of64 : Instruction → Core64 → Option Access
+access_of64 (Load w _ a) s = some (reads (range (effective a s) (byte_count w)))
+access_of64 (LoadSigned w _ a) s = some (reads (range (effective a s) (byte_count w)))
+access_of64 (LoadIndexed w _ a) s =
+    some (reads (range (index_address (byte_count w) a s) (byte_count w)))
+access_of64 (Store w a _) s = some (writes (range (effective a s) (byte_count w)))
+access_of64 (StoreIndexed w a _) s =
+    some (writes (range (index_address (byte_count w) a s) (byte_count w)))
+access_of64 (StoreRelease w a _) s = some (writes (range (effective a s) (byte_count w)))
+access_of64 (LoadAcquire w _ a) s = some (reads (range (effective a s) (byte_count w)))
+access_of64 (LoadPair mode _ _ a) s = some (reads (range (pair_address mode a s) 16))
+access_of64 (StorePair mode _ _ a) s = some (writes (range (pair_address mode a s) 16))
+access_of64 (Atomic _ w _ _ a) s = some (updates (range (effective a s) (byte_count w)))
+access_of64 (LoadFp p _ a) s = some (reads (range (effective a s) (float_bytes p)))
+access_of64 (LoadFpIndexed p _ a) s =
+    some (reads (range (index_address (float_bytes p) a s) (float_bytes p)))
+access_of64 (StoreFp p a _) s = some (writes (range (effective a s) (float_bytes p)))
+access_of64 (StoreFpIndexed p a _) s =
+    some (writes (range (index_address (float_bytes p) a s) (float_bytes p)))
+access_of64 (LoadVector _ a) s = some (reads (range (effective a s) 16))
+access_of64 (StoreVector a _) s = some (writes (range (effective a s) 16))
+access_of64 _ _ = none
+
+-- ## When it can run
+
+-- The operation takes the carry flag, so the flags have to say it (flags).
+abbrev pub CarryOk : AluOp → Core64 → Type 0
+CarryOk AddCarry s = is_known AboveOrEqual s.flags ≡ true
+CarryOk AddCarryFlags s = is_known AboveOrEqual s.flags ≡ true
+CarryOk SubBorrow s = is_known AboveOrEqual s.flags ≡ true
+CarryOk SubBorrowFlags s = is_known AboveOrEqual s.flags ≡ true
+CarryOk _ _ = Unit
+
+-- An access of this size at an address that is a multiple of it (misaligned_access).
+abbrev pub Aligned : (size address : ℕ) → Type 0
+Aligned size address = address % size ≡ 0
+
+-- A branch goes to a user address that is a multiple of 4 (fetch).
+abbrev pub IsTarget : ℕ → Type 0
+IsTarget address = IsUserAddress address × (address % 4 ≡ 0)
+
+-- A write back doesn't use the base as one of the registers, which the architecture leaves open
+-- (unpredictable).
+abbrev pub WritebackOk : PairMode → (t t2 base : Register) → Type 0
+WritebackOk Offset _ _ _ = Unit
+WritebackOk _ t t2 base =
+    cond (eqb (register_number base) 31) Unit (
+      (¬ (register_number t ≡ register_number base))
+      × ¬ (register_number t2 ≡ register_number base))
+
+-- A load of a pair has two registers (unpredictable).
+abbrev pub LoadPairOk : PairMode → (t t2 base : Register) → Type 0
+LoadPairOk mode t t2 base =
+    (¬ (register_number t ≡ register_number t2)) × WritebackOk mode t t2 base
+
+-- The instruction doesn't trap or fault, if it may make its access. It says no more than the model's
+-- faults and its undefined cases, and each condition names the one it is for:
+--
+-- - misaligned_stack: the model's fault for an access with `sp` as its base and `sp % 16 ≠ 0`
+--   (`SCTLR_EL1.SA0`, which the kernel sets: the processor gives `SIGBUS`);
+-- - misaligned_access: the model's fault for an atomic, acquire or release access that isn't naturally
+--   aligned (this processor runs one that stays in 16 bytes, by LSE2, but the model doesn't);
+-- - fetch: a branch to a target that is not a user address, or not a multiple of 4: the processor
+--   faults at the next fetch (`SIGBUS` or `SIGSEGV`), and the model's `exec` does not;
+-- - unpredictable: the architecture leaves the result open, so the model answers `faulted unmodelled`;
+-- - flags: the small machine knows the flags only as `Flags64` says, so a test of them needs a source
+--   that is not `unknown_flags`. The processor does not fault;
+-- - kernel: `svc`, `brk` and `udf` end in the kernel or a signal, which are `trapped` in the model;
+-- - undescribed: an instruction that this machine has no semantics for.
+--
+-- A division doesn't trap here: `udiv` and `sdiv` by 0 give 0.
+abbrev pub CanExecute64 : Instruction → (next : ℕ) → Core64 → Type 0
+-- flags: the carry flag is read
+CanExecute64 (Alu op _ _ _) _ s = CarryOk op s
+CanExecute64 (AluImm op _ _ _ _) _ s = CarryOk op s
+CanExecute64 (Alu32 op _ _ _) _ s = CarryOk op s
+CanExecute64 (AluImm32 op _ _ _ _) _ s = CarryOk op s
+CanExecute64 (AluShifted op _ _ _ _) _ s = CarryOk op s
+-- flags: the condition is tested
+CanExecute64 (Set c _) _ s = is_known c s.flags ≡ true
+CanExecute64 (Select c _ _ _) _ s = is_known c s.flags ≡ true
+-- misaligned_stack: `sp` as the base of an access
+CanExecute64 (Load _ _ a) _ s = StackOk a.base s
+CanExecute64 (LoadSigned _ _ a) _ s = StackOk a.base s
+CanExecute64 (LoadIndexed _ _ a) _ s = StackOk a.base s
+CanExecute64 (Store _ a _) _ s = StackOk a.base s
+CanExecute64 (StoreIndexed _ a _) _ s = StackOk a.base s
+CanExecute64 (LoadFp _ _ a) _ s = StackOk a.base s
+CanExecute64 (LoadFpIndexed _ _ a) _ s = StackOk a.base s
+CanExecute64 (StoreFp _ a _) _ s = StackOk a.base s
+CanExecute64 (StoreFpIndexed _ a _) _ s = StackOk a.base s
+CanExecute64 (LoadVector _ a) _ s = StackOk a.base s
+CanExecute64 (StoreVector a _) _ s = StackOk a.base s
+-- misaligned_stack, and misaligned_access: an acquire or a release access that is not aligned
+CanExecute64 (StoreRelease w a _) _ s = StackOk a.base s × Aligned (byte_count w) (effective a s)
+CanExecute64 (LoadAcquire w _ a) _ s = StackOk a.base s × Aligned (byte_count w) (effective a s)
+-- misaligned_stack, and misaligned_access: an atomic access that is not aligned
+CanExecute64 (Atomic _ w _ _ a) _ s = StackOk a.base s × Aligned (byte_count w) (effective a s)
+-- misaligned_stack, and unpredictable: a load of a pair into one register twice, or a write back onto a
+-- register that is loaded
+CanExecute64 (LoadPair mode t t2 a) _ s = StackOk a.base s × LoadPairOk mode t t2 a.base
+-- misaligned_stack, and unpredictable: a write back onto a register that is stored
+CanExecute64 (StorePair mode t t2 a) _ s = StackOk a.base s × WritebackOk mode t t2 a.base
+-- fetch: the target
+CanExecute64 (Relative Branch offset) next _ = IsTarget (displace (start_of next) offset)
+CanExecute64 (Relative BranchLink offset) next _ = IsTarget (displace (start_of next) offset)
+CanExecute64 (Relative (BranchIfZero _) offset) next _ = IsTarget (displace (start_of next) offset)
+CanExecute64 (Relative (BranchIfNonzero _) offset) next _ =
+    IsTarget (displace (start_of next) offset)
+CanExecute64 (CallIndirect r) _ s = IsTarget (read_zr r s)
+CanExecute64 (JumpIndirect r) _ s = IsTarget (read_zr r s)
+CanExecute64 Ret _ s = IsTarget (s.register X30)
+-- fetch, and flags
+CanExecute64 (Relative (BranchIf c) offset) next s =
+    IsTarget (displace (start_of next) offset) × (is_known c s.flags ≡ true)
+-- None of these can fault.
+CanExecute64 (MovZero _ _ _) _ _ = Unit
+CanExecute64 (MovKeep _ _ _) _ _ = Unit
+CanExecute64 (MovNot _ _ _) _ _ = Unit
+CanExecute64 (Mov _ _) _ _ = Unit
+CanExecute64 (Shift _ _ _ _) _ _ = Unit
+CanExecute64 (ShiftImm _ _ _ _) _ _ = Unit
+CanExecute64 (Shift32 _ _ _ _) _ _ = Unit
+CanExecute64 (ShiftImm32 _ _ _ _) _ _ = Unit
+CanExecute64 (Mul _ _ _ _) _ _ = Unit
+CanExecute64 (Mul32 _ _ _ _) _ _ = Unit
+CanExecute64 (MulAdd _ _ _ _) _ _ = Unit
+CanExecute64 (MulSub _ _ _ _) _ _ = Unit
+CanExecute64 (MulAdd32 _ _ _ _) _ _ = Unit
+CanExecute64 (MulSub32 _ _ _ _) _ _ = Unit
+CanExecute64 (Bits _ _ _) _ _ = Unit
+CanExecute64 (BitsOn32 _ _ _) _ _ = Unit
+CanExecute64 (ZeroExtend _ _ _) _ _ = Unit
+CanExecute64 (SignExtend _ _ _) _ _ = Unit
+CanExecute64 (BitfieldInsert _ _ _ _) _ _ = Unit
+CanExecute64 (BitfieldExtract _ _ _ _ _) _ _ = Unit
+CanExecute64 (ToFp _ _ _) _ _ = Unit
+CanExecute64 (FromFp _ _ _) _ _ = Unit
+CanExecute64 (Float _ _ _ _ _) _ _ = Unit
+CanExecute64 (FloatMulAdd _ _ _ _ _) _ _ = Unit
+CanExecute64 (FloatCompare _ _ _) _ _ = Unit
+CanExecute64 (IntToFloat _ _ _) _ _ = Unit
+CanExecute64 (IntToFloat32 _ _ _) _ _ = Unit
+CanExecute64 (FloatToInt _ _ _) _ _ = Unit
+CanExecute64 (FloatToInt32 _ _ _) _ _ = Unit
+CanExecute64 (FloatToFloat _ _ _) _ _ = Unit
+CanExecute64 (FloatMove _ _ _) _ _ = Unit
+CanExecute64 (CountBytes _ _) _ _ = Unit
+CanExecute64 (AddBytes _ _) _ _ = Unit
+CanExecute64 (MoveVector _ _) _ _ = Unit
+CanExecute64 (VectorBits _ _ _ _) _ _ = Unit
+CanExecute64 (Relative (LoadAddress _) _) _ _ = Unit
+CanExecute64 (Relative (LoadPage _) _) _ _ = Unit
+CanExecute64 (ReadThreadPointer _) _ _ = Unit
+CanExecute64 (WriteThreadPointer _) _ _ = Unit
+CanExecute64 Barrier _ _ = Unit
+CanExecute64 Pause _ _ = Unit
+CanExecute64 Nop _ _ = Unit
+-- kernel: `Syscall`, `Breakpoint` and `Undefined`.
+CanExecute64 _ _ _ = ⊥

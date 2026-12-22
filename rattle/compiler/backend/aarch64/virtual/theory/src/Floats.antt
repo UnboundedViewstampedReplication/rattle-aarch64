@@ -1,0 +1,865 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit E4. Floats: what the lowered code of `ToXmm`, `FromXmm`, `Float`, `MulAdd`, `Ucomis`,
+-- `IntToFloat`, `FloatToInt` and `FloatToFloat` does on the small machine, against what `Machine.antt`
+-- says, and what the float conditions say of the flags that `Ucomis` leaves. The numbers are in
+-- `FloatNumbers.antt`.
+--
+-- A native state matches as `Moves.Matches` says, and each float register of the virtual machine has its
+-- value in the low 64 bits of its native one (`Xmms`). Where the virtual instruction may give any result
+-- that `MayGive` allows (arithmetic, conversions to a float), a result that `MayGive64` allows is one of
+-- those, so the chip's choice is the virtual machine's.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Flags64 as F
+use A64Small.Machine64 as N
+use RattleIeee.Arithmetic
+use RattleIeee.Compare
+use RattleIeee.Float as Ieee
+from A64.Conditions use holds
+from A64Small.Core64 use Core64, read_zr, set_flags, set_register, set_vector
+from A64Small.Machine64 use MayGive64, execute64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use fp_number, number, reg_field
+from Rattle.assembler.specs.Encoding use xmm_number
+from Rattle.assembler.specs.Instructions use
+    Condition, FloatOp, Precision, Register, Rounding, Xmm
+use Rattle.assembler.specs.Instructions as Instructions
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from Rattle.assembler.specs.Lowering use condition, float, is_sp, precision_of, real, rounding_of
+from VirtualTheory.Addressing use
+    keeps_set, move_zero, on_bool, real_field, real_is_not_scratch, run_cons, run_nil, same_register,
+    touch
+from VirtualTheory.FloatNumbers use
+    equal_ok, float_to_int32_ok, float_to_int32_word, float_to_int_ok, float_to_int_word, greater_ok,
+    greater_or_equal_ok, less_ok, less_or_equal_ok, not_equal_ok, ordered_ok, two31, unordered_ok
+from VirtualTheory.Flags use FlagsAgree
+from VirtualTheory.Moves use Matches, Words, matches_after, real_eq, real_is_not_address
+from VirtualTheory.Skeleton use AllStraight, Ready, Straight, run_code
+from RattleFunction.Processor use Rights
+from std.Option use none
+from VirtualTheory.Straight use straight_alu
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The states that match
+
+-- A float register's low 64 bits are what `Core64` keeps of it.
+pub record Xmms (s : V.Core) (n : Core64) : Type 0 where
+  pub xmm : (x : Xmm) → n.vector (float x) ≡ s.xmm x
+
+-- The float registers hold words.
+abbrev pub XmmWords : V.Core → Type 0
+XmmWords s = (x : Xmm) → s.xmm x < 2 ^ 64
+
+-- What a lowered instruction leaves: the state that matches, and no other register changed.
+pub record Gives (touched : ℕ → Bool) (s' : V.Core) (n n' : Core64) : Type 0 where
+  pub matches : Matches s' n'
+  pub xmms : Xmms s' n'
+  pub registers : (r : A.Register) → touched (number r) ≡ false → n'.register r ≡ n.register r
+  pub tpidr : n'.tpidr ≡ n.tpidr
+
+pub float_eq : (x y : Xmm) → eqb (fp_number (float x)) (fp_number (float y)) ≡ eqb (xmm_number x) (xmm_number y)
+float_eq x y = grind_qf
+
+pub same_float : (x y : Xmm) → eqb (xmm_number x) (xmm_number y) ≡ true → float x ≡ float y
+same_float x y h = grind_qf
+
+-- A float register gets a value, on both machines.
+pub gives_xmm : {s : V.Core} {n : Core64} (x : Xmm) (word : ℕ) → Matches s n → Xmms s n
+    → Gives (λ _. false) (V.set_xmm x word s) n (set_vector (float x) word n)
+gives_xmm x word m xs = record {
+  matches = record { registers = m.registers; bytes = m.bytes };
+  xmms = record {
+    xmm = λ y.
+      elim (on_bool (eqb (xmm_number y) (xmm_number x))) [
+        | inl e ↦ rw (float_eq y x, e) refl
+        | inr e ↦ rw (float_eq y x, e) (xs.xmm y)
+      ]
+  };
+  registers = λ r h. refl;
+  tpidr = refl;
+}
+
+-- A general register gets a value.
+pub gives_register : {s : V.Core} {n : Core64} (to : Register) (word : ℕ) → Matches s n → Xmms s n
+    → Gives (touch (real to)) (V.set_register to word s) n (set_register (real to) word n)
+gives_register {n = n} to word m xs = record {
+  matches = matches_after to word m
+    (record { has_value = grind_qf; keeps = keeps_set (touch (real to)) (real to) word n grind_qf });
+  xmms = record { xmm = xs.xmm };
+  registers = λ r h. (keeps_set (touch (real to)) (real to) word n grind_qf).registers r h;
+  tpidr = refl;
+}
+
+-- ## Numbers that both machines read alike
+
+pub float_in_agrees : (p : Precision) (word : ℕ) → word < 2 ^ 64
+    → N.float_in (precision_of p) word ≡ V.float_in p word
+float_in_agrees Precision.Single word h = refl
+float_in_agrees Precision.Double word h = grind_qf
+
+-- A float register that matches is the float that the virtual machine reads.
+pub operand_agrees : {s : V.Core} {n : Core64} (p : Precision) (x : Xmm) → Xmms s n → XmmWords s
+    → N.float_in (precision_of p) (n.vector (float x)) ≡ V.float_in p (s.xmm x)
+operand_agrees p x xs ws = rw (xs.xmm x) (float_in_agrees p _ (ws x))
+
+-- A result that the chip may give for this float is one that the virtual machine may give.
+pub has_float_agrees : (p : Precision) (result : ℕ) (x : Ieee.Float)
+    → N.HasFloat (precision_of p) result x → V.HasFloat p result x
+has_float_agrees Precision.Single result x h =
+    elim (on_bool (Ieee.is_nan x)) [
+      | inl e ↦ grind_qf
+      | inr e ↦ grind_qf
+    ]
+has_float_agrees Precision.Double result x h =
+    elim (on_bool (Ieee.is_nan x)) [
+      | inl e ↦ grind_qf
+      | inr e ↦ grind_qf
+    ]
+
+pub direction_agrees : (w : Rounding) → N.direction (rounding_of w) ≡ V.direction w
+direction_agrees Rounding.TiesEven = refl
+direction_agrees Rounding.TowardNegative = refl
+direction_agrees Rounding.TowardPositive = refl
+direction_agrees Rounding.TowardZero = refl
+direction_agrees Rounding.TiesAway = refl
+
+pub other_agrees : {s : V.Core} {n : Core64} (p : Precision) (x : Xmm) → Xmms s n → XmmWords s
+    → N.float_in (N.other_precision (precision_of p)) (n.vector (float x))
+      ≡ V.float_in (V.other_precision p) (s.xmm x)
+other_agrees Precision.Single x xs ws = operand_agrees Precision.Double x xs ws
+other_agrees Precision.Double x xs ws = operand_agrees Precision.Single x xs ws
+
+pub words_virtual : {s : V.Core} {n : Core64} → Matches s n → Words n → (r : Register) → s.register r < 2 ^ 64
+words_virtual m ws r = rw (← m.registers r) (ws (real r))
+
+pub float_part_agrees : (p : Precision) (word : ℕ) → word < 2 ^ 64
+    → N.float_part (precision_of p) word ≡ V.float_part p word
+float_part_agrees Precision.Single word h = refl
+float_part_agrees Precision.Double word h = grind_qf
+
+pub format_agrees : (p : Precision) → N.format_of (precision_of p) ≡ V.format_of p
+format_agrees Precision.Single = refl
+format_agrees Precision.Double = refl
+
+-- The same, for a float that is written another way than the chip's.
+pub has_float_as : (p : Precision) (result : ℕ) {x y : Ieee.Float}
+    → N.HasFloat (precision_of p) result x → x ≡ y → V.HasFloat p result y
+has_float_as p result h e = has_float_agrees p result _ (rw e at h)
+
+-- The two machines' operations, of the two names of one format and of operands that are equal.
+pub operation_agrees : (o : FloatOp) (p : Precision) {a b a' b' : Ieee.Float} → a ≡ a' → b ≡ b'
+    → V.float_operation o (N.format_of (precision_of p)) a b ≡ V.float_operation o (V.format_of p) a' b'
+operation_agrees o p x y = rw (format_agrees p, x, y) refl
+
+pub mul_add_agrees : (p : Precision) {a b c a' b' c' : Ieee.Float} → a ≡ a' → b ≡ b' → c ≡ c'
+    → Arithmetic.mul_add (N.format_of (precision_of p)) a b c ≡ Arithmetic.mul_add (V.format_of p) a' b' c'
+mul_add_agrees p x y z = rw (format_agrees p, x, y, z) refl
+
+-- ## `ToXmm` and `FromXmm`
+
+pub to_xmm_lowered : (x : Xmm) (r : Register) (s : V.Core) (n : Core64) (next result : ℕ)
+    → Matches s n → Xmms s n → Words n → is_sp (real r) ≡ false
+    → Gives (λ _. false) (V.set_xmm x (s.register r) s) n
+        (execute64 (A.ToFp A.Double (float x) (real r)) next result n)
+to_xmm_lowered x r s n next result m xs ws e =
+    let step : execute64 (A.ToFp A.Double (float x) (real r)) next result n
+               ≡ set_vector (float x) (s.register r) n =
+        rw (real_field r, e, m.registers r) (grind_qf (words_virtual m ws r)) in
+    rw step (gives_xmm x (s.register r) m xs)
+
+pub from_xmm_lowered : (p : Precision) (r : Register) (x : Xmm) (s : V.Core) (n : Core64) (next result : ℕ)
+    → Matches s n → Xmms s n → XmmWords s → is_sp (real r) ≡ false
+    → Gives (touch (real r)) (V.set_register r (V.float_part p (s.xmm x)) s) n
+        (execute64 (A.FromFp (precision_of p) (real r) (float x)) next result n)
+from_xmm_lowered p r x s n next result m xs ws e =
+    let step : execute64 (A.FromFp (precision_of p) (real r) (float x)) next result n
+               ≡ set_register (real r) (V.float_part p (s.xmm x)) n =
+        rw (real_field r, e, xs.xmm x, float_part_agrees p (s.xmm x) (ws x)) refl in
+    rw step (gives_register r _ m xs)
+
+-- ## Arithmetic and conversions that leave a float
+
+-- The one instruction runs with a result that the chip chooses, and the virtual machine may choose it too.
+pub record Chooses (i : A.Instruction) (x : Xmm) (s : V.Core) (n : Core64) (may : ℕ → Type 0) : Type 0 where
+  pub writes : (next result : ℕ) → execute64 i next result n ≡ set_vector (float x) result n
+  pub allowed : (result : ℕ) → MayGive64 i n result → may result
+
+pub float_instruction : (o : FloatOp) → (p : Precision) (to from : Xmm) → A.Instruction
+float_instruction FloatOp.Add p to from = A.Float A.FAdd (precision_of p) (float to) (float to) (float from)
+float_instruction FloatOp.Sub p to from = A.Float A.FSub (precision_of p) (float to) (float to) (float from)
+float_instruction FloatOp.Mul p to from = A.Float A.FMul (precision_of p) (float to) (float to) (float from)
+float_instruction FloatOp.Div p to from = A.Float A.FDiv (precision_of p) (float to) (float to) (float from)
+float_instruction FloatOp.Sqrt p to from = A.Float A.FSqrt (precision_of p) (float to) (float from) (float from)
+float_instruction (FloatOp.Round w) p to from =
+    A.Float (A.FRound (rounding_of w)) (precision_of p) (float to) (float from) (float from)
+
+pub float_op_is : (o : FloatOp) (p : Precision) (to from : Xmm)
+    → L.float_op o p to from ≡ (float_instruction o p to from ∷ [])
+unfolding float_instruction
+float_op_is FloatOp.Add p to from = refl
+float_op_is FloatOp.Sub p to from = refl
+float_op_is FloatOp.Mul p to from = refl
+float_op_is FloatOp.Div p to from = refl
+float_op_is FloatOp.Sqrt p to from = refl
+float_op_is (FloatOp.Round w) p to from = refl
+
+pub float_chooses : (o : FloatOp) (p : Precision) (to from : Xmm) (s : V.Core) (n : Core64)
+    → Xmms s n → XmmWords s
+    → Chooses (float_instruction o p to from) to s n
+        (λ result. V.HasFloat p result
+          (V.float_operation o (V.format_of p) (V.float_in p (s.xmm to)) (V.float_in p (s.xmm from))))
+unfolding float_instruction
+float_chooses FloatOp.Add p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (operation_agrees FloatOp.Add p (operand_agrees p to xs ws) (operand_agrees p from xs ws));
+}
+float_chooses FloatOp.Sub p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (operation_agrees FloatOp.Sub p (operand_agrees p to xs ws) (operand_agrees p from xs ws));
+}
+float_chooses FloatOp.Mul p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (operation_agrees FloatOp.Mul p (operand_agrees p to xs ws) (operand_agrees p from xs ws));
+}
+float_chooses FloatOp.Div p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (operation_agrees FloatOp.Div p (operand_agrees p to xs ws) (operand_agrees p from xs ws));
+}
+float_chooses FloatOp.Sqrt p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (operation_agrees FloatOp.Sqrt p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+float_chooses (FloatOp.Round Rounding.TiesEven) p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h
+      (operation_agrees (FloatOp.Round Rounding.TiesEven) p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+float_chooses (FloatOp.Round Rounding.TowardNegative) p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h
+      (operation_agrees (FloatOp.Round Rounding.TowardNegative) p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+float_chooses (FloatOp.Round Rounding.TowardPositive) p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h
+      (operation_agrees (FloatOp.Round Rounding.TowardPositive) p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+float_chooses (FloatOp.Round Rounding.TowardZero) p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h
+      (operation_agrees (FloatOp.Round Rounding.TowardZero) p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+float_chooses (FloatOp.Round Rounding.TiesAway) p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h
+      (operation_agrees (FloatOp.Round Rounding.TiesAway) p (operand_agrees p from xs ws) (operand_agrees p from xs ws));
+}
+
+pub mul_add_chooses : (p : Precision) (a b c : Xmm) (s : V.Core) (n : Core64)
+    → Xmms s n → XmmWords s
+    → Chooses (A.FloatMulAdd (precision_of p) (float a) (float b) (float c) (float a)) a s n
+        (λ result. V.MayGive (Instructions.MulAdd p a b c) s result)
+mul_add_chooses p a b c s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    has_float_as p result h (mul_add_agrees p (operand_agrees p b xs ws) (operand_agrees p c xs ws) (operand_agrees p a xs ws));
+}
+
+pub signed_agrees : (word : ℕ) → word < 2 ^ 64 → N.signed_of 64 word ≡ from_bits i64 word
+signed_agrees word h = grind_qf
+
+pub int_to_float_chooses : (p : Precision) (x : Xmm) (r : Register) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → is_sp (real r) ≡ false
+    → Chooses (A.IntToFloat (precision_of p) (float x) (real r)) x s n
+        (λ result. V.MayGive (Instructions.IntToFloat p x r) s result)
+int_to_float_chooses p x r s n m ws e = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    let same : N.signed_of 64 (read_zr (real r) n) ≡ from_bits i64 (s.register r) =
+        rw (real_field r, e, m.registers r) (signed_agrees _ (words_virtual m ws r)) in
+    let got = has_float_agrees p result _ (rw same at h) in
+    rw (format_agrees p) at got;
+}
+
+pub float_to_float_chooses : (p : Precision) (to from : Xmm) (s : V.Core) (n : Core64)
+    → Xmms s n → XmmWords s
+    → Chooses (A.FloatToFloat (precision_of p) (float to) (float from)) to s n
+        (λ result. V.MayGive (Instructions.FloatToFloat p to from) s result)
+float_to_float_chooses p to from s n xs ws = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    let got = has_float_agrees p result _ (rw (other_agrees p from xs ws) at h) in
+    rw (format_agrees p) at got;
+}
+
+-- What the whole step comes to, for any of them: the chip chooses `result`, the virtual machine may
+-- choose it too, and the states after match.
+pub chosen : {i : A.Instruction} {x : Xmm} {s : V.Core} {n : Core64} {may : ℕ → Type 0}
+    → Chooses i x s n may → Matches s n → Xmms s n → (next result : ℕ) → MayGive64 i n result
+    → may result × Gives (λ _. false) (V.set_xmm x result s) n (execute64 i next result n)
+chosen {i} {x} {s} {n} {may} c m xs next result h =
+    (c.allowed result h, rw (c.writes next result) (gives_xmm x result m xs))
+
+-- ## `Ucomis` and the conditions after it
+
+pub ucomis_lowered : (p : Precision) (a b : Xmm) (s : V.Core) (n : Core64) (next result : ℕ)
+    → Matches s n → Xmms s n → XmmWords s
+    → let n' = execute64 (A.FloatCompare (precision_of p) (float a) (float b)) next result n in
+      Gives (λ _. false) (V.set_flags (V.compared_floats (V.float_in p (s.xmm a)) (V.float_in p (s.xmm b))) s) n n'
+      × (n'.flags ≡ F.compared_floats (V.float_in p (s.xmm a)) (V.float_in p (s.xmm b)))
+ucomis_lowered p a b s n next result m xs ws =
+    (record {
+       matches = record { registers = m.registers; bytes = m.bytes };
+       xmms = record { xmm = xs.xmm };
+       registers = λ r h. refl;
+       tpidr = refl;
+     },
+     rw (← operand_agrees p a xs ws, ← operand_agrees p b xs ws) refl)
+
+-- A float condition says on the chip what `Machine.antt` says.
+pub float_condition : (c : Condition) (x y : Ieee.Float) → V.is_float_test c ≡ true
+    → F.test (condition c) (F.compared_floats x y) ≡ V.test c (V.compared_floats x y)
+float_condition Condition.Parity x y h = unordered_ok x y
+float_condition Condition.NoParity x y h = ordered_ok x y
+float_condition Condition.FloatLess x y h = less_ok x y
+float_condition Condition.FloatLessOrEqual x y h = less_or_equal_ok x y
+float_condition Condition.FloatGreater x y h = greater_ok x y
+float_condition Condition.FloatGreaterOrEqual x y h = greater_or_equal_ok x y
+float_condition Condition.FloatEqual x y h = equal_ok x y
+float_condition Condition.FloatNotEqual x y h = not_equal_ok x y
+float_condition Condition.Below x y h = grind_qf
+float_condition Condition.AboveOrEqual x y h = grind_qf
+float_condition Condition.Equal x y h = grind_qf
+float_condition Condition.NotEqual x y h = grind_qf
+float_condition Condition.BelowOrEqual x y h = grind_qf
+float_condition Condition.Above x y h = grind_qf
+float_condition Condition.Less x y h = grind_qf
+float_condition Condition.GreaterOrEqual x y h = grind_qf
+float_condition Condition.LessOrEqual x y h = grind_qf
+float_condition Condition.Greater x y h = grind_qf
+float_condition Condition.Carry x y h = grind_qf
+float_condition Condition.NoCarry x y h = grind_qf
+
+-- ## `FloatToInt` and `FloatToInt32`
+
+-- A general register that is not the stack pointer gets a value, on a native state that the lowering left
+-- with other scratch registers, flags and `v16`.
+pub gives_written : {s : V.Core} {n n' : Core64} (to : Register) (word : ℕ) → Matches s n → Xmms s n
+    → n'.register (real to) ≡ word
+    → ((r : A.Register) → touch (real to) (number r) ≡ false → n'.register r ≡ n.register r)
+    → n'.bytes ≡ n.bytes → n'.tpidr ≡ n.tpidr
+    → ((x : Xmm) → n'.vector (float x) ≡ n.vector (float x))
+    → Gives (touch (real to)) (V.set_register to word s) n n'
+gives_written {s} {n} {n'} to word m xs value others bytes tpidr vectors = record {
+  matches = record {
+    registers = λ q.
+      elim (on_bool (eqb (V.register_number q) (V.register_number to))) [
+        | inl e ↦ rw (e, same_register (real q) (real to) (rw (real_eq q to) e)) value
+        | inr e ↦
+            rw e
+              (others (real q)
+                (rw (real_eq q to, real_is_not_scratch q, real_is_not_address q) grind_qf)
+               ∙ m.registers q)
+      ];
+    bytes = bytes ∙ m.bytes;
+  };
+  xmms = record { xmm = λ x. vectors x ∙ xs.xmm x };
+  registers = others;
+  tpidr = tpidr;
+}
+
+pub truncate_step : (p : A.Precision) (d : A.Register) (v : A.Fp) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.FloatToInt p d v) 0 0 t ≡ set_register d (N.truncated64 (N.float_in p (t.vector v))) t
+truncate_step p d v t h = rw h refl
+
+pub truncate32_step : (p : A.Precision) (d : A.Register) (v : A.Fp) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.FloatToInt32 p d v) 0 0 t ≡ set_register d (N.truncated32 (N.float_in p (t.vector v))) t
+truncate32_step p d v t h = rw h refl
+
+pub compare_step : (p : A.Precision) (a b : A.Fp) (t : Core64)
+    → execute64 (A.FloatCompare p a b) 0 0 t
+      ≡ set_flags (F.compared_floats (N.float_in p (t.vector a)) (N.float_in p (t.vector b))) t
+compare_step p a b t = refl
+
+pub select_step : (c : A.Condition) (d a b : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Select c d a b) 0 0 t
+      ≡ set_register d (cond (F.test c t.flags) (read_zr a t) (read_zr b t)) t
+select_step c d a b t h = rw h refl
+
+pub decrement_step : (t : Core64)
+    → execute64 (A.AluImm A.Sub A.X17 A.X16 1 false) 0 0 t
+      ≡ set_register A.X17 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t
+decrement_step t = refl
+
+pub subtract_flags_step : (d : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Alu A.SubFlags A.Zr d A.X17) 0 0 t
+      ≡ set_flags (F.compared (t.register d) (t.register A.X17)) t
+subtract_flags_step d t h = rw h refl
+
+pub read_written : (a : A.Register) (v : ℕ) (s : Core64) → (set_register a v s).register a ≡ v
+read_written a v s = grind_qf
+
+pub read_kept : (a b : A.Register) (v : ℕ) (s : Core64) → eqb (number b) (number a) ≡ false
+    → (set_register a v s).register b ≡ s.register b
+read_kept a b v s h = rw h refl
+
+-- The last three instructions of `float_to_int`: 2 ^ 63 for the largest number, which no number
+-- converts to.
+abbrev pub unsaturated : A.Register → Core64 → Core64
+unsaturated d t =
+    let t5 = set_register A.X17 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t in
+    let t6 = set_flags (F.compared (t5.register d) (t5.register A.X17)) t5 in
+    set_register d (cond (F.test A.Equal t6.flags) (read_zr A.X16 t6) (read_zr d t6)) t6
+
+pub unsaturated_value : (d : A.Register) (t : Core64) (u : ℕ) → eqb (reg_field d) 31 ≡ false
+    → eqb (number d) 17 ≡ false → t.register d ≡ u → t.register A.X16 ≡ 2 ^ 63
+    → (unsaturated d t).register d ≡ cond (eqb u (2 ^ 63 - 1)) (2 ^ 63) u
+unsaturated_value d t u h h17 old large =
+    let t5 = set_register A.X17 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t in
+    let t6 = set_flags (F.compared (t5.register d) (t5.register A.X17)) t5 in
+    let kept : t5.register d ≡ u = read_kept A.X17 d ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t h17 ∙ old in
+    let limit : t5.register A.X17 ≡ 2 ^ 63 - 1 =
+        read_written A.X17 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t ∙ ap (λ w. (w + (2 ^ 64 - 1)) % 2 ^ 64) large in
+    let equal : F.test A.Equal t6.flags ≡ eqb u (2 ^ 63 - 1) =
+        ap (λ a. eqb a (t5.register A.X17)) kept ∙ ap (λ b. eqb u b) limit in
+    let zr : read_zr d t6 ≡ t5.register d = rw h refl in
+    let sixteen : read_zr A.X16 t6 ≡ 2 ^ 63 = read_kept A.X17 A.X16 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t refl ∙ large in
+    read_written d (cond (F.test A.Equal t6.flags) (read_zr A.X16 t6) (read_zr d t6)) t6
+    ∙ ap (λ c. cond c (read_zr A.X16 t6) (read_zr d t6)) equal
+    ∙ ap (λ w. cond (eqb u (2 ^ 63 - 1)) w (read_zr d t6)) sixteen
+    ∙ ap (λ w. cond (eqb u (2 ^ 63 - 1)) (2 ^ 63) w) (zr ∙ kept)
+
+pub unsaturated_keeps : (d r : A.Register) (t : Core64) → eqb (number r) (number d) ≡ false
+    → eqb (number r) 17 ≡ false → (unsaturated d t).register r ≡ t.register r
+unsaturated_keeps d r t h h17 =
+    let t5 = set_register A.X17 ((t.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t in
+    let t6 = set_flags (F.compared (t5.register d) (t5.register A.X17)) t5 in
+    read_kept d r (cond (F.test A.Equal t6.flags) (read_zr A.X16 t6) (read_zr d t6)) t6 h
+    ∙ read_kept A.X17 r _ t h17
+
+-- The first four: the conversion, and 2 ^ 63 for a NaN.
+abbrev pub converted : A.Precision → A.Register → A.Fp → Core64 → Core64
+converted q d v n =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated64 f) n in
+    let t2 = set_register A.X16 (2 ^ 63) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    set_register d (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3
+
+pub converted_value : (q : A.Precision) (d : A.Register) (v : A.Fp) (n : Core64)
+    → eqb (reg_field d) 31 ≡ false → eqb (number d) 16 ≡ false
+    → (converted q d v n).register d
+      ≡ cond (Ieee.is_nan (N.float_in q (n.vector v))) (2 ^ 63) (N.truncated64 (N.float_in q (n.vector v)))
+converted_value q d v n h h16 =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated64 f) n in
+    let t2 = set_register A.X16 (2 ^ 63) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    let test : F.test A.Unordered t3.flags ≡ Ieee.is_nan f = unordered_ok f f ∙ grind_qf in
+    let sixteen : read_zr A.X16 t3 ≡ 2 ^ 63 = read_written A.X16 _ t1 in
+    let zr : read_zr d t3 ≡ t2.register d = rw h refl in
+    let old : read_zr d t3 ≡ N.truncated64 f =
+        zr ∙ read_kept A.X16 d _ t1 h16 ∙ read_written d _ n in
+    read_written d _ t3
+    ∙ ap (λ c. cond c (read_zr A.X16 t3) (read_zr d t3)) test
+    ∙ ap (λ w. cond (Ieee.is_nan f) w (read_zr d t3)) sixteen
+    ∙ ap (λ w. cond (Ieee.is_nan f) (2 ^ 63) w) old
+
+pub converted_keeps : (q : A.Precision) (d r : A.Register) (v : A.Fp) (n : Core64)
+    → eqb (number r) (number d) ≡ false → eqb (number r) 16 ≡ false
+    → (converted q d v n).register r ≡ n.register r
+converted_keeps q d r v n h h16 =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated64 f) n in
+    let t2 = set_register A.X16 (2 ^ 63) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    read_kept d r (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3 h
+    ∙ read_kept A.X16 r (2 ^ 63) t1 h16
+    ∙ read_kept d r (N.truncated64 f) n h
+
+pub converted_sixteen : (q : A.Precision) (d : A.Register) (v : A.Fp) (n : Core64)
+    → eqb 16 (number d) ≡ false → (converted q d v n).register A.X16 ≡ 2 ^ 63
+converted_sixteen q d v n h =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated64 f) n in
+    let t2 = set_register A.X16 (2 ^ 63) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    read_kept d A.X16 (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3 h
+    ∙ read_written A.X16 (2 ^ 63) t1
+
+pub float_to_int_runs : (p : Precision) (r : Register) (x : Xmm) (n : Core64) → is_sp (real r) ≡ false
+    → run_code (L.float_to_int p r x) n
+      ≡ unsaturated (real r) (converted (precision_of p) (real r) (float x) n)
+float_to_int_runs p r x n e =
+    let d = real r in
+    let h : eqb (reg_field d) 31 ≡ false = rw (real_field r, e) refl in
+    let q = precision_of p in
+    let f = N.float_in q (n.vector (float x)) in
+    let t1 = set_register d (N.truncated64 f) n in
+    let t2 = set_register A.X16 (2 ^ 63) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    let t4 = converted q d (float x) n in
+    let t5 = set_register A.X17 ((t4.register A.X16 + (2 ^ 64 - 1)) % 2 ^ 64) t4 in
+    let t6 = set_flags (F.compared (t5.register d) (t5.register A.X17)) t5 in
+    rw (run_cons _ _ n, truncate_step q d (float x) n h,
+        run_cons _ _ t1, move_zero A.X16 0x8000 3 t1 refl,
+        run_cons _ _ t2, compare_step q (float x) (float x) t2,
+        run_cons _ _ t3, select_step A.Unordered d A.X16 d t3 h,
+        run_cons _ _ t4, decrement_step t4,
+        run_cons _ _ t5, subtract_flags_step d t5 h,
+        run_cons _ _ t6, select_step A.Equal d A.X16 d t6 h,
+        run_nil (unsaturated d t4)) refl
+
+-- What `FloatToInt` leaves: the number that `Machine.antt` says, in `r`.
+pub float_to_int_lowered : (p : Precision) (r : Register) (x : Xmm) (s : V.Core) (n : Core64)
+    → Matches s n → Xmms s n → XmmWords s → is_sp (real r) ≡ false
+    → Gives (touch (real r))
+        (V.set_register r (V.truncated_word (V.float_in p (s.xmm x))) s) n
+        (run_code (L.float_to_int p r x) n)
+float_to_int_lowered p r x s n m xs ws e =
+    let d = real r in
+    let q = precision_of p in
+    let f = N.float_in q (n.vector (float x)) in
+    let h : eqb (reg_field d) 31 ≡ false = rw (real_field r, e) refl in
+    let h16 : eqb (number d) 16 ≡ false = real_is_not_scratch r in
+    let h17 : eqb (number d) 17 ≡ false = real_is_not_address r in
+    let t4 = converted q d (float x) n in
+    let value : (unsaturated d t4).register d ≡ float_to_int_word f =
+        unsaturated_value d t4 _ h h17 (converted_value q d (float x) n h h16)
+          (converted_sixteen q d (float x) n grind_qf) in
+    let word_is : float_to_int_word f ≡ V.truncated_word (V.float_in p (s.xmm x)) =
+        float_to_int_ok (N.format_of q) f (of_bits-fits _ _)
+        ∙ ap V.truncated_word (operand_agrees p x xs ws) in
+    rw (float_to_int_runs p r x n e)
+      (gives_written r _ m xs (value ∙ word_is)
+        (λ a ha.
+          let apart : (eqb (number a) (number d) ≡ false) × (eqb (number a) 16 ≡ false)
+                      × (eqb (number a) 17 ≡ false) = grind_qf in
+          unsaturated_keeps d a t4 apart.0 apart.2 ∙ converted_keeps q d a (float x) n apart.0 apart.1)
+        refl refl (λ y. refl))
+
+-- ## `FloatToInt32`
+
+-- The bits of 2 ^ 31 in each format, as the lowering puts them in `x17`.
+abbrev pub limit_bits : A.Precision → ℕ
+limit_bits A.Single = 0x4F00 * 2 ^ 16
+limit_bits A.Double = 0x41E0 * 2 ^ 48
+
+pub limit_step : (q : A.Precision) (t : Core64)
+    → execute64 (cond (L.is_single q) (A.MovZero A.X17 0x4F00 1) (A.MovZero A.X17 0x41E0 3)) 0 0 t
+      ≡ set_register A.X17 (limit_bits q) t
+limit_step A.Single t = refl
+limit_step A.Double t = refl
+
+pub below_limit_single : (x : Ieee.Float)
+    → Compare.le (N.float_in A.Single (N.float_part A.Single (limit_bits A.Single))) x ≡ Compare.le two31 x
+below_limit_single (Ieee.nan s q p) = refl
+below_limit_single (Ieee.inf s) = refl
+below_limit_single (Ieee.fin s m e) = refl
+
+pub below_limit_double : (x : Ieee.Float)
+    → Compare.le (N.float_in A.Double (N.float_part A.Double (limit_bits A.Double))) x ≡ Compare.le two31 x
+below_limit_double (Ieee.nan s q p) = refl
+below_limit_double (Ieee.inf s) = refl
+below_limit_double (Ieee.fin s m e) = refl
+
+pub below_limit : (p : Precision) (x : Ieee.Float)
+    → Compare.le (N.float_in (precision_of p) (N.float_part (precision_of p) (limit_bits (precision_of p)))) x
+      ≡ Compare.le two31 x
+below_limit Precision.Single x = below_limit_single x
+below_limit Precision.Double x = below_limit_double x
+
+abbrev pub converted32 : A.Precision → A.Register → A.Fp → Core64 → Core64
+converted32 q d v n =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated32 f) n in
+    let t2 = set_register A.X16 (2 ^ 31) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    set_register d (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3
+
+pub converted32_value : (q : A.Precision) (d : A.Register) (v : A.Fp) (n : Core64)
+    → eqb (reg_field d) 31 ≡ false → eqb (number d) 16 ≡ false
+    → (converted32 q d v n).register d
+      ≡ cond (Ieee.is_nan (N.float_in q (n.vector v))) (2 ^ 31) (N.truncated32 (N.float_in q (n.vector v)))
+converted32_value q d v n h h16 =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated32 f) n in
+    let t2 = set_register A.X16 (2 ^ 31) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    let test : F.test A.Unordered t3.flags ≡ Ieee.is_nan f = unordered_ok f f ∙ grind_qf in
+    let sixteen : read_zr A.X16 t3 ≡ 2 ^ 31 = read_written A.X16 (2 ^ 31) t1 in
+    let zr : read_zr d t3 ≡ t2.register d = rw h refl in
+    let old : read_zr d t3 ≡ N.truncated32 f =
+        zr ∙ read_kept A.X16 d (2 ^ 31) t1 h16 ∙ read_written d (N.truncated32 f) n in
+    read_written d (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3
+    ∙ ap (λ c. cond c (read_zr A.X16 t3) (read_zr d t3)) test
+    ∙ ap (λ w. cond (Ieee.is_nan f) w (read_zr d t3)) sixteen
+    ∙ ap (λ w. cond (Ieee.is_nan f) (2 ^ 31) w) old
+
+pub converted32_keeps : (q : A.Precision) (d r : A.Register) (v : A.Fp) (n : Core64)
+    → eqb (number r) (number d) ≡ false → eqb (number r) 16 ≡ false
+    → (converted32 q d v n).register r ≡ n.register r
+converted32_keeps q d r v n h h16 =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated32 f) n in
+    let t2 = set_register A.X16 (2 ^ 31) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    read_kept d r (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3 h
+    ∙ read_kept A.X16 r (2 ^ 31) t1 h16
+    ∙ read_kept d r (N.truncated32 f) n h
+
+pub converted32_sixteen : (q : A.Precision) (d : A.Register) (v : A.Fp) (n : Core64)
+    → eqb 16 (number d) ≡ false → (converted32 q d v n).register A.X16 ≡ 2 ^ 31
+converted32_sixteen q d v n h =
+    let f = N.float_in q (n.vector v) in
+    let t1 = set_register d (N.truncated32 f) n in
+    let t2 = set_register A.X16 (2 ^ 31) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    read_kept d A.X16 (cond (F.test A.Unordered t3.flags) (read_zr A.X16 t3) (read_zr d t3)) t3 h
+    ∙ read_written A.X16 (2 ^ 31) t1
+
+-- The last four: 2 ^ 31 in `v16`, and 2 ^ 31 for a number that is not below it.
+abbrev pub unsaturated32 : A.Precision → A.Register → A.Fp → Core64 → Core64
+unsaturated32 q d v t =
+    let t5 = set_register A.X17 (limit_bits q) t in
+    let t6 = set_vector A.V16 (N.float_part q (t5.register A.X17)) t5 in
+    let t7 = set_flags (F.compared_floats (N.float_in q (t6.vector v)) (N.float_in q (t6.vector A.V16))) t6 in
+    set_register d (cond (F.test A.GreaterOrEqual t7.flags) (read_zr A.X16 t7) (read_zr d t7)) t7
+
+pub unsaturated32_value : (p : Precision) (d : A.Register) (v : A.Fp) (t : Core64) (u : ℕ)
+    → eqb (reg_field d) 31 ≡ false → eqb (number d) 17 ≡ false → eqb (fp_number v) (fp_number A.V16) ≡ false
+    → t.register d ≡ u → t.register A.X16 ≡ 2 ^ 31
+    → (unsaturated32 (precision_of p) d v t).register d
+      ≡ cond (holds A.GreaterOrEqual (F.float_nzcv (N.float_in (precision_of p) (t.vector v)) two31)) (2 ^ 31) u
+unsaturated32_value p d v t u h h17 hv old large =
+    let q = precision_of p in
+    let f = N.float_in q (t.vector v) in
+    let t5 = set_register A.X17 (limit_bits q) t in
+    let t6 = set_vector A.V16 (N.float_part q (t5.register A.X17)) t5 in
+    let g = N.float_in q (t6.vector A.V16) in
+    let t7 = set_flags (F.compared_floats (N.float_in q (t6.vector v)) g) t6 in
+    let same : t6.vector v ≡ t.vector v = rw hv refl in
+    let limit : g ≡ N.float_in q (N.float_part q (limit_bits q)) =
+        ap (λ w. N.float_in q (N.float_part q w)) (read_written A.X17 (limit_bits q) t) in
+    let compared : F.test A.GreaterOrEqual t7.flags ≡ holds A.GreaterOrEqual (F.float_nzcv f two31) =
+        ap (λ w. holds A.GreaterOrEqual (F.float_nzcv (N.float_in q w) g)) same
+        ∙ greater_or_equal_ok f g
+        ∙ ap (λ y. Compare.le y f) limit
+        ∙ below_limit p f
+        ∙ sym (greater_or_equal_ok f two31) in
+    let zr : read_zr d t7 ≡ t.register d = rw h (read_kept A.X17 d (limit_bits q) t h17) in
+    let sixteen : read_zr A.X16 t7 ≡ 2 ^ 31 = read_kept A.X17 A.X16 (limit_bits q) t refl ∙ large in
+    read_written d (cond (F.test A.GreaterOrEqual t7.flags) (read_zr A.X16 t7) (read_zr d t7)) t7
+    ∙ ap (λ c. cond c (read_zr A.X16 t7) (read_zr d t7)) compared
+    ∙ ap (λ w. cond (holds A.GreaterOrEqual (F.float_nzcv f two31)) w (read_zr d t7)) sixteen
+    ∙ ap (λ w. cond (holds A.GreaterOrEqual (F.float_nzcv f two31)) (2 ^ 31) w) (zr ∙ old)
+
+pub unsaturated32_keeps : (q : A.Precision) (d r : A.Register) (v : A.Fp) (t : Core64)
+    → eqb (number r) (number d) ≡ false → eqb (number r) 17 ≡ false
+    → (unsaturated32 q d v t).register r ≡ t.register r
+unsaturated32_keeps q d r v t h h17 =
+    let t5 = set_register A.X17 (limit_bits q) t in
+    let t6 = set_vector A.V16 (N.float_part q (t5.register A.X17)) t5 in
+    let t7 = set_flags (F.compared_floats (N.float_in q (t6.vector v)) (N.float_in q (t6.vector A.V16))) t6 in
+    read_kept d r (cond (F.test A.GreaterOrEqual t7.flags) (read_zr A.X16 t7) (read_zr d t7)) t7 h
+    ∙ read_kept A.X17 r (limit_bits q) t h17
+
+pub to_fp_step : (q : A.Precision) (v : A.Fp) (t : Core64)
+    → execute64 (A.ToFp q v A.X17) 0 0 t ≡ set_vector v (N.float_part q (t.register A.X17)) t
+to_fp_step q v t = refl
+
+pub float_to_int32_runs : (p : Precision) (r : Register) (x : Xmm) (n : Core64) → is_sp (real r) ≡ false
+    → run_code (L.float_to_int32 p r x) n
+      ≡ unsaturated32 (precision_of p) (real r) (float x)
+          (converted32 (precision_of p) (real r) (float x) n)
+float_to_int32_runs p r x n e =
+    let d = real r in
+    let h : eqb (reg_field d) 31 ≡ false = rw (real_field r, e) refl in
+    let q = precision_of p in
+    let f = N.float_in q (n.vector (float x)) in
+    let t1 = set_register d (N.truncated32 f) n in
+    let t2 = set_register A.X16 (2 ^ 31) t1 in
+    let t3 = set_flags (F.compared_floats f f) t2 in
+    let t4 = converted32 q d (float x) n in
+    let t5 = set_register A.X17 (limit_bits q) t4 in
+    let t6 = set_vector A.V16 (N.float_part q (t5.register A.X17)) t5 in
+    let t7 = set_flags (F.compared_floats (N.float_in q (t6.vector (float x))) (N.float_in q (t6.vector A.V16))) t6 in
+    rw (run_cons _ _ n, truncate32_step q d (float x) n h,
+        run_cons _ _ t1, move_zero A.X16 0x8000 1 t1 refl,
+        run_cons _ _ t2, compare_step q (float x) (float x) t2,
+        run_cons _ _ t3, select_step A.Unordered d A.X16 d t3 h,
+        run_cons _ _ t4, limit_step q t4,
+        run_cons _ _ t5, to_fp_step q A.V16 t5,
+        run_cons _ _ t6, compare_step q (float x) A.V16 t6,
+        run_cons _ _ t7, select_step A.GreaterOrEqual d A.X16 d t7 h,
+        run_nil (unsaturated32 q d (float x) t4)) refl
+
+pub float_not_v16 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V16) ≡ false
+float_not_v16 x = grind_qf
+
+-- What `FloatToInt32` leaves: the number that `Machine.antt` says, in `r`.
+pub float_to_int32_lowered : (p : Precision) (r : Register) (x : Xmm) (s : V.Core) (n : Core64)
+    → Matches s n → Xmms s n → XmmWords s → is_sp (real r) ≡ false
+    → Gives (touch (real r))
+        (V.set_register r (V.truncated_word32 (V.float_in p (s.xmm x))) s) n
+        (run_code (L.float_to_int32 p r x) n)
+float_to_int32_lowered p r x s n m xs ws e =
+    let d = real r in
+    let q = precision_of p in
+    let f = N.float_in q (n.vector (float x)) in
+    let h : eqb (reg_field d) 31 ≡ false = rw (real_field r, e) refl in
+    let h16 : eqb (number d) 16 ≡ false = real_is_not_scratch r in
+    let h17 : eqb (number d) 17 ≡ false = real_is_not_address r in
+    let t4 = converted32 q d (float x) n in
+    let value : (unsaturated32 q d (float x) t4).register d ≡ float_to_int32_word f =
+        unsaturated32_value p d (float x) t4 _ h h17 (float_not_v16 x)
+          (converted32_value q d (float x) n h h16) (converted32_sixteen q d (float x) n grind_qf) in
+    let word_is : float_to_int32_word f ≡ V.truncated_word32 (V.float_in p (s.xmm x)) =
+        float_to_int32_ok (N.format_of q) f (of_bits-fits _ _)
+        ∙ ap V.truncated_word32 (operand_agrees p x xs ws) in
+    rw (float_to_int32_runs p r x n e)
+      (gives_written r _ m xs (value ∙ word_is)
+        (λ a ha.
+          let apart : (eqb (number a) (number d) ≡ false) × (eqb (number a) 16 ≡ false)
+                      × (eqb (number a) 17 ≡ false) = grind_qf in
+          unsaturated32_keeps q d a (float x) t4 apart.0 apart.2
+          ∙ converted32_keeps q d a (float x) n apart.0 apart.1)
+        refl refl (λ y. rw (float_not_v16 y) refl))
+
+-- ## The steps go straight on, and can run
+
+pub straight_move_wide : (d : A.Register) (k shift : ℕ) → Straight (A.MovZero d k shift)
+straight_move_wide d k shift = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+pub straight_sub_immediate : (d a : A.Register) (k : ℕ) (shifted : Bool) → Straight (A.AluImm A.Sub d a k shifted)
+straight_sub_immediate d a k shifted = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+pub straight_select : (c : A.Condition) (d a b : A.Register) → Straight (A.Select c d a b)
+straight_select c d a b = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+pub straight_float_compare : (q : A.Precision) (a b : A.Fp) → Straight (A.FloatCompare q a b)
+straight_float_compare q a b = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. small address;
+}
+
+pub straight_to_fp : (q : A.Precision) (v : A.Fp) (a : A.Register) → Straight (A.ToFp q v a)
+straight_to_fp q v a = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. small address;
+}
+
+pub straight_from_fp : (q : A.Precision) (d : A.Register) (v : A.Fp) → Straight (A.FromFp q d v)
+straight_from_fp q d v = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+pub straight_truncate : (q : A.Precision) (d : A.Register) (v : A.Fp) → Straight (A.FloatToInt q d v)
+straight_truncate q d v = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+pub straight_truncate32 : (q : A.Precision) (d : A.Register) (v : A.Fp) → Straight (A.FloatToInt32 q d v)
+straight_truncate32 q d v = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address);
+}
+
+-- An instruction that takes a result: it makes no access, can always run, goes on to the next one
+-- whatever the result is, and writes no memory.
+pub record Takes (j : A.Instruction) : Type 0 where
+  pub no_access : (s : Core64) → N.access_of64 j s ≡ none
+  pub can : (next : ℕ) (s : Core64) → N.CanExecute64 j next s
+  pub goes_on : (next : ℕ) (s : Core64) → N.destination64 j next s ≡ next
+  pub keeps_bytes : (next result : ℕ) (s : Core64) → (execute64 j next result s).bytes ≡ s.bytes
+
+pub float_takes : (o : FloatOp) (p : Precision) (to from : Xmm) → Takes (float_instruction o p to from)
+unfolding float_instruction
+float_takes FloatOp.Add p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+float_takes FloatOp.Sub p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+float_takes FloatOp.Mul p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+float_takes FloatOp.Div p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+float_takes FloatOp.Sqrt p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+float_takes (FloatOp.Round w) p to from = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+
+pub mul_add_takes : (q : A.Precision) (d a b c : A.Fp) → Takes (A.FloatMulAdd q d a b c)
+mul_add_takes q d a b c = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+
+pub int_to_float_takes : (q : A.Precision) (d : A.Fp) (r : A.Register) → Takes (A.IntToFloat q d r)
+int_to_float_takes q d r = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+
+pub float_to_float_takes : (q : A.Precision) (d a : A.Fp) → Takes (A.FloatToFloat q d a)
+float_to_float_takes q d a = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+
+pub float_to_int_straight : (p : Precision) (r : Register) (x : Xmm) → AllStraight (L.float_to_int p r x)
+unfolding AllStraight
+float_to_int_straight p r x =
+    (straight_truncate _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_sub_immediate _ _ _ _, (straight_alu _ _ _ _, (straight_select _ _ _ _, tt)))))))
+
+pub float_to_int32_straight : (p : Precision) (r : Register) (x : Xmm) → AllStraight (L.float_to_int32 p r x)
+unfolding AllStraight
+float_to_int32_straight Precision.Single r x =
+    (straight_truncate32 _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_move_wide _ _ _, (straight_to_fp _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, tt))))))))
+float_to_int32_straight Precision.Double r x =
+    (straight_truncate32 _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_move_wide _ _ _, (straight_to_fp _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, tt))))))))
+
+pub float_to_int_ready : (virtual : Rights) (p : Precision) (r : Register) (x : Xmm) (from : ℕ) (n : Core64)
+    → is_sp (real r) ≡ false → Ready virtual (L.float_to_int p r x) from n
+unfolding Ready
+float_to_int_ready virtual p r x from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt)))))))
+
+pub float_to_int32_ready : (virtual : Rights) (p : Precision) (r : Register) (x : Xmm) (from : ℕ) (n : Core64)
+    → is_sp (real r) ≡ false → Ready virtual (L.float_to_int32 p r x) from n
+unfolding Ready
+float_to_int32_ready virtual Precision.Single r x from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt))))))))
+float_to_int32_ready virtual Precision.Double r x from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt))))))))
+
+-- ## The flags after `Ucomis`
+
+-- The flags that `Ucomis` leaves agree, so `Set`, `Cmov` and `JumpIf` after it are those of any flags
+-- (`Conditions`, `Control`).
+pub agree_floats : (x y : Ieee.Float) → FlagsAgree (V.compared_floats x y) (F.compared_floats x y)
+unfolding FlagsAgree
+agree_floats x y c known = (refl, float_condition c x y known)

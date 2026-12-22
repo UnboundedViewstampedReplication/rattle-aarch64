@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 code, as the shared tree of pieces. Every instruction takes four bytes.
+--
+-- Jumps count from their own end, as `RattleMini.Code`'s do, so `Control.antt` reads the same. An
+-- address whose offset doesn't fit its instruction goes through `x17`, and a long number that an
+-- instruction can't hold through `x16`. Neither holds a value from one emitted step to the next.
+
+pub from RattleMini.Code use
+    Code, bytes_of, concat, given, invalid, is_valid, mention, mentions_before, nothing, piece,
+    size_of, ◌++◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use encode, number
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Add, Address, Alu, AluImm, AluOp, Below, BelowOrEqual, Branch, BranchIf,
+    Condition, Equal, Greater, GreaterOrEqual, Instruction, Less, LessOrEqual, LoadPage, MovKeep,
+    MovNot, MovZero, Negative, NotEqual, NotNegative, Ordered, Register, Relative, RelativeOp, Sub,
+    Unordered, X16, X17
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ---- Instructions
+
+unfoldable pub emit : Instruction → Code
+emit instruction = elim (encode instruction) [
+  | a ∷ b ∷ c ∷ d ∷ [] ↦ piece 4 (a + 256 * (b + 256 * (c + 256 * d)))
+  | _ ↦ invalid
+]
+
+abbrev pub assemble : List Instruction → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest
+
+abbrev pub is_stack : Register → Bool
+is_stack r = eqb (number r) 31
+
+abbrev pub above : Register → (offset : ℕ) → Address
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub below : Register → (offset : ℕ) → Address
+below base offset = record { base = base; offset = negative offset }
+
+abbrev pub opposite : Condition → Condition
+opposite Equal = NotEqual
+opposite NotEqual = Equal
+opposite AboveOrEqual = Below
+opposite Below = AboveOrEqual
+opposite Negative = NotNegative
+opposite NotNegative = Negative
+opposite Unordered = Ordered
+opposite Ordered = Unordered
+opposite Above = BelowOrEqual
+opposite BelowOrEqual = Above
+opposite GreaterOrEqual = Less
+opposite Less = GreaterOrEqual
+opposite Greater = LessOrEqual
+opposite LessOrEqual = Greater
+
+-- ---- Numbers
+
+abbrev pub chunk : (n index : ℕ) → ℕ
+chunk n index = (n / 65536 ^ index) % 65536
+
+abbrev pub count_of : (n usual : ℕ) → ℕ
+count_of n usual =
+    cond (eqb (chunk n 0) usual) 1 0 + cond (eqb (chunk n 1) usual) 1 0
+    + cond (eqb (chunk n 2) usual) 1 0 + cond (eqb (chunk n 3) usual) 1 0
+
+-- The first chunk that isn't `usual`, or the lowest if all are.
+abbrev pub first_other : (n usual : ℕ) → ℕ
+first_other n usual =
+    cond (not (eqb (chunk n 0) usual)) 0
+      (cond (not (eqb (chunk n 1) usual)) 1
+        (cond (not (eqb (chunk n 2) usual)) 2 (cond (not (eqb (chunk n 3) usual)) 3 0)))
+
+-- A `movk` for each chunk from `index` on that isn't `usual`, but for chunk `first`.
+unfoldable pub keeps : Register → (n usual first fuel index : ℕ) → Code
+keeps _ _ _ _ zero _ = nothing
+keeps r n usual first (suc fuel) index =
+    cond (eqb index first || eqb (chunk n index) usual) nothing
+      (emit (MovKeep r (chunk n index) index))
+    ++ keeps r n usual first fuel (suc index)
+
+-- Puts a number in a register: `movz` or `movn`, whichever leaves fewer `movk`s.
+unfoldable pub constant : Register → ℕ → Code
+constant r value =
+    let n = value % 2 ^ 64 in
+    cond (ltb (count_of n 0) (count_of n 65535))
+      (let j = first_other n 65535 in
+        emit (MovNot r (65535 - chunk n j) j) ++ keeps r n 65535 j 4 0)
+      (let j = first_other n 0 in emit (MovZero r (chunk n j) j) ++ keeps r n 0 j 4 0)
+
+-- The low 32 bits of a number, in two instructions whatever the number.
+unfoldable pub constant_wide : Register → ℕ → Code
+constant_wide r n = emit (MovZero r (n % 65536) 0) ++ emit (MovKeep r ((n / 65536) % 65536) 1)
+
+-- `d = base + n` for `n` below 2^24, in one or two instructions. `base` may be the stack pointer.
+unfoldable pub plus_small : AluOp → (d base : Register) (n : ℕ) → Code
+plus_small op d base n = cond (ltb n 4096) (emit (AluImm op d base n false))
+    (emit (AluImm op d base (n / 4096) true)
+      ++ cond (eqb (n % 4096) 0) nothing (emit (AluImm op d d (n % 4096) false)))
+
+-- `d = base + n`, for a signed `n`. An offset from 2^24 on can't be from the stack pointer.
+unfoldable pub plus : AluOp → (d base : Register) (n : ℕ) → Code
+plus op d base n = cond (ltb n (2 ^ 24)) (plus_small op d base n)
+    (given (not (is_stack base) && ltb n (2 ^ 64)) (constant X16 n ++ emit (Alu op d base X16)))
+
+unfoldable pub offset_by : (d base : Register) → ℤ → Code
+offset_by d base (pos n) = plus Add d base n
+offset_by d base (negsuc n) = plus Sub d base (n + 1)
+
+-- ---- Memory
+
+-- An access, through `x17` if its offset doesn't fit the instruction.
+unfoldable pub at_address : (Address → Instruction) → Address → Code
+at_address make address = elim (encode (make address)) [
+  | [] ↦
+      offset_by X17 address.base address.offset
+      ++ emit (make (record { base = X17; offset = pos 0 }))
+  | _ ↦ emit (make address)
+]
+
+-- ---- Jumps, which count from their own end
+
+-- Skips this many bytes after itself.
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance =
+    given (eqb (distance % 4) 0 && ltb distance (2 ^ 27 - 4)) (emit (Relative Branch (distance + 4)))
+
+-- Skips this many bytes after itself if the condition holds. The far branch reaches anywhere that
+-- `jump` does, so a function's size never limits it.
+unfoldable pub jump_if : Condition → (distance : ℕ) → Code
+jump_if c distance =
+    given (eqb (distance % 4) 0 && ltb distance (2 ^ 27 - 4))
+      (emit (Relative (BranchIf (opposite c)) 8) ++ emit (Relative Branch (distance + 4)))
+
+-- Back to this many bytes before its own end.
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (eqb (distance % 4) 0 && (leb 4 distance && ltb distance (2 ^ 27)))
+      (emit (Relative Branch ((2 ^ 32 - (distance - 4)) % 2 ^ 32)))
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 8
+
+-- One conditional branch, for the short loops of the runtime and of streams.
+unfoldable pub near_if : Condition → (distance : ℕ) → Code
+near_if c distance =
+    given (eqb (distance % 4) 0 && ltb distance (2 ^ 20 - 4))
+      (emit (Relative (BranchIf c) (distance + 4)))
+
+-- Back to this many bytes before its own end, if the condition holds.
+unfoldable pub near_back_if : Condition → (distance : ℕ) → Code
+near_back_if c distance =
+    given (eqb (distance % 4) 0 && (leb 4 distance && ltb distance (2 ^ 20)))
+      (emit (Relative (BranchIf c) ((2 ^ 32 - (distance - 4)) % 2 ^ 32)))
+
+-- ---- Offsets in the executable
+
+-- An instruction at offset `here` that names offset `target`.
+unfoldable pub refer : RelativeOp → (here target : ℕ) → Code
+refer op here target =
+    given (ltb here (2 ^ 31) && ltb target (2 ^ 31))
+      (emit (Relative op ((target + 2 ^ 32 - here) % 2 ^ 32)))
+
+-- `r` gets the address of offset `target`, from an instruction at `here`. Eight bytes, whatever the
+-- offsets.
+unfoldable pub address_at : Register → (here target : ℕ) → Code
+address_at r here target =
+    given (ltb here (2 ^ 31) && ltb target (2 ^ 31))
+      (emit (Relative (LoadPage r) ((target / 4096 * 4096 + 2 ^ 32 - here / 4096 * 4096) % 2 ^ 32))
+        ++ emit (AluImm Add r r (target % 4096) false))

@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the small machine to the processor.
+--
+-- This is `compiler/backend/runtime/theory/lemmas/Bridge.antt` over `Chip64` and `Follows64`: a goal that
+-- holds before an instruction if it holds after it also holds before a whole run. The run has two
+-- more kinds of step than x86-64's, a pair that the linker filled in and a veneer, each of which
+-- `Follows64` states in one piece.
+
+from A64.Base use stored
+from A64Native.Chip64 use AllPass, Allows, Chip64, Follows64, Shows64, core_of
+from A64Small.Core64 use
+    Core64, byte_count, effective, float_bytes, index_address, read_zr, set_bytes, vector128,
+    write_zr
+from A64Small.Flags64 use unknown_flags
+from A64Small.Machine64 use access_of64, execute64, pair_address, written_back
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use
+    AddBytes, Address, Alu, Alu32, AluImm, AluImm32, AluOp, AluShifted, Atomic, Barrier,
+    BitfieldExtract, BitfieldInsert, Bits, BitsOn32, Breakpoint, CallIndirect, CountBytes, Float,
+    FloatCompare, FloatMove, FloatMulAdd, FloatToFloat, FloatToInt, FloatToInt32, FromFp,
+    Instruction, IntToFloat, IntToFloat32, JumpIndirect, Load, LoadAcquire, LoadFp, LoadFpIndexed,
+    LoadIndexed, LoadPair, LoadSigned, LoadVector, Mov, MovKeep, MovNot, MovZero, MoveVector, Mul,
+    Mul32, MulAdd, MulAdd32, MulSub, MulSub32, Nop, PairMode, Pause, ReadThreadPointer, Register,
+    Relative, Ret, Select, Set, Shift, Shift32, ShiftImm, ShiftImm32, SignExtend, Store, StoreFp,
+    StoreFpIndexed, StoreIndexed, StorePair, StoreRelease, StoreVector, Syscall, SyscallNamed, ToFp, Undefined,
+    VectorBits, WriteThreadPointer, ZeroExtend
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Runs, goes_far, goes_on, loads_page, stops
+from RattleFunction.Processor use Access, Cpu, Image, plain
+from RattleLanguage.Bytes use Range, end_of, range
+from std.Bool use Bool, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreBytes : (ℕ → ℕ) → Type 0
+AreBytes bytes = (address : ℕ) → bytes address < 256
+
+-- Only writable bytes differ, and they are still bytes.
+abbrev pub Changes : (writable : ℕ → Bool) (old new : ℕ → ℕ) → Type 0
+Changes writable old new =
+    (address : ℕ) → (new address ≡ old address) ⊎ ((writable address ≡ true) × (new address < 256))
+
+pub stored_byte : (count start word : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → (stored count start word bytes address ≡ bytes address)
+      ⊎ ((start ≤ address)
+          × (address < start + count)
+          × (stored count start word bytes address < 256))
+unfolding stored
+stored_byte zero _ _ _ _ = inl refl
+stored_byte (suc count) start word bytes address =
+    grind_qf only (stored_byte count (start + 1) (word / 256) bytes address)
+
+pub stored_changes : {writable : ℕ → Bool} (count start word : ℕ) (bytes : ℕ → ℕ)
+    → AllPass writable (range start count)
+    → Changes writable bytes (stored count start word bytes)
+stored_changes count start word bytes allowed address =
+    elim (stored_byte count start word bytes address) [
+      | inl same ↦ inl same
+      | inr (above, below, is_byte) ↦ inr (allowed.each address above below, is_byte)
+    ]
+
+pub changes_trans : {writable : ℕ → Bool} {a b c : ℕ → ℕ}
+    → Changes writable a b
+    → Changes writable b c
+    → Changes writable a c
+changes_trans first second address = elim (second address) [
+  | inl same ↦ rw same (first address)
+  | inr new ↦ inr new
+]
+
+unchanged : {writable : ℕ → Bool} {old new : ℕ → ℕ} → new ≡ old → Changes writable old new
+unchanged same = λ address. inl (ap (λ f. f address) same)
+
+-- A run of 16 bytes splits into two of 8.
+pass_first : {allows : ℕ → Bool} {start : ℕ}
+    → AllPass allows (range start 16)
+    → AllPass allows (range start 8)
+pass_first allowed = record {
+  each = λ address above below. allowed.each address above (omega only below);
+  is_low = omega only allowed.is_low;
+}
+
+pass_second : {allows : ℕ → Bool} {start : ℕ}
+    → AllPass allows (range start 16)
+    → AllPass allows (range (start + 8) 8)
+pass_second allowed = record {
+  each = λ address above below. allowed.each address (omega only above) (omega only below);
+  is_low = omega only allowed.is_low;
+}
+
+-- A write back to the base register changes no byte.
+written_back-bytes : (mode : PairMode) (a : Address) (before after : Core64)
+    → (written_back mode a before after).bytes ≡ after.bytes
+written_back-bytes mode a before after = grind
+
+write_zr-bytes : (r : Register) (word : ℕ) (s : Core64) → (write_zr r word s).bytes ≡ s.bytes
+write_zr-bytes r word s = grind
+
+execute_changes : (readable writable : ℕ → Bool) (i : Instruction) (next result : ℕ) (s : Core64)
+    → Allows (plain readable writable) (access_of64 i s)
+    → Changes writable s.bytes (execute64 i next result s).bytes
+execute_changes _ _ (Store w a t) _ _ s allowed =
+    stored_changes (byte_count w) (effective a s) (read_zr t s) s.bytes allowed
+execute_changes _ _ (StoreIndexed w a t) _ _ s allowed =
+    stored_changes (byte_count w) (index_address (byte_count w) a s) (read_zr t s) s.bytes allowed
+execute_changes _ _ (StoreRelease w a t) _ _ s allowed =
+    stored_changes (byte_count w) (effective a s) (read_zr t s) s.bytes allowed
+execute_changes _ _ (StoreFp p a v) _ _ s allowed =
+    stored_changes (float_bytes p) (effective a s) (s.vector v) s.bytes allowed
+execute_changes _ _ (StoreFpIndexed p a v) _ _ s allowed =
+    stored_changes (float_bytes p) (index_address (float_bytes p) a s) (s.vector v) s.bytes allowed
+execute_changes _ _ (StoreVector a v) _ _ s allowed =
+    stored_changes 16 (effective a s) (vector128 v s) s.bytes allowed
+execute_changes _ _ (Atomic _ _ _ _ _) _ _ _ allowed = absurd allowed
+execute_changes _ _ (StorePair mode t t2 a) _ _ s allowed =
+    let after =
+      set_bytes 8 (pair_address mode a s + 8) (read_zr t2 s)
+        (set_bytes 8 (pair_address mode a s) (read_zr t s) s) in
+    rw (written_back-bytes mode a s after)
+      (changes_trans
+        (stored_changes 8 (pair_address mode a s) (read_zr t s) s.bytes (pass_first allowed))
+        (stored_changes 8 (pair_address mode a s + 8) (read_zr t2 s) _ (pass_second allowed)))
+execute_changes _ _ (MovZero _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MovKeep _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MovNot _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Mov _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Alu _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (AluImm _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Shift _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (ShiftImm _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Mul _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MulAdd _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MulSub _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Bits _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (ZeroExtend _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (SignExtend _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Set _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Select _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Load _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadAcquire _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadPair mode t t2 a) _ _ s _ =
+    unchanged (written_back-bytes mode a s _ ∙ write_zr-bytes t2 _ _ ∙ write_zr-bytes t _ s)
+execute_changes _ _ Barrier _ _ _ _ = unchanged grind
+execute_changes _ _ (Alu32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (AluImm32 _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Shift32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (ShiftImm32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Mul32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MulAdd32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MulSub32 _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (BitsOn32 _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (AluShifted _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadSigned _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadIndexed _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (BitfieldInsert _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (BitfieldExtract _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (ToFp _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FromFp _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Float _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatMulAdd _ _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatCompare _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (IntToFloat _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatToInt _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatToFloat _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatMove _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadFp _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadFpIndexed _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (LoadVector _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (MoveVector _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (VectorBits _ _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (IntToFloat32 _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (FloatToInt32 _ _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (CountBytes _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (AddBytes _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (Relative _ _) _ _ _ _ = unchanged grind
+execute_changes _ _ (CallIndirect _) _ _ _ _ = unchanged grind
+execute_changes _ _ (JumpIndirect _) _ _ _ _ = unchanged grind
+execute_changes _ _ Ret _ _ _ _ = unchanged grind
+execute_changes _ _ Undefined _ _ _ _ = unchanged grind
+execute_changes _ _ Breakpoint _ _ _ _ = unchanged grind
+execute_changes _ _ Syscall _ _ _ _ = unchanged grind
+execute_changes _ _ (SyscallNamed _) _ _ _ _ = unchanged grind
+execute_changes _ _ Pause _ _ _ _ = unchanged grind
+execute_changes _ _ Nop _ _ _ _ = unchanged grind
+execute_changes _ _ (ReadThreadPointer _) _ _ _ _ = unchanged grind
+execute_changes _ _ (WriteThreadPointer _) _ _ _ _ = unchanged grind
+
+pub still_bytes :
+    (writable : ℕ → Bool) (old new : ℕ → ℕ) → Changes writable old new → AreBytes old → AreBytes new
+still_bytes _ _ _ changes before address = elim (changes address) [
+  | inl same ↦ rw same (before address)
+  | inr new ↦ new.1
+]
+
+abbrev pub Implies : (small large : ℕ → Bool) → Type 0
+Implies small large = (address : ℕ) → small address ≡ true → large address ≡ true
+
+pub passes_more : {small : ℕ → Bool} {part : Range} (large : ℕ → Bool)
+    → Implies small large
+    → AllPass small part
+    → AllPass large part
+passes_more _ implies all = record {
+  each = λ address above below. implies address (all.each address above below);
+  is_low = all.is_low;
+}
+
+-- The condition holds of any processor whose state this is.
+abbrev pub At : (chip : Chip64) (Condition : Cpu chip.Registers → Type 0) →
+    (pc : ℕ) → Core64 → Type 0
+At chip Condition pc s =
+    (registers : chip.Registers)
+    → Shows64 chip registers pc s
+    → Condition (record { registers = registers; bytes = s.bytes })
+
+mod _ {chip : Chip64} (follows : Follows64 chip) where
+  pub shows_itself : (cpu : Cpu chip.Registers)
+      → Shows64 chip cpu.registers (chip.program_counter cpu.registers) (core_of chip cpu)
+  shows_itself cpu = record {
+    is_at = refl;
+    register = refl;
+    vector = refl;
+    upper = refl;
+    tpidr = refl;
+    flags = follows.has_unknown_flags cpu.registers;
+  }
+
+  -- A goal that holds before an instruction if it holds after it also holds before a whole run.
+  mod _ (image : Image) (has_bytes : (address n : ℕ) → image.bytes address ≡ some n → n < 256)
+      (readable writable may_read may_write : ℕ → Bool) (reads_less : Implies readable may_read)
+      (writes_less : Implies writable may_write) (Safe : Cpu chip.Registers → Type 0)
+      (before_step : (cpu : Cpu chip.Registers)
+        → chip.MayRun image (plain may_read may_write) cpu
+        → ((after : Cpu chip.Registers)
+            → chip.Step image (plain may_read may_write) cpu after
+            → Safe after)
+        → Safe cpu) where
+    allows_more : (access : Option Access)
+        → Allows (plain readable writable) access
+        → Allows (plain may_read may_write) access
+    allows_more none _ = tt
+    allows_more (some (Access.reads _)) allowed = passes_more may_read reads_less allowed
+    allows_more (some (Access.writes _)) allowed = passes_more may_write writes_less allowed
+    allows_more (some (Access.updates _)) allowed = absurd allowed
+
+    pub before_run : {Then : (pc : ℕ) → Core64 → Type 0} {pc : ℕ} {s : Core64}
+        → Runs image readable writable Then pc s
+        → AreBytes s.bytes
+        → ((end : ℕ) (last : Core64)
+            → Then end last
+            → Changes writable s.bytes last.bytes
+            → At chip Safe end last)
+        → At chip Safe pc s
+    before_run {pc} {s} (stops done) _ afterwards = afterwards pc s done λ _. inl refl
+    before_run {pc} {s} (goes_on {at} {i} {to} has_code is can allowed rest) are_bytes afterwards =
+        λ registers shows.
+          let (may_run, steps) =
+            follows.executes image at (plain may_read may_write) i pc to registers s has_code is
+              shows are_bytes has_bytes can (allows_more (access_of64 i s) allowed) tt in
+          before_step _ may_run λ after step.
+            let (result, gives, shows_next, same_bytes) = steps after step in
+            let first = execute_changes readable writable i to result s allowed in
+            subst⁻¹ (λ bytes. Safe (record { registers = after.registers; bytes = bytes }))
+              same_bytes
+              (before_run (rest result gives) (still_bytes writable s.bytes _ first are_bytes)
+                (λ end last done second. afterwards end last done λ address. elim (second address) [
+                  | inl same ↦ rw same (first address)
+                  | inr new ↦ inr new
+                ])
+                after.registers shows_next)
+    before_run {pc} {s} (loads_page {at} {r} {address} {to} has_code code is_register rest)
+        are_bytes afterwards =
+        λ registers shows.
+          let (may_run, steps) =
+            follows.loads_page image at (plain may_read may_write) r address pc to registers s
+              has_code code is_register shows are_bytes has_bytes tt in
+          before_step _ may_run λ middle step.
+            let (may_run_next, steps_next) = steps middle step in
+            before_step middle may_run_next λ after step_next.
+              let (shows_next, same_bytes) = steps_next after step_next in
+              subst⁻¹ (λ bytes. Safe (record { registers = after.registers; bytes = bytes }))
+                same_bytes
+                (before_run rest are_bytes afterwards after.registers shows_next)
+    before_run {pc} {s} (goes_far {at} {address} {to} has_code code is_user is_aligned rest)
+        are_bytes afterwards =
+        λ registers shows.
+          let (may_run, steps) =
+            follows.goes_far image at (plain may_read may_write) address pc to registers s
+              has_code code is_user is_aligned shows are_bytes has_bytes tt in
+          before_step _ may_run λ first step.
+            let (may_run_second, steps_second) = steps first step in
+            before_step first may_run_second λ second step_second.
+              let (may_run_third, steps_third) = steps_second second step_second in
+              before_step second may_run_third λ after step_third.
+                let (shows_next, same_bytes) = steps_third after step_third in
+                subst⁻¹ (λ bytes. Safe (record { registers = after.registers; bytes = bytes }))
+                  same_bytes
+                  (before_run rest are_bytes afterwards after.registers shows_next)

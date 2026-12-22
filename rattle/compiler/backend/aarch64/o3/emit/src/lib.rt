@@ -1,0 +1,115 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lays out a function whose registers are allocated, and assembles it as relocatable code.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+mod convention;
+mod encode;
+mod line;
+mod plan;
+mod relocate;
+mod rewrite;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use ids::Signatures;
+use o3_graph::Graph;
+use refusal::Outcome;
+use wide_x64_low::Func;
+
+/// The memory that these passes work in.
+#[derive(Drop)]
+pub struct Tables {
+    pub layout: x64_layout::Scratch,
+    pub laid_out: x64_asm::Code,
+    pub code: x64_asm::Code,
+    pub places: x64_assemble::places::Places,
+    pub image: image::Image,
+    pub refused: Refused,
+    /// How layout ended for the latest function.
+    pub laying: Outcome,
+}
+
+/// The plans for the latest function that their checks refused, so that it got plainer code.
+#[derive(Clone, Copy)]
+pub struct Refused {
+    pub late_frame: bool,
+    pub pushes: bool,
+    pub base: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declined {
+    LayOut,
+    /// The signatures aren't the graph's, or name a place that the code needs. Or the code names
+    /// a symbol that has no row.
+    Convention,
+    /// An item writes a reserved register, or calls what has to be in line.
+    Scan,
+    Assemble,
+}
+
+pub fn emit(
+    graph: &Graph,
+    function: &Func,
+    signatures: &Signatures,
+    pool: &[u64],
+    tables: &mut Tables,
+) -> Result<object::Code, Declined> {
+    let outcome = x64_layout::lay_out(
+        function,
+        signatures,
+        &mut tables.laid_out,
+        &mut tables.layout,
+    );
+    tables.laying = outcome;
+    if !is_ok(outcome) {
+        return Err(Declined::LayOut);
+    }
+
+    let items = first(&tables.laid_out.items, tables.laid_out.nitems);
+    let size = tables.laid_out.frame;
+    if !convention::receives(graph, signatures, function.id)
+        || !convention::calls_match(graph, signatures, function)
+        || !convention::are_named(graph, items)
+    {
+        return Err(Declined::Convention);
+    }
+    if !scan::is_ordinary(graph, items) {
+        return Err(Declined::Scan);
+    }
+
+    // The frame stands from the first item to the last, so there is no plan to choose and no
+    // register to base it on. The three plans that x86-64 may refuse are always the plain ones.
+    tables.refused = Refused {
+        late_frame: false,
+        pushes: false,
+        base: false,
+    };
+    let is_checked = plan::checks_at_entry(graph, items, size);
+    let Some(lines) = rewrite::rewrite(graph, items, size, is_checked) else {
+        return Err(Declined::Convention);
+    };
+    let encoded = encode::encode(
+        &lines,
+        &tables.laid_out,
+        &mut tables.code,
+        &mut tables.places,
+        &mut tables.image,
+    )?;
+    let code = relocate::relocate(&lines, encoded, pool)?;
+    hooks::assembled(function, &tables.code, &tables.places, &code);
+    Ok(code)
+}
+
+fn is_ok(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Ok)
+}
+
+/// A table's rows that are in use.
+fn first<T>(table: &[T], count: usize) -> &[T] {
+    &table[..count]
+}

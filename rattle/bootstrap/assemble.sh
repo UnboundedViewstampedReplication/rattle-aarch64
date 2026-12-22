@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #
 # The program has the statics that it reaches, or those whose ids are in the file `statics`, in order.
@@ -10,7 +10,11 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 here=$(dirname "$(realpath "$0")") output=$(realpath "$1")
-export imports=$here/imports
+# RATTLE_BACKEND=aarch64 builds for AArch64, with no theorem.
+case ${RATTLE_BACKEND:-x86_64} in
+  aarch64) export imports=$here/imports-a64 ;;
+  *) export imports=$here/imports ;;
+esac
 source "$here/modules.sh"
 rm -f "$output"
 
@@ -92,6 +96,7 @@ define Layout Hints Entries* < Layout
   awk '{ print NR * 7919 % 10007, $1 }' | sort -n | cut -d' ' -f2)
 list $listed | define Statics 'List ℕ'
 
+if [ "${RATTLE_BACKEND:-x86_64}" = x86_64 ]; then
 # The theorem's other premise.
 printf '%s\n' 'from Build.Whole use value as Whole' 'from RattleLanguage.Target use x86_64' 'from std.Path use refl, ◌≡◌' \
   'pub value : Whole.declarations.target ≡ x86_64' 'value = refl' > src/Target.antt
@@ -102,6 +107,9 @@ grep -qx 'pub mod Target' src/Lib.antt || echo 'pub mod Target' >> src/Lib.antt
 cp "$here/Compiled.antt" src
 echo 'pub mod Compiled' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
+else
+  echo "note: the AArch64 backend has no proof, so no theorem covers this executable" >&2
+fi
 
 # The executable. The backend's theorem is about these pieces, in order, if each has a value.
 piece() {

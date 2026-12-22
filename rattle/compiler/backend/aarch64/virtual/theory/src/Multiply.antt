@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lowered code of `Imul`, `Div`, `Idiv` and `Bits` does on the small machine, against what
+-- `Machine.antt` says. (`Shift`, `ShiftImm`, `Rorx`, `Cqo` and `Mul` are in `Shifts.antt`.) All of
+-- them leave the virtual flags unknown, which any native flags agree with.
+--
+-- The lowerings of `Div` and `Idiv` have branches around a `brk`, so what is stated is the run of the
+-- instructions that are stepped through: the lemmas say which way each branch goes, and what the
+-- arithmetic after them leaves. A `Bits` instruction takes the result that the chip gives it
+-- (`MayGive64`), and `popcnt` goes through `v16`, which no virtual register is (`BitCounted`).
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64.Base as B
+use A64Small.Core64 as C
+use A64Small.Flags64 as F
+use A64Small.Machine64 as N
+from A64Small.Core64 use Core64, read_zr, set_register, set_vector
+from A64Small.Machine64 use execute64
+from Rattle.a64_assembler.specs.Encoding use fp_number, number, reg_field
+from Rattle.assembler.specs.Instructions use Bits, BitsOp, Imul, Lzcnt, Popcnt, Rax, Rdx, Register, Source, Tzcnt
+from Rattle.assembler.specs.Lowering use is_sp, real, operand, operand_code
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from VirtualTheory.Addressing use Keeps, Leaves, keeps_refl, keeps_set, keeps_trans, keeps_widen, mov_leaves, on_bool, read_sp_is, real_is_not_scratch, real_is_ordinary, run_cons, run_nil, touch
+from VirtualTheory.Alu use Fetched, SourceSmall, fetched_source, field_of_real, read_zr_of, source_small
+from VirtualTheory.Moves use Lowered, Matches, Words, matches_after, outside_of_keeps, real_is_not_address
+from VirtualTheory.ShiftNumbers use ones_le, popcnt_same, remainder_same, reverse_clz, signed_div_same, signed_rem_same
+from VirtualTheory.Shifts use lowered_compute, lowered_two, mul_step, touch_two
+from VirtualTheory.Skeleton use run_append, run_code
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ## `Imul`
+
+pub imul_lowered : (to : Register) (src : Source) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → SourceSmall src → is_sp (real to) ≡ false
+    → Lowered (touch (real to)) (V.compute to (V.wrap (s.register to * V.source_word src s)) s) n
+        (run_code (operand_code src ++ [ A.Mul A.Multiply (real to) (real to) (operand src) ]) n)
+imul_lowered to src s n m ws small e =
+    let f = fetched_source src s n m ws small in
+    let n1 = run_code (operand_code src) n in
+    let h = field_of_real to e in
+    let old = f.keeps.registers (real to) (rw (real_is_not_scratch to, real_is_not_address to) grind_qf)
+              ∙ m.registers to in
+    rw (run_append _ _ n, run_cons _ _ n1, run_nil,
+        mul_step A.Multiply (real to) (real to) (operand src) n1 h,
+        read_zr_of (real to) n1 h, old, f.has_value)
+      (lowered_compute {v = s.register to * V.source_word src s % 2 ^ 64} to _ m
+        (record {
+          has_value = grind_qf;
+          keeps = keeps_trans (keeps_widen (λ x hx. grind_qf) f.keeps)
+                    (keeps_set (touch (real to)) (real to) _ n1 grind_qf);
+        })
+        refl)
+
+pub imul_executes : (to : Register) (src : Source) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → SourceSmall src → is_sp (real to) ≡ false
+    → Lowered (touch (real to)) (V.execute (Imul to src) next result s) n
+        (run_code (L.lower_spec (Imul to src)) n)
+unfolding L.lower_spec
+imul_executes to src next result s n m ws small e = imul_lowered to src s n m ws small e
+
+-- ## `Div` and `Idiv`
+
+-- After `cbnz` of a divisor that is not 0, execution goes to where the branch goes: past the `brk`.
+pub nonzero_taken : (r : A.Register) (offset next : ℕ) (n : Core64) → eqb (reg_field r) 31 ≡ false
+    → eqb (n.register r) 0 ≡ false
+    → N.destination64 (A.Relative (A.BranchIfNonzero r) offset) next n
+      ≡ C.displace (N.start_of next) offset
+nonzero_taken r offset next n h z = rw (h, z) refl
+
+pub msub_step : (d a b c : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.MulSub d a b c) 0 0 t
+      ≡ set_register d (B.wrap (read_zr c t + B.negate (read_zr a t * read_zr b t))) t
+msub_step d a b c t h = rw h refl
+
+-- The quotient is made in `x16`, the remainder from it, and then it goes to `rax`. `quotient` is what
+-- the division of `op` gives, and `left` is what `msub` leaves.
+pub quotient_runs : (op : A.MulOp) (r : Register) (s : V.Core) (n : Core64) (quotient left : ℕ)
+    → Matches s n → is_sp (real r) ≡ false
+    → N.multiplied 64 op (s.register Rax) (s.register r) ≡ quotient
+    → B.wrap (s.register Rax + B.negate (quotient * s.register r)) ≡ left
+    → Lowered (touch_two (real Rax) (real Rdx)) (V.compute Rax quotient (V.set_register Rdx left s)) n
+        (run_code [ A.Mul op A.X16 (real Rax) (real r),
+                    A.MulSub (real Rdx) A.X16 (real r) (real Rax),
+                    A.Mov (real Rax) A.X16 ] n)
+quotient_runs op r s n quotient left m e eq el =
+    let n1 = set_register A.X16 quotient n in
+    let n2 = set_register (real Rdx) left n1 in
+    let h = field_of_real r e in
+    let first : execute64 (A.Mul op A.X16 (real Rax) (real r)) 0 0 n ≡ n1 =
+        mul_step op A.X16 (real Rax) (real r) n refl
+        ∙ rw (read_zr_of (real Rax) n refl, read_zr_of (real r) n h, m.registers Rax, m.registers r, eq) refl
+    in
+    let apart : n1.register (real r) ≡ s.register r =
+        (keeps_set (λ k. eqb k 16) A.X16 quotient n refl).registers (real r) (real_is_not_scratch r)
+        ∙ m.registers r
+    in
+    let second : execute64 (A.MulSub (real Rdx) A.X16 (real r) (real Rax)) 0 0 n1 ≡ n2 =
+        msub_step (real Rdx) A.X16 (real r) (real Rax) n1 refl
+        ∙ rw (read_zr_of (real Rax) n1 refl, read_zr_of A.X16 n1 refl, read_zr_of (real r) n1 h, apart)
+            (rw (m.registers Rax, el) refl)
+    in
+    let n3 = execute64 (A.Mov (real Rax) A.X16) 0 0 n2 in
+    let l = mov_leaves (real Rax) A.X16 n2 (λ k. eqb k 9) refl refl in
+    let done : Lowered (touch_two (real Rax) (real Rdx))
+                 (V.compute Rax quotient (V.set_register Rdx left s)) n n3 =
+        lowered_two quotient left m
+          (l.has_value ∙ read_sp_is A.X16 refl n2 ∙ grind_qf)
+          (l.keeps.registers (real Rdx) refl ∙ grind_qf)
+          (keeps_trans (keeps_set (touch_two (real Rax) (real Rdx)) A.X16 quotient n refl)
+            (keeps_trans (keeps_set (touch_two (real Rax) (real Rdx)) (real Rdx) left n1 refl)
+              (keeps_widen (λ x hx. grind_qf) l.keeps)))
+    in
+    let third : run_code [ A.Mul op A.X16 (real Rax) (real r),
+                           A.MulSub (real Rdx) A.X16 (real r) (real Rax),
+                           A.Mov (real Rax) A.X16 ] n ≡ n3 =
+        run_cons _ _ n ∙ rw (first, run_cons _ _ n1, second, run_cons _ _ n2, run_nil) refl
+    in
+    subst (λ (x : Core64). Lowered (touch_two (real Rax) (real Rdx))
+              (V.compute Rax quotient (V.set_register Rdx left s)) n x) (sym third) done
+
+-- `divide` but for the `cbnz` and the `brk` that it skips. `rdx` is 0, which is what x86-64 divides.
+pub div_lowered : (r : Register) (s : V.Core) (n : Core64) → Matches s n → Words n → is_sp (real r) ≡ false
+    → s.register Rdx ≡ 0 → 0 < s.register r
+    → Lowered (touch_two (real Rax) (real Rdx))
+        (V.compute Rax ((s.register Rdx * 2 ^ 64 + s.register Rax) / s.register r)
+          (V.set_register Rdx ((s.register Rdx * 2 ^ 64 + s.register Rax) % s.register r) s)) n
+        (run_code [ A.Mul A.Divide A.X16 (real Rax) (real r),
+                    A.MulSub (real Rdx) A.X16 (real r) (real Rax),
+                    A.Mov (real Rax) A.X16 ] n)
+div_lowered r s n m ws e hi positive =
+    let a : s.register Rax < 2 ^ 64 = rw (sym (m.registers Rax)) (ws (real Rax)) in
+    let whole : s.register Rdx * 2 ^ 64 + s.register Rax ≡ s.register Rax = rw (hi) grind in
+    rw (whole)
+      (quotient_runs A.Divide r s n (s.register Rax / s.register r) (s.register Rax % s.register r) m e refl
+        (remainder_same (s.register Rax) (s.register r) positive a))
+
+-- `divide_signed` after its two checks: `rdx` is not read.
+pub idiv_lowered : (r : Register) (s : V.Core) (n : Core64) → Matches s n → Words n → is_sp (real r) ≡ false
+    → 0 < s.register r
+    → Lowered (touch_two (real Rax) (real Rdx))
+        (V.compute Rax (V.signed_div (s.register Rax) (s.register r))
+          (V.set_register Rdx (V.signed_rem (s.register Rax) (s.register r)) s)) n
+        (run_code [ A.Mul A.DivideSigned A.X16 (real Rax) (real r),
+                    A.MulSub (real Rdx) A.X16 (real r) (real Rax),
+                    A.Mov (real Rax) A.X16 ] n)
+idiv_lowered r s n m ws e positive =
+    let a : s.register Rax < 2 ^ 64 = rw (sym (m.registers Rax)) (ws (real Rax)) in
+    let b : s.register r < 2 ^ 64 = rw (sym (m.registers r)) (ws (real r)) in
+    quotient_runs A.DivideSigned r s n (V.signed_div (s.register Rax) (s.register r))
+      (V.signed_rem (s.register Rax) (s.register r)) m e
+      (signed_div_same (s.register Rax) (s.register r) a b)
+      (signed_rem_same (s.register Rax) (s.register r) a b positive)
+
+-- ### The checks before a signed division
+
+-- They change `x16` and the flags only, so the states still match.
+pub matches_checked : {s : V.Core} {n n' : Core64} → Matches s n → Keeps (λ k. eqb k 16) n (record n' { flags = n.flags })
+    → Matches s n'
+matches_checked m k = record {
+  registers = λ x. k.registers (real x) (real_is_not_scratch x) ∙ m.registers x;
+  bytes = k.bytes ∙ m.bytes;
+}
+
+-- `cmn r, #1` compares the divisor with -1.
+pub minus_one : (r : A.Register) (n : Core64) → eqb (reg_field r) 31 ≡ false
+    → execute64 (A.AluImm A.AddFlags A.Zr r 1 false) 0 0 n
+      ≡ C.set_flags (F.added 64 (C.read_sp r n) 1 0) n
+minus_one r n h = refl
+
+pub minus_one_test : (d : ℕ) → d < 2 ^ 64
+    → F.test A.NotEqual (F.added 64 d 1 0) ≡ std.Bool.not (eqb d (2 ^ 64 - 1))
+minus_one_test d h = grind
+
+-- `cmp rax, x16` with `x16` the smallest number.
+pub minimum : (a : ℕ) → F.test A.NotEqual (F.compared a (0x8000 * 2 ^ 48)) ≡ std.Bool.not (eqb a (2 ^ 63))
+minimum a = grind
+
+-- ## `Bits`
+
+-- What a count of bits leaves: as `Lowered`, but that `v16` may have changed.
+pub record BitCounted (touched : ℕ → Bool) (s' : V.Core) (n n' : Core64) : Type 0 where
+  pub matches : Matches s' n'
+  pub registers : (r : A.Register) → touched (number r) ≡ false → n'.register r ≡ n.register r
+  pub vector : (v : A.Fp) → eqb (fp_number v) 16 ≡ false → n'.vector v ≡ n.vector v
+  pub tpidr : n'.tpidr ≡ n.tpidr
+  pub flags : n'.flags ≡ n.flags
+
+pub counted : {touched : ℕ → Bool} {s' : V.Core} {n n' : Core64} → Lowered touched s' n n'
+    → BitCounted touched s' n n'
+counted l = record {
+  matches = l.matches;
+  registers = l.outside.registers;
+  vector = λ v h. rw (l.outside.vector) refl;
+  tpidr = l.outside.tpidr;
+  flags = l.outside.flags;
+}
+
+pub bits_step : (op : A.BitsOp) (d a : A.Register) (next result : ℕ) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Bits op d a) next result t ≡ set_register d result t
+bits_step op d a next result t h = rw h refl
+
+-- One write of the count.
+pub bits_written : (to : Register) (w : ℕ) (s : V.Core) (n t : Core64) → Matches s n
+    → Keeps (touch (real to)) n t → eqb (reg_field (real to)) 31 ≡ false
+    → Lowered (touch (real to)) (V.compute to w s) n (set_register (real to) w t)
+bits_written to w s n t m k h =
+    lowered_compute {v = w} to w m
+      (record {
+        has_value = grind_qf;
+        keeps = keeps_trans k (keeps_set (touch (real to)) (real to) _ t grind_qf);
+      })
+      refl
+
+pub lzcnt_lowered : (to from : Register) (next result : ℕ) (s : V.Core) (n : Core64) → Matches s n
+    → is_sp (real to) ≡ false → is_sp (real from) ≡ false
+    → N.MayGive64 (A.Bits A.LeadingZeros (real to) (real from)) n result
+    → Lowered (touch (real to)) (V.compute to (count_leading_zeros 64 (s.register from)) s) n
+        (execute64 (A.Bits A.LeadingZeros (real to) (real from)) next result n)
+lzcnt_lowered to from next result s n m et ef given =
+    let h = field_of_real to et in
+    let value : result ≡ count_leading_zeros 64 (s.register from) =
+        given ∙ rw (read_zr_of (real from) n (field_of_real from ef), m.registers from) refl
+    in
+    rw (bits_step A.LeadingZeros (real to) (real from) next result n h, value)
+      (bits_written to _ s n n m (keeps_refl _ _) h)
+
+-- `tzcnt` is `rbit` into `x16` and then `clz` of that.
+pub tzcnt_lowered : (to from : Register) (next1 next2 r1 r2 : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → is_sp (real to) ≡ false → is_sp (real from) ≡ false
+    → N.MayGive64 (A.Bits A.ReverseBits A.X16 (real from)) n r1
+    → N.MayGive64 (A.Bits A.LeadingZeros (real to) A.X16)
+        (execute64 (A.Bits A.ReverseBits A.X16 (real from)) next1 r1 n) r2
+    → Lowered (touch (real to)) (V.compute to (count_trailing_zeros 64 (s.register from)) s) n
+        (execute64 (A.Bits A.LeadingZeros (real to) A.X16) next2 r2
+          (execute64 (A.Bits A.ReverseBits A.X16 (real from)) next1 r1 n))
+tzcnt_lowered to from next1 next2 r1 r2 s n m ws et ef first second =
+    let h = field_of_real to et in
+    let t = set_register A.X16 r1 n in
+    let one : execute64 (A.Bits A.ReverseBits A.X16 (real from)) next1 r1 n ≡ t =
+        bits_step A.ReverseBits A.X16 (real from) next1 r1 n refl
+    in
+    let small : s.register from < 2 ^ 64 = rw (sym (m.registers from)) (ws (real from)) in
+    let reversed : r1 ≡ N.reverse_bits 64 (s.register from) =
+        first ∙ rw (read_zr_of (real from) n (field_of_real from ef), m.registers from) refl
+    in
+    let value : r2 ≡ count_trailing_zeros 64 (s.register from) =
+        subst (λ (x : Core64). N.MayGive64 (A.Bits A.LeadingZeros (real to) A.X16) x r2) one second
+        ∙ ap (λ (y : ℕ). count_leading_zeros 64 y) reversed
+        ∙ reverse_clz 64 (s.register from) small
+    in
+    rw (one, bits_step A.LeadingZeros (real to) A.X16 next2 r2 t h, value)
+      (bits_written to _ s n t m (keeps_set (touch (real to)) A.X16 r1 n grind_qf) h)
+
+pub popcnt_lowered : (to from : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real to) ≡ false → is_sp (real from) ≡ false
+    → BitCounted (touch (real to)) (V.compute to (count_low_ones 64 (s.register from)) s) n
+        (run_code (L.bits Popcnt to from) n)
+popcnt_lowered to from s n m ws et ef =
+    let h = field_of_real to et in
+    let x = s.register from in
+    let n1 = set_vector A.V16 x n in
+    let n2 = set_vector A.V16 (N.count_each_byte 8 x) n1 in
+    let n3 = set_vector A.V16 (count_low_ones 64 x) n2 in
+    let small : x < 2 ^ 64 = rw (sym (m.registers from)) (ws (real from)) in
+    let same : x % 2 ^ 64 ≡ x = omega in
+    let one : execute64 (A.ToFp A.Double A.V16 (real from)) 0 0 n ≡ n1 =
+        rw (field_of_real from ef, m.registers from, same) refl
+    in
+    let two : execute64 (A.CountBytes A.V16 A.V16) 0 0 n1 ≡ n2 = refl in
+    let three : execute64 (A.AddBytes A.V16 A.V16) 0 0 n2 ≡ n3 =
+        ap (λ (y : ℕ). set_vector A.V16 y n2) (popcnt_same x)
+    in
+    let word : count_low_ones 64 x % 2 ^ 64 ≡ count_low_ones 64 x = omega (ones_le 64 x) in
+    let four : execute64 (A.FromFp A.Double (real to) A.V16) 0 0 n3
+          ≡ set_register (real to) (count_low_ones 64 x) n3 =
+        rw (h, word) refl
+    in
+    let all : run_code (L.bits Popcnt to from) n ≡ set_register (real to) (count_low_ones 64 x) n3 =
+        run_cons _ _ n ∙ rw (one, run_cons _ _ n1, two, run_cons _ _ n2, three, run_cons _ _ n3, four, run_nil) refl
+    in
+    let w = count_low_ones 64 x in
+    let low = bits_written to w s n n m (keeps_refl _ _) h in
+    let done : BitCounted (touch (real to)) (V.compute to w s) n (set_register (real to) w n3) =
+        record {
+          matches = record { registers = low.matches.registers; bytes = low.matches.bytes };
+          registers = low.outside.registers;
+          vector = λ v hv. grind_qf;
+          tpidr = refl;
+          flags = refl;
+        }
+    in
+    subst (λ (y : Core64). BitCounted (touch (real to)) (V.compute to w s) n y) (sym all) done

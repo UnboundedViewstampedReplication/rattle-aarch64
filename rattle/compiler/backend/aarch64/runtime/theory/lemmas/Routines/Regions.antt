@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines that map pages and start a thread.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from A64Native.Chip64 use Chip64, core_of
+from A64Native.Running use processor_of
+from A64Small.Core64 use Core64
+from Rattle.a64_assembler.specs.Instructions use X0, X1, X2, X9
+from Rattle.a64_assembler.specs.Loaded use Linked
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use IsBuilt, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Asking use asks, asks_reading, gets, gets_reading, on_result, site_of
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, Implies, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Locking use IsSwap, Releasing, at_swap, clears, defaults, releases
+from Rattle.runtime_theory.specs.Lemmas.Regions use HasLocalsOnTop
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, Returning
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs, goes_far, goes_on, loads_page, stops
+from Rattle.runtime_theory.specs.Lemmas.Simple use is_advice, needs_no_advice
+from Rattle.runtime_theory.specs.Lemmas.Slots use runs_map, runs_unasked
+from Rattle.runtime_theory.specs.Lemmas.Spawn use
+    AfterSwap, GivesUp, IsCloning, IsFinding, IsMapping, joins, most_stack, runs_spawn, wanted_size
+from Rattle.runtime_theory.specs.Lemmas.Threads use
+    child_begins, stack_fits, stack_of, unmaps_region
+from Rattle.runtime_theory.specs.Lemmas.Words use write_pointer, sign_of, write_bool
+from Rattle.runtime_theory.specs.Linux use to_advise, to_clone, to_map, to_map_stack
+from Rattle.runtime_theory.specs.Convention64 use in_word
+from Rattle.runtime_theory.specs.Interface64 use Interface, abi_for
+from RattleBehavior.Budget use bytes_for
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Invocation, call
+from RattleFunction.Processor use Cpu, Image, Routine
+from Rattle.runtime_theory.specs.Lemmas.Runs use stops
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Syntax use Ty, u64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Value use Callee, Pointer, Value, bool, int, ptr, to_function
+from RattleMemory.Memory use pointer_into
+from RattleThreads.Build use ArePages, Build, IsRegion, Region, kept_at, region_in
+from RattleThreads.Stubs use
+    Condition, DoesMap, DoesSpawn, HasImage, IsAtLock, Knowledge, MakesRoom,
+    MapsRegion, Releases, ReleasesUnasked, Reuses, StartsThread, Takes, knows_image
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from RattleLanguage.Options use is_some
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- What holds at the end of a run can be weakened.
+pub maps_goal :
+    {image : Image} {readable writable : ℕ → Bool} {Then Other : Goal} {pc : ℕ} {s : Core64}
+    → ((end : ℕ) (last : Core64) → Then end last → Other end last)
+    → Runs image readable writable Then pc s
+    → Runs image readable writable Other pc s
+maps_goal implies (stops done) = stops (implies _ _ done)
+maps_goal implies (goes_on has_code is can allowed rest) =
+    goes_on has_code is can allowed λ result gives. maps_goal implies (rest result gives)
+maps_goal implies (loads_page has_code code is_low rest) =
+    loads_page has_code code is_low (maps_goal implies rest)
+maps_goal implies (goes_far has_code code is_user is_aligned rest) =
+    goes_far has_code code is_user is_aligned (maps_goal implies rest)
+
+mod _ {chip : Chip64} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) (region : Region) (known : Knowledge build)
+    (start : Cpu chip.Registers) (is_region : IsRegion build region) where
+  from Rattle.runtime_theory.specs.Lemmas.Routines.Calling built region known start is_region use
+      Described, IsCalledAs, begins_with, first, gives_bool, gives_pointer, has_frame, has_pointer, has_u64,
+      scratch, starts
+
+  pub makes_room : {pc : ℕ} {s : Core64} (Done : Condition build)
+      → ((end : ℕ) (last : Core64)
+          → Returning build.host.image scratch first (λ word. word ≡ 0) end last
+          → At chip Done end last)
+      → Releasing build.host.image scratch
+          (defaults built)
+          112
+          (Releasing build.host.image scratch
+            (defaults built)
+            120
+            (Returning build.host.image scratch first λ word. word ≡ 0))
+          pc s
+      → At chip (Releases build scratch 0 (Releases build scratch 1 Done)) pc s
+  makes_room {pc} {s} Done afterwards =
+      releases built _ (releases built Done afterwards 1 omega) 0 omega pc s
+
+  pub does_map : (size : ℕ)
+      → let arguments = [ int u64 (pos size) ] in
+        IsCalledAs Routine.map_pages arguments
+        → DoesMap build region known Routine.map_pages arguments start size
+  does_map size (is_at, passed) = by_bound (ltb (2 ^ 47 - 8192) (max 1 size)) refl
+    where
+      by_size : max 1 size ≤ 2 ^ 47 - 8192
+          → (is_small : Bool)
+          → needs_no_advice (max 1 size) ≡ is_small
+          → DoesMap build region known Routine.map_pages [ int u64 (pos size) ] start size
+      by_size fits is_small tested =
+          let has = built.routines.map in
+          let runs = starts has (sym (built.entry Routine.map_pages refl) ∙ is_at) (
+            runs_map (site_of build.host.image built.has_code has) built.has_locals.1
+              (has_frame passed refl) (defaults built)
+              (rw (has_u64 X0 passed.has_arguments.0) fits)) in
+          let sized = rw (has_u64 X0 passed.has_arguments.0) at runs in
+          elim is_small
+              as (λ found.
+                needs_no_advice (max 1 size) ≡ found
+                → DoesMap build region known Routine.map_pages [ int u64 (pos size) ] start size) [
+                  | true ↦ λ small. inl (fits, inl (
+                      begins_with _ sized (to_map omega (omega only fits)) λ _ waiting.
+                        (λ error.
+                            on_result built (negsuc error) _ waiting
+                              λ word _ _ is_word is_error after.
+                                makes_room _ (λ _ _. gives_pointer [ in_word ] null omega)
+                                  (joins (maps_goal
+                                    (λ _ _ it. it.failed (sign_of word is_word (negsuc error) is_error))
+                                    after)),
+                          λ address block _ high.
+                            on_result built (pos address) _ waiting
+                              λ word _ _ is_word is_address after.
+                                let sign = sign_of word is_word (pos address) is_address in
+                                let done = joins (maps_goal
+                                  (λ _ _ it. it.succeeded sign.1 small) after) in
+                                gives_pointer [ in_word ] (pointer_into block address)
+                                  (omega only high)
+                                  (rw sign.0 at done))))
+                  | false ↦ λ large. inl (fits, inr (
+                      begins_with _ sized (to_map omega (omega only fits)) λ _ waiting.
+                        (λ error.
+                            on_result built (negsuc error) _ waiting
+                              λ word _ _ is_word is_error after.
+                                makes_room _ (λ _ _. gives_pointer [ in_word ] null omega)
+                                  (joins (maps_goal
+                                    (λ _ _ it. it.failed (sign_of word is_word (negsuc error) is_error))
+                                    after)),
+                          λ address block aligned low high.
+                            on_result built (pos address) _ waiting
+                              λ word _ _ is_word is_address after.
+                                let sign = sign_of word is_word (pos address) is_address in
+                                let advice = joins (maps_goal
+                                  (λ _ _ it. it.advises sign.1 large) after) in
+                                asks built _ (rw sign.0 at advice)
+                                  (to_advise (aligned, low) omega (is_advice (max 1 size)))
+                                  λ _ advising result.
+                                    on_result built result _ advising λ _ _ _ _ _ done.
+                                      gives_pointer [ in_word ] (pointer_into block address)
+                                        (omega only high) done)))
+                ]
+            tested
+
+      by_bound : (is_huge : Bool)
+          → ltb (2 ^ 47 - 8192) (max 1 size) ≡ is_huge
+          → DoesMap build region known Routine.map_pages [ int u64 (pos size) ] start size
+      by_bound true tested =
+          let has = built.routines.map in
+          let large : 2 ^ 47 - 8192 < max 1 size = grind_qf only tested in
+          let above : leb size (2 ^ 47 - 8192) ≡ false = grind_qf only large in
+          let runs = starts has (sym (built.entry Routine.map_pages refl) ∙ is_at) (
+            runs_unasked (site_of build.host.image built.has_code has) built.has_locals.1
+              (has_frame passed refl) (defaults built)
+              (rw (has_u64 X0 passed.has_arguments.0) large)) in
+          inr (rw above refl,
+            gets built _ (stops runs) (λ _ _ releasing.
+              makes_room _ (λ _ _ returning.
+                gets built _ returning λ _ last back _ shows later _. record {
+                  has_result = rw shows.register
+                    (write_pointer (Described later) later.memory _ built.is_for_x86 null
+                      (last.register X9) (omega only back.has_result) tt back.has_result);
+                  is_back = rw (shows.register, shows.is_at) back.is_back;
+                  keeps_registers = rw shows.register back.keeps_registers;
+                }) releasing)
+              start.registers (shows_itself built.follows start))
+      by_bound false tested =
+          let small : max 1 size ≤ 2 ^ 47 - 8192 = grind_qf only tested in
+          by_size small (needs_no_advice (max 1 size)) refl
+
+  mod _ (callee : Callee) (origin : ℕ) (argument : Pointer) (asked : ℕ) where
+    abbrev arguments : List Value
+    arguments = [ ptr (record { address = origin; provenance = to_function origin callee }),
+        ptr argument, int u64 (pos asked) ]
+
+    abbrev invocation : Invocation
+    invocation = call callee [ ptr argument ] (scalar Ty.unit)
+
+    mod _ (is_called : IsCalledAs Routine.spawn arguments) where
+      -- Both ways of refusing release the slots and return false.
+      gives_up : {pc : ℕ} {s : Core64}
+          → GivesUp build.host.image linked (defaults built) scratch first pc s
+          → At chip (MakesRoom build region known Routine.spawn arguments start (bool false)) pc s
+      gives_up = makes_room _ λ _ _. gives_bool [ in_word, in_word, in_word ] false
+
+      gives_up_unasked : {pc : ℕ} {s : Core64}
+          → GivesUp build.host.image linked (defaults built) scratch first pc s
+          → At chip (ReleasesUnasked build region known Routine.spawn arguments start) pc s
+      gives_up_unasked = makes_room _ λ _ _ runs. gets built _ runs λ _ last back _ shows later _. record {
+            has_result = rw shows.register
+              (write_bool (Described later) later.memory _ built.is_for_x86 false
+                (last.register X9) back.has_result);
+            is_back = rw (shows.register, shows.is_at) back.is_back;
+            keeps_registers = rw shows.register back.keeps_registers;
+          }
+
+      starts_thread : (new : Range)
+          → ArePages build new
+          → (pc : ℕ) (s : Core64)
+          → Runs build.host.image scratch scratch
+              (IsCloning build.host.image linked
+                (defaults built)
+                scratch first
+                (stack_of built (region_in build new)))
+              pc s
+          → At chip
+              (StartsThread build region known Routine.spawn arguments start invocation new)
+              pc s
+      starts_thread new is_new _ _ clones =
+          let (has_origin, is_function) = has_pointer X0 is_called.1.has_arguments.0 in
+          let (has_argument, is_public) = has_pointer X1 is_called.1.has_arguments.1.0 in
+          asks built _ clones (to_clone (omega only (stack_fits built new is_new).0.0))
+            λ cpu cloning.
+              (λ number.
+                  on_result built (pos (suc number)) _ cloning λ it _ _ is_word is_thread after.
+                    let sign = sign_of it is_word (pos (suc number)) is_thread in
+                    gives_bool [ in_word, in_word, in_word ] true
+                      (after.succeeded (omega only sign) (omega only sign)),
+                λ error. on_result built (negsuc error) _ cloning λ it _ _ is_word is_error after.
+                  asks built _ (after.failed (sign_of it is_word (negsuc error) is_error))
+                    (unmaps_region built new is_new new.size refl)
+                    λ _ unmapping result. on_result built result _ unmapping λ _ _ _ _ _ done.
+                      gives_up (joins done),
+                λ n after child forks still_knows.
+                  let (is_next, is_zero, same) =
+                    built.is_linux.forks cpu.registers child.registers cloning.pc
+                      cloning.request.call cloning.shows.is_at forks in
+                  let begins =
+                    (cloning.request.after 0 cloning.s omega λ _ _. refl).in_child
+                      (core_of chip child) is_zero (rw cloning.shows.register at same) in
+                  child_begins built n new is_new after callee origin argument child
+                    (still_knows (to_function origin callee) is_function)
+                    (still_knows argument.provenance is_public)
+                    (rw (← has_origin, ← has_argument, is_next) begins))
+
+      on_top : (new : Range) → HasLocalsOnTop linked (stack_of built (region_in build new))
+      on_top _ = (rw built.has_align.0, built.has_align.1)
+
+      abbrev MapsNew : Condition build
+      MapsNew = MapsRegion build region known Routine.spawn arguments start invocation asked
+
+      abbrev wanted : ℕ
+      wanted = wanted_size
+          (site_of build.host.image built.has_code built.routines.spawn).image
+          linked (defaults built) scratch first
+
+      -- A region that the routine refuses is one that the language counts as nothing.
+      is_nothing : ltb (2 ^ 47 - 8192) (build.region_size asked) ≡ true
+          → bytes_for (build.region_size asked) ≡ 0
+      is_nothing is_large =
+          let not_below : leb (build.region_size asked) (2 ^ 47 - 8192) ≡ false =
+            grind_qf only (is_large) in
+          rw not_below refl
+
+      maps_region : {readable : ℕ → Bool} {pc : ℕ} {s : Core64}
+          → Implies readable
+              (λ address. scratch address || is_some (build.host.image.bytes address) || false)
+          → (refused : Bool)
+          → ltb (2 ^ 47 - 8192) (build.region_size asked) ≡ refused
+          → (HasImage build s.bytes
+              → Runs build.host.image readable scratch
+                  (IsMapping build.host.image linked
+                    (defaults built)
+                    scratch first
+                    (build.region_size asked)
+                    refused)
+                  pc s)
+          → At chip MapsNew pc s
+      maps_region {readable} {pc = pc} {s = s} is_readable true is_large runs registers shows =
+          inr (is_nothing is_large,
+            λ readable' writable writes_less reads_less. knows_image λ has_image.
+              gets_reading built readable scratch (λ _. false) _ _ pc s is_readable
+                (λ _. runs has_image)
+                (λ end last _ givesup. gives_up_unasked givesup)
+                registers shows readable' writable writes_less reads_less)
+      maps_region {readable} is_readable false not_large runs registers shows =
+          let fits : build.region_size asked ≤ 2 ^ 47 - 8192 = grind_qf only (not_large) in
+          inl (fits,
+            asks_reading built readable _ is_readable runs
+              (to_map_stack (omega only (built.region_size asked)) (omega only fits))
+              (λ _ mapping.
+                (λ error.
+                    on_result built (negsuc error) _ mapping λ word _ _ is_word is_error after.
+                      gives_up
+                        (joins (maps_goal
+                          (λ _ _ it. it.failed (sign_of word is_word (negsuc error) is_error))
+                          after)),
+                  λ address is_new.
+                    on_result built (pos address) _ mapping λ word pc s is_word is_address mapped.
+                      let new = range address (build.region_size asked) in
+                      let sizes = stack_fits built new is_new in
+                      starts_thread new is_new pc s (
+                        joins (maps_goal
+                          (λ _ _ it.
+                            (rw (sign_of word is_word (pos address) is_address).0 at it).succeeded _
+                              _ sizes.1 sizes.0.0 (on_top new))
+                          mapped))))
+              registers shows)
+
+      takes : {IfEmpty : Goal} (index : ℕ) (Else : Condition build)
+          → index < 2
+          → ((pc : ℕ) (s : Core64) → IfEmpty pc s → At chip Else pc s)
+          → (pc : ℕ) (s : Core64)
+          → IsSwap build.host.image
+              (settings_address linked + (112 + 8 * index))
+              (AfterSwap build.host.image linked (defaults built) scratch first
+                IfEmpty)
+              pc s
+          → At chip
+              (IsAtLock build index λ found left cpu.
+                (left ≡ 0)
+                × (found ≡ 0 → Else cpu)
+                × (ArePages build (kept_at build found)
+                    → Reuses build region known Routine.spawn arguments start invocation found cpu))
+              pc s
+      takes index Else below if_empty _ _ it =
+          at_swap built index Else
+            (Reuses build region known Routine.spawn arguments start invocation) below it
+            λ old next last after registers shows.
+              (λ is_empty. if_empty next last (after.0 is_empty) registers shows,
+                λ is_new.
+                  let new = kept_at build old in
+                  let count = build.locals_size / 8 in
+                  let sizes = stack_fits built new is_new in
+                  (count, omega only built.has_locals,
+                    omega only (is_new.3, built.least_region_size, built.has_locals),
+                    clears built _ (starts_thread new is_new) count _
+                      (omega only (is_new, sizes.1, built.has_locals)) next last
+                      (after.1 (λ never. omega only (never, is_new.1)) count
+                        (omega only built.has_locals) _ _ sizes.1 sizes.0.0 (on_top new))
+                      registers shows))
+
+      abbrev readable : ℕ → Bool
+      readable address = scratch address || (defaults built).constant address
+
+      abbrev may_take : Bool
+      may_take = eqb wanted built.default_size
+
+      finds : (test : Bool)
+          → may_take ≡ test
+          → HasImage build start.bytes
+          → Runs build.host.image readable scratch
+              (IsFinding build.host.image linked
+                (defaults built)
+                scratch first
+                (build.region_size asked)
+                test)
+              (chip.program_counter start.registers)
+              first
+      finds test is_test has_image =
+          let are_words = built.follows.are_words start.registers in
+          let same : linked.address (Symbols.Runtime Runtime.Spawn)
+              ≡ chip.program_counter start.registers =
+            cc only (is_called.0, built.entry Routine.spawn refl) in
+          rw same at (
+            (runs_spawn (site_of build.host.image built.has_code built.routines.spawn)
+                built.has_locals.1 (defaults built) (has_frame is_called.1 refl)
+                (build.region_size asked) test (are_words X0, are_words X1)
+                (rw (has_u64 X2 is_called.1.has_arguments.1.1.0) (sym (built.region_size asked)))
+                is_test (built.has_default_size.1 start.bytes has_image)).from
+              built.routines.spawn.meets)
+
+      by_size : (test : Bool)
+          → may_take ≡ test
+          → DoesSpawn build region known Routine.spawn arguments start invocation asked
+      by_size false differs = inl (
+          maps_region (λ _ wanted. grind_qf only wanted) (ltb (2 ^ 47 - 8192) (build.region_size asked)) refl
+            (finds false differs) start.registers (shows_itself built.follows start))
+      by_size true same = inr (
+          gets_reading built readable scratch (λ _. false) _ _ _ first
+            (λ _ wanted. grind_qf only wanted) (finds true same)
+            (λ next last _.
+              takes 0
+                (Takes build scratch 1 MapsNew
+                  (Reuses build region known Routine.spawn arguments start invocation))
+                omega
+                (λ _ _ runs. gets built _ runs (
+                  takes 1 MapsNew omega
+                    λ _ _ mapping.
+                      maps_region (λ _ wanted. rw wanted) (ltb (2 ^ 47 - 8192) (build.region_size asked)) refl
+                        λ _. mapping))
+                next last)
+            start.registers (shows_itself built.follows start))
+
+      pub does_spawn : DoesSpawn build region known Routine.spawn arguments start invocation asked
+      does_spawn = by_size _ refl

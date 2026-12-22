@@ -1,0 +1,423 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Selects an instruction or a few for each operation.
+
+mod accesses;
+mod choosing;
+mod floats;
+pub mod frame;
+mod moves;
+mod places;
+mod pointers;
+mod products;
+mod tables;
+mod turns;
+mod vectors;
+mod words;
+
+use crate::allocate::Allocator;
+use crate::builder::Builder;
+use crate::encode::{ALWAYS, Encoder, control, floats as encode_floats, memory, words as encode_words};
+use crate::sweep::{NO_REGISTER, Sweeper};
+use crate::table::Table;
+use flat_ir::*;
+use frame::Frame;
+use object::Symbol;
+use places::{fetch, home, lend, life, place, store};
+
+#[derive(Clone, Copy)]
+pub enum Place {
+    Register(u8),
+    Slot(u32),
+    Constant(u64),
+    /// The address of this place in the frame.
+    Frame(u32),
+}
+
+#[derive(Drop)]
+pub struct Emitter<'a> {
+    pub b: &'a Builder,
+    pub s: &'a Sweeper,
+    pub a: &'a Allocator,
+    pub out: &'a mut Encoder,
+    /// Moves into registers that are to be made all at once.
+    pub moves: &'a mut Table<(u8, Place)>,
+    /// How many operations there are.
+    pub count: u32,
+    pub frame: Frame,
+    /// The first of the reloaded lives that may not have ended.
+    pub oldest: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Walk {
+    is_reached: bool,
+    /// The call whose words are yet to be put away, `NONE` for the start, or zero.
+    call: u32,
+    /// The values whose product has its low half in `rax`. The first is `ANY` if there are none. If
+    /// the second is `NONE`, `rax` has the first itself.
+    left: Value,
+    right: Value,
+}
+
+#[inline(always)]
+fn walking(is_reached: bool, call: u32) -> Walk {
+    Walk {
+        is_reached,
+        call,
+        left: ANY,
+        right: ANY,
+    }
+}
+
+#[inline(always)]
+fn keeping(value: Value) -> Walk {
+    Walk {
+        is_reached: true,
+        call: 0,
+        left: value,
+        right: NONE,
+    }
+}
+
+#[inline(always)]
+fn is_held(value: Value, walk: Walk) -> bool {
+    walk.left != ANY && walk.left == value && walk.right == NONE
+}
+
+/// It has no code, and may come between a call and its words.
+#[inline(always)]
+fn is_silent(op: Op, end: u32) -> bool {
+    if (op.kind as u8) < Kind::Symbol as u8 {
+        return true;
+    }
+    match op.kind {
+        Kind::Set => op.a == ANY,
+        Kind::EndLoop | Kind::Unreachable => false,
+        _ => end == 0,
+    }
+}
+
+#[inline(always)]
+fn binds(op: Op) -> bool {
+    matches!(op.kind, Kind::Label | Kind::Loop)
+}
+
+/// Code is also written for what follows an `Unreachable`.
+#[inline(always)]
+fn falls(op: Op) -> bool {
+    match op.kind {
+        Kind::Jump | Kind::Return => false,
+        Kind::Call => op.x != FOR_GOOD,
+        _ => true,
+    }
+}
+
+#[inline(always)]
+fn latest_call(op: Op, position: u32, call: u32) -> u32 {
+    match op.kind {
+        Kind::Call if op.x != FOR_GOOD => position,
+        _ => call,
+    }
+}
+
+impl<'a> Emitter<'a> {
+    pub fn run(&mut self) {
+        self.moves.clear();
+        frame::prologue(self);
+        let first = turns::first_mark(self);
+        let mut walk = walking(true, NONE);
+        for position in 1..self.count {
+            walk = self.turn(position, walk, first);
+        }
+        if walk.is_reached || self.out.is_empty() {
+            control::trap(self.out);
+        }
+    }
+
+    #[inline(always)]
+    fn turn(&mut self, position: u32, walk: Walk, first: u64) -> Walk {
+        let op = lend(self.b, position);
+        if is_silent(*op, life(self, position).end) {
+            return walk;
+        } else if products::is_low_half(*op, walk.left, walk.right) {
+            products::low_half(self, *op, position);
+            return walking(true, 0);
+        } else if is_held(op.a, walk)
+            && pointers::is_through(*op)
+            && let Some(slot) = pointers::slot_of(self, *op, position)
+        {
+            return keeping(pointers::access(self, *op, position, slot, true));
+        }
+        let call = self.catch_up(*op, walk.call);
+
+        if binds(*op) {
+            let is_reached = walk.is_reached | (op.kind == Kind::Loop) | self.out.is_used(op.c);
+            self.out.bind(op.c);
+            return walking(is_reached, call);
+        } else if !walk.is_reached {
+            return walking(false, walk.call);
+        } else if op.kind == Kind::Branch
+            && op.d == STARTS_TABLE
+            && let Some(run) = tables::run_from(self, *op, position)
+        {
+            tables::write(self, *op, position, run);
+            return walking(false, call);
+        } else if op.kind == Kind::MultiplyHigh {
+            products::high_half(self, *op, position);
+            return Walk {
+                left: op.a,
+                right: op.b,
+                ..walking(true, 0)
+            };
+        } else if pointers::is_through(*op)
+            && let Some(slot) = pointers::slot_of(self, *op, position)
+        {
+            return keeping(pointers::access(self, *op, position, slot, false));
+        }
+        let label = turns::label_after(self, first, *op, position);
+        if label != NONE {
+            turns::mark(self, *op, position, label);
+            return walking(true, 0);
+        } else if let Some(head) = turns::head_for(self, first, *op, position) {
+            turns::turn(self, *op, position, head);
+            return walking(false, 0);
+        }
+
+        self.operation(op, position);
+        walking(falls(*op), latest_call(*op, position, call))
+    }
+
+    /// Gives the call whose words are still to be put away.
+    #[inline(always)]
+    fn catch_up(&mut self, op: Op, call: u32) -> u32 {
+        if op.kind == Kind::Incoming {
+            return call;
+        } else if call != 0 {
+            moves::after_call(self, call);
+        }
+        0
+    }
+
+    fn operation(&mut self, op: &Op, position: u32) {
+        match op.kind {
+            Kind::Get => moves::get(self, *op, position),
+            Kind::Set => moves::set(self, *op, position),
+            Kind::Incoming => moves::incoming(self, *op, position),
+            Kind::Outgoing => moves::outgoing(self, *op, position),
+            Kind::Store | Kind::Copy => self.write(op, position),
+            Kind::Select | Kind::FloatMulAdd | Kind::DivideLong | Kind::Carry => {
+                self.of_three(*op, position)
+            }
+            Kind::Atomic => self.sync(*op, position),
+            Kind::Barrier => self.wait(*op, position),
+            Kind::Call | Kind::Return => frame::leave(self, *op, position),
+            Kind::Jump => self.out.jump(ALWAYS, op.c),
+            Kind::Unreachable => self.stop(op, position),
+            Kind::Branch => {
+                let (first, second) = (place(self, op.a), place(self, op.b));
+                compare(self.out, self.b, *op, first, second);
+                jump_on(self.out, self.b, *op, op.x, op.c);
+            }
+            _ if gives_vector(*op) => self.out.decline(),
+            kind if (kind as u8) < Kind::Store as u8 => self.value(op, position),
+            _ => {}
+        }
+    }
+
+    /// No run gets here, so the jump only ends the code that leads here.
+    fn stop(&mut self, _op: &Op, position: u32) {
+        if position >= self.b.ops.len().saturating_sub(1) {
+            return;
+        }
+        let next = self.b.ops.lend(position + 1);
+        if next.kind == Kind::Label {
+            self.out.jump_from_rare(next.c);
+        }
+    }
+
+    fn write(&mut self, op: &Op, position: u32) {
+        let (first, second) = (place(self, op.a), place(self, op.b));
+        if op.kind == Kind::Store {
+            let value = place(self, op.c);
+            if op.width == VECTOR_BYTES {
+                self.out.decline();
+            } else {
+                accesses::store(self.out, *op, first, second, value);
+            }
+        } else {
+            accesses::copy(self.out, op.d, first, second);
+        }
+    }
+
+    fn sync(&mut self, op: Op, position: u32) {
+        let (first, second, new) = (place(self, op.a), place(self, op.b), place(self, op.c));
+        let result = accesses::atomic(self.out, op, first, second, new);
+        let home = home(self, position);
+        keep(self.out, home, result);
+    }
+
+    fn wait(&mut self, op: Op, position: u32) {
+        if op.c == PAUSES {
+            control::pause(self.out);
+        }
+    }
+
+    fn value(&mut self, op: &Op, position: u32) {
+        let (first, second) = (place(self, op.a), place(self, op.b));
+        let home = home(self, position);
+        let to = target(home.0, op.class);
+        let result = if op.kind == Kind::Load {
+            accesses::load(self.out, *op, first, second, to);
+            to
+        } else {
+            calculate(self.out, self.b, *op, first, second, to)
+        };
+        keep(self.out, home, result);
+    }
+
+    fn of_three(&mut self, op: Op, position: u32) {
+        // A fused product of lanes, which this has no registers for.
+        if let Kind::FloatMulAdd = op.kind
+            && op.x != 0
+        {
+            return self.out.decline();
+        }
+        // AArch64 has no division of 128 bits by 64.
+        if let Kind::DivideLong = op.kind {
+            return self.out.decline();
+        }
+        let (first, second, third) = (place(self, op.a), place(self, op.b), place(self, op.c));
+        let home = home(self, position);
+        let to = target(home.0, op.class);
+        let result = match op.kind {
+            Kind::Select => choosing::select(self.out, op, first, second, third, to),
+            Kind::Carry => choosing::carry(self.out, first, second, third, to),
+            _ => floats::mul_add(self.out, op, first, second, third, to),
+        };
+        keep(self.out, home, result);
+    }
+}
+
+/// The result's home, or the scratch register of its kind.
+#[inline(always)]
+fn target(home: u8, class: u8) -> u8 {
+    if home != NO_REGISTER {
+        home
+    } else if class == FLOAT {
+        XMM15
+    } else {
+        RAX
+    }
+}
+
+#[inline(always)]
+fn gives_vector(op: Op) -> bool {
+    match op.kind {
+        Kind::Lanes | Kind::LanesBy | Kind::Broadcast | Kind::SetLane => true,
+        Kind::Load => op.width == VECTOR_BYTES,
+        _ => false,
+    }
+}
+
+/// Whether the flags of this comparison are a float's. Then a NaN is unordered, which the jumps and
+/// the bit that follow know about.
+#[inline(always)]
+fn is_float_compare(b: &Builder, op: Op) -> bool {
+    b.op(op.a).class == FLOAT || b.op(op.b).class == FLOAT
+}
+
+#[inline(always)]
+fn compare(out: &mut Encoder, b: &Builder, op: Op, left: Place, right: Place) {
+    if is_float_compare(b, op) {
+        floats::compare(out, op.width, left, right);
+    } else {
+        words::compare(out, op.width, left, right);
+    }
+}
+
+/// Jumps if the flags that this operation's comparison left meet the condition. After a float
+/// comparison the encoder can't jump on `EQUAL` or `NOT_EQUAL`, since x86's hold for a NaN as AArch64's
+/// don't. It makes the bit that they are, which it can, and the jump tests that.
+#[inline(always)]
+pub(crate) fn jump_on(out: &mut Encoder, b: &Builder, op: Op, condition: u8, label: Label) {
+    if is_float_compare(b, op) && (condition == EQUAL || condition == NOT_EQUAL) {
+        words::from_flags(out, condition, R11);
+        encode_words::test(out, 1, R11);
+        out.jump(NOT_EQUAL, label);
+    } else {
+        out.jump(condition, label);
+    }
+}
+
+/// Gives the register with the result.
+#[inline(always)]
+fn calculate(
+    out: &mut Encoder,
+    b: &Builder,
+    op: Op,
+    first: Place,
+    second: Place,
+    to: u8,
+) -> u8 {
+    match op.kind {
+        Kind::Address => accesses::pointer(out, op, first, second, to),
+        Kind::Extend => words::extend(out, op, first, to),
+        Kind::Alu | Kind::Multiply => return words::binary(out, op, first, second, to),
+        _ => return rare(out, b, op, first, second, to),
+    }
+    to
+}
+
+fn rare(out: &mut Encoder, b: &Builder, op: Op, first: Place, second: Place, to: u8) -> u8 {
+    match op.kind {
+        Kind::Symbol => words::address_of(out, symbol(b, op.c), op.x != 0, to),
+        Kind::Shift if op.b == ANY => words::shift_by_constant(out, op, first, to),
+        Kind::Shift => words::shift_by_value(out, op, first, second, to),
+        Kind::MultiplyHigh => return words::multiply_high(out, op, first, second),
+        Kind::Divide => return words::divide(out, op, first, second),
+        Kind::Insert => {
+            let classes = (b.op(op.a).class, b.op(op.b).class);
+            return words::insert(out, op, classes, first, second, to);
+        }
+        Kind::Compare => {
+            compare(out, b, op, first, second);
+            words::from_flags(out, op.x, to);
+        }
+        Kind::FloatBinary => return floats::binary(out, op, first, second, to),
+        Kind::FloatUnary => floats::unary(out, op, first, to),
+        Kind::ToFloat => floats::from_bits(out, op.width, first, to),
+        Kind::FromFloat => floats::to_bits(out, op.width, first, to),
+        Kind::IntToFloat => floats::from_integer(out, op.width, first, to),
+        Kind::FloatToInt => floats::to_integer(out, op.width, first, to),
+        Kind::Count => words::count(out, op, first, to),
+        Kind::Rotate => words::rotate(out, op, first, to),
+        // Lanes of a vector have no code here.
+        Kind::Signs | Kind::GetLane => out.decline(),
+        _ => unreachable!(),
+    }
+    to
+}
+
+#[inline(always)]
+fn symbol(b: &Builder, index: u32) -> Symbol {
+    b.symbols.item(index)
+}
+
+/// Puts a result in its home. A float is stored whole, as 8 bytes.
+#[inline(always)]
+fn keep(out: &mut Encoder, home: (u8, u32), from: u8) {
+    let (register, slot) = home;
+    if register != NO_REGISTER && register != from {
+        fetch(out, register, Place::Register(from));
+    }
+    if slot == NONE {
+        return;
+    }
+    if from >= XMM0 {
+        encode_floats::store_float(out, 8, memory(RSP, slot), from);
+    } else {
+        store(out, memory(RSP, slot), 8, Place::Register(from), RAX);
+    }
+}

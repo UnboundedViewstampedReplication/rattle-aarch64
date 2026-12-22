@@ -1,0 +1,450 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests of how lines are spelled and how their references are filled in or listed, on the words
+//! that the assembler writes for them.
+
+use crate::Declined;
+use crate::encode::Encoded;
+use crate::line::{Line, Referent};
+use crate::plan::checks_at_entry;
+use crate::relocate::relocate;
+use crate::rewrite::rewrite;
+use base::ItemId;
+use ids::FnId;
+use machine::Width;
+use o3_graph::{Callee, EMPTY, Graph, Target};
+use object::{Field, Relocation, Runtime, Symbol};
+use x64::{AluOp, Cond, Inst, Mem, Op, R10, R14, R15, RAX, RDI, RSI, RSP, Rm};
+use x64_asm::Item;
+
+const NOP: u32 = 0xD503_201F;
+const RET: u32 = 0xD65F_03C0;
+const BL: u32 = 0x9400_0000;
+const B: u32 = 0x1400_0000;
+/// `b.ge +8`: the branch over the `b` that follows, for a jump if less.
+const SKIP_GE: u32 = 0x5400_004A;
+const ADRP_X9: u32 = 0x9000_0009;
+const ADD_X9: u32 = 0x9100_0129;
+const ADR_X9: u32 = 0x1000_0009;
+
+const FUNCTION: u32 = 1;
+const PANIC: u32 = 2;
+const THREAD_OFFSET: u32 = 3;
+const RELEASE_STORE: u32 = 4;
+const ATOMIC: u32 = 5;
+const DESCRIPTOR: u32 = 6;
+const CODE: u32 = 7;
+const PAUSE: u32 = 8;
+
+fn function() -> Symbol {
+    Symbol::Function(ItemId::from_bits(1))
+}
+
+fn static_data() -> Symbol {
+    Symbol::Static(ItemId::from_bits(2))
+}
+
+/// A graph whose rows are the constants above, and whose symbols are `function` and `static_data`.
+fn graph() -> Graph {
+    let targets = [
+        Target::Opaque,
+        Target::Symbol(function()),
+        Target::Symbol(Symbol::Runtime(Runtime::Panic)),
+        Target::ThreadOffset,
+        Target::ReleaseStore(Width::W32),
+        Target::Atomic(ids::Atomic::None),
+        Target::Descriptor,
+        Target::Code,
+        Target::Pause,
+    ];
+    let mut graph = Graph::new();
+    for target in targets {
+        graph.callees.push(Callee {
+            target,
+            parameters: EMPTY,
+            results: EMPTY,
+            leaves: false,
+        });
+    }
+    graph.symbols = vec![function(), static_data()];
+    graph
+}
+
+fn call(id: u32) -> Item {
+    Item::Call {
+        callee: FnId { id },
+    }
+}
+
+fn ret() -> Item {
+    Item::Inst { inst: Inst::Ret }
+}
+
+/// The lines of items in a frame of `size` bytes, with the check that the function makes.
+fn lines(items: &[Item], size: u32) -> Vec<Line> {
+    let is_checked = checks_at_entry(&graph(), items, size);
+    rewrite(&graph(), items, size, is_checked).expect("the items are spelled")
+}
+
+/// The same, with no check, to look at what the items come to.
+fn spelled(items: &[Item]) -> Vec<Line> {
+    rewrite(&graph(), items, 16, false).expect("the items are spelled")
+}
+
+fn inst_of(line: &Line) -> Option<Inst> {
+    match line {
+        Line::Item(Item::Inst { inst }) => Some(*inst),
+        _ => None,
+    }
+}
+
+fn is_call_to(line: &Line, symbol: Symbol) -> bool {
+    matches!(line, Line::CallTo(Referent::Symbol(it)) if *it == symbol)
+}
+
+fn words(list: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in list {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn word_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The ends of lines that are the given numbers of words each.
+fn ends_of(sizes: &[u32]) -> Vec<u32> {
+    let mut next = 0;
+    let mut ends = Vec::new();
+    for size in sizes {
+        next += 4 * size;
+        ends.push(next);
+    }
+    ends
+}
+
+fn is_relocation(it: &Relocation<Symbol>, offset: u32, field: Field, symbol: Symbol) -> bool {
+    it.offset() == offset && it.field() == field && it.target() == symbol
+}
+
+fn plain() -> Line {
+    Line::Item(ret())
+}
+
+#[test]
+fn a_call_of_a_function_checks_the_stack_first() {
+    let lines = lines(&[call(FUNCTION), ret()], 32);
+    assert!(lines.len() == 5);
+    assert!(matches!(
+        inst_of(&lines[0]),
+        Some(Inst::Op { op: Op::Lea { dst, src: Mem::Base { base, disp: -32 }, .. }, .. })
+            if dst.n == RAX.n && base.n == RSP.n
+    ));
+    assert!(matches!(
+        inst_of(&lines[1]),
+        Some(Inst::Op { op: Op::Alu { op: AluOp::Cmp, dst, src: Rm::Reg { reg }, .. }, .. })
+            if dst.n == RAX.n && reg.n == R15.n
+    ));
+    assert!(matches!(
+        lines[2],
+        Line::BranchTo(Cond::L, Referent::Symbol(Symbol::Runtime(Runtime::Overflow)))
+    ));
+    assert!(is_call_to(&lines[3], function()));
+    assert!(matches!(inst_of(&lines[4]), Some(Inst::Ret)));
+}
+
+#[test]
+fn the_check_comes_before_the_item_that_makes_the_frame_and_the_frame_items_pass_through() {
+    let items = [
+        Item::Enter { size: 48, link: true },
+        call(FUNCTION),
+        Item::Leave { size: 48, link: true },
+        ret(),
+    ];
+    let lines = lines(&items, 48);
+    assert!(lines.len() == 3 + 4);
+    assert!(matches!(
+        inst_of(&lines[0]),
+        Some(Inst::Op { op: Op::Lea { src: Mem::Base { disp: -48, .. }, .. }, .. })
+    ));
+    assert!(matches!(lines[2], Line::BranchTo(Cond::L, _)));
+    assert!(matches!(lines[3], Line::Item(Item::Enter { size: 48, link: true })));
+    assert!(is_call_to(&lines[4], function()));
+    assert!(matches!(lines[5], Line::Item(Item::Leave { size: 48, link: true })));
+    assert!(matches!(inst_of(&lines[6]), Some(Inst::Ret)));
+}
+
+#[test]
+fn a_leaf_of_a_small_frame_does_not_check() {
+    let lines = lines(&[ret()], 3072);
+    assert!(lines.len() == 1);
+}
+
+#[test]
+fn a_large_frame_checks_even_without_a_call() {
+    let lines = lines(&[ret()], 3073);
+    assert!(lines.len() == 4);
+    assert!(matches!(lines[2], Line::BranchTo(Cond::L, _)));
+}
+
+#[test]
+fn a_trap_and_what_is_in_line_need_no_check() {
+    let items = [
+        call(PANIC),
+        call(THREAD_OFFSET),
+        call(RELEASE_STORE),
+        call(PAUSE),
+        ret(),
+    ];
+    let lines = lines(&items, 16);
+    assert!(lines.len() == 5);
+    assert!(is_call_to(&lines[0], Symbol::Runtime(Runtime::Panic)));
+}
+
+#[test]
+fn a_frame_of_two_to_the_31_bytes_is_refused() {
+    let graph = graph();
+    assert!(rewrite(&graph, &[ret()], 1 << 31, true).is_none());
+    assert!(rewrite(&graph, &[ret()], (1 << 31) - 1, true).is_some());
+}
+
+#[test]
+fn an_atomic_and_a_missing_row_are_refused() {
+    let graph = graph();
+    assert!(rewrite(&graph, &[call(ATOMIC)], 16, false).is_none());
+    assert!(rewrite(&graph, &[call(40)], 16, false).is_none());
+    assert!(rewrite(&graph, &[Item::Address { dst: RAX, at: 3 }], 16, false).is_none());
+}
+
+#[test]
+fn a_release_store_stores_rsi_through_rdi() {
+    let lines = spelled(&[call(RELEASE_STORE)]);
+    assert!(lines.len() == 1);
+    assert!(matches!(
+        lines[0],
+        Line::Item(Item::StoreRelease { w: Width::W32, base, value }) if base.n == RDI.n && value.n == RSI.n
+    ));
+}
+
+#[test]
+fn the_thread_offset_is_in_r14() {
+    let lines = spelled(&[call(THREAD_OFFSET)]);
+    assert!(matches!(
+        inst_of(&lines[0]),
+        Some(Inst::Op { op: Op::Mov { dst, src: Rm::Reg { reg }, .. }, .. })
+            if dst.n == RAX.n && reg.n == R14.n
+    ));
+}
+
+#[test]
+fn a_pause_is_a_pause() {
+    let lines = spelled(&[call(PAUSE)]);
+    assert!(matches!(inst_of(&lines[0]), Some(Inst::Pause)));
+}
+
+#[test]
+fn a_call_by_code_goes_through_r10_and_one_by_descriptor_loads_it_first() {
+    let items = [call(CODE), call(DESCRIPTOR), Item::Tail { callee: FnId { id: CODE } }];
+    let lines = spelled(&items);
+    assert!(lines.len() == 4);
+    assert!(matches!(inst_of(&lines[0]), Some(Inst::CallTo { target }) if target.n == R10.n));
+    assert!(matches!(
+        inst_of(&lines[1]),
+        Some(Inst::Op { op: Op::Mov { dst, src: Rm::Mem { mem: Mem::Base { base, disp: -8 } }, .. }, .. })
+            if dst.n == RAX.n && base.n == R10.n
+    ));
+    assert!(matches!(inst_of(&lines[2]), Some(Inst::CallTo { target }) if target.n == RAX.n));
+    assert!(matches!(inst_of(&lines[3]), Some(Inst::JmpTo { target }) if target.n == R10.n));
+}
+
+#[test]
+fn a_tail_call_of_a_symbol_is_a_jump() {
+    let lines = spelled(&[Item::Tail { callee: FnId { id: FUNCTION } }]);
+    assert!(matches!(lines[0], Line::JumpTo(Referent::Symbol(it)) if it == function()));
+}
+
+#[test]
+fn an_address_is_the_pool_for_zero_and_a_symbol_after_it() {
+    let items = [
+        Item::Address { dst: RAX, at: 0 },
+        Item::Address { dst: RAX, at: 1 },
+        Item::Address { dst: RAX, at: 2 },
+    ];
+    let lines = lines(&items, 16);
+    assert!(matches!(lines[0], Line::AddressOf(_, Referent::Pool)));
+    assert!(matches!(lines[1], Line::AddressOf(_, Referent::Symbol(it)) if it == function()));
+    assert!(matches!(lines[2], Line::AddressOf(_, Referent::Symbol(it)) if it == static_data()));
+}
+
+#[test]
+fn what_waits_is_assembled_as_a_placeholder_that_names_no_place() {
+    let symbol = Referent::Symbol(function());
+    assert!(matches!(
+        Line::CallTo(symbol).item(),
+        Item::Inst { inst: Inst::Call { by: 0 } }
+    ));
+    assert!(matches!(
+        Line::JumpTo(symbol).item(),
+        Item::Inst { inst: Inst::Jmp { to: x64::Rel::Near { by: 0 } } }
+    ));
+    assert!(matches!(
+        Line::BranchTo(Cond::L, symbol).item(),
+        Item::Inst { inst: Inst::Jcc { cond: Cond::L, to: x64::Rel::Near { by: 0 } } }
+    ));
+    assert!(matches!(
+        Line::AddressOf(RAX, symbol).item(),
+        Item::Inst { inst: Inst::LeaRip { disp: 0, .. } }
+    ));
+    assert!(matches!(
+        Line::AddressOf(RAX, Referent::Pool).item(),
+        Item::Address { at: 0, .. }
+    ));
+}
+
+#[test]
+fn a_call_is_a_branch_26_at_its_word() {
+    let lines = [plain(), Line::CallTo(Referent::Symbol(function())), plain()];
+    let encoded = Encoded {
+        bytes: words(&[NOP, BL, RET]),
+        ends: ends_of(&[1, 1, 1]),
+    };
+    let code = relocate(&lines, encoded, &[]).ok().expect("relocated");
+    assert!(code.bytes() == words(&[NOP, BL, RET]).as_slice());
+    assert!(code.relocations().len() == 1);
+    assert!(is_relocation(&code.relocations()[0], 4, Field::Branch26, function()));
+}
+
+#[test]
+fn a_jump_is_a_branch_26_and_a_conditional_jump_names_its_second_word() {
+    let overflow = Symbol::Runtime(Runtime::Overflow);
+    let lines = [
+        Line::JumpTo(Referent::Symbol(function())),
+        Line::BranchTo(Cond::L, Referent::Symbol(overflow)),
+    ];
+    let encoded = Encoded {
+        bytes: words(&[B, SKIP_GE, B]),
+        ends: ends_of(&[1, 2]),
+    };
+    let code = relocate(&lines, encoded, &[]).ok().expect("relocated");
+    assert!(code.relocations().len() == 2);
+    assert!(is_relocation(&code.relocations()[0], 0, Field::Branch26, function()));
+    assert!(is_relocation(&code.relocations()[1], 8, Field::Branch26, overflow));
+}
+
+#[test]
+fn the_address_of_a_symbol_is_a_page_and_a_low_part() {
+    let lines = [plain(), Line::AddressOf(RAX, Referent::Symbol(static_data()))];
+    let encoded = Encoded {
+        bytes: words(&[RET, ADRP_X9, ADD_X9]),
+        ends: ends_of(&[1, 2]),
+    };
+    let code = relocate(&lines, encoded, &[]).ok().expect("relocated");
+    assert!(code.relocations().len() == 2);
+    assert!(is_relocation(&code.relocations()[0], 4, Field::Page21, static_data()));
+    assert!(is_relocation(&code.relocations()[1], 8, Field::Low12, static_data()));
+}
+
+#[test]
+fn the_pool_follows_the_code_at_a_multiple_of_16_and_adr_reaches_its_header() {
+    // Three words of code, so the pool starts at 16 and its header, which `adr` names, at 0.
+    let lines = [plain(), plain(), Line::AddressOf(RAX, Referent::Pool)];
+    let encoded = Encoded {
+        bytes: words(&[RET, RET, ADR_X9]),
+        ends: ends_of(&[1, 1, 1]),
+    };
+    let code = relocate(&lines, encoded, &[0x1122_3344_5566_7788, 5]).ok().expect("relocated");
+    let bytes = code.bytes();
+    assert!(bytes.len() == 16 + 16);
+    assert!(code.relocations().is_empty());
+    // `adr x9, .-8`.
+    assert!(word_at(bytes, 8) == 0x10FF_FFC9);
+    // The padding is the machine's, and the constants are little endian.
+    assert!(word_at(bytes, 12) == machine_constants::PADDING as u32 * 0x0101_0101);
+    assert!(word_at(bytes, 16) == 0x5566_7788);
+    assert!(word_at(bytes, 20) == 0x1122_3344);
+    assert!(word_at(bytes, 24) == 5);
+}
+
+#[test]
+fn adr_reaches_forward_too() {
+    // Twelve words of code with the `adr` first: the pool starts at 48, its header at 32, and the
+    // distance is 32.
+    let mut list = vec![ADR_X9];
+    list.extend_from_slice(&[RET; 11]);
+    let mut lines = vec![Line::AddressOf(RAX, Referent::Pool)];
+    lines.extend_from_slice(&[plain(); 11]);
+    let encoded = Encoded {
+        bytes: words(&list),
+        ends: ends_of(&[1; 12]),
+    };
+    let code = relocate(&lines, encoded, &[7]).ok().expect("relocated");
+    // `adr x9, .+32`.
+    assert!(word_at(code.bytes(), 0) == 0x1000_0109);
+}
+
+#[test]
+fn a_reference_to_an_empty_pool_is_refused() {
+    let lines = [Line::AddressOf(RAX, Referent::Pool)];
+    let encoded = Encoded {
+        bytes: words(&[ADR_X9]),
+        ends: ends_of(&[1]),
+    };
+    assert!(matches!(relocate(&lines, encoded, &[]), Err(Declined::Assemble)));
+}
+
+#[test]
+fn a_pool_beyond_the_reach_of_adr_is_refused() {
+    let size = (1 << 20) + 64;
+    let mut bytes = vec![0; size];
+    bytes[..4].copy_from_slice(&ADR_X9.to_le_bytes());
+    let mut ends = vec![4];
+    let mut lines = vec![Line::AddressOf(RAX, Referent::Pool)];
+    for k in 1..size / 4 {
+        lines.push(plain());
+        ends.push(4 * k as u32 + 4);
+    }
+    let encoded = Encoded { bytes, ends };
+    assert!(matches!(relocate(&lines, encoded, &[1]), Err(Declined::Assemble)));
+}
+
+#[test]
+fn words_that_are_not_what_the_line_says_are_refused() {
+    let call = [Line::CallTo(Referent::Symbol(function()))];
+    let jump = [Line::JumpTo(Referent::Symbol(function()))];
+    let branch = [Line::BranchTo(Cond::L, Referent::Symbol(function()))];
+    let address = [Line::AddressOf(RAX, Referent::Symbol(function()))];
+    let cases: [(&[Line], &[u32], u32); 7] = [
+        (&call, &[NOP], 1),
+        (&call, &[B], 1),
+        (&jump, &[BL], 1),
+        (&branch, &[NOP, B], 2),
+        (&branch, &[SKIP_GE, NOP], 2),
+        (&address, &[ADRP_X9, NOP], 2),
+        (&address, &[NOP, ADD_X9], 2),
+    ];
+    for (lines, list, size) in cases {
+        let encoded = Encoded {
+            bytes: words(list),
+            ends: ends_of(&[size]),
+        };
+        assert!(matches!(relocate(lines, encoded, &[]), Err(Declined::Assemble)));
+    }
+}
+
+#[test]
+fn a_line_that_ends_off_a_word_or_past_the_code_is_refused() {
+    let lines = [Line::CallTo(Referent::Symbol(function()))];
+    let off = Encoded {
+        bytes: words(&[BL]),
+        ends: vec![3],
+    };
+    assert!(matches!(relocate(&lines, off, &[]), Err(Declined::Assemble)));
+    let past = Encoded {
+        bytes: words(&[BL]),
+        ends: vec![8],
+    };
+    assert!(matches!(relocate(&lines, past, &[]), Err(Declined::Assemble)));
+}

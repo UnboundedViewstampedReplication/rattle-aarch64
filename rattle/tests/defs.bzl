@@ -1,11 +1,11 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 """Rules for testing the compiler on whole programs."""
 
 load("//bazel:limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load("//bazel:proofs.bzl", "ProofInfo")
-load("//bazel:rules.bzl", "CrateInfo", "rattle_binary", "rattle_join")
+load("//bazel:rules.bzl", "CrateInfo", "UnprovedInfo", "rattle_binary", "rattle_join")
 
 # The statuses that a shell reports for a program that dies of SIGILL and of SIGTRAP.
 PANICKED = 132
@@ -83,18 +83,28 @@ interpreter_test = rule(
 )
 
 def _theorem_test_impl(ctx):
+    if ProofInfo not in ctx.attr.crate:
+        fail("%s has no proof in this configuration, since a crate below it is an AArch64 twin that isn't proved: run it with --define=a64_logic=on (compiler/backend/aarch64/BAZEL.md)" % ctx.attr.crate.label)
     proof = ctx.attr.crate[ProofInfo]
     return _script(ctx, "test -s %s\n" % proof.theorem.short_path, [proof.theorem]) + [OutputGroupInfo(_validation = proof.checks)]
 
 _theorem_test = rule(
     doc = "Proves a crate without building its code.",
     implementation = _theorem_test_impl,
-    attrs = {"crate": attr.label(providers = [ProofInfo])},
+    attrs = {"crate": attr.label(providers = [[ProofInfo], [UnprovedInfo]])},
     test = True,
 )
 
-def theorem_test(name, tags = [], **kwargs):
-    """Proves a crate without building its code."""
+def theorem_test(name, tags = [], x86_theory = False, **kwargs):
+    """Proves a crate without building its code.
+
+    With `x86_theory`, the crate is a theory of x86-64's machine code, which AArch64 never links: in the AArch64 proof
+    view the test is incompatible, and its error names the constraint that says so."""
+    if x86_theory:
+        kwargs["target_compatible_with"] = select({
+            "//compiler/backend/aarch64:use_a64_logic": ["//compiler/backend/aarch64:x86_machine_code_theory_has_no_aarch64_form"],
+            "//conditions:default": [],
+        })
     _theorem_test(name = name, tags = tags, **kwargs)
 
 def _verdict_test_impl(ctx):

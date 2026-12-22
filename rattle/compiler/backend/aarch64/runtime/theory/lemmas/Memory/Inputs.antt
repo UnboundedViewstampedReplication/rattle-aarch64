@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The input strings and their pointers are on Linux's stack. `link` defines neither, so its
+-- `HasProgram` leaves their offsets free, and holds with any others. `Mapped` asks for those of the
+-- process: `program_at_stack` gives them. x86-64 has this on `link`'s side.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.base.specs.Item use input_bounds_id, input_bytes_id, input_pointers_id
+from Rattle.base.specs.Text use Bytes
+from Rattle.link.specs.Link use
+    AllTargets, CanLink, Defines, MayUse, declared_symbols, definitions_of, is_from_linux,
+    is_thread_local, suits
+use Rattle.link.specs.Loading
+from X86User.Linux.Execve.Loaded use ProcessImage
+from Rattle.link.specs.Loading use HasBytes as LoadedBytes
+from Rattle.link.specs.Memory use HasItem, HasProgram, bytes_at, rights_of, initial_bytes, pointer_entries, pointer_entry
+from Rattle.object.specs.Code use relocate
+from Rattle.object.specs.Contents use pointers_of, relocations_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, contents-Pointer as Pointer,
+    relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Quantifiers use All-Contains, All-append, All-cons, All-nil, All_split, Contains-append_cases
+from RattleLemmas.Quantifiers use All, Contains
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Nothing that `link` accepts is at an input's symbol, or targets one
+
+abbrev pub IsOwn : Symbol → Type 0
+IsOwn symbol = is_from_linux symbol ≡ false
+
+-- What `link` asks of the objects already says so.
+mod _ (objects : List Object) (can_link : CanLink objects) where
+  pub items_own : All (λ it. IsOwn (symbol_of it)) (definitions_of objects)
+  unfolding All
+  items_own i default inside =
+      let well = (can_link.can_lay_out.are_placeable i default inside).0 in
+      defined (symbol_of (get_or (definitions_of objects) i default))
+        (get_or (definitions_of objects) i default).contents well.0
+    where
+      defined : (symbol : Symbol) (contents : Contents)
+          → suits symbol contents ≡ true
+          → IsOwn symbol
+      defined (Symbol.Function _) _ _ = refl
+      defined (Symbol.ThreadLocal _) _ _ = refl
+      defined (Symbol.Runtime _) _ _ = refl
+      defined (Symbol.Marker _) _ _ = refl
+      defined (Symbol.Recipe _) _ _ = refl
+      defined (Symbol.Thunk _) _ _ = refl
+      defined (Symbol.Descriptors _) _ _ = refl
+      defined (Symbol.Shortcut _) _ _ = refl
+      defined (Symbol.Static id) contents suited = split (is_from_linux (Symbol.Static id)) refl
+        where
+          split : (b : Bool) → is_from_linux (Symbol.Static id) ≡ b → IsOwn (Symbol.Static id)
+          split false same = same
+          split true same =
+              absurd (false≢true (
+                sym (ap (λ (b : Bool). not b && not (is_thread_local contents)) same) ∙ suited))
+
+  -- Each definition's symbol suits what it holds.
+  pub items_suit :
+      All (λ it. suits (symbol_of it) it.contents ≡ true) (definitions_of objects)
+  unfolding All
+  items_suit i default inside = (can_link.can_lay_out.are_placeable i default inside).0.0
+
+  object_items : (o : ℕ) (default : Object) → o < length objects
+      → All (λ it. IsOwn (symbol_of it)) (get_or objects o default).definitions
+  object_items o default inside = from objects items_own o default inside
+    where
+      from : (rest : List Object)
+          → All (λ it. IsOwn (symbol_of it)) (definitions_of rest)
+          → (o : ℕ) (default : Object) → o < length rest
+          → All (λ it. IsOwn (symbol_of it)) (get_or rest o default).definitions
+      from [] _ _ _ inside = absurd omega
+      from (first ∷ rest) each zero _ _ =
+          (All_split (λ it. IsOwn (symbol_of it)) first.definitions (definitions_of rest) each).0
+      from (first ∷ rest) each (suc o) default inside =
+          from rest (All_split (λ it. IsOwn (symbol_of it)) first.definitions (definitions_of rest) each).1 o default
+            (omega only inside)
+
+  imports_own : (o : ℕ) (default : Object) → o < length objects
+      → All (λ d. IsOwn d.symbol) (get_or objects o default).imports
+  imports_own o default inside i declaration below =
+      let (k, x, within, is_x, is_it) =
+        can_link.has_imports o default inside i declaration below in
+      rw is_it at (rw is_x at (items_own k x within))
+
+  all_map : {A : Type 0} (f : A → Symbol) (xs : List A)
+      → All (λ x. IsOwn (f x)) xs → All IsOwn (map f xs)
+  all_map _ [] _ = All-nil IsOwn
+  all_map f (first ∷ rest) each =
+      All-cons IsOwn (f first) (map f rest) (each 0 first omega)
+        (all_map f rest λ i default inside. each (suc i) default (omega only inside))
+
+  declared_own : (o : ℕ) (default : Object) → o < length objects
+      → (symbol : Symbol) → Contains (declared_symbols (get_or objects o default)) symbol
+      → IsOwn symbol
+  declared_own o default inside symbol found =
+      let object = get_or objects o default in
+      elim (Contains-append_cases (map symbol_of object.definitions)
+          (map (λ it. it.symbol) object.imports) symbol found) [
+      | inl own ↦
+          All-Contains IsOwn (map symbol_of object.definitions) symbol
+            (all_map symbol_of object.definitions (object_items o default inside)) own
+      | inr imported ↦
+          All-Contains IsOwn (map (λ it. it.symbol) object.imports) symbol
+            (all_map (λ it. it.symbol) object.imports (imports_own o default inside)) imported
+      ]
+
+  may_use_own : (o : ℕ) (default : Object) → o < length objects
+      → (symbol : Symbol) → MayUse objects (get_or objects o default) symbol
+      → IsOwn symbol
+  may_use_own _ _ _ (Symbol.Function _) _ = refl
+  may_use_own _ _ _ (Symbol.ThreadLocal _) _ = refl
+  may_use_own _ _ _ (Symbol.Runtime _) _ = refl
+  may_use_own _ _ _ (Symbol.Marker _) _ = refl
+  may_use_own _ _ _ (Symbol.Recipe _) _ = refl
+  may_use_own _ _ _ (Symbol.Thunk _) _ = refl
+  may_use_own _ _ _ (Symbol.Descriptors _) _ = refl
+  may_use_own _ _ _ (Symbol.Shortcut _) _ = refl
+  may_use_own o default inside (Symbol.Static id) may =
+      split (is_from_linux (Symbol.Static id)) refl
+    where
+      split : (b : Bool) → is_from_linux (Symbol.Static id) ≡ b → IsOwn (Symbol.Static id)
+      split false same = same
+      split true same =
+          let not_bounds : eqb id input_bounds_id ≡ false = grind_qf only same in
+          declared_own o default inside (Symbol.Static id) (rw not_bounds at may)
+
+  item_targets : (o : ℕ) (default : Object) → o < length objects
+      → All (λ it. AllTargets IsOwn it) (get_or objects o default).definitions
+  item_targets o default inside i it below =
+      let uses = can_link.has_targets o default inside i it below in
+      ((λ j r within.
+          may_use_own o default inside
+            (get_or (relocations_of (get_or (get_or objects o default).definitions i it).contents) j
+              r).target
+            (uses.0 j r within)),
+        λ j p within.
+          may_use_own o default inside
+            (get_or (pointers_of (get_or (get_or objects o default).definitions i it).contents) j
+              p).target
+            (uses.1 j p within))
+
+  pub targets_own : All (λ it. AllTargets IsOwn it) (definitions_of objects)
+  targets_own = from objects item_targets
+    where
+      from : (rest : List Object)
+          → ((o : ℕ) (default : Object) → o < length rest
+              → All (λ it. AllTargets IsOwn it) (get_or rest o default).definitions)
+          → All (λ it. AllTargets IsOwn it) (definitions_of rest)
+      from [] _ = All-nil (λ it. AllTargets IsOwn it)
+      from (first ∷ rest) each =
+          All-append (λ it. AllTargets IsOwn it) first.definitions (definitions_of rest)
+            (each 0 first omega)
+            (from rest λ o default inside. each (suc o) default (omega only inside))
+
+-- ## The same program, with other places for the two
+
+abbrev pub at_stack : (offset places : Symbol → ℕ) → Symbol → ℕ
+at_stack offset places symbol = cond (is_from_linux symbol) (places symbol) (offset symbol)
+
+mod _ (offset places : Symbol → ℕ) where
+  keeps : (symbol : Symbol) → IsOwn symbol → at_stack offset places symbol ≡ offset symbol
+  keeps _ own = rw own refl
+
+  relocate_same : (start : ℕ) (relocations : List (Relocation Symbol)) (bytes : Bytes)
+      → All (λ r. IsOwn r.target) relocations
+      → relocate (at_stack offset places) start relocations bytes
+        ≡ relocate offset start relocations bytes
+  relocate_same _ [] _ _ = refl
+  relocate_same start (first ∷ rest) bytes each =
+      rw (keeps first.target (each 0 first omega)) (
+        relocate_same start rest _ λ i default inside. each (suc i) default (omega only inside))
+
+  entries_same : (start : ℕ) (pointers : List Pointer)
+      → All (λ p. IsOwn p.target) pointers
+      → flat_map
+          (λ p. pointer_entry (start + p.offset) (at_stack offset places p.target + p.addend))
+          pointers
+        ≡ flat_map (λ p. pointer_entry (start + p.offset) (offset p.target + p.addend)) pointers
+  entries_same _ [] _ = refl
+  entries_same start (first ∷ rest) each =
+      ap₂ (λ a b. pointer_entry (start + first.offset) (a + first.addend) ++ b)
+        (keeps first.target (each 0 first omega))
+        (entries_same start rest λ i default inside. each (suc i) default (omega only inside))
+
+  bytes_same : (start : ℕ) (contents : Contents)
+      → All (λ r. IsOwn r.target) (relocations_of contents)
+      → bytes_at (at_stack offset places) start contents ≡ bytes_at offset start contents
+  bytes_same start (Kinds.Code code) own = relocate_same start code.relocations code.bytes own
+  bytes_same _ (Kinds.Constant _) _ = refl
+  bytes_same _ (Kinds.Variable _) _ = refl
+  bytes_same _ (Kinds.Zeroed _ _) _ = refl
+  bytes_same _ (Kinds.ThreadLocal _ _) _ = refl
+  bytes_same _ (Kinds.Cache _ _) _ = refl
+
+  item_same : (process : ProcessImage) (base : ℕ) (it : Definition)
+      → IsOwn (symbol_of it)
+      → AllTargets IsOwn it
+      → HasItem offset process base it
+      → HasItem (at_stack offset places) process base it
+  item_same process base it own targets item =
+      let start = keeps (symbol_of it) own in
+      let bytes : initial_bytes (at_stack offset places) it ≡ initial_bytes offset it =
+        ap (λ (at : ℕ). bytes_at (at_stack offset places) at it.contents) start
+        ∙ bytes_same _ it.contents targets.0 in
+      record {
+        has_bytes = subst⁻¹
+            (λ (at : ℕ).
+              LoadedBytes process (base + at) (rights_of it.contents)
+                (initial_bytes (at_stack offset places) it))
+            start
+            (subst⁻¹ (λ (laid : Bytes).
+                LoadedBytes process (base + offset (symbol_of it)) (rights_of it.contents) laid)
+              bytes item.has_bytes);
+        has_size = rw bytes item.has_size;
+        is_aligned = rw start item.is_aligned;
+        starts_a_slot = rw start item.starts_a_slot;
+        base_is_aligned = item.base_is_aligned;
+        fits_each_copy = rw start item.fits_each_copy;
+        is_in_range = rw start item.is_in_range;
+        reaches = item.reaches;
+      }
+
+  pointers_same : (definitions : List Definition)
+      → All (λ it. IsOwn (symbol_of it)) definitions
+      → All (λ it. AllTargets IsOwn it) definitions
+      → flat_map (pointer_entries (at_stack offset places)) definitions
+        ≡ flat_map (pointer_entries offset) definitions
+  pointers_same [] _ _ = refl
+  pointers_same (first ∷ rest) own targets =
+      ap₂ (λ a b. a ++ b)
+        (ap
+            (λ (start : ℕ).
+              flat_map
+                (λ p. pointer_entry (start + p.offset) (at_stack offset places p.target + p.addend))
+                (pointers_of first.contents))
+            (keeps (symbol_of first) (own 0 first omega))
+          ∙ entries_same _ (pointers_of first.contents) (targets 0 first omega).1)
+        (pointers_same rest (λ i default inside. own (suc i) default (omega only inside))
+          λ i default inside. targets (suc i) default (omega only inside))
+
+pub program_at_stack : {objects : List Object} {loaded : ProcessImage}
+    → CanLink objects
+    → (program : HasProgram objects loaded)
+    → (places : Symbol → ℕ)
+    → (moved : HasProgram objects loaded)
+      × ((symbol : Symbol) → moved.offset symbol ≡ at_stack program.offset places symbol)
+program_at_stack {objects} {loaded} can_link program places =
+    let at = at_stack program.offset places in
+    let own = items_own objects can_link in
+    let targets = targets_own objects can_link in
+    let start : (i : ℕ) (default : Definition) → i < length (definitions_of objects)
+        → at (symbol_of (get_or (definitions_of objects) i default))
+          ≡ program.offset (symbol_of (get_or (definitions_of objects) i default)) =
+      λ i default inside. keeps program.offset places _ (own i default inside) in
+    let bounds = program.has_bounds in
+    let text = program.has_text in
+    let cache = program.has_cache in
+    (record {
+        base = program.base;
+        is_base = program.is_base;
+        offset = at;
+        has_bounds = record {
+          is_aligned = bounds.is_aligned;
+          has_locals = bounds.has_locals;
+          has_first_local = bounds.has_first_local;
+          first = bounds.first;
+          last = λ symbol is_other. rw (keeps program.offset places symbol is_other)
+              (bounds.last symbol is_other);
+          is_above_null = bounds.is_above_null;
+          in_user_space = bounds.in_user_space;
+        };
+        has_items = λ i default inside.
+            item_same program.offset places loaded program.base _ (own i default inside)
+              (targets i default inside) (program.has_items i default inside);
+        are_disjoint = λ i j default below inside.
+            rw (start i default (omega only (below, inside)), start j default inside)
+              (program.are_disjoint i j default below inside);
+        has_labels = λ k default inside.
+            rw (start k default (omega only inside), start (k + 1) default inside)
+              (program.has_labels k default inside);
+        has_text = record {
+          start = text.start;
+          end = text.end;
+          is_in_range = text.is_in_range;
+          separates = λ i default inside.
+              rw (start i default inside) (text.separates i default inside);
+        };
+        has_cache = record {
+          start = cache.start;
+          end = cache.end;
+          is_in_range = cache.is_in_range;
+          separates = λ i default inside.
+              rw (start i default inside) (cache.separates i default inside);
+        };
+        cache_apart = program.cache_apart;
+        branches_reach = program.branches_reach;
+        cache_is_zeros = program.cache_is_zeros;
+        locals_are_zeros = program.locals_are_zeros;
+        locals_are_tight = program.locals_are_tight;
+        is_small = program.is_small;
+        is_reachable = program.is_reachable;
+        below = program.below;
+      starts = program.starts;
+        has_pointers = rw (pointers_same program.offset places (definitions_of objects) own targets)
+            program.has_pointers;
+      },
+      λ _. refl)
+
+abbrev pub places_of : (strings lists : ℕ) → Symbol → ℕ
+places_of strings lists (Symbol.Static id) = cond (eqb id input_bytes_id) strings lists
+places_of _ lists _ = lists
+
+-- What `Mapped.has_strings` and `has_lists` ask of `program`, with the places of the process's.
+pub program_with_inputs : {objects : List Object} {loaded : ProcessImage}
+    → CanLink objects
+    → HasProgram objects loaded
+    → (strings lists : ℕ)
+    → (moved : HasProgram objects loaded)
+      × (moved.offset (Symbol.Static input_bytes_id) ≡ strings)
+      × (moved.offset (Symbol.Static input_pointers_id) ≡ lists)
+program_with_inputs can_link program strings lists =
+    let (moved, offsets) = program_at_stack can_link program (places_of strings lists) in
+    (moved, offsets (Symbol.Static input_bytes_id), offsets (Symbol.Static input_pointers_id))
+
+-- A property of markers and of each defined symbol holds of each relocation's target.
+mod _ (objects : List Object) (can_link : CanLink objects) where
+  abbrev AllDefined : (Symbol → Type 0) → List Object → Type 0
+  AllDefined P all = All (λ it. P (symbol_of it)) (definitions_of all)
+
+-- ## A property of markers and of each defined symbol holds of each relocation's target
+
+mod _ (objects : List Object) (can_link : CanLink objects) (P : Symbol → Type 0)
+    (markers : (marker : _) → P (Symbol.Marker marker))
+    (defined : All (λ it. P (symbol_of it)) (definitions_of objects)) where
+  in_object : (o : ℕ) (default : Object) → o < length objects
+      → All (λ it. P (symbol_of it)) (get_or objects o default).definitions
+  in_object o default inside = from objects defined o default inside
+    where
+      from : (rest : List Object)
+          → All (λ it. P (symbol_of it)) (definitions_of rest)
+          → (o : ℕ) (default : Object) → o < length rest
+          → All (λ it. P (symbol_of it)) (get_or rest o default).definitions
+      from [] _ _ _ inside = absurd omega
+      from (first ∷ rest) each zero _ _ =
+          (All_split (λ it. P (symbol_of it)) first.definitions (definitions_of rest) each).0
+      from (first ∷ rest) each (suc o) default inside =
+          from rest
+            (All_split (λ it. P (symbol_of it)) first.definitions (definitions_of rest) each).1 o
+            default (omega only inside)
+
+  any_defined : (symbol : Symbol) → Defines objects symbol → P symbol
+  any_defined symbol (i, x, below, is_x, is_it) = rw is_it at (rw is_x at (defined i x below))
+
+  imported : (o : ℕ) (default : Object) → o < length objects
+      → All (λ d. P d.symbol) (get_or objects o default).imports
+  imported o default inside i declaration below =
+      let (k, x, within, is_x, is_it) =
+        can_link.has_imports o default inside i declaration below in
+      rw is_it at (rw is_x at (defined k x within))
+
+  mapped_all : {A : Type 0} (f : A → Symbol) (xs : List A)
+      → All (λ x. P (f x)) xs → All P (map f xs)
+  mapped_all _ [] _ = All-nil P
+  mapped_all f (first ∷ rest) each =
+      All-cons P (f first) (map f rest) (each 0 first omega)
+        (mapped_all f rest λ i default inside. each (suc i) default (omega only inside))
+
+  declared : (o : ℕ) (default : Object) → o < length objects
+      → (symbol : Symbol) → Contains (declared_symbols (get_or objects o default)) symbol
+      → P symbol
+  declared o default inside symbol found =
+      let object = get_or objects o default in
+      elim (Contains-append_cases (map symbol_of object.definitions)
+          (map (λ it. it.symbol) object.imports) symbol found) [
+      | inl own ↦
+          All-Contains P (map symbol_of object.definitions) symbol
+            (mapped_all symbol_of object.definitions (in_object o default inside)) own
+      | inr other ↦
+          All-Contains P (map (λ it. it.symbol) object.imports) symbol
+            (mapped_all (λ it. it.symbol) object.imports (imported o default inside)) other
+      ]
+
+  may_use_satisfies : (o : ℕ) (default : Object) → o < length objects
+      → (symbol : Symbol) → MayUse objects (get_or objects o default) symbol
+      → P symbol
+  may_use_satisfies o default inside (Symbol.Function id) may =
+      declared o default inside (Symbol.Function id) may
+  may_use_satisfies o default inside (Symbol.ThreadLocal id) may =
+      declared o default inside (Symbol.ThreadLocal id) may
+  may_use_satisfies _ _ _ (Symbol.Runtime name) may = any_defined (Symbol.Runtime name) may
+  may_use_satisfies _ _ _ (Symbol.Marker marker) _ = markers marker
+  may_use_satisfies o default inside (Symbol.Recipe id) may =
+      declared o default inside (Symbol.Recipe id) may
+  may_use_satisfies o default inside (Symbol.Thunk id) may =
+      declared o default inside (Symbol.Thunk id) may
+  may_use_satisfies o default inside (Symbol.Descriptors id) may =
+      declared o default inside (Symbol.Descriptors id) may
+  may_use_satisfies o default inside (Symbol.Shortcut id) may =
+      declared o default inside (Symbol.Shortcut id) may
+  may_use_satisfies o default inside (Symbol.Static id) may =
+      split (eqb id input_bounds_id) refl
+    where
+      split : (b : Bool) → eqb id input_bounds_id ≡ b → P (Symbol.Static id)
+      split true is_bounds = any_defined (Symbol.Static id) (rw is_bounds at may)
+      split false is_other = declared o default inside (Symbol.Static id) (rw is_other at may)
+
+  item_satisfies : (o : ℕ) (default : Object) → o < length objects
+      → All (λ it. AllTargets P it) (get_or objects o default).definitions
+  item_satisfies o default inside i it below =
+      let uses = can_link.has_targets o default inside i it below in
+      ((λ j r within.
+          may_use_satisfies o default inside
+            (get_or (relocations_of (get_or (get_or objects o default).definitions i it).contents) j
+              r).target
+            (uses.0 j r within)),
+        λ j p within.
+          may_use_satisfies o default inside
+            (get_or (pointers_of (get_or (get_or objects o default).definitions i it).contents) j
+              p).target
+            (uses.1 j p within))
+
+  pub targets_satisfy : All (λ it. AllTargets P it) (definitions_of objects)
+  targets_satisfy = from objects item_satisfies
+    where
+      from : (rest : List Object)
+          → ((o : ℕ) (default : Object) → o < length rest
+              → All (λ it. AllTargets P it) (get_or rest o default).definitions)
+          → All (λ it. AllTargets P it) (definitions_of rest)
+      from [] _ = All-nil (λ it. AllTargets P it)
+      from (first ∷ rest) each =
+          All-append (λ it. AllTargets P it) first.definitions (definitions_of rest)
+            (each 0 first omega)
+            (from rest λ o default inside. each (suc o) default (omega only inside))

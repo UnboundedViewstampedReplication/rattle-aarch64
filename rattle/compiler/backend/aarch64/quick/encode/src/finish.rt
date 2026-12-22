@@ -1,0 +1,115 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gives each jump its size, and puts it in the code. Every word has four bytes, so a jump has one
+//! word, or two if it is a conditional one that is too far for `b.cond`, or none if it goes to the
+//! next word. A jump in a table always has one.
+
+use crate::table::Table;
+use crate::{ALWAYS, ENTRY, Jump, Point, Reference};
+use object::{Relocation, Symbol};
+
+pub const NO_JUMP: Jump = Jump {
+    bytes: 0,
+    label: 0,
+    condition: 0,
+    before: 0,
+};
+
+/// The most that a jump of one word may go, with room for the jumps that may grow. `b.cond` reaches
+/// a megabyte either way.
+const NEAR: usize = (1 << 20) - 64;
+
+/// The size of the longest jump.
+const LONGEST: usize = 8;
+
+/// Sets `before` in the entry after each of these jumps.
+pub fn size_jumps(jumps: &mut Table<Jump>, labels: &Table<Point>, count: u32) {
+    for index in 0..count {
+        let jump = jumps.item(index);
+        let size = size_of(jumps, jump, index, labels.item(jump.label));
+        jumps.item_mut(index + 1).before = jump.before + size;
+    }
+}
+
+/// Going forward, the jumps between are taken to be long.
+#[inline(always)]
+fn size_of(jumps: &Table<Jump>, jump: Jump, index: u32, to: Point) -> u32 {
+    let distance = if to.jumps > index {
+        to.bytes - jump.bytes + (to.jumps - index - 1) as usize * LONGEST
+    } else {
+        jump.bytes - to.bytes + (jump.before - jumps.item(to.jumps).before) as usize + LONGEST
+    };
+    if jump.condition == ENTRY {
+        4
+    } else if distance == 0 {
+        0
+    } else if jump.condition == ALWAYS || distance < NEAR {
+        4
+    } else {
+        8
+    }
+}
+
+pub fn weave(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    jumps: &Table<Jump>,
+    labels: &Table<Point>,
+    count: u32,
+) {
+    out.clear();
+    let mut done = 0;
+    for index in 0..count {
+        let jump = jumps.item(index);
+        let after = jumps.item(index + 1).before;
+        out.extend_from_slice(&bytes[done..jump.bytes]);
+        done = jump.bytes;
+
+        let target = offset(jumps, labels.item(jump.label));
+        let start = jump.bytes as u32 + jump.before;
+        push_jump(out, after - jump.before, jump.condition, target.wrapping_sub(start));
+    }
+    out.extend_from_slice(&bytes[done..bytes.len()]);
+}
+
+/// `distance` is from the jump's first word to where it goes.
+#[inline(always)]
+fn push_jump(out: &mut Vec<u8>, size: u32, condition: u8, distance: u32) {
+    if size == 4 {
+        if condition >= ALWAYS {
+            push_word(out, 0x1400_0000 + field(26, distance));
+        } else {
+            push_word(out, 0x5400_0000 + field(19, distance) * 32 + condition as u32);
+        }
+    } else if size == 8 {
+        // A branch on the opposite condition over the `b`.
+        push_word(out, 0x5400_0000 + 2 * 32 + (condition ^ 1) as u32);
+        push_word(out, 0x1400_0000 + field(26, distance.wrapping_sub(4)));
+    }
+}
+
+/// A distance in two's complement, as `bits` bits of words.
+#[inline(always)]
+fn field(bits: u32, distance: u32) -> u32 {
+    (distance / 4) % (1u32 << bits)
+}
+
+#[inline(always)]
+fn push_word(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+pub fn relocations(references: &Table<Reference>, jumps: &Table<Jump>) -> Vec<Relocation<Symbol>> {
+    let mut out = Vec::with_capacity(references.len() as usize);
+    for it in references.as_slice() {
+        out.push(Relocation::new(offset(jumps, it.start), it.field, it.target));
+    }
+    out
+}
+
+/// Where a point is, once the jumps before it are in.
+#[inline(always)]
+fn offset(jumps: &Table<Jump>, point: Point) -> u32 {
+    point.bytes as u32 + jumps.item(point.jumps).before
+}

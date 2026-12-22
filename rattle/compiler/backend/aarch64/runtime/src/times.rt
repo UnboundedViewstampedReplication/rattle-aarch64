@@ -1,0 +1,151 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls that read the time or set the times of a file, which x86-64 has in older forms. `time`
+//! gives whole seconds. `utime` takes a `struct utimbuf`, two words of seconds, and `utimes` and
+//! `futimesat` take two `struct timeval`, which count microseconds. `utimensat` takes two
+//! `struct timespec`, which count nanoseconds, and a null pointer for both means now.
+
+ghost { from Rattle.a64_assembler.specs.Labels use SettlesWithin };
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Times as spec_times };
+use crate::forms::working_directory;
+use crate::linux;
+use crate::ops;
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{Load, LoadPair, Mov, Mul, Ret, Store, StorePair};
+use a64_assembler::Register::{Sp, Zr, X0, X1, X2, X3, X9, X10, X11, X12, X13, X14};
+use a64_assembler::{Assembler, MulOp, PairMode, RelativeOp, Width};
+
+/// The two `struct timespec` of the stack.
+const TIMES_BYTES: i32 = 32;
+
+const NANOSECONDS_PER_MICROSECOND: u64 = 1000;
+
+const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+
+const EINVAL: u64 = 22;
+
+/// `fn(seconds: *mut u8) -> isize`, as `clock_gettime` of the real-time clock. The seconds go to
+/// the address too, if it isn't null.
+pub fn time(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.TimeCode number) }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Mov(X10, X0));
+    ops::add(asm, Sp, Sp, -16);
+    ops::constant(asm, X0, 0);
+    asm.emit(Mov(X1, Sp));
+    linux::call(asm, number);
+    asm.emit(Load(Width::Bits64, X9, ops::at(Sp, 0)));
+    ops::add(asm, Sp, Sp, 16);
+    asm.jump(RelativeOp::BranchIfZero(X10), to_done);
+    asm.emit(Store(Width::Bits64, ops::at(X10, 0), X9));
+    asm.bind(done);
+    asm.emit(Ret);
+}
+
+/// `fn(path: *const u8, times: *const u8, size: usize) -> isize`, as `utimensat` of the working
+/// directory.
+pub fn utime(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.UtimeCode number) }
+{
+    let call = asm.new_label();
+    let to_call = call.label();
+
+    ops::add(asm, Sp, Sp, 0 - TIMES_BYTES);
+    asm.emit(Mov(X2, X1));
+    asm.emit(Mov(X1, X0));
+    working_directory(asm, X0);
+    asm.jump(RelativeOp::BranchIfZero(X2), to_call);
+
+    // The times that this form has are whole seconds.
+    asm.emit(LoadPair(PairMode::Offset, X10, X11, ops::at(X2, 0)));
+    asm.emit(StorePair(PairMode::Offset, X10, Zr, ops::at(Sp, 0)));
+    asm.emit(StorePair(PairMode::Offset, X11, Zr, ops::at(Sp, 16)));
+    asm.emit(Mov(X2, Sp));
+
+    asm.bind(call);
+    finish(asm, number);
+}
+
+/// `fn(path: *const u8, times: *const u8, size: usize) -> isize`, as `utimensat` of the working
+/// directory.
+pub fn utimes(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.UtimesCode number) }
+{
+    asm.emit(Mov(X2, X1));
+    asm.emit(Mov(X1, X0));
+    working_directory(asm, X0);
+    from_microseconds(asm, number);
+}
+
+/// `fn(dirfd: u32, path: *const u8, times: *const u8, size: usize) -> isize`, as `utimensat`.
+pub fn futimes_at(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.FutimesAtCode number) }
+{
+    from_microseconds(asm, number);
+}
+
+/// The rest of both, with the times at `x2`, or null.
+fn from_microseconds(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.FromMicroseconds number) }
+{
+    let call = asm.new_label();
+    let to_call = call.label();
+
+    let invalid = asm.new_label();
+    let to_invalid = invalid.label();
+
+    ops::add(asm, Sp, Sp, 0 - TIMES_BYTES);
+    asm.jump(RelativeOp::BranchIfZero(X2), to_call);
+    asm.emit(LoadPair(PairMode::Offset, X10, X11, ops::at(X2, 0)));
+    asm.emit(LoadPair(PairMode::Offset, X12, X13, ops::at(X2, 16)));
+
+    // x86-64 refuses microseconds of a second or more, or below zero, before it looks at the path
+    // (`futimesat` of `fs/utimes.c`), and `utimensat` has other rules for nanoseconds, so the product
+    // can't stand for this test.
+    ops::constant(asm, X14, MICROSECONDS_PER_SECOND);
+    ops::compare_registers(asm, X11, X14);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_invalid);
+    ops::compare_registers(asm, X13, X14);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_invalid);
+    ops::constant(asm, X14, NANOSECONDS_PER_MICROSECOND);
+    asm.emit(Mul(MulOp::Multiply, X11, X11, X14));
+    asm.emit(Mul(MulOp::Multiply, X13, X13, X14));
+    asm.emit(StorePair(PairMode::Offset, X10, X11, ops::at(Sp, 0)));
+    asm.emit(StorePair(PairMode::Offset, X12, X13, ops::at(Sp, 16)));
+    asm.emit(Mov(X2, Sp));
+
+    asm.bind(call);
+    finish(asm, number);
+
+    asm.bind(invalid);
+    ops::add(asm, Sp, Sp, TIMES_BYTES);
+    ops::fail(asm, EINVAL);
+}
+
+/// Makes the call with no flags, frees the times and returns.
+fn finish(asm: &mut Assembler, number: u16)
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+    ensures appends { Appends asm.old asm.new (spec_times.FinishesTimes number) }
+{
+    ops::constant(asm, X3, 0);
+    linux::call(asm, number);
+    ops::add(asm, Sp, Sp, TIMES_BYTES);
+    asm.emit(Ret);
+}

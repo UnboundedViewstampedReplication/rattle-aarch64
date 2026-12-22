@@ -1,0 +1,391 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The frame of a function on AArch64: when it has one, how big it is, where its words lie and what
+//! makes and unmakes it, which no proof sees.
+
+mod dispatch;
+
+use ids::{At, FnId, Label, Run, Signatures};
+use low_func::build;
+use machine::Reg;
+use refusal::Outcome;
+use wide_low::Loc;
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst, Term};
+use x64::{AluOp, Imm, Mem, Op, RAX, RSP, Rm};
+use x64_asm::{Code, Item};
+use x64_layout::{Scratch, lay_out};
+use x64_machine::X64;
+
+const IN_LINE: FnId = FnId { id: 1 };
+
+const ELSEWHERE: FnId = FnId { id: 2 };
+
+/// What a function of one block does, in this order.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// The registers kept in cells, each stored and loaded.
+    cells: u32,
+    /// The words of the stack that its calls take.
+    outgoing: u32,
+    /// The bytes of its area.
+    area: u32,
+    /// What it calls.
+    call: Option<FnId>,
+    /// The call ends the function, and the function jumps to it.
+    tail: bool,
+}
+
+const LEAF: Shape = Shape {
+    cells: 0,
+    outgoing: 0,
+    area: 0,
+    call: None,
+    tail: false,
+};
+
+#[derive(Drop)]
+struct Tables<'a> {
+    sigs: &'a mut Signatures,
+    f: &'a mut Func,
+    code: &'a mut Code,
+    scratch: &'a mut Scratch,
+}
+
+fn main() {
+    let mut tables = Tables {
+        sigs: zeroed(),
+        f: zeroed(),
+        code: zeroed(),
+        scratch: zeroed(),
+    };
+    tables.sigs.of[IN_LINE.id as usize].in_line = true;
+
+    no_frame(&mut tables);
+    frames(&mut tables);
+    links(&mut tables);
+    leaving(&mut tables);
+    multiples(&mut tables);
+    places(&mut tables);
+    words_of_calls(&mut tables);
+
+    let is_copied = dispatch::each_arm_jumps(tables.f, tables.sigs, tables.code, tables.scratch);
+    expect("each arm has its own jump through the table", is_copied);
+}
+
+fn no_frame(t: &mut Tables) {
+    lay(t, LEAF);
+    expect("a leaf has no frame", frame_of(t.code).is_none() && t.code.frame == 0);
+    expect("it returns without leaving one", leaves(t.code).len() == 0 && returns(t.code) == 1);
+    let in_line = Shape {
+        call: Some(IN_LINE),
+        ..LEAF
+    };
+    lay(t, in_line);
+    expect("a call in line is no call", frame_of(t.code).is_none() && t.code.frame == 0);
+}
+
+fn frames(t: &mut Tables) {
+    let one = Shape { cells: 1, ..LEAF };
+    lay(t, one);
+    expect("a cell makes a frame of 16", makes(t.code, 16, false));
+    expect("it is the extent of the code", t.code.frame == 16);
+    let two = Shape { cells: 2, ..LEAF };
+    lay(t, two);
+    expect("two cells make 32, as the word of the link is spared", makes(t.code, 32, false));
+    let three = Shape { cells: 3, ..LEAF };
+    lay(t, three);
+    expect("three make 32", makes(t.code, 32, false));
+    expect("it leaves what it made", leaves_only(t.code, 32, false));
+    expect("and it returns after that", ends_after_leave(t.code, false));
+}
+
+fn links(t: &mut Tables) {
+    let calls = Shape {
+        call: Some(ELSEWHERE),
+        ..LEAF
+    };
+    lay(t, calls);
+    expect("a call keeps the link in a frame of 16", makes(t.code, 16, true));
+    expect("it loads the link as it leaves", leaves_only(t.code, 16, true));
+    let more = Shape { cells: 2, ..calls };
+    lay(t, more);
+    expect("with cells the frame is 32", makes(t.code, 32, true));
+}
+
+fn leaving(t: &mut Tables) {
+    let tail = Shape {
+        call: Some(ELSEWHERE),
+        tail: true,
+        ..LEAF
+    };
+    lay(t, tail);
+    expect("a tail call has the frame of a call", makes(t.code, 16, true));
+    expect("it leaves it, and jumps", ends_after_leave(t.code, true));
+    expect("with no return", returns(t.code) == 0);
+}
+
+/// Each frame is a multiple of 16, what is made is what is unmade, and a frame is made only where the
+/// function needs one.
+fn multiples(t: &mut Tables) {
+    let mut every = true;
+    let mut agrees = true;
+    let mut needed = true;
+    for cells in 0..10 {
+        for outgoing in 0..4 {
+            for area in [0, 32] {
+                for call in [None, Some(ELSEWHERE)] {
+                    if area > 0 && outgoing % 2 == 1 {
+                        continue;
+                    }
+                    let shape = Shape {
+                        cells,
+                        outgoing,
+                        area,
+                        call,
+                        tail: false,
+                    };
+                    lay(t, shape);
+                    let frame = t.code.frame;
+                    every = every && frame % 16 == 0;
+                    let wants = cells > 0 || outgoing > 0 || area > 0 || call.is_some();
+                    needed = needed && (frame > 0) == wants;
+                    let made = if wants {
+                        makes(t.code, frame, call.is_some())
+                    } else {
+                        frame_of(t.code).is_none()
+                    };
+                    agrees = agrees && made && leaves_match(t.code, frame, call.is_some());
+                }
+            }
+        }
+    }
+    expect("every frame is a multiple of 16", every);
+    expect("a frame is made if there is something in it", needed);
+    expect("it is made and unmade as it is, with the link of a call", agrees);
+}
+
+/// The cells lie above the outgoing words and the area, and the incoming words above the frame.
+fn places(t: &mut Tables) {
+    let shape = Shape {
+        cells: 2,
+        outgoing: 2,
+        area: 16,
+        ..LEAF
+    };
+    lay(t, shape);
+    expect("a cell lies above the words and the area", is_list(&stored(t.code), &[32, 40]));
+    expect("it is loaded where it was stored", is_list(&loaded(t.code), &[32, 40]));
+
+    t.sigs.of[0].params = Run { first: 0, len: 2 };
+    t.sigs.ats[0] = At::Stack { nth: 0 };
+    t.sigs.ats[1] = At::Stack { nth: 1 };
+    t.sigs.nats = 2;
+    read_second_word(t.f, 0);
+    lay_out_this(t);
+    expect("without a frame the second word is 8 above sp", is_list(&loaded(t.code), &[8]));
+    read_second_word(t.f, 3);
+    lay_out_this(t);
+    let frame = t.code.frame as i32;
+    let last = loaded(t.code).len() - 1;
+    expect("with one it is 8 above the frame", frame == 32 && loaded(t.code)[last] == frame + 8);
+    t.sigs.of[0].params = Run { first: 0, len: 0 };
+    t.sigs.nats = 0;
+}
+
+/// A call has stack words in the lowest of the frame.
+fn words_of_calls(t: &mut Tables) {
+    write(t.f, Shape { outgoing: 2, ..LEAF });
+    let (dst, src) = (Loc::Out { nth: 1 }, Loc::Gpr { reg: RAX });
+    build::push(t.f, Inst::Move { dst, src });
+    lay_out_this(t);
+    expect("the second outgoing word is 8 above sp", is_list(&stored(t.code), &[8]) && t.code.frame == 32);
+}
+
+/// A function that loads its second incoming word to `rax`, and has `cells` cells.
+fn read_second_word(f: &mut Func, cells: u32) {
+    write(f, Shape { cells, ..LEAF });
+    let (dst, src) = (Loc::Gpr { reg: RAX }, Loc::In { nth: 1 });
+    build::push(f, Inst::Move { dst, src });
+}
+
+fn lay(t: &mut Tables, shape: Shape) {
+    write(t.f, shape);
+    lay_out_this(t);
+}
+
+fn lay_out_this(t: &mut Tables) {
+    let f = &mut *t.f;
+    close(f);
+    let outcome = lay_out(f, t.sigs, t.code, t.scratch);
+    assert!(matches!(outcome, Outcome::Ok), "the function is laid out");
+}
+
+/// A function of one block: the cells and the call come first.
+fn write(f: &mut Func, shape: Shape) {
+    let entry = Label { id: 0 };
+    build::clear::<X64>(f, FnId { id: 0 }, 1);
+    f.nregs = FIRST_VIRTUAL + shape.cells;
+    f.nxmms = FIRST_VIRTUAL;
+    f.outgoing = shape.outgoing;
+    f.area = shape.area;
+    build::start(f, entry);
+    let rax = Loc::Gpr { reg: RAX };
+    for k in 0..shape.cells {
+        let cell = Loc::Gpr {
+            reg: Reg {
+                n: FIRST_VIRTUAL + k,
+            },
+        };
+        build::push(f, Inst::Move { dst: cell, src: rax });
+        build::push(f, Inst::Move { dst: rax, src: cell });
+    }
+    if let Some(callee) = shape.call {
+        build::push(f, Inst::Call { callee });
+    }
+    if !shape.tail {
+        let (dst, imm) = (Rm::Reg { reg: RAX }, Imm::I64 { value: 1 });
+        build::push_op(f, Op::AluImm { op: AluOp::Add, dst, imm });
+    }
+}
+
+/// Ends the block, which `write` leaves open so that a test may add to it.
+fn close(f: &mut Func) {
+    build::end(f, Label { id: 0 }, Term::Ret, 1);
+}
+
+/// The size and link of the frame that the code makes, if it makes one.
+fn frame_of(code: &Code) -> Option<(u32, bool)> {
+    for k in 0..code.nitems {
+        if let Item::Enter { size, link } = code.items[k] {
+            return Some((size, link));
+        }
+    }
+    None
+}
+
+/// Whether the code makes a frame of this size, with or without the link.
+fn makes(code: &Code, size: u32, link: bool) -> bool {
+    match frame_of(code) {
+        Some((made, with_link)) => made == size && with_link == link,
+        None => false,
+    }
+}
+
+/// Whether the code leaves once, as `makes` says it made it.
+fn leaves_only(code: &Code, size: u32, link: bool) -> bool {
+    let found = leaves(code);
+    found.len() == 1 && found[0].0 == size && found[0].1 == link
+}
+
+/// Whether each leave is of this frame, with or without the link.
+fn leaves_match(code: &Code, size: u32, link: bool) -> bool {
+    let found = leaves(code);
+    for k in 0..found.len() {
+        if found[k].0 != size || found[k].1 != link {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_list(found: &Vec<i32>, wanted: &[i32]) -> bool {
+    if found.len() != wanted.len() {
+        return false;
+    }
+    for k in 0..wanted.len() {
+        if found[k] != wanted[k] {
+            return false;
+        }
+    }
+    true
+}
+
+fn leaves(code: &Code) -> Vec<(u32, bool)> {
+    let mut found = Vec::new();
+    for k in 0..code.nitems {
+        if let Item::Leave { size, link } = code.items[k] {
+            found.push((size, link));
+        }
+    }
+    found
+}
+
+fn returns(code: &Code) -> usize {
+    let mut count = 0;
+    for k in 0..code.nitems {
+        if let Item::Inst { inst: x64::Inst::Ret } = code.items[k] {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Whether the code ends in a leave and a jump, or else a return.
+fn ends_after_leave(code: &Code, jumps: bool) -> bool {
+    if code.nitems < 2 {
+        return false;
+    }
+    let (before, last) = (code.items[code.nitems - 2], code.items[code.nitems - 1]);
+    let leaves = matches!(before, Item::Leave { .. });
+    if jumps {
+        leaves && matches!(last, Item::Tail { .. })
+    } else {
+        leaves && matches!(last, Item::Inst { inst: x64::Inst::Ret })
+    }
+}
+
+/// The distances from `sp` that the stores name, in order.
+fn stored(code: &Code) -> Vec<i32> {
+    let mut found = Vec::new();
+    for k in 0..code.nitems {
+        if let Item::Inst {
+            inst: x64::Inst::Op {
+                op: Op::Store {
+                    dst: Mem::Base { base, disp },
+                    ..
+                },
+                ..
+            },
+        } = code.items[k]
+        {
+            if base.n == RSP.n {
+                found.push(disp);
+            }
+        }
+    }
+    found
+}
+
+/// The same for the loads.
+fn loaded(code: &Code) -> Vec<i32> {
+    let mut found = Vec::new();
+    for k in 0..code.nitems {
+        if let Item::Inst {
+            inst: x64::Inst::Op {
+                op: Op::Mov {
+                    src: Rm::Mem {
+                        mem: Mem::Base { base, disp },
+                    },
+                    ..
+                },
+                ..
+            },
+        } = code.items[k]
+        {
+            if base.n == RSP.n {
+                found.push(disp);
+            }
+        }
+    }
+    found
+}
+
+fn zeroed<T: Drop + 'static>() -> &'static mut T {
+    (unsafe { fresh_pages::zeroed(size_of::<T>()) }).expect("room for a table")
+}
+
+fn expect(claim: &str, holds: bool) {
+    assert!(holds, "{}", claim);
+    println!("ok: {}", claim);
+}

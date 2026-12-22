@@ -1,0 +1,390 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where each convention puts each word of a call.
+//!
+//! | Value | Rattle | AAPCS64 |
+//! | --- | --- | --- |
+//! | A float | A float register, or else the next word | A float register, or else the stack |
+//! | A struct of up to four floats | The next one or two words | A float register for each, or else the stack |
+//! | Up to 16 bytes | The next one or two words | One or two registers, or else all on the stack |
+//! | More | Its address, in the next word | The address of a copy, in the next register or on the stack |
+//! | Three or four doubles | Its address, in the next word | A float register for each, or else the stack |
+//! | A result of up to 56 bytes | `x9`, `x2`, `x3`, `x1`, `x0`, `x4` and `x5` | As a larger one, past 16 bytes |
+//! | A larger result | Its address, in `x7` | Its address, in `x8` |
+//!
+//! C has eight word registers and Rattle six. A value of C's that doesn't fit in the registers that are
+//! left takes all those, so the next one goes on the stack as well. A value of 16 bytes that has to be
+//! aligned to 16 starts in an even register.
+
+use crate::classes::{Kind, Value};
+use foreign::{Crossing, Role};
+use layout::{Concrete, Environment, Types};
+use mir::{Generics, Ty};
+
+/// How many words Rattle passes in registers.
+pub const WORD_REGISTERS: u8 = 6;
+
+/// How many words C does.
+pub const C_WORD_REGISTERS: u8 = 8;
+
+pub const FLOAT_REGISTERS: u8 = 8;
+
+/// Registers are numbered in the order that they are handed out.
+#[derive(Clone, Copy)]
+pub enum Slot {
+    Word(u8),
+    Float(u8),
+    /// This many bytes into the arguments on the stack.
+    Stack(u64),
+}
+
+/// What of its value a piece moves.
+#[derive(Clone, Copy)]
+pub enum Part {
+    /// A whole word of ours, which is a word, or a float, of theirs.
+    Whole,
+    /// A float of 4 bytes, which is the low half of a word of ours. The rest of it is padding.
+    Single,
+    /// Two floats of 4 bytes, which are the halves of a word of ours. Theirs is the first's register,
+    /// and the second is in the next.
+    Pair,
+    /// The member of this index of three or four doubles. Ours is their address, and theirs is a
+    /// float register.
+    Member(u8),
+    /// A value that C takes by the address of a copy. Ours is its address, and theirs has C's.
+    Copy,
+    /// Three or four doubles on C's stack, which ours holds by address.
+    Memory,
+}
+
+/// One word of a value, or the whole of a large one.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub(crate) value: Value,
+    pub(crate) ours: Slot,
+    pub(crate) theirs: Slot,
+    pub(crate) part: Part,
+    /// Where in the frame's room for copies the value is made, when there is any.
+    pub(crate) copy: u64,
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    pub(crate) arguments: Pieces,
+    /// They are what C returns in registers.
+    pub(crate) results: Pieces,
+    pub(crate) returned: Value,
+    /// C returns it in memory, at the address that it is given in `x8`.
+    pub(crate) in_memory: bool,
+    /// Rattle returns it in memory, at the address in `x7`.
+    pub(crate) in_our_memory: bool,
+}
+
+/// Rattle gives a result of up to this many bytes back in registers.
+pub const MAX_RETURNED: u64 = 56;
+
+impl Plan {
+    #[partial]
+    pub fn new(types: &mut Types<'_>, crossing: &Crossing) -> Option<Plan> {
+        let (parameters, returned) = values(types, crossing)?;
+        let in_memory = returned.size > 0 && matches!(returned.kind, Kind::Large);
+
+        let (mut arguments, mut results) = (Pieces::new(), Pieces::new());
+        if !in_memory {
+            results.add_result(returned);
+        }
+
+        for index in 0..parameters.len() {
+            if index == 0 && matches!(crossing.role(), Role::CallOfPointer) {
+                arguments.ours.next_word();
+                continue;
+            }
+            arguments.add(parameters[index]);
+            if parameters[index].starts_slice {
+                arguments.add(Value::word());
+            }
+        }
+        Some(Plan {
+            arguments,
+            results,
+            returned,
+            in_memory,
+            in_our_memory: returned.size > MAX_RETURNED,
+        })
+    }
+}
+
+/// The parameters and the result. Only a slice's elements can depend on a generic argument, and they
+/// don't matter, so any arguments will do.
+#[partial]
+fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Value)> {
+    let header = crossing.header().get();
+    let generic_args = vec![Concrete::scalar(Ty::Unit); header.generics.parameter_count as usize];
+    let environment = instantiate(types, &header.generics, &generic_args)?;
+
+    let mut parameters = Vec::new();
+    for ty in header.parameters.clone() {
+        let value = if crossing.is_slice(parameters.len()) {
+            Value {
+                starts_slice: true,
+                ..Value::word()
+            }
+        } else {
+            Value::of(types, environment.resolve(ty).ok()?)?
+        };
+        parameters.push(value);
+    }
+    Some((
+        parameters,
+        Value::of(types, environment.resolve(header.result).ok()?)?,
+    ))
+}
+
+#[partial]
+fn instantiate(
+    types: &mut Types<'_>,
+    generics: &Generics<'_>,
+    arguments: &[Concrete],
+) -> Option<Environment> {
+    if types.owns_all(arguments) {
+        types.instantiate(generics, arguments).ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct Pieces {
+    all: Vec<Piece>,
+    ours: Slots,
+    theirs: Slots,
+    /// How many bytes of copies the frame makes for C, and of room for floats that C gives.
+    copies: u64,
+    buffers: u64,
+}
+
+impl Pieces {
+    fn new() -> Pieces {
+        Pieces {
+            all: Vec::new(),
+            ours: Slots::new(WORD_REGISTERS),
+            theirs: Slots::new(C_WORD_REGISTERS),
+            copies: 0,
+            buffers: 0,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Piece] {
+        &self.all
+    }
+
+    /// In our convention, and in C's. They saturate.
+    pub fn stack_bytes(&self) -> (u64, u64) {
+        (self.ours.stack, self.theirs.stack)
+    }
+
+    /// What a call to C needs for copies, and what a call from C needs for values to point to.
+    pub fn room_bytes(&self) -> (u64, u64) {
+        (self.copies, self.buffers)
+    }
+
+    fn push(&mut self, value: Value, ours: Slot, theirs: Slot, part: Part, copy: u64) {
+        self.all.push(Piece {
+            value,
+            ours,
+            theirs,
+            part,
+            copy,
+        });
+    }
+
+    fn add(&mut self, value: Value) {
+        if value.size == 0 {
+            return;
+        }
+        match value.kind {
+            Kind::Large => self.add_copy(value),
+            Kind::Floats(count, bytes) if value.is_large() => self.add_members(value, count, bytes),
+            Kind::Floats(count, bytes) => self.add_floats(value, count, bytes),
+            Kind::Words => self.add_words(value),
+        }
+    }
+
+    /// C takes the address of a copy, and Rattle takes it of the value itself.
+    fn add_copy(&mut self, value: Value) {
+        let (ours, theirs) = (self.ours.next_word(), self.theirs.next_word());
+        let copy = self.copies;
+        self.copies = self.copies.saturating_add(aligned(value.size));
+        self.push(value, ours, theirs, Part::Copy, copy);
+    }
+
+    fn add_words(&mut self, value: Value) {
+        let words = words_of(value);
+        if value.align == 16 && self.theirs.words % 2 == 1 {
+            self.theirs.words = self.theirs.words.saturating_add(1);
+        }
+        if u64::from(self.theirs.words) + words > u64::from(C_WORD_REGISTERS) {
+            self.theirs.words = C_WORD_REGISTERS;
+            return self.add_on_stack(value);
+        }
+        for _word in 0..words {
+            let (ours, theirs) = (self.ours.next_word(), self.theirs.next_word());
+            self.push(value, ours, theirs, Part::Whole, 0);
+        }
+    }
+
+    /// The words of a value that doesn't fit in the registers that C has left, which the caller has used
+    /// up, words or floats. The other kind of register is still free for what follows.
+    fn add_on_stack(&mut self, value: Value) {
+        if value.align == 16 {
+            self.theirs.stack = aligned(self.theirs.stack);
+        }
+        for _word in 0..words_of(value) {
+            let ours = if value.is_float {
+                self.ours.next_float()
+            } else {
+                self.ours.next_word()
+            };
+            let theirs = self.theirs.next_stack(8);
+            self.push(value, ours, theirs, Part::Whole, 0);
+        }
+    }
+
+    /// Up to 16 bytes of floats, which are `count` members of `bytes` each.
+    fn add_floats(&mut self, value: Value, count: u8, bytes: u8) {
+        if self.theirs.floats.saturating_add(count) > FLOAT_REGISTERS {
+            self.theirs.floats = FLOAT_REGISTERS;
+            return self.add_on_stack(value);
+        }
+        let first = self.theirs.floats;
+        self.theirs.floats = first + count;
+
+        if value.is_float {
+            let ours = self.ours.next_float();
+            return self.push(value, ours, Slot::Float(first), Part::Whole, 0);
+        }
+        if bytes == 8 {
+            for index in 0..count {
+                let ours = self.ours.next_word();
+                self.push(value, ours, Slot::Float(first + index), Part::Whole, 0);
+            }
+            return;
+        }
+        for pair in 0..count / 2 {
+            let ours = self.ours.next_word();
+            self.push(value, ours, Slot::Float(first + 2 * pair), Part::Pair, 0);
+        }
+        if count % 2 == 1 {
+            let ours = self.ours.next_word();
+            self.push(value, ours, Slot::Float(first + count - 1), Part::Single, 0);
+        }
+    }
+
+    /// Three or four doubles, which Rattle takes by their address.
+    fn add_members(&mut self, value: Value, count: u8, bytes: u8) {
+        let ours = self.ours.next_word();
+        if self.theirs.floats.saturating_add(count) > FLOAT_REGISTERS {
+            self.theirs.floats = FLOAT_REGISTERS;
+            let theirs = self.theirs.next_stack(value.size);
+            return self.push(value, ours, theirs, Part::Memory, 0);
+        }
+        let (first, buffer) = (self.theirs.floats, self.buffers);
+        self.theirs.floats = first + count;
+        self.buffers = self.buffers.saturating_add(aligned(u64::from(count) * u64::from(bytes)));
+        for index in 0..count {
+            self.push(value, ours, Slot::Float(first + index), Part::Member(index), buffer);
+        }
+    }
+
+    /// What C returns in registers, and where Rattle has it. A large value that isn't floats isn't
+    /// among them, and nor is a result in memory.
+    fn add_result(&mut self, value: Value) {
+        if value.size == 0 {
+            return;
+        }
+        match value.kind {
+            Kind::Large => {}
+            Kind::Words => {
+                for index in 0..words_of(value) {
+                    let slot = Slot::Word(index as u8);
+                    self.push(value, slot, slot, Part::Whole, 0);
+                }
+            }
+            Kind::Floats(count, bytes) => {
+                if value.is_float {
+                    return self.push(value, Slot::Float(0), Slot::Float(0), Part::Whole, 0);
+                }
+                if bytes == 8 {
+                    for index in 0..count {
+                        self.push(value, Slot::Word(index), Slot::Float(index), Part::Whole, 0);
+                    }
+                    return;
+                }
+                for pair in 0..count / 2 {
+                    self.push(value, Slot::Word(pair), Slot::Float(2 * pair), Part::Pair, 0);
+                }
+                if count % 2 == 1 {
+                    self.push(value, Slot::Word(count / 2), Slot::Float(count - 1), Part::Single, 0);
+                }
+            }
+        }
+    }
+}
+
+/// How many slots of each kind are taken.
+#[derive(Clone, Copy)]
+struct Slots {
+    words: u8,
+    floats: u8,
+    stack: u64,
+    /// How many words go in registers.
+    registers: u8,
+}
+
+impl Slots {
+    fn new(registers: u8) -> Slots {
+        Slots {
+            words: 0,
+            floats: 0,
+            stack: 0,
+            registers,
+        }
+    }
+
+    fn next_float(&mut self) -> Slot {
+        let index = self.floats;
+        if index >= FLOAT_REGISTERS {
+            return self.next_word();
+        }
+        self.floats = index + 1;
+        Slot::Float(index)
+    }
+
+    fn next_word(&mut self) -> Slot {
+        let index = self.words;
+        if index >= self.registers {
+            return self.next_stack(8);
+        }
+        self.words = index + 1;
+        Slot::Word(index)
+    }
+
+    fn next_stack(&mut self, size: u64) -> Slot {
+        let offset = self.stack;
+        self.stack = offset.saturating_add(size.saturating_add(7) & !7);
+        Slot::Stack(offset)
+    }
+}
+
+/// Rounds up to the stack's alignment.
+pub fn aligned(bytes: u64) -> u64 {
+    bytes.saturating_add(15) & !15
+}
+
+/// The words of a value that goes word by word, which has at most `MAX_IN_REGISTERS` bytes.
+fn words_of(value: Value) -> u64
+    ensures { result ≤ 2 }
+{
+    (value.size.min(16) + 7) / 8
+}

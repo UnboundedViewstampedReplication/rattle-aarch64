@@ -1,0 +1,487 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines that start a program and call Linux, written for AArch64. Their x86-64 versions are
+-- the compiler's own listings, `Rattle.runtime.specs`, assembled with relocations. These are functions
+-- of where everything is instead, so they have no relocations: an address is `adrp` and `add`, and a
+-- call is `bl`. Each has the same size wherever it goes, as a survey needs.
+--
+-- Not yet here, so that a call to them stops with `SIGTRAP`: the vDSO's clock, and `Start`'s claim of the stack, which probes it and keeps room from the
+-- machine's memory. `Start` takes `getrlimit`'s size instead, up to the configured one.
+
+pub mod Numbers
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Above, Add, AddFlags, AluImm, Alu, BelowOrEqual, Bits32, Bits64, Bits8, Branch, BranchIfNonzero, BranchIfZero,
+    BranchLink, Breakpoint,
+    Atomic, Below, CallIndirect, CompareSwap, Divide, Equal, Less, Load, Mov, Mul, MulSub, NotEqual,
+    Offset, Swap, Register, Relative, Ret, Right, Left, Select, ShiftImm, Sp, Store,
+    StorePair, Sub, SubFlags, Syscall, Undefined, X0, X1, X12, X13, X19, X2, X20, X21, X27, X28, X29,
+    X10, X13, X14, X3, X4, X5, X6, X7, X8, X9, ZeroExtend
+from Rattle.base.specs.Item use item_id
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, LocalsEnd, LocalsStart, MapPages, Overflow, Panic, PointersEnd,
+    PointersStart, RemapPages, Settings, Spawn, Start, UnmapPages, Wait, Wake,
+    contents-Contents as Kinds, symbol-Marker as Marker, symbol-Runtime as Runtime,
+    symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Object use call_named, ignore_action, routine_for
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use Entry, allowed
+from RattleMiniA64.Code use
+    Code, above, address_at, at_address, below, bytes_of, constant, constant_wide, emit, is_valid,
+    near_if, nothing, plus,
+    refer, size_of, ◌++◌
+from RattleMiniA64.Runtime.Numbers use a64_number
+from RattleMini.Item use Places, routine_item, static_item
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, none, some
+
+-- The convention's `reserved_stack`.
+abbrev pub reserve : ℕ
+reserve = 4112
+
+-- Nothing builds a table, but the settings end with room for some.
+abbrev pub table_space : ℕ
+table_space = 4096
+
+abbrev pub definition : Symbol → Contents → Definition
+definition symbol contents = record {
+  declaration = record { symbol = symbol; name = []; interface = [] };
+  contents = contents;
+}
+
+abbrev pub as_contents : Code → Contents
+as_contents code = Kinds.Code (record { bytes = bytes_of code; relocations = [] })
+
+-- ---- Steps that know where they are
+
+abbrev pub Step : Type 0
+Step = (here : ℕ) → Code
+
+abbrev pub fixed : Code → Step
+fixed code _ = code
+
+unfoldable pub laid : List Step → (here : ℕ) → Code
+laid [] _ = nothing
+laid (first ∷ rest) here = let code = first here in code ++ laid rest (here + size_of code)
+
+-- ---- Pieces
+
+abbrev pub calls : (number : ℕ) → Code
+calls number = constant X8 number ++ emit Syscall
+
+-- Back to the start of a loop's body, if the register isn't zero.
+unfoldable pub again_unless_zero : Register → (body : Code) → Code
+again_unless_zero r body =
+    body ++ emit (Relative (BranchIfNonzero r) ((2 ^ 32 - size_of body) % 2 ^ 32))
+
+-- `x1` gets the highest of itself and the words from `x0` on, up to a zero, and `x0` goes past it.
+unfoldable pub keeps_highest : Code
+keeps_highest = again_unless_zero X9
+    (at_address (Load Bits64 X9) (above X0 0)
+      ++ emit (AluImm Add X0 X0 8 false)
+      ++ emit (Alu SubFlags Sp X9 X1)
+      ++ emit (Select Above X1 X9 X1))
+
+-- `x1` goes past the next zero byte.
+unfoldable pub skips_string : Code
+skips_string = again_unless_zero X9
+    (at_address (Load Bits8 X9) (above X1 0) ++ emit (AluImm Add X1 X1 1 false))
+
+abbrev pub rounds_down_to_pages : Register → Code
+rounds_down_to_pages r = emit (ShiftImm Right r r 12) ++ emit (ShiftImm Left r r 12)
+
+-- From the first word of the stack: `x2` the first argument, `x3` the end of the arguments' text, `x4`
+-- the end of the environment's, `x5` the arguments, `x6` the environment, `x0` the auxiliary vector,
+-- and `x20` the top of the stack, as `Rattle.runtime.specs.Launch.FindsTop` finds them.
+unfoldable pub finds_top : Code
+finds_top =
+    emit (AluImm Add X0 X19 8 false)
+    ++ emit (Mov X5 X0)
+    ++ at_address (Load Bits64 X2) (above X0 0)
+    ++ constant X1 0
+    ++ keeps_highest
+    ++ emit (Mov X4 X1)
+    ++ skips_string
+    ++ emit (Mov X3 X1)
+    ++ emit (Mov X6 X0)
+    ++ emit (Mov X1 X4)
+    ++ keeps_highest
+    ++ skips_string
+    ++ emit (Mov X4 X1)
+    ++ skips_string
+    ++ plus Add X1 X1 9216
+    ++ rounds_down_to_pages X1
+    ++ emit (Mov X20 X1)
+
+abbrev pub stores_at : Register → (offset : ℕ) → Register → Code
+stores_at base offset r = at_address (λ a. Store Bits64 a r) (above base offset)
+
+unfoldable pub records_bounds : Register → Code
+records_bounds base =
+    stores_at base 0 X2 ++ stores_at base 8 X3 ++ stores_at base 16 X4 ++ stores_at base 24 X5
+    ++ stores_at base 32 X6 ++ stores_at base 40 X0
+
+abbrev pub max_stack : ℕ
+max_stack = 23_437_993_394_858
+
+-- `x12` gets the stack's size and `x13` its lowest usable address, as `Launch.RunsProgram` picks and
+-- claims them. The size is the soft limit, or the default if the limit is unknown, and at most the
+-- machine's memory and swap. Linux is made to read the lowest address, which grows the stack to it,
+-- and a size that can't be claimed is halved. The settings are at `x10`, the stack's top at `x20`.
+unfoldable pub claims_stack : (stack_size : ℕ) → Code
+claims_stack stack_size =
+    let picks =
+      emit (Mov X0 X10) ++ calls 179
+      ++ constant X13 (min stack_size max_stack)
+      ++ at_address (Load Bits64 X14) (above X10 32) ++ at_address (Load Bits64 X9) (above X10 64)
+      ++ emit (Alu Add X14 X14 X9)
+      ++ emit (Alu SubFlags Sp X14 X13) ++ emit (Select Below X14 X13 X14)
+      ++ constant X3 max_stack ++ emit (Alu SubFlags Sp X14 X3) ++ emit (Select Above X14 X3 X14)
+      ++ constant X0 3 ++ emit (Mov X1 X10) ++ calls 163
+      ++ at_address (Load Bits64 X12) (above X10 0)
+      ++ emit (AluImm SubFlags Sp X0 0 false) ++ emit (Select Less X12 X13 X12)
+      ++ emit (Alu SubFlags Sp X12 X14) ++ emit (Select Above X12 X14 X12)
+      ++ emit (Select Above X14 X13 X12) in
+    let probes =
+      emit (Mov X1 X12) ++ rounds_down_to_pages X1 ++ emit (Alu Sub X21 X20 X1) ++ emit (Mov X1 X21)
+      ++ plus Add X21 X21 4096 ++ plus Add X3 X21 (reserve + 16) ++ emit (Mov X4 Sp)
+      ++ emit (Alu SubFlags Sp X3 X4) ++ near_if BelowOrEqual 4 ++ emit Breakpoint
+      ++ constant X0 3 ++ constant X2 0 ++ constant X3 8 ++ calls 135 in
+    let shrinks =
+      emit (ShiftImm Right X12 X12 1) ++ emit (Alu SubFlags Sp X12 X13) ++ emit (Select Above X12 X13 X12) in
+    let checks = emit (AluImm AddFlags Sp X0 22 false) ++ near_if Equal (size_of shrinks + 4) in
+    let tries = probes ++ checks ++ shrinks in
+    picks
+    ++ tries
+    ++ emit (Relative Branch ((2 ^ 32 - size_of tries) % 2 ^ 32))
+    ++ emit (Mov X13 X21) ++ emit (Alu SubFlags Sp X12 X14) ++ emit (Select Above X12 X14 X12)
+
+unfoldable pub records_settings : Register → Code
+records_settings base =
+    emit (AluImm Add X9 base 128 false)
+    ++ stores_at base 0 X9
+    ++ constant X9 table_space
+    ++ stores_at base 8 X9
+    ++ stores_at base 16 X12
+
+-- Adds the executable's address, in `x19`, to each entry of the list from `x1` to `x0`.
+unfoldable pub fills_in_pointers : Code
+fills_in_pointers =
+    let body =
+      at_address (Load Bits64 X9) (above X1 0)
+      ++ at_address (Load Bits64 X3) (above X1 16)
+      ++ emit (Alu Add X9 X9 X19)
+      ++ emit (Alu Add X3 X3 X19)
+      ++ stores_at X9 0 X3
+      ++ emit (AluImm Add X1 X1 24 false) in
+    let test = emit (Alu SubFlags Sp X1 X0) in
+    let leave = near_if Equal (size_of body + 4) in
+    test ++ leave ++ body
+    ++ emit (Relative Branch ((2 ^ 32 - (size_of test + size_of leave + size_of body)) % 2 ^ 32))
+
+-- `x1` becomes the size of a thread's region for a stack of `x1` bytes: the stack, the thread locals,
+-- the reserve and a frame, in whole pages. `x3` is left with the thread locals' size.
+unfoldable pub region_size : (locals : ℕ) → Code
+region_size locals =
+    constant X3 (2 ^ 47) ++ emit (Alu SubFlags Sp X1 X3) ++ emit (Select Above X1 X3 X1)
+    ++ constant_wide X3 locals ++ emit (Alu Add X1 X1 X3) ++ plus Add X1 X1 (reserve + 16)
+    ++ emit (AluImm Add X1 X1 4095 false) ++ rounds_down_to_pages X1
+
+-- Skips `distance` bytes after itself if the register is zero, or if it isn't.
+abbrev pub skip_if_zero : Register → (distance : ℕ) → Code
+skip_if_zero r distance = emit (Relative (BranchIfZero r) (4 + distance))
+
+abbrev pub skip_unless_zero : Register → (distance : ℕ) → Code
+skip_unless_zero r distance = emit (Relative (BranchIfNonzero r) (4 + distance))
+
+-- Takes the region cached at this offset of the settings, which are at `x10`, into `x4`.
+unfoldable pub takes_from : (slot : ℕ) → Code
+takes_from slot =
+    emit (AluImm Add X6 X10 slot false) ++ constant X4 0
+    ++ emit (Atomic Swap Bits64 X4 X4 (above X6 0))
+
+-- Unmaps the region cached at this offset, if there is one.
+unfoldable pub releases : (locals slot : ℕ) → Code
+releases locals slot =
+    let unmaps =
+      emit (Mov X0 X4) ++ at_address (Load Bits64 X1) (above X10 16) ++ region_size locals
+      ++ calls 215 in
+    takes_from slot ++ skip_if_zero X4 (size_of unmaps) ++ unmaps
+
+-- Frees both cached regions, after `mmap` has failed.
+abbrev pub makes_room : (locals : ℕ) → Code
+makes_room locals = releases locals 112 ++ releases locals 120
+
+-- `mmap(0, max(size, 1), read and write, private and anonymous, -1, 0)`, or 0 if that fails, when it
+-- frees the cached regions. The settings are at `x10`.
+unfoldable pub map_body : (locals : ℕ) → Code
+map_body locals =
+    let worked = emit (Mov X9 X0) ++ emit Ret in
+    emit (Mov X1 X0)
+    ++ skip_unless_zero X1 4
+    ++ constant X1 1
+    ++ constant X0 0 ++ constant X2 3 ++ constant X3 0x22 ++ constant X4 (2 ^ 64 - 1)
+    ++ constant X5 0
+    ++ calls 222
+    ++ emit (AluImm SubFlags Sp X0 0 false)
+    ++ near_if Less (size_of worked)
+    ++ worked
+    ++ makes_room locals ++ constant X9 0 ++ emit Ret
+
+-- Zeros the thread locals at the end of the region at `x4`, of `x1` bytes, with `x3` bytes of locals.
+unfoldable pub clears_locals : Code
+clears_locals =
+    let body = emit (Store Bits64 (above X0 0) Sp) ++ emit (AluImm Add X0 X0 8 false) in
+    let test = emit (Alu SubFlags Sp X0 X13) in
+    let leave = near_if Equal (size_of body + 4) in
+    emit (Alu Add X13 X4 X1) ++ emit (Alu Sub X0 X13 X3)
+    ++ test ++ leave ++ body
+    ++ emit (Relative Branch ((2 ^ 32 - (size_of test + size_of leave + size_of body)) % 2 ^ 32))
+
+-- `mmap` of a region of `x1` bytes for a stack, into `x9`.
+abbrev pub maps_stack : Code
+maps_stack =
+    constant X0 0 ++ constant X2 3 ++ constant X3 0x2_0022 ++ constant X4 (2 ^ 64 - 1) ++ constant X5 0
+    ++ calls 222 ++ emit (Mov X9 X0)
+
+-- Starts a thread that calls the function behind the descriptor `x0` with `x1`, on a stack of `x2`
+-- bytes, or the default size for 0. Gives 1, or 0 if it can't. The settings are at `x10`. As
+-- `Rattle.runtime.specs.Routines.SpawnCode` does, a region of the default size is taken from the two
+-- cached ones if it can be, and the child's thread locals go at the end of its region.
+unfoldable pub spawn_body : (locals settings first_local : ℕ) → Code
+spawn_body locals settings first_local =
+    let fresh = maps_stack in
+    let taken = emit (Mov X1 X1) ++ clears_locals ++ emit (Mov X9 X4) ++ emit (Relative Branch (4 + size_of fresh)) in
+    let second = takes_from 120 ++ skip_if_zero X4 (size_of taken) in
+    let first = takes_from 112 ++ skip_unless_zero X4 (size_of second) in
+    let finds_region =
+      emit (Alu SubFlags Sp X2 X5) ++ near_if NotEqual (size_of first + size_of second + size_of taken)
+      ++ first ++ second ++ taken ++ fresh in
+    let parent = constant X9 1 ++ emit Ret in
+    let map_failed = makes_room locals ++ constant X9 0 ++ emit Ret in
+    let clone_failed =
+      emit (Mov X0 X2) ++ emit (Alu Add X1 X1 X3) ++ emit (Alu Sub X1 X1 X2) ++ calls 215 ++ map_failed in
+    let splits =
+      emit (AluImm SubFlags Sp X0 0 false) ++ near_if Less (4 + size_of parent)
+      ++ skip_if_zero X0 (size_of parent + size_of clone_failed) ++ parent ++ clone_failed in
+    let clones =
+      emit (Mov X2 X9) ++ constant X0 0x5_0f00 ++ emit (Alu Add X1 X1 X2) ++ constant_wide X3 locals
+      ++ emit (Alu Sub X1 X1 X3) ++ calls 220 ++ splits in
+    let child =
+      emit (Mov X19 X2) ++ plus Add X27 X19 reserve ++ emit (Mov Sp X1) ++ constant X29 0
+      ++ constant_wide X6 settings ++ emit (Alu Sub X9 X10 X6)
+      ++ constant_wide X6 first_local ++ emit (Alu Add X9 X9 X6)
+      ++ emit (AluImm Add X6 X1 4095 false) ++ rounds_down_to_pages X6 ++ emit (Alu Sub X28 X6 X9)
+      ++ emit (Mov X0 X4) ++ at_address (Load Bits64 X9) (below X5 8) ++ emit (CallIndirect X9) in
+    at_address (Load Bits64 X9) (above X10 16)
+    ++ emit (AluImm SubFlags Sp X2 0 false) ++ emit (Select Equal X2 X9 X2)
+    ++ emit (Mov X5 X9)
+    ++ at_address (λ a. Store Bits64 a X0) (below Sp 8)
+    ++ at_address (λ a. Store Bits64 a X1) (below Sp 16)
+    ++ emit (Mov X1 X2)
+    ++ region_size locals
+    ++ finds_region
+    ++ at_address (Load Bits64 X4) (below Sp 16)
+    ++ at_address (Load Bits64 X5) (below Sp 8)
+    ++ emit (AluImm SubFlags Sp X9 0 false)
+    ++ near_if Less (size_of clones - size_of map_failed)
+    ++ clones
+    ++ child
+
+-- Stores the region at `x19` in the cache slot at this offset of the settings, if the slot is free.
+-- `x9` is 0 if it did.
+abbrev pub offers : (slot : ℕ) → Code
+offers slot =
+    emit (AluImm Add X6 X10 slot false) ++ constant X9 0
+    ++ emit (Atomic CompareSwap Bits64 X9 X19 (above X6 0))
+
+-- After the child's function returns: its region goes to a free cache slot if it has the default
+-- size, and is unmapped otherwise. Then the thread exits. The settings are at `x10`.
+unfoldable pub ends_child : (locals : ℕ) → Code
+ends_child locals =
+    let gone = constant X0 0 ++ calls 93 in
+    let not_left =
+      emit (Mov X0 X19) ++ emit (Mov X6 Sp) ++ emit (Alu Add X1 X6 X3) ++ emit (Alu Sub X1 X1 X0)
+      ++ calls 215 in
+    let second = offers 120 ++ skip_if_zero X9 (size_of not_left) in
+    let first = offers 112 ++ skip_if_zero X9 (size_of second + size_of not_left) in
+    at_address (Load Bits64 X1) (above X10 16)
+    ++ region_size locals
+    ++ emit (Alu Add X1 X1 X19) ++ emit (Alu Sub X1 X1 X3)
+    ++ emit (Mov X6 Sp) ++ emit (Alu SubFlags Sp X1 X6)
+    ++ near_if NotEqual (size_of first + size_of second)
+    ++ first ++ second ++ not_left ++ gone
+
+-- `munmap`, unless there are no bytes.
+unfoldable pub unmap_code : Code
+unmap_code =
+    let call = calls 215 in
+    emit (Relative (BranchIfZero X1) (4 + size_of call)) ++ call ++ emit (Mov X9 X0) ++ emit Ret
+
+-- `mremap(old, size, new_size, MREMAP_MAYMOVE)` of a region that only grows and stays below the stack,
+-- or 0, as `Rattle.runtime.specs.Routines.RemapCode` does.
+unfoldable pub remap_code : Code
+remap_code =
+    let failed = constant X9 0 ++ emit Ret in
+    let worked = emit (Mov X9 X0) ++ emit Ret in
+    let call =
+      constant X3 1 ++ calls 216 ++ emit (AluImm SubFlags Sp X0 0 false)
+      ++ near_if Less (size_of worked) ++ worked in
+    let checks_stack =
+      emit (Alu Sub X9 X9 X2) ++ emit (Mov X4 Sp) ++ emit (Alu SubFlags Sp X9 X4)
+      ++ emit (Select Below X9 X4 X9) ++ emit (Alu SubFlags Sp X0 X9)
+      ++ near_if Above (size_of call) ++ call in
+    let checks_size =
+      constant X9 (2 ^ 47 - 8192) ++ emit (Alu SubFlags Sp X2 X9)
+      ++ near_if Above (size_of checks_stack) ++ checks_stack in
+    let grows = emit (Alu SubFlags Sp X1 X2) ++ near_if Above (size_of checks_size) ++ checks_size in
+    emit (Relative (BranchIfZero X1) (4 + size_of grows)) ++ grows ++ failed
+
+-- `futex(address, FUTEX_WAIT_PRIVATE, expected, timeout)`, with the timeout in nanoseconds if there is
+-- one, or `sched_yield` for a timeout of 0.
+unfoldable pub wait_code : Code
+wait_code =
+    let sleeps =
+      emit (ZeroExtend X2 X1 Bits32) ++ constant X1 128 ++ emit (Mov X3 X6) ++ calls 98
+      ++ emit (Mov X9 X0) ++ emit Ret in
+    let yields = calls 124 ++ emit (Mov X9 X0) ++ emit Ret in
+    let times =
+      constant X4 1_000_000_000 ++ emit (Mul Divide X5 X3 X4) ++ emit (MulSub X7 X5 X4 X3)
+      ++ emit (AluImm Sub X6 Sp 16 false) ++ emit (StorePair Offset X5 X7 (below Sp 16)) in
+    let timed = emit (Relative (BranchIfZero X3) (4 + size_of times + size_of sleeps)) ++ times in
+    constant X6 0
+    ++ emit (ZeroExtend X2 X2 Bits8)
+    ++ emit (Relative (BranchIfZero X2) (4 + size_of timed))
+    ++ timed
+    ++ sleeps
+    ++ yields
+
+-- `futex(address, FUTEX_WAKE_PRIVATE, count)`, with the count at most `0x7fff_ffff`.
+unfoldable pub wake_code : Code
+wake_code =
+    emit (ZeroExtend X2 X1 Bits32) ++ constant X4 0x7fff_ffff ++ emit (Alu SubFlags Sp X2 X4)
+    ++ emit (Select Above X2 X4 X2) ++ constant X1 129 ++ calls 98 ++ emit (Mov X9 X0) ++ emit Ret
+
+-- The `report` routine: `pwritev2(2, &{ x0, x1 }, 1, -1, 0, 0)`, for a panic's message.
+unfoldable pub report_code : Code
+report_code =
+    emit (StorePair Offset X0 X1 (below Sp 16))
+    ++ emit (AluImm Sub X1 Sp 16 false)
+    ++ constant X0 2 ++ constant X2 1 ++ constant X3 (2 ^ 64 - 1) ++ constant X4 0 ++ constant X5 0
+    ++ calls 287 ++ emit (Mov X9 X0) ++ emit Ret
+
+abbrev pub clears_if_odd : (bits : ℕ) → Register → Code
+clears_if_odd bits r = cond (eqb (bits % 2) 1) (emit (ZeroExtend r r Bits32)) nothing
+
+-- A system call. The words are already in Linux's registers; a narrow one has its high half cleared.
+unfoldable pub call_code : (number narrow : ℕ) → Code
+call_code number narrow =
+    clears_if_odd narrow X0 ++ clears_if_odd (narrow / 2) X1 ++ clears_if_odd (narrow / 4) X2
+    ++ clears_if_odd (narrow / 8) X3 ++ clears_if_odd (narrow / 16) X4
+    ++ clears_if_odd (narrow / 32) X5
+    ++ calls number ++ emit (Mov X9 X0) ++ emit Ret
+
+mod _ (places : Places) (markers : Marker → ℕ) (main stack_size : ℕ) where
+  abbrev pub place : Runtime → Option ℕ
+  place routine = places (routine_item routine)
+
+  unfoldable pub start_steps : (settings bounds ignore : ℕ) → List Step
+  start_steps settings bounds ignore = [
+    fixed (emit (Mov X19 Sp) ++ finds_top),
+    λ here. address_at X9 here bounds,
+    fixed (records_bounds X9),
+    λ here. address_at X10 here settings,
+    fixed (claims_stack stack_size ++ records_settings X10),
+    λ here. address_at X19 here 0,
+    λ here. address_at X1 here (markers PointersStart),
+    λ here. address_at X0 here (markers PointersEnd),
+    fixed (
+      fills_in_pointers
+      ++ emit (Mov X19 X13)
+      ++ plus Add X27 X19 reserve
+      ++ constant X29 0
+      ++ constant X28 0
+      ++ constant X0 13),
+    λ here. address_at X1 here ignore,
+    fixed (constant X2 0 ++ constant X3 8 ++ calls 134),
+    λ here. refer BranchLink here main,
+    fixed (emit (Mov X0 X9) ++ calls 94)
+  ]
+
+  abbrev pub locals_size : ℕ
+  locals_size = markers LocalsEnd - markers LocalsStart
+
+  unfoldable pub map_code : Option Code
+  map_code = do
+    here ← place MapPages
+    settings ← place Settings
+    some (laid [ λ at. address_at X10 at settings, fixed (map_body locals_size) ] here)
+
+  unfoldable pub spawn_code : Option Code
+  spawn_code = do
+    here ← place Spawn
+    settings ← place Settings
+    some (laid [
+      λ at. address_at X10 at settings,
+      fixed (spawn_body locals_size settings (markers FirstLocal)),
+      λ at. address_at X10 at settings,
+      fixed (ends_child locals_size)
+    ] here)
+
+  unfoldable pub start_code : Option Code
+  start_code = do
+    here ← place Start
+    settings ← place Settings
+    bounds ← places (static_item 2001)
+    ignore ← place IgnoreAction
+    some (laid (start_steps settings bounds ignore) here)
+
+-- ---- Definitions
+
+-- The allowed calls that AArch64 has.
+unfoldable pub call_definitions : List Entry → List Definition
+call_definitions [] = []
+call_definitions (it ∷ rest) =
+    let call = routine_for it in
+    elim (a64_number call.1) [
+      | some number ↦
+          definition (Symbol.Runtime (call_named call.0)) (as_contents (call_code number call.2))
+          ∷ call_definitions rest
+      | none ↦ call_definitions rest
+    ]
+
+abbrev pub fixed_definitions : List Definition
+fixed_definitions = [
+  definition (Symbol.Runtime Settings) (Kinds.Zeroed (128 + table_space) 8),
+  definition bounds_symbol (Kinds.Zeroed 48 8),
+  definition (Symbol.Runtime Overflow) (as_contents (emit Breakpoint)),
+  definition (Symbol.Runtime Panic) (as_contents (emit Undefined)),
+  definition (Symbol.Runtime IgnoreAction) (Kinds.Code ignore_action)
+]
+
+-- Every routine, where `places` puts them. `main` is the offset of the program's `main`.
+unfoldable pub runtime_definitions :
+    Places → (markers : Marker → ℕ) (main stack_size : ℕ) → Option (List Definition)
+runtime_definitions places markers main stack_size =
+    bind (start_code places markers main stack_size) λ start.
+    bind (map_code places markers main stack_size) λ map.
+    bind (spawn_code places markers main stack_size) λ spawn.
+      cond (is_valid start && (is_valid map && is_valid spawn))
+        (some (
+          definition (Symbol.Runtime Start) (as_contents start)
+          ∷ definition (Symbol.Runtime MapPages) (as_contents map)
+          ∷ definition (Symbol.Runtime Spawn) (as_contents spawn)
+          ∷ definition (Symbol.Runtime UnmapPages) (as_contents unmap_code)
+          ∷ definition (Symbol.Runtime RemapPages) (as_contents remap_code)
+          ∷ definition (Symbol.Runtime Wait) (as_contents wait_code)
+          ∷ definition (Symbol.Runtime Wake) (as_contents wake_code)
+          ∷ definition (Symbol.Runtime (call_named (codes "report"))) (as_contents report_code)
+          ∷ append (call_definitions allowed) fixed_definitions))
+        none

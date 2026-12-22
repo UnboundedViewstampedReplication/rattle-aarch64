@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 """Makes a crate from the text that an antt definition computes."""
 
 load("//bazel:antt.bzl", "AnttLibraryInfo")
@@ -48,6 +48,6 @@ _printed = rule(
     },
 )
 
-def printed_crate(name, deps, logic, large = False, **printing):
+def printed_crate(name, deps, logic, large = False, proved = True, twin = None, **printing):
     _printed(name = name + "_source", tags = [], **printing)
-    rattle_library(name = name, srcs = [name + "_source"], const_eval = True, root = name + "_source", large = large, logic = logic, proves_on_build = False, deps = deps)
+    rattle_library(name = name, srcs = [name + "_source"], const_eval = True, root = name + "_source", large = large, logic = logic, proved = proved, proves_on_build = False, twin = twin, deps = deps)

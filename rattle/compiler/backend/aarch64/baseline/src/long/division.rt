@@ -1,0 +1,173 @@
+// Modified by Anthropic, 2026-12-14
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+//! Division of 128-bit integers.
+//!
+//! AArch64 divides 64 bits by 64 bits, where x86-64 divides 128 by 64. A divisor and a dividend of
+//! one word each are one division. Any other takes a bit at a time, as long division by hand does:
+//! the remainder takes the next bit of the dividend, and the divisor comes off it if it can.
+
+ghost { from Rattle.mir.specs.Meaning use mode_of };
+ghost { from Rattle.x64_backend.specs.Emits use Adds };
+ghost { use Rattle.x64_refinement.specs.Internal.Long as spec };
+
+use crate::codegen::Codegen;
+use assembler::Condition::*;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::RelativeOp::{Jump, JumpIf};
+use assembler::Source::{Imm, Reg};
+use assembler::{AluOp, ShiftOp};
+use crate::long::Long;
+use mir::Mode;
+
+impl<'a> Codegen<'a> {
+    pub fn long_quotient(&mut self, mode: Mode, long: Long)
+        ensures { Adds self.old self.new (spec.LongQuotient (mode_of mode) long.signed) }
+    {
+        self.divide_magnitudes(long);
+        self.emit(Alu(AluOp::Xor, R10, Reg(R11)));
+        self.negate_if(Rax, Rdx, R10);
+
+        if long.signed && matches!(mode, Mode::Saturating) {
+            self.saturate_quotient();
+        }
+    }
+
+    /// Only `MIN / -1` is negative although the signs agree. Adding -1 takes it to `MAX`.
+    fn saturate_quotient(&mut self)
+        ensures { Adds self.old self.new spec.SaturateQuotient }
+    {
+        self.sign_of(R8, Rdx, true);
+        self.emit(Alu(AluOp::Xor, R10, Imm(-1)));
+        self.emit(Alu(AluOp::And, R8, Reg(R10)));
+        self.emit(Mov(R9, Reg(R8)));
+        self.on_pairs(AluOp::Add, AluOp::Adc);
+    }
+
+    pub fn long_remainder(&mut self, long: Long)
+        ensures { Adds self.old self.new (spec.LongRemainder long.signed) }
+    {
+        self.divide_magnitudes(long);
+        self.emit(Mov(Rax, Reg(Rsi)));
+        self.emit(Mov(Rdx, Reg(Rdi)));
+        self.negate_if(Rax, Rdx, R10);
+    }
+
+    /// Division of `rdx:rax` by `r9:r8`, without their signs, which go in `r10` and `r11`.
+    /// It leaves the quotient in `rdx:rax` and the remainder in `rdi:rsi`.
+    fn divide_magnitudes(&mut self, long: Long)
+        ensures { Adds self.old self.new (spec.DivideMagnitudes long.signed) }
+    {
+        self.sign_of(R10, Rdx, long.signed);
+        self.sign_of(R11, R9, long.signed);
+        self.negate_if(Rax, Rdx, R10);
+        self.negate_if(R8, R9, R11);
+        divide_naturals(self);
+    }
+}
+
+/// It changes `rcx` and the flags besides, and keeps `r8` to `r11`. A zero divisor stops the
+/// program with a breakpoint, as x86-64's division faults.
+fn divide_naturals(pass: &mut Codegen<'_>)
+    ensures { Adds pass.old pass.new spec.DivideNaturals }
+{
+    let divisor = pass.asm.new_label();
+    let to_divisor = divisor.label();
+    let long = pass.asm.new_label();
+    let to_long = long.label();
+    let top_bit = pass.asm.new_label();
+    let to_top_bit = top_bit.label();
+    let done = pass.asm.new_label();
+    let to_done = done.label();
+
+    pass.emit(Mov(Rcx, Reg(R8)));
+    pass.emit(Alu(AluOp::Or, Rcx, Reg(R9)));
+    pass.asm.jump(JumpIf(NotEqual), to_divisor);
+    pass.emit(Trap);
+    pass.asm.bind(divisor);
+
+    // One word by one word. `Div` takes `rdx` as 0, and leaves the remainder in it.
+    pass.emit(Mov(Rcx, Reg(Rdx)));
+    pass.emit(Alu(AluOp::Or, Rcx, Reg(R9)));
+    pass.asm.jump(JumpIf(NotEqual), to_long);
+    pass.emit(Mov(Rdx, Imm(0)));
+    pass.emit(Div(R8));
+    pass.emit(Mov(Rsi, Reg(Rdx)));
+    pass.emit(Mov(Rdi, Imm(0)));
+    pass.emit(Mov(Rdx, Imm(0)));
+    pass.asm.jump(Jump, to_done);
+
+    pass.asm.bind(long);
+    // A divisor of 2^127 or more goes into the dividend once, or not at all. That also keeps the
+    // remainder below 2^127 in the loop, so that doubling it can't lose a bit.
+    pass.emit(Mov(Rcx, Reg(R9)));
+    pass.emit(ShiftImm(ShiftOp::Shr, Rcx, 63));
+    pass.jump_if(Rcx, NotEqual, Imm(0), to_top_bit);
+    shift_and_subtract(pass);
+    pass.asm.jump(Jump, to_done);
+
+    pass.asm.bind(top_bit);
+    divide_by_top_bit(pass);
+    pass.asm.bind(done);
+}
+
+/// The quotient is 1 if the divisor is not above the dividend, and otherwise 0 with the dividend as
+/// the remainder.
+fn divide_by_top_bit(pass: &mut Codegen<'_>)
+    ensures { Adds pass.old pass.new spec.DivideByTopBit }
+{
+    let put_back = pass.asm.new_label();
+    let to_put_back = put_back.label();
+    let done = pass.asm.new_label();
+    let to_done = done.label();
+
+    pass.emit(Mov(Rsi, Reg(Rax)));
+    pass.emit(Mov(Rdi, Reg(Rdx)));
+    pass.emit(Mov(Rax, Imm(0)));
+    pass.emit(Mov(Rdx, Imm(0)));
+    pass.emit(Alu(AluOp::Sub, Rsi, Reg(R8)));
+    pass.emit(Alu(AluOp::Sbb, Rdi, Reg(R9)));
+    pass.asm.jump(JumpIf(Below), to_put_back);
+    pass.emit(Mov(Rax, Imm(1)));
+    pass.asm.jump(Jump, to_done);
+
+    pass.asm.bind(put_back);
+    pass.emit(Alu(AluOp::Add, Rsi, Reg(R8)));
+    pass.emit(Alu(AluOp::Adc, Rdi, Reg(R9)));
+    pass.asm.bind(done);
+}
+
+/// The 128 steps, with `rcx` counting them down. The dividend shifts out at the top of `rdx:rax`
+/// as the quotient shifts in at its bottom, and the remainder is `rdi:rsi`.
+fn shift_and_subtract(pass: &mut Codegen<'_>)
+    ensures { Adds pass.old pass.new spec.ShiftAndSubtract }
+{
+    let add_back = pass.asm.new_label();
+    let to_add_back = add_back.label();
+    let next = pass.asm.new_label();
+    let to_next = next.label();
+
+    pass.emit(Mov(Rsi, Imm(0)));
+    pass.emit(Mov(Rdi, Imm(0)));
+    pass.emit(Mov(Rcx, Imm(128)));
+
+    let step = pass.asm.label_here();
+    pass.emit(Alu(AluOp::Add, Rax, Reg(Rax)));
+    pass.emit(Alu(AluOp::Adc, Rdx, Reg(Rdx)));
+    pass.emit(Alu(AluOp::Adc, Rsi, Reg(Rsi)));
+    pass.emit(Alu(AluOp::Adc, Rdi, Reg(Rdi)));
+    pass.emit(Alu(AluOp::Sub, Rsi, Reg(R8)));
+    pass.emit(Alu(AluOp::Sbb, Rdi, Reg(R9)));
+    pass.asm.jump(JumpIf(Below), to_add_back);
+    pass.emit(Alu(AluOp::Add, Rax, Imm(1)));
+    pass.asm.jump(Jump, to_next);
+
+    pass.asm.bind(add_back);
+    pass.emit(Alu(AluOp::Add, Rsi, Reg(R8)));
+    pass.emit(Alu(AluOp::Adc, Rdi, Reg(R9)));
+
+    pass.asm.bind(next);
+    pass.emit(Alu(AluOp::Sub, Rcx, Imm(1)));
+    // A test of a difference alone isn't one that the model of the flags knows, so the count is compared.
+    pass.jump_if(Rcx, NotEqual, Imm(0), step);
+}

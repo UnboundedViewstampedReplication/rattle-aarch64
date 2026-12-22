@@ -1,0 +1,371 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The floats, and the moves of 128 bits: `FloatLoad`, `FloatStore`, `Movaps`, `VecLoad`, `VecStore`,
+//! `ToXmm`, `FromXmm`, `FloatArith`, `Fma`, `Ucomis`, `IntToFloat`, `FloatToInt` and `FloatToFloat`.
+//!
+//! A float lives in the low bits of a vector register, as on x86-64. x86-64's three-operand forms keep
+//! the bits above the float from their first operand, and AArch64's scalar steps clear them, which no
+//! scalar step reads. What the two do differently is as the baseline's emit layer settled it:
+//!
+//! - A NaN that an operation makes has AArch64's bits, and one that it is given keeps its payload.
+//! - A conversion to an integer gives the most negative number for a NaN and a number out of range.
+//! - `ucomis` is `fcmp`. `Flags::Floats` says what it leaves, and `flags.rt` how each test reads it.
+//! - Nothing here touches the flags, but `Ucomis` and `FloatToInt`, which spoils them.
+//!
+//! A step may overwrite `x16`, `x17`, `v16` and `v17`, and nothing else but what the instruction names.
+//! A register number past 15 names none that the processor has, and the step is refused.
+
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{ADDRESS, SCRATCH, ZERO, fp, is_sp, real};
+use crate::state::State;
+use crate::words::add_offset;
+use a64_assembler::{
+    Address as Place, Assembler, AluOp as Machine, Condition as Test, FloatOp as FloatMachine, Fp,
+    Indexed as Registers, Instruction as A, Precision, Register as Phys, Rounding, ShiftOp as Shifting,
+    Width as Access, encode,
+};
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg};
+use x64::{FloatOp, Mem, Op, Rm, Xm};
+
+/// The first of the two scratch registers that a step on floats may overwrite.
+const FIRST: Fp = Fp::V16;
+
+fn precision(f: Float) -> Precision {
+    match f {
+        Float::F32 => Precision::Single,
+        Float::F64 => Precision::Double,
+    }
+}
+
+/// The format that a conversion to `to` reads.
+fn other(f: Float) -> Float {
+    match f {
+        Float::F32 => Float::F64,
+        Float::F64 => Float::F32,
+    }
+}
+
+/// The log of the bytes in a float of the precision.
+fn log_of(p: Precision) -> u32 {
+    match p {
+        Precision::Single => 2,
+        Precision::Double => 3,
+    }
+}
+
+fn size_precision(s: Size) -> Precision {
+    match s {
+        Size::S32 => Precision::Single,
+        Size::S64 => Precision::Double,
+    }
+}
+
+// ---- Registers and addresses
+
+fn is_register(r: Reg) -> bool {
+    r.n < 16
+}
+
+fn is_vector(v: Vreg) -> bool {
+    v.n < 16
+}
+
+fn is_mem_named(m: Mem) -> bool {
+    match m {
+        Mem::Base { base, .. } => is_register(base),
+        Mem::Indexed { base, index, .. } => is_register(base) && is_register(index),
+        Mem::Scaled { index, .. } => is_register(index),
+    }
+}
+
+fn check_vector(v: Vreg) -> Result<Fp, Refusal> {
+    if !is_vector(v) {
+        return refuse(Why::Register);
+    }
+    Ok(fp(v))
+}
+
+fn check_register(r: Reg) -> Result<Phys, Refusal> {
+    if !is_register(r) {
+        return refuse(Why::Register);
+    }
+    Ok(real(r))
+}
+
+fn scale_log(s: Scale) -> u8 {
+    match s {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    }
+}
+
+/// How an access reaches its address.
+enum Where {
+    Plain(Place),
+    Registers(Registers),
+}
+
+fn width_of_log(log: u32) -> Access {
+    match log {
+        0 => Access::Bits8,
+        1 => Access::Bits16,
+        2 => Access::Bits32,
+        _ => Access::Bits64,
+    }
+}
+
+/// Whether a load or store of `2 ^ log` bytes takes the address as it is. 4 is a whole vector.
+fn is_reached(log: u32, at: Place) -> bool {
+    if log == 4 {
+        return encode(A::LoadVector(Fp::V0, at)).is_some();
+    }
+    encode(A::Load(width_of_log(log), Phys::X0, at)).is_some()
+}
+
+fn reach(asm: &mut Assembler, log: u32, at: Place) -> Place {
+    if is_reached(log, at) {
+        return at;
+    }
+    add_offset(asm, ADDRESS, at.base, at.offset as i64);
+    Place { base: ADDRESS, offset: 0 }
+}
+
+/// `x17` holds `base + (index << scale) + disp`, which it names.
+fn sum_of(asm: &mut Assembler, base: Phys, index: Phys, scale: u8, disp: i32) -> Place {
+    let mut from = base;
+    if is_sp(from) {
+        asm.emit(A::Mov(ADDRESS, from));
+        from = ADDRESS;
+    }
+    asm.emit(A::AluShifted(Machine::Add, ADDRESS, from, index, scale));
+    if disp != 0 {
+        add_offset(asm, ADDRESS, ADDRESS, disp as i64);
+    }
+    Place { base: ADDRESS, offset: 0 }
+}
+
+/// The place of a memory operand for an access of `2 ^ log` bytes. It may write `x17`.
+fn place(asm: &mut Assembler, log: u32, m: Mem) -> Result<Where, Refusal> {
+    if !is_mem_named(m) {
+        return refuse(Why::Register);
+    }
+    match m {
+        Mem::Base { base, disp } => {
+            let at = Place { base: real(base), offset: disp };
+            Ok(Where::Plain(reach(asm, log, at)))
+        }
+        Mem::Indexed { base, index, scale, disp } => {
+            let s = scale_log(scale);
+            // The register form shifts by the size of the access, or by nothing.
+            if log < 4 && disp == 0 && (s == 0 || s as u32 == log) {
+                return Ok(Where::Registers(Registers { base: real(base), index: real(index), scaled: s != 0 }));
+            }
+            Ok(Where::Plain(sum_of(asm, real(base), real(index), s, disp)))
+        }
+        Mem::Scaled { index, scale, disp } => {
+            let s = scale_log(scale);
+            if s == 0 {
+                asm.emit(A::Mov(ADDRESS, real(index)));
+            } else {
+                asm.emit(A::ShiftImm(Shifting::Left, ADDRESS, real(index), s));
+            }
+            if disp != 0 {
+                add_offset(asm, ADDRESS, ADDRESS, disp as i64);
+            }
+            Ok(Where::Plain(Place { base: ADDRESS, offset: 0 }))
+        }
+    }
+}
+
+fn load_float(asm: &mut Assembler, p: Precision, to: Fp, m: Mem) -> Result<(), Refusal> {
+    match place(asm, log_of(p), m)? {
+        Where::Plain(at) => asm.emit(A::LoadFp(p, to, at)),
+        Where::Registers(r) => asm.emit(A::LoadFpIndexed(p, to, r)),
+    }
+    Ok(())
+}
+
+fn store_float(asm: &mut Assembler, p: Precision, m: Mem, from: Fp) -> Result<(), Refusal> {
+    match place(asm, log_of(p), m)? {
+        Where::Plain(at) => asm.emit(A::StoreFp(p, at, from)),
+        Where::Registers(r) => asm.emit(A::StoreFpIndexed(p, r, from)),
+    }
+    Ok(())
+}
+
+/// The whole vector in memory.
+pub fn load_vector(asm: &mut Assembler, to: Fp, m: Mem) -> Result<(), Refusal> {
+    match place(asm, 4, m)? {
+        Where::Plain(at) => asm.emit(A::LoadVector(to, at)),
+        Where::Registers(_) => return refuse(Why::Operand),
+    }
+    Ok(())
+}
+
+fn store_vector(asm: &mut Assembler, m: Mem, from: Fp) -> Result<(), Refusal> {
+    match place(asm, 4, m)? {
+        Where::Plain(at) => asm.emit(A::StoreVector(at, from)),
+        Where::Registers(_) => return refuse(Why::Operand),
+    }
+    Ok(())
+}
+
+/// The register that holds the operand's float: its own, or `v16` that the float was loaded into.
+fn operand(asm: &mut Assembler, p: Precision, src: Xm) -> Result<Fp, Refusal> {
+    match src {
+        Xm::Xmm { xmm } => check_vector(xmm),
+        Xm::Mem { mem } => {
+            load_float(asm, p, FIRST, mem)?;
+            Ok(FIRST)
+        }
+    }
+}
+
+// ---- The instructions
+
+pub fn lower(asm: &mut Assembler, _st: State, op: Op, _wanted: bool) -> Result<(), Refusal> {
+    match op {
+        Op::FloatLoad { f, dst, src } => load_float(asm, precision(f), check_vector(dst)?, src),
+        Op::FloatStore { f, dst, src } => store_float(asm, precision(f), dst, check_vector(src)?),
+        Op::Movaps { dst, src } => {
+            asm.emit(A::MoveVector(check_vector(dst)?, check_vector(src)?));
+            Ok(())
+        }
+        Op::VecLoad { dst, src } => load_vector(asm, check_vector(dst)?, src),
+        Op::VecStore { dst, src } => store_vector(asm, dst, check_vector(src)?),
+        Op::ToXmm { s, dst, src } => {
+            asm.emit(A::ToFp(size_precision(s), check_vector(dst)?, check_register(src)?));
+            Ok(())
+        }
+        Op::FromXmm { s, dst, src } => {
+            let d = check_register(dst)?;
+            if is_sp(d) {
+                return refuse(Why::Operand);
+            }
+            asm.emit(A::FromFp(size_precision(s), d, check_vector(src)?));
+            Ok(())
+        }
+        Op::FloatArith { op: o, f, dst, first, src } => arith(asm, o, f, dst, first, src),
+        Op::Fma { f, dst, first, src } => {
+            let p = precision(f);
+            let d = check_vector(dst)?;
+            let n = check_vector(first)?;
+            let m = operand(asm, p, src)?;
+            // `first * src + dst`, rounded once.
+            asm.emit(A::FloatMulAdd(p, d, n, m, d));
+            Ok(())
+        }
+        Op::Ucomis { f, a, b } => {
+            let p = precision(f);
+            let n = check_vector(a)?;
+            let m = operand(asm, p, b)?;
+            asm.emit(A::FloatCompare(p, n, m));
+            Ok(())
+        }
+        Op::IntToFloat { f, s, dst, src, .. } => {
+            let p = precision(f);
+            let d = check_vector(dst)?;
+            let n = integer(asm, s, src)?;
+            match s {
+                Size::S64 => asm.emit(A::IntToFloat(p, d, n)),
+                Size::S32 => asm.emit(A::IntToFloat32(p, d, n)),
+            }
+            Ok(())
+        }
+        Op::FloatToInt { f, s, dst, src } => {
+            let p = precision(f);
+            let d = check_register(dst)?;
+            if is_sp(d) {
+                return refuse(Why::Operand);
+            }
+            let v = operand(asm, p, src)?;
+            to_int(asm, p, s, d, v);
+            Ok(())
+        }
+        Op::FloatToFloat { to, dst, src, .. } => {
+            let d = check_vector(dst)?;
+            let n = operand(asm, precision(other(to)), src)?;
+            asm.emit(A::FloatToFloat(precision(to), d, n));
+            Ok(())
+        }
+        _ => refuse(Why::Unlowered),
+    }
+}
+
+fn arith(asm: &mut Assembler, o: FloatOp, f: Float, dst: Vreg, first: Vreg, src: Xm) -> Result<(), Refusal> {
+    let p = precision(f);
+    let d = check_vector(dst)?;
+    let n = check_vector(first)?;
+    let m = operand(asm, p, src)?;
+    match o {
+        FloatOp::Add => asm.emit(A::Float(FloatMachine::FAdd, p, d, n, m)),
+        FloatOp::Sub => asm.emit(A::Float(FloatMachine::FSub, p, d, n, m)),
+        FloatOp::Mul => asm.emit(A::Float(FloatMachine::FMul, p, d, n, m)),
+        FloatOp::Div => asm.emit(A::Float(FloatMachine::FDiv, p, d, n, m)),
+        // These read only the second operand.
+        FloatOp::Of { op } => match op {
+            FloatUn::Sqrt => asm.emit(A::Float(FloatMachine::FSqrt, p, d, m, m)),
+            FloatUn::Trunc => asm.emit(A::Float(FloatMachine::FRound(Rounding::TowardZero), p, d, m, m)),
+            FloatUn::Floor => asm.emit(A::Float(FloatMachine::FRound(Rounding::TowardNegative), p, d, m, m)),
+            FloatUn::Ceil => asm.emit(A::Float(FloatMachine::FRound(Rounding::TowardPositive), p, d, m, m)),
+            FloatUn::Round => asm.emit(A::Float(FloatMachine::FRound(Rounding::TiesAway), p, d, m, m)),
+            FloatUn::RoundEven => asm.emit(A::Float(FloatMachine::FRound(Rounding::TiesEven), p, d, m, m)),
+        },
+    }
+    Ok(())
+}
+
+/// The register that holds the integer that a conversion reads, which is `x16` where it was in memory.
+fn integer(asm: &mut Assembler, s: Size, src: Rm) -> Result<Phys, Refusal> {
+    match src {
+        Rm::Reg { reg } => {
+            let r = check_register(reg)?;
+            if is_sp(r) {
+                asm.emit(A::Mov(SCRATCH, r));
+                return Ok(SCRATCH);
+            }
+            Ok(r)
+        }
+        Rm::Mem { mem } => {
+            let log = if s == Size::S32 { 2 } else { 3 };
+            let width = width_of_log(log);
+            match place(asm, log, mem)? {
+                Where::Plain(at) => asm.emit(A::Load(width, SCRATCH, at)),
+                Where::Registers(r) => asm.emit(A::LoadIndexed(width, SCRATCH, r)),
+            }
+            Ok(SCRATCH)
+        }
+    }
+}
+
+/// `cvttss2si` and `cvttsd2si` give the most negative number for a NaN and for a number that is out
+/// of range. `fcvtzs` gives 0 for a NaN, and it saturates. The flags are spoiled.
+///
+/// To 64 bits, a number that is too large gives the largest number, which no float is, so that one is
+/// replaced by the most negative. To 32 bits the largest is a float's value (2147483647 is a double), so
+/// the conversion is to 64 bits, and the result is kept only if it is one that 32 bits hold.
+fn to_int(asm: &mut Assembler, p: Precision, s: Size, d: Phys, v: Fp) {
+    asm.emit(A::FloatToInt(p, d, v));
+    match s {
+        Size::S64 => {
+            asm.emit(A::MovZero(SCRATCH, 0x8000, 3));
+            asm.emit(A::FloatCompare(p, v, v));
+            asm.emit(A::Select(Test::Unordered, d, SCRATCH, d));
+            asm.emit(A::AluImm(Machine::Sub, ADDRESS, SCRATCH, 1, false));
+            asm.emit(A::Alu(Machine::SubFlags, ZERO, d, ADDRESS));
+            asm.emit(A::Select(Test::Equal, d, SCRATCH, d));
+        }
+        Size::S32 => {
+            asm.emit(A::MovZero(SCRATCH, 0x8000, 1));
+            asm.emit(A::FloatCompare(p, v, v));
+            asm.emit(A::Select(Test::Unordered, d, SCRATCH, d));
+            asm.emit(A::SignExtend(ADDRESS, d, Access::Bits32));
+            asm.emit(A::Alu(Machine::SubFlags, ZERO, d, ADDRESS));
+            asm.emit(A::Select(Test::Equal, d, d, SCRATCH));
+            asm.emit(A::ZeroExtend(d, d, Access::Bits32));
+        }
+    }
+}

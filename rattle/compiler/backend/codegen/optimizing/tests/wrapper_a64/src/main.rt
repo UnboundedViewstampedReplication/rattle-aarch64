@@ -1,0 +1,205 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prints the code that the wrapper has for generic functions, for `run.c` to run.
+//!
+//! Each case is a function that has open types, so its lowering sets room aside at run time. The
+//! lines of a case are `case NAME`, `expect` with what the function's lists should have, the code in
+//! hexadecimal, a `reloc` for each relocation, and `end`.
+
+use base::ItemId;
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::{
+    BodyBuf, Entry, Format, Function, Generics, List, Local, Operand, PackedFunction, Place,
+    Rvalue, Statement, Term, TermBuf, Ty,
+};
+use object::{Code, Field, Runtime, Symbol};
+use to_mid::lower;
+use x64_backend::Signatures;
+
+/// The one generic parameter, and what is made from it.
+const T: Ty = Ty::Term(0);
+
+const ARRAY: Ty = Ty::Term(1);
+
+fn main() {
+    show("buffers", &buffers().get(), "buffers 1 saved 2 words 0 steps 1 integers 2 floats 0 chains -");
+    show("steps", &steps().get(), "buffers 1 saved 6 words 0 steps 1 integers 4 floats 2 chains -");
+    show("storage", &storage().get(), "buffers 0 saved 2 words 0 steps 1 integers 2 floats 0 chains 1");
+    show("nested", &nested().get(), "buffers 0 saved 2 words 0 steps 1 integers 2 floats 0 chains 2");
+    show("on the stack", &many_words().get(), "buffers 1 saved 6 words 3 steps 1 integers 6 floats 0 chains -");
+    show("both", &both().get(), "buffers 1 saved 3 words 0 steps 1 integers 2 floats 1 chains 2");
+}
+
+fn show(name: &str, function: &Function<'_>, expect: &str) {
+    let items = ItemMap::new(CompilationConfig::default());
+    let Ok(layouts) = Layouts::new(&function.generics, &mut &items) else {
+        println!("refused {}: no layouts", name);
+        return;
+    };
+    match lower(ItemId::root("tested"), function, &layouts, &Signatures::new()) {
+        Ok(lowered) if lowered.wrapper.bytes().is_empty() => println!("refused {}: no wrapper", name),
+        Ok(lowered) if lowered.wrapper.bytes().is_empty() => println!("refused {}: no wrapper", name),
+        Ok(lowered) => print_case(name, expect, &lowered.wrapper),
+        Err(_) => println!("refused {}: not lowered", name),
+    }
+}
+
+fn print_case(name: &str, expect: &str, code: &Code) {
+    println!("case {}", name);
+    println!("expect {}", expect);
+    let mut text = String::new();
+    for byte in code.bytes() {
+        text.push_str(&format!("{:02x}", byte));
+    }
+    println!("code {}", text);
+    for relocation in code.relocations() {
+        println!(
+            "reloc {} {} {}",
+            relocation.offset(),
+            field(relocation.field()),
+            target(relocation.target())
+        );
+    }
+    println!("end");
+}
+
+fn field(field: Field) -> &'static str {
+    match field {
+        Field::Branch26 => "branch",
+        Field::Page21 => "page",
+        Field::Low12 => "low",
+        _ => "other",
+    }
+}
+
+fn target(target: Symbol) -> &'static str {
+    match target {
+        Symbol::Runtime(Runtime::Overflow) => "overflow",
+        Symbol::Runtime(Runtime::Table(0)) => "start",
+        Symbol::Recipe(_) => "recipe",
+        _ => "other",
+    }
+}
+
+fn at(local: Local, ty: Ty) -> Place<'static> {
+    Place {
+        pointer: Operand::Copy(local),
+        ty,
+        projections: List::empty(),
+    }
+}
+
+/// A function of `T` with these parameters, the type of each variable, and a derived term if it
+/// needs steps.
+fn function(parameters: &[Ty], variables: &[Ty], array: bool, body: BodyBuf) -> PackedFunction {
+    let mut terms = TermBuf::new();
+    if array {
+        terms.push(&Term::FixedArray(T, 4));
+    }
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 1,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(parameters),
+        result: Ty::Unit,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn finish(mut body: BodyBuf) -> BodyBuf {
+    body.push(&Statement::Return(Operand::Constant(Ty::Unit, 0)));
+    body
+}
+
+/// Moves a value of this type from one pointer to the other, through a local.
+fn move_through(from: Local, to: Local, local: Local, ty: Ty, body: &mut BodyBuf) {
+    body.push(&Statement::Assign(local, Rvalue::Load(at(from, ty))));
+    body.push(&Statement::Store(at(to, ty), Operand::Copy(local)));
+}
+
+/// Swaps the values that two pointers have. One of them has to wait in a buffer.
+fn swap(a: Local, b: Local, x: Local, y: Local, ty: Ty, body: &mut BodyBuf) {
+    body.push(&Statement::Assign(x, Rvalue::Load(at(a, ty))));
+    body.push(&Statement::Assign(y, Rvalue::Load(at(b, ty))));
+    body.push(&Statement::Store(at(b, ty), Operand::Copy(x)));
+    body.push(&Statement::Store(at(a, ty), Operand::Copy(y)));
+}
+
+fn buffers() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    swap(0, 1, 2, 3, T, &mut body);
+    function(&[Ty::RawPointer, Ty::RawPointer], &[T, T], false, finish(body))
+}
+
+/// A term made from the parameter needs the steps that fill its slot, and so a call to start the table.
+fn steps() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    swap(0, 1, 6, 7, ARRAY, &mut body);
+    function(
+        &[
+            Ty::RawPointer,
+            Ty::RawPointer,
+            Ty::RawPointer,
+            Ty::Float(Format::Binary64),
+            Ty::Float(Format::Binary32),
+            Ty::Int(mir::IntTy::U64),
+        ],
+        &[ARRAY, ARRAY],
+        true,
+        finish(body),
+    )
+}
+
+fn storage() -> PackedFunction {
+    let mut inner = BodyBuf::new();
+    move_through(0, 2, 3, T, &mut inner);
+    let mut body = BodyBuf::new();
+    body.push_storage(2, T, &mut inner);
+    function(&[Ty::RawPointer, Ty::RawPointer], &[Ty::RawPointer, T], false, finish(body))
+}
+
+fn nested() -> PackedFunction {
+    let mut innermost = BodyBuf::new();
+    move_through(0, 2, 4, T, &mut innermost);
+    move_through(0, 3, 5, ARRAY, &mut innermost);
+    let mut inner = BodyBuf::new();
+    inner.push_storage(3, ARRAY, &mut innermost);
+    let mut body = BodyBuf::new();
+    body.push_storage(2, T, &mut inner);
+    function(
+        &[Ty::RawPointer, Ty::RawPointer],
+        &[Ty::RawPointer, Ty::RawPointer, T, ARRAY],
+        true,
+        finish(body),
+    )
+}
+
+/// Nine words: six in registers, and three on the stack.
+fn many_words() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    swap(0, 1, 9, 10, T, &mut body);
+    let pointers = [Ty::RawPointer; 9];
+    function(&pointers, &[T, T], true, finish(body))
+}
+
+fn both() -> PackedFunction {
+    let mut innermost = BodyBuf::new();
+    move_through(0, 3, 5, T, &mut innermost);
+    move_through(0, 4, 6, ARRAY, &mut innermost);
+    let mut inner = BodyBuf::new();
+    inner.push_storage(4, ARRAY, &mut innermost);
+    let mut body = BodyBuf::new();
+    swap(0, 1, 7, 8, ARRAY, &mut body);
+    body.push_storage(3, T, &mut inner);
+    function(
+        &[Ty::RawPointer, Ty::RawPointer, Ty::Float(Format::Binary64)],
+        &[Ty::RawPointer, Ty::RawPointer, T, ARRAY, ARRAY, ARRAY],
+        true,
+        finish(body),
+    )
+}

@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A1. Integer instructions: moves, add and subtract with and without flags, logic, shifts,
+-- multiply and divide, bit counts, extends, conditional selects, bit fields. 32-bit forms write the low
+-- half and zero the upper one.
+--
+-- What each instruction does:
+--
+-- - Register 31 is the zero register unless the instruction says otherwise: it reads as 0 and a
+--   write to it is lost. `Mov` has the stack pointer in both places. `AluImm` and `AluImm32` have it
+--   as the source, and as the destination unless they set flags.
+-- - `MovZero`, `MovKeep` and `MovNot` put a 16-bit number at bit 0, 16, 32 or 48. `MovKeep` keeps
+--   the other bits, `MovZero` zeros them, and `MovNot` has the complement of the whole.
+-- - The adds and subtracts work on `bits` bits (64 or 32) and write the result, zero-extended. A
+--   subtraction adds the complement of the second operand and a carry of 1, and with borrow
+--   (`SubBorrow`) the carry flag takes the place of the 1. A form with `Flags` sets negative (the top
+--   bit of the result), zero, carry (the bit carried out of the top: for a subtraction, no borrow)
+--   and overflow (two numbers of one sign gave one of the other, as signed numbers). `AndFlags` sets
+--   negative and zero, and clears carry and overflow.
+-- - `AluShifted` shifts the third operand left, in 64 bits, first. The forms with carry have no shift
+--   in the architecture.
+-- - An instruction that has no word (`encode` gives none) has no meaning here: it is `unmodelled`.
+--   Those are a move of a number over 65535 or with a shift of 4 or more, an immediate of 4096 or
+--   more, a shift by a constant of 64 (32 bits: 32) or more, a bit field that is not inside 64 bits, an
+--   immediate with a logical operation, a shifted operand with carry, and the multiply-high forms on
+--   32 bits.
+-- - A shift by a register counts the register modulo the width. `ShiftImm` is the same with a
+--   constant, which is a bit field move or an extract in the word.
+-- - `Divide` and `DivideSigned` give 0 for a divisor of 0. The signed one rounds toward zero, and
+--   the least number divided by -1 is the least number. `MultiplyHigh` and `MultiplyHighSigned` are
+--   the upper 64 bits of the 128-bit product, of unsigned and of signed numbers.
+-- - `Bits` counts the zeros above the highest one (`LeadingZeros`, which is the width for 0), reverses
+--   the bits, or reverses the bytes.
+-- - `ZeroExtend` and `SignExtend` take the low 8, 16, 32 or 64 bits of the source.
+-- - `Set` is 1 if the condition holds of the flags, and 0 if not, in the whole register. `Select` is
+--   the second register if it holds, and the third if not.
+-- - `BitfieldInsert` puts the low `width` bits of the second register at bit `lsb` of the first and
+--   keeps the others. `BitfieldExtract` takes `width` bits of the second from bit `lsb`, and
+--   sign-extends them if the flag is set.
+--
+-- None of them touches memory, and none can fault.
+--
+-- One word may be the encoding of several instructions here: `add x0, sp, #0` is `Mov` and an add of
+-- an immediate alike, `lsr x0, x1, #8` is a shift and a bit-field extract, `sxtb x0, w1` is a sign
+-- extension and a bit-field extract, `mov x0, x1` is `Mov`, `ZeroExtend` and an `orr`, and `mul` is
+-- `Mul Multiply` and `MulAdd` with the zero register. The instructions of one word do the same, and
+-- `decode` gives one of them: `AluImm` for the add, `BitfieldExtract` for a bit-field move that
+-- extracts (so that shifts right and sign extensions come out as extracts), `ShiftImm Left` for one
+-- that shifts left, `Alu` for an `orr` and `AluShifted` only for a shift that is not 0, and `MulAdd`
+-- for a `madd`.
+
+from A64.Base use bit, field, negate, sign_extend, wrap
+from A64.Conditions use holds
+from A64.Insn.IntOps use
+    alu_flags, alu_value, bits_value, condition_of, has, has_32, has_immediate, insert_field,
+    mul_value, or_else, reads_carry, sets_flags, shift_value, add_sub_of, carry_of, logic_of, shift_of
+from A64.Registers use read_sp, read_zr, register_of, write_sp, write_zr, zero_register_of
+from A64.State use Access, Outcome, State, advance, faulted, set_nzcv, stepped, unmodelled
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Alu, Alu32, AluImm, AluImm32, AluOp, AluShifted, Bits, Bits16, Bits32, Bits64, Bits8,
+    BitfieldExtract, BitfieldInsert, BitsOn32, Divide, DivideSigned, Instruction, Left, Mov, MovKeep,
+    MovNot, MovZero, Mul, Mul32, MulAdd, MulAdd32, MulSub, MulSub32, MultiplyHigh,
+    MultiplyHighSigned, Register, ReverseBits, ReverseBytes, Right, RightSigned, Rotate, Select, Set,
+    Shift, Shift32, ShiftImm, ShiftImm32, SignExtend, Width, ZeroExtend, LeadingZeros
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## What they do
+
+-- The state after the instruction, which went on to the next.
+abbrev pub next : State → Option Outcome
+next s = some (stepped (advance s))
+
+-- An instruction that has no word in the architecture, or no meaning that the model gives.
+abbrev pub nonexistent : Option Outcome
+nonexistent = some (faulted unmodelled)
+
+-- The number of bits of a width.
+abbrev pub bits_of : Width → ℕ
+bits_of Bits8 = 8
+bits_of Bits16 = 16
+bits_of Bits32 = 32
+bits_of Bits64 = 64
+
+-- Whether `width` bits from `lsb` are all inside 64 bits.
+abbrev pub fits : (lsb width : ℕ) → Bool
+fits lsb width = leb 1 width && ltb lsb 64 && leb (lsb + width) 64
+
+-- The state after the operation on `a` and `b`: the flags are set from them, and `put` writes the result.
+abbrev pub alu_into : (bits : ℕ) → AluOp → (put : ℕ → State → State) → (a b : ℕ) → State → State
+alu_into bits op put a b s =
+    put (alu_value bits op a b (bit s.nzcv.carry)) (set_nzcv (alu_flags bits op a b s.nzcv) s)
+
+-- Where an immediate form puts its result: in the stack pointer for register 31, unless it sets flags.
+abbrev pub immediate_put : AluOp → Register → ℕ → State → State
+immediate_put op d = cond (sets_flags op) (write_zr d) (write_sp d)
+
+-- The number of an immediate form: 12 bits, or those shifted by 12.
+abbrev pub immediate : (k : ℕ) (shifted : Bool) → ℕ
+immediate k shifted = cond shifted (k * 4096) k
+
+-- The state after the instruction, if it is of this group. The 32-bit forms take the low half of what
+-- they read.
+abbrev pub exec : Instruction → State → Option Outcome
+exec (MovZero d n shift) s =
+    cond (ltb n 65536 && ltb shift 4) (next (write_zr d (n * 2 ^ (16 * shift)) s)) nonexistent
+exec (MovKeep d n shift) s =
+    cond (ltb n 65536 && ltb shift 4)
+      (next (write_zr d (insert_field (read_zr d s) n (16 * shift) 16) s))
+      nonexistent
+exec (MovNot d n shift) s =
+    cond (ltb n 65536 && ltb shift 4) (next (write_zr d (2 ^ 64 - 1 - n * 2 ^ (16 * shift)) s)) nonexistent
+exec (Mov d n) s = next (write_sp d (read_sp n s) s)
+exec (Alu op d n m) s = next (alu_into 64 op (write_zr d) (read_zr n s) (read_zr m s) s)
+exec (AluImm op d n k shifted) s =
+    cond (has_immediate op && ltb k 4096)
+      (next (alu_into 64 op (immediate_put op d) (read_sp n s) (immediate k shifted) s))
+      nonexistent
+exec (Shift op d n m) s = next (write_zr d (shift_value 64 op (read_zr n s) (read_zr m s)) s)
+exec (ShiftImm op d n amount) s =
+    cond (ltb amount 64) (next (write_zr d (shift_value 64 op (read_zr n s) amount) s)) nonexistent
+exec (Mul op d n m) s = next (write_zr d (mul_value 64 op (read_zr n s) (read_zr m s)) s)
+exec (MulAdd d n m a) s = next (write_zr d (wrap (read_zr a s + read_zr n s * read_zr m s)) s)
+exec (MulSub d n m a) s =
+    next (write_zr d (wrap (read_zr a s + negate (read_zr n s * read_zr m s))) s)
+exec (Bits op d n) s = next (write_zr d (bits_value 64 op (read_zr n s)) s)
+exec (ZeroExtend d n w) s = next (write_zr d (read_zr n s % 2 ^ bits_of w) s)
+exec (SignExtend d n w) s = next (write_zr d (sign_extend (bits_of w) (read_zr n s)) s)
+exec (Set c d) s = next (write_zr d (bit (holds c s.nzcv)) s)
+exec (Select c d n m) s = next (write_zr d (cond (holds c s.nzcv) (read_zr n s) (read_zr m s)) s)
+exec (Alu32 op d n m) s =
+    next (alu_into 32 op (write_zr d) (read_zr n s % 2 ^ 32) (read_zr m s % 2 ^ 32) s)
+exec (AluImm32 op d n k shifted) s =
+    cond (has_immediate op && ltb k 4096)
+      (next (alu_into 32 op (immediate_put op d) (read_sp n s % 2 ^ 32) (immediate k shifted) s))
+      nonexistent
+exec (Shift32 op d n m) s =
+    next (write_zr d (shift_value 32 op (read_zr n s % 2 ^ 32) (read_zr m s)) s)
+exec (ShiftImm32 op d n amount) s =
+    cond (ltb amount 32)
+      (next (write_zr d (shift_value 32 op (read_zr n s % 2 ^ 32) amount) s))
+      nonexistent
+exec (Mul32 op d n m) s =
+    cond (has_32 op)
+      (next (write_zr d (mul_value 32 op (read_zr n s % 2 ^ 32) (read_zr m s % 2 ^ 32)) s))
+      nonexistent
+exec (MulAdd32 d n m a) s =
+    next (
+      write_zr d
+        ((read_zr a s % 2 ^ 32 + read_zr n s % 2 ^ 32 * (read_zr m s % 2 ^ 32)) % 2 ^ 32) s)
+exec (MulSub32 d n m a) s =
+    next (
+      write_zr d
+        ((read_zr a s % 2 ^ 32 + (2 ^ 32 - read_zr n s % 2 ^ 32 * (read_zr m s % 2 ^ 32) % 2 ^ 32))
+          % 2 ^ 32)
+        s)
+exec (BitsOn32 op d n) s = next (write_zr d (bits_value 32 op (read_zr n s % 2 ^ 32)) s)
+exec (AluShifted op d n m amount) s =
+    cond (leb 64 amount || (reads_carry op && not (eqb amount 0)))
+      nonexistent
+      (next (alu_into 64 op (write_zr d) (read_zr n s) (wrap (read_zr m s * 2 ^ amount)) s))
+exec (BitfieldInsert d n lsb width) s =
+    cond (fits lsb width)
+      (next (write_zr d (insert_field (read_zr d s) (read_zr n s) lsb width) s))
+      nonexistent
+exec (BitfieldExtract d n lsb width signed) s =
+    cond (fits lsb width)
+      (next (
+        write_zr d
+          (cond signed (sign_extend width (field (read_zr n s) lsb width)) (field (read_zr n s) lsb width))
+          s))
+      nonexistent
+exec _ _ = none
+
+-- What it does to memory. These instructions do nothing to it.
+abbrev pub access_of : Instruction → State → Option Access
+access_of _ _ = none
+
+-- ## Which word is which
+
+-- The registers of a word. Register 31 is the zero register in all of them, `Zr`, but the base of an add
+-- or subtract of a number, and its destination if it sets no flags, where it is the stack pointer, `Sp`.
+abbrev dest : ℕ → Register
+dest w = zero_register_of (field w 0 5)
+
+abbrev first : ℕ → Register
+first w = zero_register_of (field w 5 5)
+
+abbrev second : ℕ → Register
+second w = zero_register_of (field w 16 5)
+
+-- The destination and the source of an add or subtract of a number: bit 29 is the one that sets flags.
+abbrev dest_imm : ℕ → Register
+dest_imm w = cond (has w 29 1 1) (zero_register_of (field w 0 5)) (register_of (field w 0 5))
+
+abbrev first_imm : ℕ → Register
+first_imm w = register_of (field w 5 5)
+
+-- The number of the condition that holds when this one doesn't.
+abbrev opposite : ℕ → ℕ
+opposite code = cond (eqb (code % 2) 0) (code + 1) (code - 1)
+
+-- `movz`, `movk` and `movn` of 64 bits: bits 30 and 29 tell which, and bits 22 and 21 are the shift.
+abbrev decode_move_wide : ℕ → Option Instruction
+decode_move_wide w =
+    cond (has w 23 6 0x25 && has w 31 1 1)
+      (cond (has w 29 2 2) (some (MovZero (dest w) (field w 5 16) (field w 21 2)))
+      (cond (has w 29 2 3) (some (MovKeep (dest w) (field w 5 16) (field w 21 2)))
+      (cond (has w 29 2 0) (some (MovNot (dest w) (field w 5 16) (field w 21 2))) none)))
+      none
+
+-- An add or subtract of a 12-bit number, shifted by 12 if bit 22 is set. An add of 0 that has register
+-- 31 is also `Mov`, and here it is `AluImm`.
+abbrev add_sub_immediate : AluOp → ℕ → Option Instruction
+add_sub_immediate op w =
+    cond (has w 31 1 1)
+      (some (AluImm op (dest_imm w) (first_imm w) (field w 10 12) (has w 22 1 1)))
+      (some (AluImm32 op (dest_imm w) (first_imm w) (field w 10 12) (has w 22 1 1)))
+
+abbrev decode_add_sub_immediate : ℕ → Option Instruction
+decode_add_sub_immediate w =
+    cond (has w 23 6 0x22)
+      (elim (add_sub_of (field w 29 2)) [
+        | some op ↦ add_sub_immediate op w
+        | none ↦ none
+      ])
+      none
+
+-- Two registers and an operation on them, with the third shifted left by bits 15 to 10, which only
+-- the 64-bit form has.
+abbrev shifted_register : AluOp → ℕ → Option Instruction
+shifted_register op w =
+    cond (has w 31 1 1)
+      (cond (has w 10 6 0)
+        (some (Alu op (dest w) (first w) (second w)))
+        (some (AluShifted op (dest w) (first w) (second w) (field w 10 6))))
+      (cond (has w 10 6 0) (some (Alu32 op (dest w) (first w) (second w))) none)
+
+-- `and`, `orr`, `eor` and `ands` on registers, not shifted by a shift of any kind but a left one,
+-- and not inverted.
+abbrev decode_logic : ℕ → Option Instruction
+decode_logic w =
+    cond (has w 24 5 0x0A && has w 21 3 0)
+      (elim (logic_of (field w 29 2)) [
+        | some op ↦ shifted_register op w
+        | none ↦ none
+      ])
+      none
+
+-- `add`, `adds`, `sub` and `subs` on registers, as above (bit 21 is 1 for the extended register).
+abbrev decode_add_sub : ℕ → Option Instruction
+decode_add_sub w =
+    cond (has w 24 5 0x0B && has w 21 3 0)
+      (elim (add_sub_of (field w 29 2)) [
+        | some op ↦ shifted_register op w
+        | none ↦ none
+      ])
+      none
+
+-- `adc`, `adcs`, `sbc` and `sbcs`.
+abbrev decode_carry : ℕ → Option Instruction
+decode_carry w =
+    cond (has w 21 8 0xD0 && has w 10 6 0)
+      (elim (carry_of (field w 29 2)) [
+        | some op ↦
+            cond (has w 31 1 1)
+              (some (Alu op (dest w) (first w) (second w)))
+              (some (Alu32 op (dest w) (first w) (second w)))
+        | none ↦ none
+      ])
+      none
+
+-- The two-source group: divides and variable shifts, by bits 15 to 10.
+abbrev two_source : (wide : Bool) → (opcode : ℕ) → ℕ → Option Instruction
+two_source wide opcode w =
+    cond (eqb opcode 2)
+      (some (cond wide (Mul Divide (dest w) (first w) (second w)) (Mul32 Divide (dest w) (first w) (second w))))
+    (cond (eqb opcode 3)
+      (some (cond wide (Mul DivideSigned (dest w) (first w) (second w)) (Mul32 DivideSigned (dest w) (first w) (second w))))
+    (cond (leb 8 opcode && leb opcode 11)
+      (elim (shift_of (opcode - 8)) [
+        | some op ↦
+            some (cond wide (Shift op (dest w) (first w) (second w)) (Shift32 op (dest w) (first w) (second w)))
+        | none ↦ none
+      ])
+      none))
+
+abbrev decode_two_source : ℕ → Option Instruction
+decode_two_source w =
+    cond (has w 21 8 0xD6 && has w 29 2 0) (two_source (has w 31 1 1) (field w 10 6) w) none
+
+-- The one-source group: `rbit`, `rev` and `clz`. A 64-bit `rev` is 3 and a 32-bit one is 2.
+abbrev decode_one_source : ℕ → Option Instruction
+decode_one_source w =
+    cond (has w 21 8 0xD6 && has w 29 2 2 && has w 16 5 0)
+      (cond (has w 31 1 1)
+        (cond (has w 10 6 0) (some (Bits ReverseBits (dest w) (first w)))
+        (cond (has w 10 6 3) (some (Bits ReverseBytes (dest w) (first w)))
+        (cond (has w 10 6 4) (some (Bits LeadingZeros (dest w) (first w))) none)))
+        (cond (has w 10 6 0) (some (BitsOn32 ReverseBits (dest w) (first w)))
+        (cond (has w 10 6 2) (some (BitsOn32 ReverseBytes (dest w) (first w)))
+        (cond (has w 10 6 4) (some (BitsOn32 LeadingZeros (dest w) (first w))) none))))
+      none
+
+-- The three-source group: `madd`, `msub`, `smulh` and `umulh`. A `madd` with the zero register to
+-- add is also `mul`, and here it is `MulAdd`. The high forms have the zero register in bits 14 to 10
+-- (31).
+abbrev decode_three_source : ℕ → Option Instruction
+decode_three_source w =
+    cond (has w 24 5 0x1B && has w 29 2 0)
+      (cond (has w 21 3 0 && has w 15 1 0)
+        (some (cond (has w 31 1 1)
+          (MulAdd (dest w) (first w) (second w) (zero_register_of (field w 10 5)))
+          (MulAdd32 (dest w) (first w) (second w) (zero_register_of (field w 10 5)))))
+      (cond (has w 21 3 0 && has w 15 1 1)
+        (some (cond (has w 31 1 1)
+          (MulSub (dest w) (first w) (second w) (zero_register_of (field w 10 5)))
+          (MulSub32 (dest w) (first w) (second w) (zero_register_of (field w 10 5)))))
+      (cond (has w 31 1 1 && has w 21 3 2 && has w 15 1 0 && has w 10 5 31)
+        (some (Mul MultiplyHighSigned (dest w) (first w) (second w)))
+      (cond (has w 31 1 1 && has w 21 3 6 && has w 15 1 0 && has w 10 5 31)
+        (some (Mul MultiplyHigh (dest w) (first w) (second w)))
+        none))))
+      none
+
+-- `csel`, and `cset`, which is `csinc` of the zero register with the opposite condition.
+abbrev decode_select : ℕ → Option Instruction
+decode_select w =
+    cond (has w 21 8 0xD4 && has w 29 2 0 && has w 31 1 1)
+      (cond (has w 10 2 0)
+        (elim (condition_of (field w 12 4)) [
+          | some c ↦ some (Select c (dest w) (first w) (second w))
+          | none ↦ none
+        ])
+      (cond (has w 10 2 1 && has w 5 5 31 && has w 16 5 31)
+        (elim (condition_of (opposite (field w 12 4))) [
+          | some c ↦ some (Set c (dest w))
+          | none ↦ none
+        ])
+        none))
+      none
+
+-- The bit-field moves of 64 bits, `ubfm`: an extract if the last bit is not below the first, and a shift
+-- left if it is one below. A shift right is an extract too.
+abbrev unsigned_field : ℕ → Option Instruction
+unsigned_field w =
+    cond (leb (field w 16 6) (field w 10 6))
+      (some (BitfieldExtract (dest w) (first w) (field w 16 6) (field w 10 6 + 1 - field w 16 6) false))
+    (cond (eqb (field w 10 6 + 1) (field w 16 6))
+      (some (ShiftImm Left (dest w) (first w) (63 - field w 10 6)))
+      none)
+
+-- `sbfm`: an extract that sign-extends, if the last bit is not below the first. That is a shift right
+-- and a sign extension as well.
+abbrev signed_field : ℕ → Option Instruction
+signed_field w =
+    cond (leb (field w 16 6) (field w 10 6))
+      (some (BitfieldExtract (dest w) (first w) (field w 16 6) (field w 10 6 + 1 - field w 16 6) true))
+      none
+
+-- `bfm`: an insert at bit 64 - (bits 21 to 16), of the low bits of the source up to bit 15 to 10 of
+-- it, or an insert at bit 0 if the first is 0.
+abbrev insert_field_word : ℕ → Option Instruction
+insert_field_word w =
+    cond (has w 16 6 0) (some (BitfieldInsert (dest w) (first w) 0 (field w 10 6 + 1)))
+    (cond (ltb (field w 10 6) (field w 16 6))
+      (some (BitfieldInsert (dest w) (first w) (64 - field w 16 6) (field w 10 6 + 1)))
+      none)
+
+-- `ubfm` of 32 bits: a shift right if the last bit is 31, `uxtb` and `uxth` for 7 and 15 from bit 0, and
+-- a shift left if it is one below the first.
+abbrev unsigned_field_32 : ℕ → Option Instruction
+unsigned_field_32 w =
+    cond (has w 10 6 31) (some (ShiftImm32 Right (dest w) (first w) (field w 16 6)))
+    (cond (has w 16 6 0 && has w 10 6 7) (some (ZeroExtend (dest w) (first w) Bits8))
+    (cond (has w 16 6 0 && has w 10 6 15) (some (ZeroExtend (dest w) (first w) Bits16))
+    (cond (eqb (field w 10 6 + 1) (field w 16 6))
+      (some (ShiftImm32 Left (dest w) (first w) (31 - field w 10 6)))
+      none)))
+
+abbrev decode_bitfield : ℕ → Option Instruction
+decode_bitfield w =
+    cond (has w 23 6 0x26 && eqb (field w 31 1) (field w 22 1))
+      (cond (has w 31 1 1)
+        (cond (has w 29 2 2) (unsigned_field w)
+        (cond (has w 29 2 0) (signed_field w)
+        (cond (has w 29 2 1) (insert_field_word w) none)))
+        (cond (ltb 31 (field w 16 6) || ltb 31 (field w 10 6)) none
+        (cond (has w 29 2 2) (unsigned_field_32 w)
+        (cond (has w 29 2 0 && has w 10 6 31) (some (ShiftImm32 RightSigned (dest w) (first w) (field w 16 6)))
+          none))))
+      none
+
+-- `extr` of one register with itself, which is a rotation right by bits 15 to 10.
+abbrev decode_extract : ℕ → Option Instruction
+decode_extract w =
+    cond (has w 21 11 0x49E && eqb (field w 16 5) (field w 5 5))
+      (some (ShiftImm Rotate (dest w) (first w) (field w 10 6)))
+    (cond (has w 21 11 0x09C && eqb (field w 16 5) (field w 5 5) && ltb (field w 10 6) 32)
+      (some (ShiftImm32 Rotate (dest w) (first w) (field w 10 6)))
+      none)
+
+-- The instruction that has this word, if it is of this group.
+abbrev pub decode : ℕ → Option Instruction
+decode w =
+    or_else (decode_move_wide w) (
+    or_else (decode_add_sub_immediate w) (
+    or_else (decode_logic w) (
+    or_else (decode_add_sub w) (
+    or_else (decode_carry w) (
+    or_else (decode_two_source w) (
+    or_else (decode_one_source w) (
+    or_else (decode_three_source w) (
+    or_else (decode_select w) (
+    or_else (decode_bitfield w) (decode_extract w))))))))))

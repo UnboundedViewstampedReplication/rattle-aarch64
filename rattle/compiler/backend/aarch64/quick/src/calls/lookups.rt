@@ -1,0 +1,146 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Words of tables.
+
+use crate::data::{Lowerer, listing};
+use crate::fold::{Address, address, arithmetic, bytes};
+use crate::{calls, fold, scalars};
+use base::ItemId;
+use flat_ir::*;
+use limits::MAX_TERMS;
+use mir::AbortKind;
+use object::Symbol;
+use tables::{ALIGN_LOG, CODE, FIRST_METHOD, FIRST_PART, Routine, SIZE, WITNESS};
+
+/// How many times a call that fills a table is taken to halve its weight.
+const RARELY: u32 = 3;
+
+fn entry(l: &mut Lowerer, table: Value, offset: i32) -> Address {
+    let start = address::address(&l.b, table);
+    address::advance(&mut l.b, start, (offset as i64).cast_unsigned())
+}
+
+/// Starts the code that runs if the word has this value, and gives the label for its end.
+fn if_equal(l: &mut Lowerer, word: Value, value: u64) -> Label {
+    let done = l.b.label();
+    let other = fold::constant(&mut l.b, value);
+    l.b.branch(NOT_EQUAL, 8, word, other, done);
+    done
+}
+
+/// MIR has no value for something that is too deep.
+fn overflow_if(l: &mut Lowerer, word: Value, value: u64) {
+    let done = if_equal(l, word, value);
+    calls::abort(l, AbortKind::TypeOverflow);
+    l.b.bind(done);
+}
+
+/// Slot 0 is filled last, so it says whether the rest are.
+pub fn fill_slots(l: &mut Lowerer, id: ItemId) {
+    let slots = scalars::symbol(l, Symbol::Shortcut(id), 0);
+    let ready = cache_word(l, slots, 0);
+    let done = if_equal(l, ready, 0);
+    let recipe = scalars::symbol(l, Symbol::Recipe(id), 0);
+    calls::routine(l, Routine::Start.symbol(), &[recipe, slots], RARELY);
+    l.b.bind(done);
+}
+
+pub fn slot(l: &mut Lowerer, id: ItemId, offset: i32) -> Value {
+    let slots = scalars::symbol(l, Symbol::Shortcut(id), 0);
+    table_word(l, slots, offset)
+}
+
+pub fn plain_descriptor(l: &mut Lowerer, id: ItemId) -> Value {
+    let code = scalars::symbol(l, Symbol::Descriptors(id), 0);
+    let address = entry(l, code, -CODE);
+    address::pointer(&mut l.b, address)
+}
+
+pub fn table_word(l: &mut Lowerer, table: Value, offset: i32) -> Value {
+    let address = entry(l, table, offset);
+    address::load(&mut l.b, address, 8, false)
+}
+
+/// A word that another thread may be filling.
+fn cache_word(l: &mut Lowerer, table: Value, offset: i32) -> Value {
+    let address = entry(l, table, offset);
+    let pointer = address::pointer(&mut l.b, address);
+    l.b.push(op(Kind::Atomic, 8, ATOMIC_LOAD, 8, pointer, ANY))
+}
+
+pub fn table_part(l: &mut Lowerer, vtable: Value, index: u32) -> Value {
+    if index >= MAX_TERMS {
+        return l.decline();
+    }
+    let part = cache_word(l, vtable, FIRST_PART + 8 * index as i32);
+    overflow_if(l, part, 0);
+    part
+}
+
+/// The size of the type whose table this is.
+pub fn size_in(l: &mut Lowerer, table: Value) -> Value {
+    table_word(l, table, SIZE)
+}
+
+pub fn align_in(l: &mut Lowerer, table: Value) -> Value {
+    let log = table_word(l, table, ALIGN_LOG);
+    power_of_two(l, log)
+}
+
+/// The size of the type whose table is a part of this one.
+pub fn size_of_part(l: &mut Lowerer, whole: Value, index: u32) -> Value {
+    let table = table_part(l, whole, index);
+    size_in(l, table)
+}
+
+pub fn align_of_part(l: &mut Lowerer, whole: Value, index: u32) -> Value {
+    let table = table_part(l, whole, index);
+    align_in(l, table)
+}
+
+/// A shift looks only at the low bits of its count.
+fn power_of_two(l: &mut Lowerer, exponent: Value) -> Value {
+    let one = fold::constant(&mut l.b, 1);
+    arithmetic::shift(&mut l.b, SHL, 8, one, exponent)
+}
+
+/// The table of the witness that a `dyn` points to. Each witness has just one.
+pub fn witness_in(l: &mut Lowerer, vtable: Value) -> Value {
+    table_word(l, vtable, WITNESS)
+}
+
+pub fn are_equal(l: &mut Lowerer, first: Value, second: Value) -> Value {
+    bytes::compare(&mut l.b, EQUAL, 8, first, second)
+}
+
+/// The descriptor of a method that has no generic arguments of its own.
+pub fn method(l: &mut Lowerer, vtable: Value, index: u32) -> Value {
+    if index >= MAX_TERMS {
+        return l.decline();
+    }
+    table_word(l, vtable, FIRST_METHOD - 8 * index as i32)
+}
+
+/// A routine finds or makes the descriptor of a method for these generic arguments.
+pub fn generic_method(
+    l: &mut Lowerer,
+    vtable: Value,
+    index: u32,
+    tables: &[Value],
+) -> Value {
+    if tables.len() > listing::MOST_WORDS {
+        return l.decline();
+    }
+    let position = fold::constant(&mut l.b, index as u64);
+    let count = fold::constant(&mut l.b, tables.len() as u64);
+    let list = listing::list(l, tables);
+    let words = [vtable, position, list, count];
+    calls::routine(l, Routine::Method.symbol(), &words, 0)
+}
+
+/// The same for a method of one of the table's parts.
+pub fn method_of_part(l: &mut Lowerer, whole: Value, part: u32, index: u32) -> Value {
+    let table = table_part(l, whole, part);
+    method(l, table, index)
+}

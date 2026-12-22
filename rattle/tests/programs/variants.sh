@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 # Checks that each broken variant fails for its own reason, and that a harmless edit beside it still proves.
 # Bazel can't run inside a test, so this runs the compiler's steps on a copy, as bazel/ would.
 set -euo pipefail
@@ -1069,6 +1069,9 @@ check_asm_identity() {
     edit asm_identity/specs/Lib.antt 'Claims = Unit' 'Claims = Unit × Unit'
     edit asm_identity/proofs/Lib.antt 'pub same-asm-by_hand' $'pub same-claims-by_hand {𝓁} : assembly.same-claims {𝓁}\nsame-claims-by_hand = (tt, tt)\n\npub same-asm-by_hand'
     fails asm_identity 'a kept reference with claims' 'has to be `Unit`'
+
+    # The rest names an x86-64 processor, and only a compiler for x86-64 makes code for one.
+    [[ $(uname -m) == x86_64 ]] || return 0
 
     verdict_options=(--processor $wide)
     widen

@@ -1,0 +1,762 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests of the words that the items come to. The words are checked against what the AArch64 assembler
+//! writes for the instructions that each item should be, and some against the GNU assembler's.
+
+use crate::assemble;
+use crate::places::Places;
+use a64_assembler::{
+    AluOp, AtomicOp, Condition, FloatOp, Fp, Instruction as A, Precision, Register as R, RelativeOp,
+    Width as NW, encode,
+};
+use ids::{FnId, Label};
+use image::Image;
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
+use refusal::Outcome;
+use x64::{
+    AluOp as XAlu, Coding, Cond, FloatOp as XFloat, Imm, Inst, Mem, Op, R15, RAX, RCX, RDX, RDI, RSP,
+    Rel, Rm, SyncOp, WideOp, Xm,
+};
+use x64_asm::{Code, Item};
+use x64_lower::{Flags, meet, test_of};
+
+/// A table of the compiler's size. Zeros are valid values for all of its fields.
+fn zeroed<T: Drop>() -> Vec<T> {
+    unsafe { Vec::one_zeroed() }
+}
+
+const X0: Vreg = Vreg { n: 0 };
+const X1: Vreg = Vreg { n: 1 };
+const X8: Vreg = Vreg { n: 8 };
+
+fn op(op: Op) -> Item {
+    Item::Inst {
+        inst: Inst::Op {
+            coding: Coding::Plain,
+            op,
+        },
+    }
+}
+
+fn inst(inst: Inst) -> Item {
+    Item::Inst { inst }
+}
+
+fn here(id: u32) -> Item {
+    Item::Here { label: Label { id } }
+}
+
+fn jcc(cond: Cond, id: u32) -> Item {
+    Item::Jcc {
+        cond,
+        to: Label { id },
+    }
+}
+
+fn jmp(id: u32) -> Item {
+    Item::Jmp { to: Label { id } }
+}
+
+fn ret() -> Item {
+    inst(Inst::Ret)
+}
+
+fn base(reg: Reg, disp: i32) -> Mem {
+    Mem::Base { base: reg, disp }
+}
+
+/// What assembling gives: the words, or the position of the item that was refused.
+#[derive(Drop)]
+struct Words {
+    list: Vec<u32>,
+    /// The length of each item, in words.
+    sizes: Vec<u32>,
+}
+
+fn assembled(items: &[Item], labels: usize) -> Result<Words, Outcome> {
+    let mut codes: Vec<Code> = zeroed();
+    let mut all_places: Vec<Places> = zeroed();
+    let mut images: Vec<Image> = zeroed();
+    let code = &mut codes[0];
+    let places = &mut all_places[0];
+    let image = &mut images[0];
+    for k in 0..items.len() {
+        code.items[k] = items[k];
+    }
+    code.nitems = items.len();
+    code.nlabels = labels;
+    code.frame = 16;
+    let mut bytes: Vec<u8> = vec![0; (items.len() + 1) * 255 + 64];
+    let outcome = assemble(code, FnId { id: 0 }, places, &mut bytes, image);
+    if let Outcome::Refused { .. } = outcome {
+        return Err(outcome);
+    }
+    let at = image.placed[0].at as usize;
+    let len = image.placed[0].len as usize;
+    let mut list = Vec::new();
+    let mut k = 0;
+    while k < len {
+        let o = at + k;
+        list.push(u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]));
+        k += 4;
+    }
+    let mut sizes = Vec::new();
+    for k in 0..items.len() {
+        sizes.push(places.sizes[k].len as u32 / 4);
+    }
+    Ok(Words { list, sizes })
+}
+
+fn word(instruction: A) -> u32 {
+    encode(instruction).expect("the instruction has a word")
+}
+
+fn is_refused(items: &[Item], labels: usize) -> bool {
+    assembled(items, labels).is_err()
+}
+
+// ---- jumps, calls and returns
+
+#[test]
+fn a_return_is_one_word() {
+    let got = assembled(&[ret()], 0).expect("assembled");
+    assert!(got.list == vec![0xD65F_03C0]);
+}
+
+#[test]
+fn a_jump_to_the_next_item_is_a_branch_of_one_word() {
+    let got = assembled(&[jmp(0), here(0), ret()], 1).expect("assembled");
+    // `b .+4`
+    assert!(got.list == vec![0x1400_0001, 0xD65F_03C0]);
+}
+
+#[test]
+fn a_backward_jump_counts_back() {
+    let got = assembled(&[here(0), ret(), jmp(0)], 1).expect("assembled");
+    // `b .-4`
+    assert!(got.list == vec![0xD65F_03C0, 0x17FF_FFFF]);
+}
+
+#[test]
+fn a_placeholder_call_and_jump_are_bl_and_b_with_no_distance() {
+    let call = inst(Inst::Call { by: 0 });
+    let jump = inst(Inst::Jmp { to: Rel::Near { by: 0 } });
+    let got = assembled(&[call, jump], 0).expect("assembled");
+    assert!(got.list == vec![0x9400_0000, 0x1400_0000]);
+}
+
+#[test]
+fn a_call_or_jump_with_a_distance_is_refused() {
+    assert!(is_refused(&[inst(Inst::Call { by: 4 })], 0));
+    assert!(is_refused(&[inst(Inst::Jmp { to: Rel::Near { by: 4 } })], 0));
+    assert!(is_refused(&[inst(Inst::Jmp { to: Rel::Short { by: 0 } })], 0));
+}
+
+#[test]
+fn calls_and_jumps_through_a_register_use_the_register_of_its_role() {
+    let rax = Reg { n: 0 };
+    let r10 = Reg { n: 10 };
+    let got = assembled(
+        &[inst(Inst::CallTo { target: r10 }), inst(Inst::JmpTo { target: rax })],
+        0,
+    )
+    .expect("assembled");
+    // `blr x6` and `br x9`
+    assert!(got.list == vec![0xD63F_00C0, 0xD61F_0120]);
+}
+
+#[test]
+fn the_address_of_a_symbol_is_adrp_and_add_with_nothing_in_them() {
+    let got = assembled(&[inst(Inst::LeaRip { dst: RAX, disp: 0 })], 0).expect("assembled");
+    // `adrp x9, 0` and `add x9, x9, #0`
+    assert!(got.list == vec![0x9000_0009, 0x9100_0129]);
+    assert!(is_refused(&[inst(Inst::LeaRip { dst: RAX, disp: 8 })], 0));
+}
+
+#[test]
+fn the_address_of_the_pool_is_one_adr() {
+    let got = assembled(&[Item::Address { dst: RAX, at: 0 }], 0).expect("assembled");
+    assert!(got.list == vec![0x1000_0009]);
+    assert!(is_refused(&[Item::Address { dst: RAX, at: 3 }], 0));
+}
+
+#[test]
+fn a_pause_and_a_trap_and_a_clearing_of_upper_halves() {
+    let got = assembled(&[inst(Inst::Pause), inst(Inst::Vzeroupper), inst(Inst::Ud2)], 0)
+        .expect("assembled");
+    assert!(got.list == vec![0xD503_203F, 0]);
+    assert!(got.sizes == vec![1, 0, 1]);
+}
+
+#[test]
+fn pushes_and_pops_are_refused() {
+    assert!(is_refused(&[inst(Inst::Push { src: RAX })], 0));
+    assert!(is_refused(&[inst(Inst::Pop { dst: RAX })], 0));
+}
+
+#[test]
+fn a_table_has_the_distances_of_its_entries() {
+    // The table follows the code, and each entry is the distance from the table to the target.
+    let items = [
+        Item::AddrOf { dst: RAX, label: Label { id: 0 } },
+        inst(Inst::JmpTo { target: RAX }),
+        here(1),
+        ret(),
+        here(2),
+        ret(),
+        here(0),
+        Item::Entry { table: Label { id: 0 }, to: Label { id: 1 } },
+        Item::Entry { table: Label { id: 0 }, to: Label { id: 2 } },
+    ];
+    let got = assembled(&items, 3).expect("assembled");
+    // `adr x9, table`, `br x9`, `ret`, `ret`, then the entries: -8 and -4 from the table at 16.
+    assert!(got.list == vec![0x1000_0089, 0xD61F_0120, 0xD65F_03C0, 0xD65F_03C0, 0xFFFF_FFF8, 0xFFFF_FFFC]);
+}
+
+#[test]
+fn a_label_that_was_never_set_is_refused() {
+    assert!(is_refused(&[jmp(1), ret()], 2));
+}
+
+// ---- floats and the flags that they set
+
+fn ucomis(f: Float) -> Item {
+    op(Op::Ucomis {
+        f,
+        a: X0,
+        b: Xm::Xmm { xmm: X1 },
+    })
+}
+
+#[test]
+fn a_float_compare_is_fcmp() {
+    let got = assembled(&[ucomis(Float::F64), ucomis(Float::F32), ret()], 0).expect("assembled");
+    assert!(got.list[0] == word(A::FloatCompare(Precision::Double, Fp::V0, Fp::V1)));
+    assert!(got.list[1] == word(A::FloatCompare(Precision::Single, Fp::V0, Fp::V1)));
+}
+
+fn branch(c: Condition, distance: u32) -> u32 {
+    word(A::Relative(RelativeOp::BranchIf(c), distance))
+}
+
+#[test]
+fn the_tests_after_a_float_compare_are_those_of_ordered_floats() {
+    // The four that x86-64 gives false for a NaN, and the two that it gives true.
+    let pairs = [
+        (Cond::A, Condition::Greater),
+        (Cond::Ae, Condition::GreaterOrEqual),
+        (Cond::B, Condition::Less),
+        (Cond::Be, Condition::LessOrEqual),
+        (Cond::P, Condition::Unordered),
+        (Cond::Np, Condition::Ordered),
+    ];
+    for (cond, want) in pairs {
+        let got = assembled(&[ucomis(Float::F64), jcc(cond, 0), here(0), ret()], 1).expect("assembled");
+        assert!(got.list.len() == 3);
+        assert!(got.list[1] == branch(want, 4));
+    }
+}
+
+#[test]
+fn equal_after_a_float_compare_holds_for_a_nan_too() {
+    let got = assembled(&[ucomis(Float::F64), jcc(Cond::E, 0), here(0), ret()], 1).expect("assembled");
+    // `b.eq` and `b.vs` to the label after them.
+    assert!(got.list.len() == 4);
+    assert!(got.list[1] == branch(Condition::Equal, 8));
+    assert!(got.list[2] == branch(Condition::Unordered, 4));
+}
+
+#[test]
+fn not_equal_after_a_float_compare_holds_for_no_nan() {
+    let got = assembled(&[ucomis(Float::F64), jcc(Cond::Ne, 0), here(0), ret()], 1).expect("assembled");
+    // Over the second if it is equal, and then `b.vc` to the label after it.
+    assert!(got.list.len() == 4);
+    assert!(got.list[1] == branch(Condition::Equal, 8));
+    assert!(got.list[2] == branch(Condition::Ordered, 4));
+}
+
+#[test]
+fn a_test_with_no_flags_is_refused() {
+    assert!(is_refused(&[jcc(Cond::E, 0), here(0), ret()], 1));
+    // Not after a call, which leaves them unknown.
+    let call = inst(Inst::Call { by: 0 });
+    assert!(is_refused(&[ucomis(Float::F64), call, jcc(Cond::A, 0), here(0), ret()], 1));
+}
+
+#[test]
+fn a_float_test_after_a_way_in_that_agrees_is_known() {
+    // Two jumps reach the label from the same flags, and the label's test is of those.
+    let items = [
+        ucomis(Float::F64),
+        jcc(Cond::P, 1),
+        jcc(Cond::A, 2),
+        ret(),
+        here(1),
+        jcc(Cond::B, 2),
+        ret(),
+        here(2),
+        ret(),
+    ];
+    // The jump at 5 comes after a label that only the jump at 1 reaches, so it still knows the flags.
+    assert!(assembled(&items, 3).is_ok());
+}
+
+#[test]
+fn a_float_test_after_a_label_with_two_ways_in_that_differ_is_refused() {
+    let items = [
+        ucomis(Float::F64),
+        jcc(Cond::P, 1),
+        // Falls through here, and then through a call that spoils the flags.
+        inst(Inst::Call { by: 0 }),
+        here(1),
+        jcc(Cond::B, 2),
+        here(2),
+        ret(),
+    ];
+    assert!(is_refused(&items, 3));
+}
+
+#[test]
+fn a_loop_whose_flags_come_from_before_it_is_known_where_nothing_changes() {
+    // The label is reached by falling through and by the jump back, with the flags that `ucomis` gave.
+    let items = [
+        ucomis(Float::F64),
+        here(0),
+        jcc(Cond::A, 1),
+        jmp(0),
+        here(1),
+        ret(),
+    ];
+    assert!(assembled(&items, 2).is_ok());
+}
+
+#[test]
+fn a_loop_whose_way_back_changes_the_flags_is_refused_where_it_tests_them() {
+    let items = [
+        ucomis(Float::F64),
+        here(0),
+        jcc(Cond::A, 1),
+        inst(Inst::Call { by: 0 }),
+        jmp(0),
+        here(1),
+        ret(),
+    ];
+    assert!(is_refused(&items, 2));
+}
+
+#[test]
+fn a_far_conditional_jump_is_a_branch_over_a_b() {
+    // 300000 words between a jump and its label is more than a `b.cond` reaches.
+    let mut items = vec![ucomis(Float::F64), jcc(Cond::A, 0)];
+    for _ in 0..300_000 {
+        items.push(inst(Inst::Pause));
+    }
+    items.push(here(0));
+    items.push(ret());
+    let got = assembled(&items, 1).expect("assembled");
+    assert!(got.sizes[1] == 2);
+    assert!(got.list[1] == branch(Condition::LessOrEqual, 8));
+}
+
+#[test]
+fn a_conditional_jump_that_reaches_is_one_word() {
+    let items = [ucomis(Float::F64), jcc(Cond::A, 0), inst(Inst::Pause), here(0), ret()];
+    let got = assembled(&items, 1).expect("assembled");
+    assert!(got.sizes[1] == 1);
+}
+
+#[test]
+fn a_conditional_jump_to_a_symbol_is_a_branch_over_a_b() {
+    // `Line::BranchTo`: a branch over a `b`, whose test here is the float one.
+    let to_symbol = inst(Inst::Jcc { cond: Cond::B, to: Rel::Near { by: 0 } });
+    let got = assembled(&[ucomis(Float::F64), to_symbol], 0).expect("assembled");
+    assert!(got.list[1] == branch(Condition::GreaterOrEqual, 8));
+    assert!(got.list[2] == 0x1400_0000);
+}
+
+#[test]
+fn the_stack_check_is_a_compare_and_a_branch_over_a_b() {
+    // `lea rax, [rsp - 48]`, `cmp rax, r15`, `jl Overflow`: what `rewrite` writes at the start of a function.
+    let lea = op(Op::Lea { s: Size::S64, dst: RAX, src: base(RSP, -48) });
+    let cmp = op(Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: R15 } });
+    let to_symbol = inst(Inst::Jcc { cond: Cond::L, to: Rel::Near { by: 0 } });
+    let got = assembled(&[lea, cmp, to_symbol, ret()], 0).expect("assembled");
+    assert!(got.list.len() == 5);
+    // `sub x9, sp, #48`, `cmp x9, x27`, `b.ge .+8`, `b 0`
+    assert!(got.list[0] == word(A::AluImm(AluOp::Sub, R::X9, R::Sp, 48, false)));
+    assert!(got.list[1] == word(A::Alu(AluOp::SubFlags, R::Zr, R::X9, R::X27)));
+    assert!(got.list[2] == branch(Condition::GreaterOrEqual, 8));
+    assert!(got.list[3] == 0x1400_0000);
+}
+
+// ---- floats
+
+#[test]
+fn float_loads_and_stores_of_each_precision() {
+    let items = [
+        op(Op::FloatLoad { f: Float::F64, dst: X0, src: base(RDI, 8) }),
+        op(Op::FloatLoad { f: Float::F32, dst: X8, src: base(RDI, -4) }),
+        op(Op::FloatStore { f: Float::F64, dst: base(RDI, 16), src: X1 }),
+        op(Op::FloatStore { f: Float::F32, dst: base(RDI, 0), src: X0 }),
+    ];
+    let got = assembled(&items, 0).expect("assembled");
+    let x0 = R::X0;
+    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V0, a64_assembler::Address { base: x0, offset: 8 })));
+    // `xmm8` is `v20`, and a negative offset has the unscaled form.
+    assert!(got.list[1] == word(A::LoadFp(Precision::Single, Fp::V20, a64_assembler::Address { base: x0, offset: -4 })));
+    assert!(got.list[2] == word(A::StoreFp(Precision::Double, a64_assembler::Address { base: x0, offset: 16 }, Fp::V1)));
+    assert!(got.list[3] == word(A::StoreFp(Precision::Single, a64_assembler::Address { base: x0, offset: 0 }, Fp::V0)));
+}
+
+#[test]
+fn a_float_operation_with_memory_loads_it_into_v16_first() {
+    let item = op(Op::FloatArith {
+        op: XFloat::Add,
+        f: Float::F64,
+        dst: X0,
+        first: X0,
+        src: Xm::Mem { mem: base(RDI, 8) },
+    });
+    let got = assembled(&[item], 0).expect("assembled");
+    assert!(got.list.len() == 2);
+    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V16, a64_assembler::Address { base: R::X0, offset: 8 })));
+    assert!(got.list[1] == word(A::Float(FloatOp::FAdd, Precision::Double, Fp::V0, Fp::V0, Fp::V16)));
+}
+
+#[test]
+fn the_four_operations_and_the_roots_and_roundings() {
+    let ops = [
+        (XFloat::Add, FloatOp::FAdd),
+        (XFloat::Sub, FloatOp::FSub),
+        (XFloat::Mul, FloatOp::FMul),
+        (XFloat::Div, FloatOp::FDiv),
+    ];
+    for (x, a) in ops {
+        let item = op(Op::FloatArith { op: x, f: Float::F32, dst: X8, first: X0, src: Xm::Xmm { xmm: X1 } });
+        let got = assembled(&[item], 0).expect("assembled");
+        assert!(got.list[0] == word(A::Float(a, Precision::Single, Fp::V20, Fp::V0, Fp::V1)));
+    }
+    let unary = [
+        (FloatUn::Sqrt, FloatOp::FSqrt),
+        (FloatUn::Trunc, FloatOp::FRound(a64_assembler::Rounding::TowardZero)),
+        (FloatUn::Floor, FloatOp::FRound(a64_assembler::Rounding::TowardNegative)),
+        (FloatUn::Ceil, FloatOp::FRound(a64_assembler::Rounding::TowardPositive)),
+        (FloatUn::RoundEven, FloatOp::FRound(a64_assembler::Rounding::TiesEven)),
+    ];
+    for (x, a) in unary {
+        let item = op(Op::FloatArith {
+            op: XFloat::Of { op: x },
+            f: Float::F64,
+            dst: X0,
+            first: X0,
+            src: Xm::Xmm { xmm: X1 },
+        });
+        let got = assembled(&[item], 0).expect("assembled");
+        assert!(got.list[0] == word(A::Float(a, Precision::Double, Fp::V0, Fp::V1, Fp::V1)));
+    }
+}
+
+#[test]
+fn a_fused_multiply_add_keeps_the_sum_in_its_register() {
+    let item = op(Op::Fma { f: Float::F64, dst: X8, first: X0, src: Xm::Xmm { xmm: X1 } });
+    let got = assembled(&[item], 0).expect("assembled");
+    assert!(got.list[0] == word(A::FloatMulAdd(Precision::Double, Fp::V20, Fp::V0, Fp::V1, Fp::V20)));
+}
+
+#[test]
+fn moves_between_general_and_float_registers() {
+    let items = [
+        op(Op::ToXmm { s: Size::S64, dst: X0, src: RAX }),
+        op(Op::ToXmm { s: Size::S32, dst: X0, src: RAX }),
+        op(Op::FromXmm { s: Size::S64, dst: RCX, src: X1 }),
+        op(Op::FromXmm { s: Size::S32, dst: RCX, src: X1 }),
+    ];
+    let got = assembled(&items, 0).expect("assembled");
+    assert!(got.list[0] == word(A::ToFp(Precision::Double, Fp::V0, R::X9)));
+    assert!(got.list[1] == word(A::ToFp(Precision::Single, Fp::V0, R::X9)));
+    assert!(got.list[2] == word(A::FromFp(Precision::Double, R::X3, Fp::V1)));
+    assert!(got.list[3] == word(A::FromFp(Precision::Single, R::X3, Fp::V1)));
+}
+
+#[test]
+fn integers_to_floats_and_floats_to_floats() {
+    let items = [
+        op(Op::IntToFloat { f: Float::F64, s: Size::S64, dst: X0, first: X0, src: Rm::Reg { reg: RAX } }),
+        op(Op::IntToFloat { f: Float::F32, s: Size::S32, dst: X0, first: X0, src: Rm::Reg { reg: RAX } }),
+        op(Op::FloatToFloat { to: Float::F64, dst: X0, first: X0, src: Xm::Xmm { xmm: X1 } }),
+        op(Op::FloatToFloat { to: Float::F32, dst: X0, first: X0, src: Xm::Xmm { xmm: X1 } }),
+    ];
+    let got = assembled(&items, 0).expect("assembled");
+    assert!(got.list[0] == word(A::IntToFloat(Precision::Double, Fp::V0, R::X9)));
+    assert!(got.list[1] == word(A::IntToFloat32(Precision::Single, Fp::V0, R::X9)));
+    assert!(got.list[2] == word(A::FloatToFloat(Precision::Double, Fp::V0, Fp::V1)));
+    assert!(got.list[3] == word(A::FloatToFloat(Precision::Single, Fp::V0, Fp::V1)));
+}
+
+#[test]
+fn a_conversion_to_an_integer_gives_the_most_negative_number_for_a_nan() {
+    let item = op(Op::FloatToInt { f: Float::F64, s: Size::S64, dst: RAX, src: Xm::Xmm { xmm: X0 } });
+    let got = assembled(&[item], 0).expect("assembled");
+    assert!(got.list == vec![
+        word(A::FloatToInt(Precision::Double, R::X9, Fp::V0)),
+        word(A::MovZero(R::X16, 0x8000, 3)),
+        word(A::FloatCompare(Precision::Double, Fp::V0, Fp::V0)),
+        word(A::Select(Condition::Unordered, R::X9, R::X16, R::X9)),
+        word(A::AluImm(AluOp::Sub, R::X17, R::X16, 1, false)),
+        word(A::Alu(AluOp::SubFlags, R::Zr, R::X9, R::X17)),
+        word(A::Select(Condition::Equal, R::X9, R::X16, R::X9)),
+    ]);
+    // It spoils the flags, so a test after it is refused.
+    let after = [item, jcc(Cond::E, 0), here(0), ret()];
+    assert!(is_refused(&after, 1));
+}
+
+// ---- shared words
+
+fn sync(op: SyncOp, w: Width, reg: Reg) -> Item {
+    inst(Inst::Sync { op, w, mem: base(RDI, 0), reg })
+}
+
+#[test]
+fn a_load_acquires_and_the_others_exchange_add_and_compare_with_both() {
+    let items = [
+        sync(SyncOp::Load, Width::W64, RAX),
+        sync(SyncOp::Load, Width::W8, RAX),
+        sync(SyncOp::Swap, Width::W32, RAX),
+        sync(SyncOp::Add, Width::W16, RAX),
+        sync(SyncOp::CompareSwap, Width::W64, RDX),
+    ];
+    let got = assembled(&items, 0).expect("assembled");
+    let at = a64_assembler::Address { base: R::X0, offset: 0 };
+    assert!(got.list[0] == word(A::LoadAcquire(NW::Bits64, R::X9, at)));
+    assert!(got.list[1] == word(A::LoadAcquire(NW::Bits8, R::X9, at)));
+    assert!(got.list[2] == word(A::Atomic(AtomicOp::Swap, NW::Bits32, R::X9, R::X9, at)));
+    assert!(got.list[3] == word(A::Atomic(AtomicOp::FetchAdd, NW::Bits16, R::X9, R::X9, at)));
+    // The expected number is in `rax`, which gets the old one, and the new one is in `rdx`.
+    assert!(got.list[4] == word(A::Atomic(AtomicOp::CompareSwap, NW::Bits64, R::X9, R::X2, at)));
+}
+
+#[test]
+fn a_shared_word_at_an_offset_or_an_index_is_addressed_through_x17() {
+    let offset = inst(Inst::Sync { op: SyncOp::Load, w: Width::W64, mem: base(RDI, 24), reg: RAX });
+    let indexed = inst(Inst::Sync {
+        op: SyncOp::Swap,
+        w: Width::W64,
+        mem: Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 },
+        reg: RAX,
+    });
+    let got = assembled(&[offset, indexed], 0).expect("assembled");
+    assert!(got.list[0] == word(A::AluImm(AluOp::Add, R::X17, R::X0, 24, false)));
+    assert!(got.list[1] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::X17, offset: 0 })));
+    assert!(got.list[2] == word(A::AluShifted(AluOp::Add, R::X17, R::X0, R::X3, 3)));
+}
+
+#[test]
+fn a_shared_word_step_spoils_the_flags() {
+    let items = [ucomis(Float::F64), sync(SyncOp::Load, Width::W64, RAX), jcc(Cond::A, 0), here(0), ret()];
+    assert!(is_refused(&items, 1));
+}
+
+#[test]
+fn flags_that_nothing_reads_are_not_made() {
+    // `xor` sets no flag on AArch64, and `test` makes the zero and sign ones for it, if they are wanted.
+    let xor = op(Op::Alu { op: x64::AluOp::Xor, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let cmp = op(Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let unread = assembled(&[xor, cmp, ret()], 0).expect("assembled");
+    let read = assembled(&[xor, jcc(Cond::E, 0), here(0), ret()], 1).expect("assembled");
+    assert!(unread.sizes[0] == 1);
+    assert!(read.sizes[0] == 2);
+    // A test of what the `xor` leaves, where nothing reads it, is refused: the instruction before the test is
+    // what is wanted.
+    assert!(is_refused(&[xor, inst(Inst::Call { by: 0 }), jcc(Cond::E, 0), here(0), ret()], 1));
+}
+
+fn enter(size: u32, link: bool) -> Item {
+    Item::Enter { size, link }
+}
+
+fn leave(size: u32, link: bool) -> Item {
+    Item::Leave { size, link }
+}
+
+#[test]
+fn a_frame_is_made_and_unmade_with_x30_in_its_last_word() {
+    let got = assembled(&[enter(48, true), leave(48, true), ret()], 0).expect("assembled");
+    let at = a64_assembler::Address { base: R::Sp, offset: 40 };
+    assert!(got.list == vec![
+        word(A::AluImm(AluOp::Sub, R::Sp, R::Sp, 48, false)),
+        word(A::Store(NW::Bits64, at, R::X30)),
+        word(A::Load(NW::Bits64, R::X30, at)),
+        word(A::AluImm(AluOp::Add, R::Sp, R::Sp, 48, false)),
+        0xD65F_03C0,
+    ]);
+}
+
+#[test]
+fn a_frame_without_a_link_has_no_store_of_x30() {
+    let got = assembled(&[enter(32, false), leave(32, false), ret()], 0).expect("assembled");
+    assert!(got.list.len() == 3);
+    assert!(got.sizes == vec![1, 1, 1]);
+}
+
+#[test]
+fn a_large_frame_goes_through_x16_and_x17() {
+    // 70000 is more than 4095, so `sp` is lowered in two steps and moved, and the word at the top is
+    // reached through `x17`.
+    let got = assembled(&[enter(70000, true), ret()], 0).expect("assembled");
+    assert!(got.list[0] == word(A::AluImm(AluOp::Sub, R::X16, R::Sp, 17, true)));
+    assert!(got.list[1] == word(A::AluImm(AluOp::Sub, R::X16, R::X16, 368, false)));
+    assert!(got.list[2] == word(A::Mov(R::Sp, R::X16)));
+    assert!(got.list[3] == word(A::AluImm(AluOp::Add, R::X17, R::Sp, 17, true)));
+    assert!(got.list[4] == word(A::AluImm(AluOp::Add, R::X17, R::X17, 360, false)));
+    assert!(got.list[5] == word(A::Store(NW::Bits64, a64_assembler::Address { base: R::X17, offset: 0 }, R::X30)));
+    assert!(got.list.len() == 7);
+}
+
+#[test]
+fn a_frame_that_is_not_a_multiple_of_16_or_is_too_large_is_refused() {
+    assert!(is_refused(&[enter(40, true), ret()], 0));
+    assert!(is_refused(&[enter(1 << 31, false), ret()], 0));
+    assert!(is_refused(&[enter(0, true), ret()], 0));
+}
+
+#[test]
+fn a_frame_keeps_the_flags() {
+    let items = [ucomis(Float::F64), enter(32, true), jcc(Cond::A, 0), leave(32, true), here(0), ret()];
+    assert!(assembled(&items, 1).is_ok());
+}
+
+// ---- labels that only later code reaches
+
+#[test]
+fn a_division_in_a_block_that_a_later_jump_reaches_knows_that_rdx_is_the_sign() {
+    // The first round has no way into label 1 yet: only the second knows what `rdx` holds there.
+    let items = [
+        op(Op::Cdq { s: Size::S64 }),
+        jmp(1),
+        here(0),
+        op(Op::Wide { op: WideOp::Idiv, s: Size::S64, src: Rm::Reg { reg: RCX } }),
+        ret(),
+        here(1),
+        jmp(0),
+    ];
+    assert!(!is_refused(&items, 2));
+}
+
+#[test]
+fn a_division_of_a_signed_pair_is_refused() {
+    let items = [op(Op::Wide { op: WideOp::Idiv, s: Size::S64, src: Rm::Reg { reg: RCX } }), ret()];
+    assert!(is_refused(&items, 0));
+}
+
+// ---- blocks reached after different instructions have set the flags
+
+const CONDS: [Cond; 16] = [
+    Cond::O, Cond::No, Cond::B, Cond::Ae, Cond::E, Cond::Ne, Cond::Be, Cond::A,
+    Cond::S, Cond::Ns, Cond::P, Cond::Np, Cond::L, Cond::Ge, Cond::Le, Cond::G,
+];
+
+/// Whether `cond` reads only `ZF`, `SF` and `OF`.
+fn is_signed(cond: Cond) -> bool {
+    matches!(
+        cond,
+        Cond::O | Cond::No | Cond::E | Cond::Ne | Cond::S | Cond::Ns | Cond::L | Cond::Ge | Cond::Le | Cond::G
+    )
+}
+
+fn reads_zero_or_sign(cond: Cond) -> bool {
+    matches!(cond, Cond::E | Cond::Ne | Cond::S | Cond::Ns)
+}
+
+/// After `cmp`, `add`, a logic instruction or `inc`, which keep `Z`, `N` and `V` alike.
+fn keeps_three(f: Flags) -> bool {
+    matches!(f, Flags::Subtracted | Flags::Added | Flags::Logical | Flags::NoCarry)
+}
+
+/// Where `a` and `b` meet, exactly the conditions that both answer the same way are kept: no carry
+/// between any two, no overflow after a shift, and nothing with `ucomis`, `mul` or `bt`.
+fn check_meet(a: Flags, b: Flags) {
+    let three = keeps_three(a) && keeps_three(b);
+    let two = (keeps_three(a) || a == Flags::Result) && (keeps_three(b) || b == Flags::Result);
+    for k in 0..16 {
+        let cond = CONDS[k];
+        let kept = if three { is_signed(cond) } else { two && reads_zero_or_sign(cond) };
+        assert!(test_of(meet(a, b), cond).is_ok() == kept);
+    }
+}
+
+fn check_meets(a: Flags) {
+    let all = [
+        Flags::Unknown, Flags::Subtracted, Flags::Added, Flags::Logical, Flags::NoCarry, Flags::Result,
+        Flags::Floats, Flags::Product, Flags::Carried,
+    ];
+    for k in 0..9 {
+        if all[k] != a {
+            check_meet(a, all[k]);
+            check_meet(all[k], a);
+        }
+    }
+}
+
+#[test]
+fn the_meet_of_a_compare_refuses_what_the_other_way_answers_otherwise() {
+    check_meets(Flags::Subtracted);
+}
+
+#[test]
+fn the_meet_of_an_addition_refuses_what_the_other_way_answers_otherwise() {
+    check_meets(Flags::Added);
+}
+
+#[test]
+fn the_meet_of_a_logic_instruction_refuses_what_the_other_way_answers_otherwise() {
+    check_meets(Flags::Logical);
+}
+
+#[test]
+fn the_meet_of_an_increment_refuses_what_the_other_way_answers_otherwise() {
+    check_meets(Flags::NoCarry);
+}
+
+#[test]
+fn the_meet_of_a_shift_refuses_what_the_other_way_answers_otherwise() {
+    check_meets(Flags::Result);
+}
+
+#[test]
+fn the_meet_of_a_float_comparison_is_nothing() {
+    check_meets(Flags::Floats);
+}
+
+#[test]
+fn the_meet_of_a_product_is_nothing() {
+    check_meets(Flags::Product);
+}
+
+#[test]
+fn the_meet_of_a_bit_test_is_nothing() {
+    check_meets(Flags::Carried);
+}
+
+#[test]
+fn the_meet_of_unknown_flags_is_nothing() {
+    check_meets(Flags::Unknown);
+}
+
+/// Label 1 is reached after a `cmp` and after a `test`, which leave `C` differently.
+fn after_a_cmp_or_a_test(cond: Cond) -> [Item; 9] {
+    let cmp = Op::AluImm { op: XAlu::Cmp, dst: Rm::Reg { reg: RCX }, imm: Imm::I32 { bits: 3 } };
+    let test = Op::Test { w: Width::W64, a: Rm::Reg { reg: RDX }, b: RDX };
+    [op(cmp), jcc(Cond::E, 0), op(cmp), jmp(1), here(0), op(test), here(1), jcc(cond, 2), here(2)]
+}
+
+#[test]
+fn a_block_after_a_compare_or_a_test_can_ask_which_is_less() {
+    assert!(!is_refused(&after_a_cmp_or_a_test(Cond::L), 3));
+}
+
+#[test]
+fn a_block_after_a_compare_or_a_test_cannot_ask_about_the_carry() {
+    assert!(is_refused(&after_a_cmp_or_a_test(Cond::B), 3));
+}

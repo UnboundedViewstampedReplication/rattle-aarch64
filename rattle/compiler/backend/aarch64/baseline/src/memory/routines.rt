@@ -1,0 +1,665 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The routines that copy, fill and compare `x2` bytes at `x0`. They change only `x9`, `x3`, `x2`,
+//! `x1`, `x0`, `x16` and `x17`, which are `rax`, `rcx`, `rdx`, `rsi` and `rdi` of the x86-64 routines,
+//! and the two scratch registers.
+//!
+//! A wide piece is 32 bytes, in `x9`, `x3`, `x16` and `x17`. There are no vector registers in it.
+
+ghost { from Rattle.a64_small.specs.Core64 use byte_count };
+ghost { from Rattle.a64_assembler.specs.Sequences use part };
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends, Fragment, Meets, empty };
+ghost { from Rattle.a64_assembler.specs.Labels use AllFar, IsComplete, IsMade, SettlesWithin };
+ghost { from Rattle.a64_assembler.specs.Encoding use sp_fits, zero_fits };
+ghost { from Rattle.x64_backend.specs.Routines use Reachable, piece_of, way_of };
+ghost { use Rattle.x64_refinement.specs.Internal.Memory.Routines as spec };
+ghost { from native.List use length };
+
+use a64_assembler::Instruction::*;
+use a64_assembler::Register::*;
+use a64_assembler::{
+    Address, AluOp, Assembler, BitsOp, Condition, Label, MulOp, PairMode, Register, RelativeOp,
+    ShiftOp, Width,
+};
+use object::Code;
+
+#[derive(Clone, Copy)]
+pub enum Way {
+    Up,
+    Down,
+    Fill,
+}
+
+/// What one step moves: a word's low bytes through `x9`, or 32 bytes.
+#[derive(Clone, Copy)]
+pub enum Piece {
+    Narrow(Width),
+    Wide,
+}
+
+fn at(base: Register, offset: i32) -> Address
+    ensures { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}
+
+/// The code of a routine, which is short enough for any jump in it. An instruction that doesn't fit
+/// would be a bug here, so it ends in an undefined instruction instead of a half-made routine.
+fn finish_short<level l>(asm: &Assembler) -> Code
+where
+    l >= 1,
+    logic l
+    requires complete { IsComplete asm.now }
+    requires sound { asm.now.failed ≡ false }
+    requires far { AllFar asm.now }
+    requires short { length asm.now.code.bytes < 134217728 }
+    ensures meets {
+        (fragment : Fragment) → Appends empty asm.now fragment → Meets result fragment
+    }
+{
+    match asm.finish() {
+        Ok(code) => code,
+        Err(_) => {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+            Code::new(bytes, Vec::new())
+        }
+    }
+}
+
+/// The part of 16 bits at this index, from the lowest.
+fn part(value: u64, index: u32) -> u64
+    requires { index < 4 }
+    ensures { result ≡ part value index }
+{
+    (value >> (16 * index)) & 0xFFFF
+}
+
+/// Puts a number in a register with a `movz` or a `movn` and as many `movk` as the number needs, as
+/// the runtime's `ops::constant` does.
+fn load_constant(asm: &mut Assembler, to: Register, value: u64)
+    requires register { zero_fits to ≡ true }
+    ensures appends { Appends asm.old asm.new (spec.LoadConstant to value) }
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let mut zeros: u32 = 0;
+    let mut ones: u32 = 0;
+    let mut index: u32 = 0;
+    while index < 4 {
+        if part(value, index) == 0 {
+            zeros += 1;
+        }
+        if part(value, index) == 0xFFFF {
+            ones += 1;
+        }
+        index += 1;
+    }
+
+    // The parts that the first instruction leaves as they are, which are ones for a `movn`.
+    let background: u64 = if ones > zeros { 0xFFFF } else { 0 };
+    let mut first: u32 = 0;
+    index = 4;
+    while index > 0 {
+        index -= 1;
+        if part(value, index) != background {
+            first = index;
+        }
+    }
+    if background == 0 {
+        asm.emit(MovZero(to, part(value, first) as u16, first as u8));
+    } else {
+        asm.emit(MovNot(to, (part(value, first) ^ 0xFFFF) as u16, first as u8));
+    }
+    index = first + 1;
+    while index < 4 {
+        if part(value, index) != background {
+            asm.emit(MovKeep(to, part(value, index) as u16, index as u8));
+        }
+        index += 1;
+    }
+}
+
+/// Sets the flags as `register` less a number.
+fn compare_with(asm: &mut Assembler, register: Register, number: u32)
+    requires register { (sp_fits register ≡ true) × (zero_fits register ≡ true) }
+    ensures appends { Appends asm.old asm.new (spec.CompareWith register number) }
+    ensures settles { SettlesWithin asm.old asm.new 20 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    if number < 4096 {
+        asm.emit(AluImm(AluOp::SubFlags, Zr, register, number as u16, false));
+    } else if number % 4096 == 0 && number / 4096 < 4096 {
+        asm.emit(AluImm(AluOp::SubFlags, Zr, register, (number / 4096) as u16, true));
+    } else {
+        load_constant(asm, X16, number as u64);
+        asm.emit(Alu(AluOp::SubFlags, Zr, register, X16));
+    }
+}
+
+/// The code of `Runtime::Copy`, which copies from `x1`. It goes downward if the destination starts
+/// inside the source.
+pub fn copy_routine() -> Code
+    ensures { Meets result spec.CopyRoutine }
+{
+    let mut asm = Assembler::new();
+    let down = asm.new_label();
+    let to_down = down.label();
+
+    few_bytes(&mut asm);
+    asm.emit(Alu(AluOp::Sub, X9, X0, X1));
+    asm.emit(Alu(AluOp::SubFlags, Zr, X9, X2));
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_down);
+    all_bytes(&mut asm, Way::Up);
+
+    asm.bind(down);
+    asm.emit(Alu(AluOp::Add, X0, X0, X2));
+    asm.emit(Alu(AluOp::Add, X1, X1, X2));
+    all_bytes(&mut asm, Way::Down);
+
+    finish_short(&asm)
+}
+
+/// The code of `Runtime::Fill`. The byte is in `x1`, and has no other bits.
+pub fn fill_routine() -> Code
+    ensures { Meets result spec.FillRoutine }
+{
+    let mut asm = Assembler::new();
+
+    load_constant(&mut asm, X16, 0x0101_0101_0101_0101);
+    asm.emit(Mul(MulOp::Multiply, X9, X16, X1));
+    all_bytes(&mut asm, Way::Fill);
+
+    finish_short(&asm)
+}
+
+/// The code of `Runtime::Compare`, which compares with the bytes at `x1`. What differs is compared
+/// again in smaller parts.
+pub fn compare_routine() -> Code
+    ensures { Meets result spec.CompareRoutine }
+{
+    let mut asm = Assembler::new();
+    let blocks = asm.new_label();
+    let to_blocks = blocks.label();
+    let words = asm.new_label();
+    let to_words = words.label();
+    let differ = asm.new_label();
+    let to_differ = differ.label();
+    let many = asm.new_label();
+    let to_many = many.label();
+
+    if_block_fits(&mut asm, to_many);
+    asm.bind(words);
+    while_equal(&mut asm, to_differ);
+    once_equal(&mut asm, Width::Bits32, 4, to_differ);
+    once_equal(&mut asm, Width::Bits16, 2, to_differ);
+    once_equal(&mut asm, Width::Bits8, 1, to_differ);
+    asm.emit(MovZero(X9, 0, 0));
+    asm.emit(Ret);
+
+    asm.bind(differ);
+    differing_bytes(&mut asm);
+    order_words(&mut asm);
+    asm.emit(Ret);
+
+    // Most comparisons are short, so this is out of their way.
+    asm.bind(many);
+    pass_many(&mut asm);
+    asm.bind(blocks);
+    pass_block(&mut asm, to_words);
+    if_block_fits(&mut asm, to_blocks);
+    asm.jump(RelativeOp::Branch, to_words);
+
+    finish_short(&asm)
+}
+
+/// Goes past four blocks a turn, until they differ. It leaves one.
+fn pass_many(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.PassMany }
+    ensures settles { SettlesWithin asm.old asm.new 292 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let few = asm.new_label();
+    let to_few = few.label();
+    let start = asm.new_label();
+    let to_start = start.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    compare_with(asm, X2, 160);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_few);
+    asm.bind(start);
+    pass_four(asm, to_done);
+    compare_with(asm, X2, 160);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_start);
+    asm.bind(done);
+    asm.bind(few);
+}
+
+fn pass_four(asm: &mut Assembler, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (spec.PassFour to) }
+    ensures settles { SettlesWithin asm.old asm.new 236 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    unless_same(asm, 0, to);
+    unless_same(asm, 32, to);
+    unless_same(asm, 64, to);
+    unless_same(asm, 96, to);
+    advance(asm, Way::Up, 128);
+}
+
+/// Jumps if the 32 bytes this far on differ. It combines the differences of the four words in `x9`.
+fn unless_same(asm: &mut Assembler, ahead: u8, to: Label)
+    requires { IsMade asm.old to }
+    requires near { (ahead ≤ 96) × (ahead % 8 ≡ 0) }
+    ensures appends { Appends asm.old asm.new (spec.UnlessSame ahead to) }
+    ensures settles { SettlesWithin asm.old asm.new 56 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let ahead = ahead as i32;
+
+    asm.emit(LoadPair(PairMode::Offset, X9, X3, at(X0, ahead)));
+    asm.emit(LoadPair(PairMode::Offset, X16, X17, at(X1, ahead)));
+    asm.emit(Alu(AluOp::Xor, X9, X9, X16));
+    asm.emit(Alu(AluOp::Xor, X3, X3, X17));
+    asm.emit(Alu(AluOp::Or, X9, X9, X3));
+    asm.emit(LoadPair(PairMode::Offset, X3, X16, at(X0, ahead + 16)));
+    asm.emit(Load(Width::Bits64, X17, at(X1, ahead + 16)));
+    asm.emit(Alu(AluOp::Xor, X3, X3, X17));
+    asm.emit(Alu(AluOp::Or, X9, X9, X3));
+    asm.emit(Load(Width::Bits64, X17, at(X1, ahead + 24)));
+    asm.emit(Alu(AluOp::Xor, X16, X16, X17));
+    asm.emit(Alu(AluOp::Or, X9, X9, X16));
+    asm.jump(RelativeOp::BranchIfNonzero(X9), to);
+}
+
+/// A block is four words.
+fn if_block_fits(asm: &mut Assembler, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (spec.IfBlockFits to) }
+    ensures settles { SettlesWithin asm.old asm.new 28 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    compare_with(asm, X2, 32);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to);
+}
+
+/// Jumps if the blocks differ, and else goes past them.
+fn pass_block(asm: &mut Assembler, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (spec.PassBlock to) }
+    ensures settles { SettlesWithin asm.old asm.new 92 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    unless_equal(asm, 0, to);
+    unless_equal(asm, 8, to);
+    unless_equal(asm, 16, to);
+    unless_equal(asm, 24, to);
+    advance(asm, Way::Up, 32);
+}
+
+/// Jumps if the words this far on differ.
+fn unless_equal(asm: &mut Assembler, ahead: u8, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (spec.UnlessEqual ahead to) }
+    ensures settles { SettlesWithin asm.old asm.new 20 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    asm.emit(Load(Width::Bits64, X9, at(X0, ahead as i32)));
+    asm.emit(Load(Width::Bits64, X3, at(X1, ahead as i32)));
+    asm.emit(Alu(AluOp::SubFlags, Zr, X9, X3));
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), to);
+}
+
+/// Returns if a word fits and all is equal. The last word overlaps those before it.
+fn while_equal(asm: &mut Assembler, differ: Label)
+    requires { IsMade asm.old differ }
+    ensures appends { Appends asm.old asm.new (spec.WhileEqual differ) }
+    ensures settles { SettlesWithin asm.old asm.new 124 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let start = asm.new_label();
+    let to_start = start.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.bind(start);
+    pass_equal(asm, Width::Bits64, 8, to_done, differ);
+    compare_with(asm, X2, 9);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_start);
+    last_word(asm, differ);
+    asm.emit(MovZero(X9, 0, 0));
+    asm.emit(Ret);
+    asm.bind(done);
+}
+
+fn last_word(asm: &mut Assembler, differ: Label)
+    requires { IsMade asm.old differ }
+    ensures appends { Appends asm.old asm.new (spec.LastWord differ) }
+    ensures settles { SettlesWithin asm.old asm.new 28 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    asm.emit(Alu(AluOp::Add, X0, X0, X2));
+    asm.emit(Alu(AluOp::Add, X1, X1, X2));
+    asm.emit(Load(Width::Bits64, X9, at(X0, -8)));
+    asm.emit(Load(Width::Bits64, X3, at(X1, -8)));
+    asm.emit(Alu(AluOp::SubFlags, Zr, X9, X3));
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), differ);
+}
+
+fn once_equal(asm: &mut Assembler, width: Width, bytes: u8, differ: Label)
+    requires fits { bytes ≡ byte_count width }
+    requires made { IsMade asm.old differ }
+    ensures appends { Appends asm.old asm.new (spec.OnceEqual width differ) }
+    ensures settles { SettlesWithin asm.old asm.new 60 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let short = asm.new_label();
+    let to_short = short.label();
+
+    pass_equal(asm, width, bytes, to_short, differ);
+    asm.bind(short);
+}
+
+/// Goes past a piece, unless none fits or it differs.
+fn pass_equal(asm: &mut Assembler, width: Width, bytes: u8, short: Label, differ: Label)
+    requires fits { bytes ≡ byte_count width }
+    requires made { IsMade asm.old short × IsMade asm.old differ }
+    ensures appends { Appends asm.old asm.new (spec.PassEqual width short differ) }
+    ensures settles { SettlesWithin asm.old asm.new 60 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    compare_with(asm, X2, bytes as u32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), short);
+    asm.emit(Load(width, X9, at(X0, 0)));
+    asm.emit(Load(width, X3, at(X1, 0)));
+    asm.emit(Alu(AluOp::SubFlags, Zr, X9, X3));
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), differ);
+    advance(asm, Way::Up, bytes);
+}
+
+/// Keeps the lowest bytes in which `x9` and `x3` differ. Their difference has its lowest bit there.
+/// The two bytes end up in `x9` and `x3`.
+fn differing_bytes(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.DifferingBytes }
+    ensures settles { SettlesWithin asm.old asm.new 44 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    asm.emit(Mov(X2, X3));
+    asm.emit(Alu(AluOp::Sub, X3, X3, X9));
+    asm.emit(Bits(BitsOp::ReverseBits, X3, X3));
+    asm.emit(Bits(BitsOp::LeadingZeros, X3, X3));
+    asm.emit(ShiftImm(ShiftOp::Right, X3, X3, 3));
+    asm.emit(ShiftImm(ShiftOp::Left, X3, X3, 3));
+    asm.emit(Shift(ShiftOp::Right, X9, X9, X3));
+    asm.emit(Shift(ShiftOp::Right, X2, X2, X3));
+    asm.emit(ZeroExtend(X9, X9, Width::Bits8));
+    asm.emit(ZeroExtend(X2, X2, Width::Bits8));
+    asm.emit(Mov(X3, X2));
+}
+
+fn order_words(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.OrderWords }
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    asm.emit(Alu(AluOp::SubFlags, Zr, X9, X3));
+    asm.emit(Set(Condition::NotEqual, X9));
+    asm.emit(MovNot(X3, 0, 0));
+    asm.emit(Select(Condition::Below, X9, X3, X9));
+}
+
+/// Copies and returns, if there are at most 16 bytes.
+fn few_bytes(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.FewBytes }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let many = asm.new_label();
+    let to_many = many.label();
+
+    compare_with(asm, X2, 17);
+    asm.jump(RelativeOp::BranchIf(Condition::AboveOrEqual), to_many);
+    both_ends(asm, Width::Bits64, 8);
+    both_ends(asm, Width::Bits32, 4);
+    both_ends(asm, Width::Bits16, 2);
+    both_ends(asm, Width::Bits8, 1);
+    asm.emit(Ret);
+    asm.bind(many);
+}
+
+/// Copies a piece at each end and returns, if one fits. It reads both first, so they may overlap.
+fn both_ends(asm: &mut Assembler, width: Width, bytes: u8)
+    requires { bytes ≡ byte_count width }
+    ensures appends { Appends asm.old asm.new (spec.BothEnds width) }
+    ensures settles { SettlesWithin asm.old asm.new 56 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let fewer = asm.new_label();
+    let to_fewer = fewer.label();
+    let back = -(bytes as i32);
+
+    compare_with(asm, X2, bytes as u32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_fewer);
+    asm.emit(Load(width, X9, at(X1, 0)));
+    asm.emit(Alu(AluOp::Add, X1, X1, X2));
+    asm.emit(Load(width, X3, at(X1, back)));
+    asm.emit(Store(width, at(X0, 0), X9));
+    asm.emit(Alu(AluOp::Add, X0, X0, X2));
+    asm.emit(Store(width, at(X0, back), X3));
+    asm.emit(Ret);
+    asm.bind(fewer);
+}
+
+fn all_bytes(asm: &mut Assembler, way: Way)
+    ensures appends { Appends asm.old asm.new (spec.AllBytes (way_of way)) }
+    ensures settles { SettlesWithin asm.old asm.new 808 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    wide_pieces(asm, way);
+    while_fits(asm, way, Piece::Narrow(Width::Bits64), 8, 1);
+    while_fits(asm, way, Piece::Narrow(Width::Bits32), 4, 1);
+    while_fits(asm, way, Piece::Narrow(Width::Bits8), 1, 1);
+    asm.emit(Ret);
+}
+
+/// Leaves fewer than 32 bytes.
+fn wide_pieces(asm: &mut Assembler, way: Way)
+    ensures appends { Appends asm.old asm.new (spec.WidePieces (way_of way)) }
+    ensures settles { SettlesWithin asm.old asm.new 468 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let few = asm.new_label();
+    let to_few = few.label();
+
+    compare_with(asm, X2, 32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_few);
+    align(asm, way);
+    spread(asm, way);
+    while_fits(asm, way, Piece::Wide, 32, 4);
+    while_fits(asm, way, Piece::Wide, 32, 1);
+    asm.bind(few);
+}
+
+/// A wide store is slower across cache lines, so a long run first takes narrow steps. Going
+/// downward, some processors lose more than that if it costs the loads their alignment.
+fn align(asm: &mut Assembler, way: Way)
+    ensures appends { Appends asm.old asm.new (spec.Align (way_of way)) }
+    ensures settles { SettlesWithin asm.old asm.new 204 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let Way::Down = way else {
+        return align_long(asm, way);
+    };
+    let skip = asm.new_label();
+    let to_skip = skip.label();
+
+    asm.emit(MovZero(X16, 31, 0));
+    asm.emit(Alu(AluOp::AndFlags, Zr, X1, X16));
+    asm.jump(RelativeOp::BranchIf(Condition::Equal), to_skip);
+    align_long(asm, way);
+    asm.bind(skip);
+}
+
+fn align_long(asm: &mut Assembler, way: Way)
+    ensures appends { Appends asm.old asm.new (spec.AlignLong (way_of way)) }
+    ensures settles { SettlesWithin asm.old asm.new 188 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let short = asm.new_label();
+    let to_short = short.label();
+
+    compare_with(asm, X2, 4096);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_short);
+    until_aligned(asm, way, Width::Bits8, 1, 7);
+    until_aligned(asm, way, Width::Bits64, 8, 31);
+    asm.bind(short);
+}
+
+fn until_aligned(asm: &mut Assembler, way: Way, width: Width, bytes: u8, mask: u8)
+    requires { bytes ≡ byte_count width }
+    ensures appends { Appends asm.old asm.new (spec.UntilAligned (way_of way) width mask) }
+    ensures settles { SettlesWithin asm.old asm.new 80 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let start = asm.new_label();
+    let to_start = start.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.bind(start);
+    compare_with(asm, X2, bytes as u32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_done);
+    asm.emit(MovZero(X16, mask as u16, 0));
+    asm.emit(Alu(AluOp::AndFlags, Zr, X0, X16));
+    asm.jump(RelativeOp::BranchIf(Condition::Equal), to_done);
+    step(asm, way, Piece::Narrow(width), bytes, 0);
+    advance(asm, way, bytes);
+    asm.jump(RelativeOp::Branch, to_start);
+    asm.bind(done);
+}
+
+/// A wide fill stores the same four words each time, so they are filled once.
+fn spread(asm: &mut Assembler, way: Way)
+    ensures appends { Appends asm.old asm.new (spec.Spread (way_of way)) }
+    ensures settles { SettlesWithin asm.old asm.new 12 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    if let Way::Fill = way {
+        asm.emit(Mov(X3, X9));
+        asm.emit(Mov(X16, X9));
+        asm.emit(Mov(X17, X9));
+    }
+}
+
+/// A turn takes `count` steps.
+fn while_fits(asm: &mut Assembler, way: Way, piece: Piece, bytes: u8, count: u8)
+    requires fits { bytes ≡ spec.piece_bytes (piece_of piece) }
+    requires count { (count ≡ 1) ⊎ (count ≡ 4) }
+    ensures appends { Appends asm.old asm.new (spec.WhileFits (way_of way) (piece_of piece) count) }
+    ensures settles { SettlesWithin asm.old asm.new 112 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let start = asm.new_label();
+    let to_start = start.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let total = count * bytes;
+
+    asm.bind(start);
+    compare_with(asm, X2, total as u32);
+    asm.jump(RelativeOp::BranchIf(Condition::Below), to_done);
+    steps(asm, way, piece, bytes, count);
+    advance(asm, way, total);
+    asm.jump(RelativeOp::Branch, to_start);
+    asm.bind(done);
+}
+
+fn steps(asm: &mut Assembler, way: Way, piece: Piece, bytes: u8, count: u8)
+    requires fits { bytes ≡ spec.piece_bytes (piece_of piece) }
+    requires count { (count ≡ 1) ⊎ (count ≡ 4) }
+    ensures appends { Appends asm.old asm.new (spec.Steps (way_of way) (piece_of piece) count 0) }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    step(asm, way, piece, bytes, 0);
+    if count == 4 {
+        step(asm, way, piece, bytes, bytes);
+        step(asm, way, piece, bytes, 2 * bytes);
+        step(asm, way, piece, bytes, 3 * bytes);
+    }
+}
+
+/// It comes after `done` bytes of the turn.
+fn step(asm: &mut Assembler, way: Way, piece: Piece, bytes: u8, done: u8)
+    requires fits { bytes ≡ spec.piece_bytes (piece_of piece) }
+    requires near { (done ≤ 96) × (piece_of piece ≡ spec.wide → done % 8 ≡ 0) }
+    ensures appends { Appends asm.old asm.new (spec.Step (way_of way) (piece_of piece) done) }
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let (ahead, back) = (done as i32, -(done as i32 + bytes as i32));
+    match way {
+        Way::Up => {
+            read(asm, piece, at(X1, ahead));
+            write(asm, piece, at(X0, ahead));
+        }
+        Way::Down => {
+            read(asm, piece, at(X1, back));
+            write(asm, piece, at(X0, back));
+        }
+        Way::Fill => write(asm, piece, at(X0, ahead)),
+    }
+}
+
+fn read(asm: &mut Assembler, piece: Piece, from: Address)
+    requires reaches { Reachable piece from }
+    ensures appends { Appends asm.old asm.new (spec.ReadPiece (piece_of piece) from) }
+    ensures settles { SettlesWithin asm.old asm.new 8 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    match piece {
+        Piece::Narrow(width) => asm.emit(Load(width, X9, from)),
+        Piece::Wide => {
+            asm.emit(LoadPair(PairMode::Offset, X9, X3, from));
+            asm.emit(LoadPair(PairMode::Offset, X16, X17, at(from.base, from.offset + 16)));
+        }
+    }
+}
+
+fn write(asm: &mut Assembler, piece: Piece, to: Address)
+    requires reaches { Reachable piece to }
+    ensures appends { Appends asm.old asm.new (spec.WritePiece (piece_of piece) to) }
+    ensures settles { SettlesWithin asm.old asm.new 8 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    match piece {
+        Piece::Narrow(width) => asm.emit(Store(width, to, X9)),
+        Piece::Wide => {
+            asm.emit(StorePair(PairMode::Offset, X9, X3, to));
+            asm.emit(StorePair(PairMode::Offset, X16, X17, at(to.base, to.offset + 16)));
+        }
+    }
+}
+
+fn advance(asm: &mut Assembler, way: Way, bytes: u8)
+    ensures appends { Appends asm.old asm.new (spec.Advance (way_of way) bytes) }
+    ensures settles { SettlesWithin asm.old asm.new 12 }
+    ensures sound { asm.new.failed ≡ asm.old.failed }
+{
+    let bytes = bytes as u16;
+    match way {
+        Way::Up => {
+            asm.emit(AluImm(AluOp::Add, X0, X0, bytes, false));
+            asm.emit(AluImm(AluOp::Add, X1, X1, bytes, false));
+        }
+        Way::Down => {
+            asm.emit(AluImm(AluOp::Sub, X0, X0, bytes, false));
+            asm.emit(AluImm(AluOp::Sub, X1, X1, bytes, false));
+        }
+        Way::Fill => asm.emit(AluImm(AluOp::Add, X0, X0, bytes, false)),
+    }
+    asm.emit(AluImm(AluOp::Sub, X2, X2, bytes, false));
+}

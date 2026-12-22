@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 # The steps of ../bootstrap.sh. A crate is named by its Bazel label, without the leading slashes.
 #
 # Each compiler runs under $RUN_UNDER, if that is set. That has to let it write only to its stage's folder,
@@ -12,7 +12,18 @@ export RUSTFLAGS RUSTC_WRAPPER=$PWD/bootstrap/for-musl.sh
 unset CARGO_ENCODED_RUSTFLAGS
 # These would choose another antt, or other limits than the compiler's.
 unset ANTT TIME MAX_TYPE_DEPTH SEARCH_DEPTH MAX_MACRO_DEPTH
-musl=x86_64-unknown-linux-musl
+
+# Each compiler emits code for the machine that it runs on, so the build follows its host. On AArch64 that
+# is the backend of compiler/backend/aarch64 (see overlay), the AArch64 stage-0 backend for stage 1, and
+# AArch64 images. RATTLE_MUSL, which for-musl.sh also reads, is the triple of the host's musl.
+case $(uname -m) in
+  aarch64 | arm64) host=aarch64 ;;
+  *) host=x86_64 ;;
+esac
+export RATTLE_BACKEND=${RATTLE_BACKEND:-$host}
+[ "$RATTLE_BACKEND" = "$host" ] || { echo "error: RATTLE_BACKEND=$RATTLE_BACKEND needs a host of that machine, not $host" >&2; exit 1; }
+export RATTLE_MUSL=${RATTLE_MUSL:-$host-unknown-linux-musl}
+musl=$RATTLE_MUSL
 workspace=build/cargo/image
 image=build/cargo/$musl/release/image
 
@@ -25,9 +36,22 @@ root() {
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
+# With RATTLE_BACKEND=aarch64 a crate whose folder compiler/backend/aarch64/overlay lists is replaced by
+# its AArch64 twin, which has the same name and the same public items.
+overlay() {
+  local twin=
+  [ "${RATTLE_BACKEND:-x86_64}" != aarch64 ] ||
+    twin=$(awk -v folder="${1%:*}" '!/^#/ && $1 == folder { print $2 }' compiler/backend/aarch64/overlay)
+  [ -z "$twin" ] || [ -e "${twin%:*}/BUILD.bazel" ] || twin=
+  echo "${twin:-$1}"
+}
+
 dependencies() {
+  local dependency
   [ "$1" = library/core ] || echo library/core
-  sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"
+  for dependency in $(sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"); do
+    overlay "$dependency"
+  done
 }
 
 # Lists a crate and all those below it, each after its dependencies.
@@ -41,7 +65,7 @@ crates() (
     done
     echo "$1"
   }
-  visit "$1"
+  visit "$(overlay "$1")"
 )
 
 # Fails if Cargo has put into this lock file a crate from outside that antt's lacks.
@@ -68,6 +92,8 @@ generate_sources() {
     cat compiler/backend/abi/tables/listings/line.rt
     antt nf --whole --no-cache compiler/backend/abi/tables/assembly/src/Print.antt text | tr -d '"'
   } > build/compiler/backend/abi/tables/listings/src/lib.rt
+  # The AArch64 twin of the tables has listings of its own.
+  [ "${RATTLE_BACKEND:-x86_64}" != aarch64 ] || compiler/backend/aarch64/tables/generate.sh
   hash_logic | compiler/proving/logic-hashes/quote.sh > build/compiler/proving/logic-hashes/src/lib.rt
   hash_compiler | compiler/cli/source-hash/quote.sh > build/compiler/cli/source-hash/src/lib.rt
 }
@@ -225,7 +251,7 @@ build_image() {
   require_plain_files build/stage2/{antt.shims,rattle.imports}
   cp build/stage2/{antt.shims,rattle.imports} $workspace
   env -i -C ../antt PATH="$PATH" HOME="$HOME" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} ${RUSTUP_HOME:+"RUSTUP_HOME=$RUSTUP_HOME"} \
-    RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" \
+    RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" RATTLE_MUSL="$RATTLE_MUSL" \
     cargo rustc --release --offline --target $musl --target-dir "$CARGO_TARGET_DIR" \
     --manifest-path "$PWD/$workspace/Cargo.toml" --bin image -- -Lnative=. -Clink-arg=--build-id=sha1
   require_same_crates $workspace/Cargo.lock

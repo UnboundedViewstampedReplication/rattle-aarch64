@@ -1,0 +1,171 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a function's words lie on the stack, and the code that makes and unmakes the frame.
+//!
+//! `sp` is a multiple of 16 at every instruction, and the return address is in `x30`, not on the
+//! stack. A function with a frame lowers `sp` by `size` as it starts. The words come in this order
+//! from `sp` up:
+//!
+//! - the outgoing words, one for each word of a call's arguments that travels on the stack,
+//! - the area,
+//! - the cells of the vector registers, 16 bytes each,
+//! - the cells of the other registers, 8 bytes each,
+//! - at `top`, the word where `x30` is kept, if the function calls,
+//! - at `size`, the caller's words: the incoming word `nth` is at `size + 8 * nth`, which is where
+//!   `sp` found it as the function started.
+//!
+//! `size` is `top + 8`, so `top` is 8 past a multiple of 16. A function that calls nothing and has no
+//! cells, area or outgoing words has no frame: `size` is 0 and `incoming` is `8 * nth`.
+
+use crate::emit;
+use ids::{FNS, FnId, Signatures};
+use machine::{Reg, Vreg};
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst};
+use x64::{Mem, RSP};
+use x64_asm::{Code, Item};
+
+/// The bytes of a vector register that a cell holds.
+const SPAN: u32 = 16;
+
+/// Distances from `sp` as it is in the body.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub vectors: u32,
+    pub cells: u32,
+    /// Where the cells end, and `x30` is kept if `link` says so.
+    pub top: u32,
+    /// How far below `sp` as it came the body's `sp` is. A multiple of 16.
+    pub size: u32,
+    /// The function calls something, so it keeps `x30`.
+    pub link: bool,
+}
+
+#[derive(Drop)]
+pub enum Fitted {
+    Frame { frame: Frame },
+    TooLarge,
+}
+
+/// Every distance from `sp` fits 31 bits.
+const MAX_FRAME: u64 = i32::MAX as u64 - 64;
+
+/// Whether the function has a call that is not written in line, which sets `x30`.
+fn calls(f: &Func, sigs: &Signatures) -> bool {
+    for i in 0..f.ninsts {
+        if let Inst::Call { callee } = f.insts[i] {
+            if !sigs.of[callee.id as usize % FNS].in_line {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `top`, or 8 more where `sp` in the body would not be a multiple of 16.
+fn aligned_top(top: u64) -> u64 {
+    if top % 16 == 8 { top } else { top + 8 }
+}
+
+/// Where the vector cells start: at a multiple of 16 if there are any, so that no cell lies over two
+/// lines or two pages.
+fn vectors_at(f: &Func, below: u64) -> u64 {
+    if f.nxmms > FIRST_VIRTUAL {
+        (below + f.area as u64 + 15) / 16 * 16
+    } else {
+        below + f.area as u64
+    }
+}
+
+pub fn fit(f: &Func, sigs: &Signatures, incoming: u32) -> Fitted {
+    let below = 8 * f.outgoing as u64;
+    let vectors = vectors_at(f, below);
+    let cells = (vectors + SPAN as u64 * (f.nxmms - FIRST_VIRTUAL) as u64 + 7) / 8 * 8;
+    let end = cells + 8 * (f.nregs - FIRST_VIRTUAL) as u64;
+    let link = calls(f, sigs);
+    let (top, size) = if end == 0 && !link {
+        (0, 0)
+    } else {
+        let top = aligned_top(end);
+        (top, top + 8)
+    };
+    if size + 8 * incoming as u64 > MAX_FRAME {
+        return Fitted::TooLarge;
+    }
+    Fitted::Frame {
+        frame: Frame {
+            vectors: vectors as u32,
+            cells: cells as u32,
+            top: top as u32,
+            size: size as u32,
+            link,
+        },
+    }
+}
+
+fn at(disp: u32) -> Mem {
+    Mem::Base {
+        base: RSP,
+        disp: disp as i32,
+    }
+}
+
+impl Frame {
+    pub fn cell(self, reg: Reg) -> Mem {
+        at(self.cells + 8 * (reg.n - FIRST_VIRTUAL))
+    }
+
+    pub fn xmm_cell(self, xmm: Vreg) -> Mem {
+        at(self.vectors + SPAN * (xmm.n - FIRST_VIRTUAL))
+    }
+
+    pub fn incoming(self, nth: u32) -> Mem {
+        at(self.size + 8 * nth)
+    }
+
+    /// How far below `sp` as it came the function takes the stack. The stack's limit is checked
+    /// against that.
+    pub fn extent(self) -> u32 {
+        self.size
+    }
+
+    /// Nothing touches the frame's pages in order, since the frame is compared with the stack's limit.
+    pub fn enter(self, out: &mut Code) {
+        if self.size > 0 {
+            emit::push(
+                out,
+                Item::Enter {
+                    size: self.size,
+                    link: self.link,
+                },
+            );
+        }
+    }
+
+    fn unmake(self, out: &mut Code) {
+        if self.size > 0 {
+            emit::push(
+                out,
+                Item::Leave {
+                    size: self.size,
+                    link: self.link,
+                },
+            );
+        }
+    }
+
+    pub fn leave(self, out: &mut Code) {
+        self.unmake(out);
+        emit::push_inst(out, x64::Inst::Ret);
+    }
+
+    /// Leaves by a jump to `callee`, which finds the stack as this function found it.
+    pub fn leave_for(self, callee: FnId, out: &mut Code) {
+        self.unmake(out);
+        emit::push(out, Item::Tail { callee });
+    }
+}
+
+pub fn outgoing(nth: u32) -> Mem {
+    at(8 * nth)
+}

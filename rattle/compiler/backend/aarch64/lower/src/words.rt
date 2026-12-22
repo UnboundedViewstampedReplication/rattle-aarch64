@@ -1,0 +1,98 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Numbers and offsets. `load_word` and `add_offset` are those of the baseline's emit layer, which
+//! this crate doesn't depend on. None of these touches the flags.
+
+use crate::regs::{ADDRESS, SCRATCH, is_sp, same};
+use a64_assembler::{Address as Place, Assembler, AluOp as Machine, Instruction as A, Register as Phys, Width as Access, encode};
+
+fn chunk(word: u64, index: u32) -> u16 {
+    ((word >> (16 * index)) & 0xFFFF) as u16
+}
+
+/// Puts a number in a register: `movz` or `movn`, whichever leaves fewer `movk`s.
+pub fn load_word(asm: &mut Assembler, to: Phys, word: u64) {
+    let mut zeros = 0u32;
+    let mut ones = 0u32;
+    for index in 0..4u32 {
+        if chunk(word, index) == 0 {
+            zeros += 1;
+        }
+        if chunk(word, index) == 0xFFFF {
+            ones += 1;
+        }
+    }
+    let usual: u16 = if ones > zeros { 0xFFFF } else { 0 };
+
+    // The first chunk that isn't the usual one starts it, or the lowest chunk if all are.
+    let mut first = 0u32;
+    let mut index = 4u32;
+    while index > 0 {
+        index -= 1;
+        if chunk(word, index) != usual {
+            first = index;
+        }
+    }
+    if usual == 0 {
+        asm.emit(A::MovZero(to, chunk(word, first), first as u8));
+    } else {
+        asm.emit(A::MovNot(to, 0xFFFF - chunk(word, first), first as u8));
+    }
+    for index in 0..4u32 {
+        if index != first && chunk(word, index) != usual {
+            asm.emit(A::MovKeep(to, chunk(word, index), index as u8));
+        }
+    }
+}
+
+/// `to = base + delta`, without touching the flags. It may use `x16` and `x17`.
+pub fn add_offset(asm: &mut Assembler, to: Phys, base: Phys, delta: i64) {
+    if delta == 0 {
+        if !same(to, base) {
+            asm.emit(A::Mov(to, base));
+        }
+        return;
+    }
+    let adding = delta > 0;
+    let magnitude: u64 = if adding { delta as u64 } else { (0 - delta) as u64 };
+    let machine = if adding { Machine::Add } else { Machine::Sub };
+
+    if magnitude < 4096 {
+        asm.emit(A::AluImm(machine, to, base, magnitude as u16, false));
+        return;
+    }
+    // The stack pointer is never half done: the sum is made in `x16` and moved.
+    let via = if is_sp(to) { SCRATCH } else { to };
+    if magnitude < (1 << 24) {
+        let high = (magnitude >> 12) as u16;
+        let low = (magnitude & 0xFFF) as u16;
+        if low == 0 {
+            asm.emit(A::AluImm(machine, to, base, high, true));
+            return;
+        }
+        asm.emit(A::AluImm(machine, via, base, high, true));
+        asm.emit(A::AluImm(machine, via, via, low, false));
+    } else {
+        load_word(asm, SCRATCH, magnitude);
+        let from = if is_sp(base) {
+            asm.emit(A::Mov(ADDRESS, Phys::Sp));
+            ADDRESS
+        } else {
+            base
+        };
+        asm.emit(A::Alu(machine, via, from, SCRATCH));
+    }
+    if is_sp(to) {
+        asm.emit(A::Mov(Phys::Sp, SCRATCH));
+    }
+}
+
+/// An address that a load or a store of this width can name: this one, or `x17` with the sum.
+pub fn reach(asm: &mut Assembler, width: Access, at: Place) -> Place {
+    if encode(A::Load(width, Phys::X0, at)).is_some() {
+        return at;
+    }
+    add_offset(asm, ADDRESS, at.base, at.offset as i64);
+    Place { base: ADDRESS, offset: 0 }
+}

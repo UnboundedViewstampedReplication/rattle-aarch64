@@ -1,0 +1,1104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whatever the vDSO's first page holds, the lookup ends with zero or with the symbol's address.
+--
+-- This is x86-64's file over the twin's lookup (`RecordsClock` of `aarch64/runtime/specs/Vdso.antt`):
+-- `x0` walks the records, `x3` counts them, `x7` is the library's start, `x4` and `x5` are the ends of
+-- the dynamic section, `x20` and `x21` the string table and its size, `x6` the clock that was found,
+-- and `x19` the stack pointer as the program got it. The settings end up in `x10`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from A64.Base use load, stored, wrap
+from A64Native.Chip64 use AllPass
+from A64Small.Core64 use
+    Core64, StackOk, byte_count, effective, read_zr, set_flags, set_register, write_zr
+from A64Small.Flags64 use Flags64, compared
+from A64Small.Machine64 use execute64
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Base.Bits use Bits, toNat
+from X86User.Abi.Elf use File-bytes, File-uint, isElf
+from X86.Init use ◌∈◌
+from Rattle.a64_assembler.specs.Assembler use
+    Fragment, Is, Label, RefersToLabel, When, label_address, ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Above, Add, Address, Alu, AluImm, Bits16, Bits32, Bits64, Bits8, BranchIf, BranchIfZero, Equal,
+    Load, Mov, NotEqual, Register, Sp, Store, Sub, Width, X0, X1, X10, X19, X2, X20, X21, X29, X3, X4, X5, X6, X7, X9
+from Rattle.a64_assembler.specs.Sequences use AddNumber, CompareNumber, Constant, offset_from
+from Rattle.runtime.specs.Routines use LoadsSettings
+from Rattle.runtime.specs.Vdso use
+    ChecksHeader, Expects, FindsClock, FindsDynamicSection, FindsLibrary, FindsSymbols, FindsTable,
+    IsAtMost, Locates, RecordsClock, SeeksClock, SeeksDynamicSection, SeeksLibrary, SeeksNull,
+    SeeksTag, SkipsList, TakesRecord
+from Rattle.runtime_theory.specs.Built use settings_address
+from Rattle.runtime_theory.specs.Lemmas.Bridge use Implies
+from Rattle.runtime_theory.specs.Lemmas.Bytes use load-lt, load-stored, load_cong
+from Rattle.runtime_theory.specs.Lemmas.Environment use HasPairs, Rises
+from Rattle.runtime_theory.specs.Lemmas.Requests use SameOn
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, RunsFrom, Site, Task, branches_to, branches_if_nonzero, branches_if_zero, does_nothing,
+    here, labeled_first, later, loads, looking_ahead, marks, operates, operates_on, passes, plainly,
+    regroups, stops, stores, takes_address, within, ◌◀◌, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Simple use nothings
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Page use
+    CanLookUp, HasLibrary, has_field, part_passes, spells
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Search use
+    HasTable, HasWords, IsDynamic, SeeksHeader, SeeksPair, SeeksSymbol, Tables, header_at,
+    is_an_elf, skips_header, skips_pair, skips_symbol, starts_headers, starts_symbols, takes_header,
+    takes_pair, takes_symbol
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌, ap₂
+
+-- One rule for a load, stating the address and the value that the register gets.
+mod _ {task : Task} {Rest : Fragment} {s : Core64} where
+  loads_to : {w : Width} {t : Register} {a : Address} (address value : ℕ)
+      → StackOk a.base s
+      → effective a s ≡ address
+      → AllPass task.readable (range address (byte_count w))
+      → load (byte_count w) address s.bytes ≡ value
+      → Performs task Rest (write_zr t value s)
+      → Performs task (Is (Load w t a) ▹ Rest) s
+  loads_to address value stack is_at allowed is_value next =
+      loads stack (rw is_at allowed) (rw (is_at, is_value) next)
+
+-- The registers that a test of the library's bytes leaves as they are, and memory.
+abbrev pub Unchanged : Core64 → Core64 → Type 0
+Unchanged s t =
+    (t.bytes ≡ s.bytes)
+    × (t.register X0 ≡ s.register X0)
+    × (t.register X3 ≡ s.register X3)
+    × (t.register X4 ≡ s.register X4)
+    × (t.register X5 ≡ s.register X5)
+    × (t.register X6 ≡ s.register X6)
+    × (t.register X7 ≡ s.register X7)
+    × (t.register X9 ≡ s.register X9)
+    × (t.register X20 ≡ s.register X20)
+    × (t.register X21 ≡ s.register X21)
+    × (t.register X29 ≡ s.register X29)
+    × (t.register Sp ≡ s.register Sp)
+    × (t.register X19 ≡ s.register X19)
+
+-- `Constant X2` writes the word, and keeps `x1`.
+abbrev pub WritesWord : Task → (word : ℕ) → Type 1
+WritesWord task word =
+    (Rest : Fragment) (s : Core64)
+    → ((t : Core64)
+        → Unchanged s t
+        → t.register X1 ≡ s.register X1
+        → t.register X2 ≡ word
+        → Performs task Rest t)
+    → Performs task (Constant X2 word ▹ Rest) s
+
+pub writes_elf : {task : Task} → WritesWord task 0x464c_457f
+writes_elf Rest s next =
+    regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups
+    ◁ does_nothing ◁ does_nothing ◁ plainly ◁ does_nothing ◁ does_nothing
+    ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_class : {task : Task} → WritesWord task 0x0102
+writes_class Rest s next = regroups ◁ plainly ◁ nothings ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_machine : {task : Task} → WritesWord task 183
+writes_machine Rest s next = regroups ◁ plainly ◁ nothings ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_headers : {task : Task} → WritesWord task 56
+writes_headers Rest s next = regroups ◁ plainly ◁ nothings ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_first : {task : Task} → WritesWord task 0x6c65_6e72_656b_5f5f
+writes_first Rest s next =
+    regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups
+    ◁ does_nothing ◁ does_nothing ◁ plainly ◁ plainly ◁ plainly
+    ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_second : {task : Task} → WritesWord task 0x675f_6b63_6f6c_635f
+writes_second Rest s next =
+    regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups
+    ◁ does_nothing ◁ does_nothing ◁ plainly ◁ plainly ◁ plainly
+    ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_third : {task : Task} → WritesWord task 0x6974_7465
+writes_third Rest s next =
+    regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups
+    ◁ does_nothing ◁ does_nothing ◁ plainly ◁ does_nothing ◁ does_nothing
+    ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_fourth : {task : Task} → WritesWord task 0x656d
+writes_fourth Rest s next = regroups ◁ plainly ◁ nothings ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+pub writes_nul : {task : Task} → WritesWord task 0
+writes_nul Rest s next = regroups ◁ plainly ◁ nothings ◁ next _
+        (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl) refl refl
+
+mod _ (task : Task) (first : Core64) {fixed : ℕ → Bool} {ram : ℕ → ℕ} (IsClock : ℕ → Type 0)
+    (may_read : Implies fixed task.readable) (same : SameOn fixed ram first.bytes) where
+  abbrev Keeps : Core64 → Type 0
+  Keeps s =
+      (s.bytes ≡ first.bytes)
+      × (s.register X29 ≡ first.register X29)
+      × (s.register Sp ≡ first.register Sp)
+      × (s.register X19 ≡ first.register X19)
+
+  abbrev IsLooking : Core64 → Type 0
+  IsLooking s = Keeps s × (s.register X6 ≡ 0)
+
+  is_readable : {address size : ℕ} {bytes : ℕ → ℕ}
+      → bytes ≡ first.bytes
+      → AllPass fixed (range address size)
+      → AllPass task.readable (range address size)
+        × (load size address bytes ≡ load size address ram)
+  is_readable {address} {size} kept inside =
+      (record {
+        each = λ a above below. may_read a (inside.each a above below);
+        is_low = inside.is_low;
+      },
+        ap (load size address) kept
+          ∙ load_cong size address address ram first.bytes
+              λ i below. ap (◌% 256) (same (address + i) (inside.each (address + i) omega omega)))
+
+  reads : {t : Register} {a : Address} {Rest : Fragment} {s : Core64} {address : ℕ}
+      → IsLooking s
+      → StackOk a.base s
+      → AllPass fixed (range address 8)
+      → effective a s ≡ address
+      → Performs task Rest (write_zr t (load 8 address ram) s)
+      → Performs task (Is (Load Bits64 t a) ▹ Rest) s
+  reads {address} looking stack inside is_at =
+      let it = is_readable looking.0.0 inside in loads_to address _ stack is_at it.0 it.1
+
+  -- The code after a label goes on as this does.
+  abbrev Repeats : Label → Fragment → Type 0
+  Repeats next Code =
+      (s : Core64) → Performs task Code s → RunsFrom task (label_address task.site.at next) s
+
+  seeks_null : {Rest : Fragment} (next : Label)
+      → Repeats next (SeeksNull next ▹ Rest)
+      → (count address best highest : ℕ) {s : Core64} → Rises fixed ram count address best highest
+      → IsLooking s
+      → s.register X0 ≡ address
+      → ((last : Core64)
+          → IsLooking last
+          → last.register X0 ≡ address + 8 * count + 8
+          → Performs task Rest last)
+      → Performs task (SeeksNull next ▹ Rest) s
+  seeks_null next _ zero address _ _ it looking is_at afterwards =
+      let step : (address + 8) % 2 ^ 64 ≡ address + 8 = omega only (it.0.is_low) in
+      reads looking tt it.0 (omega only (is_at, it.0.is_low))
+      ◀ regroups ◁ operates_on tt (
+        rw (is_at, step)
+          (branches_if_nonzero next (λ more. absurd (grind_qf only (more, it.1)))
+            λ _. afterwards _ looking (omega only)))
+  seeks_null next again (suc count) address _ highest it looking is_at afterwards =
+      let step : (address + 8) % 2 ^ 64 ≡ address + 8 = omega only (it.0.is_low) in
+      reads looking tt it.0 (omega only (is_at, it.0.is_low))
+      ◀ regroups ◁ operates_on tt (
+        rw (is_at, step)
+          (branches_if_nonzero next
+            (λ _. again _ (
+              seeks_null next again count (address + 8) _ highest it.2 looking refl
+                λ last still ends. afterwards last still (omega only ends)))
+            λ is_null. absurd (grind_qf only (is_null, it.1))))
+
+  skips_list : {Rest : Fragment} {s : Core64} (count address best highest : ℕ)
+      → Rises fixed ram count address best highest
+      → IsLooking s
+      → s.register X0 ≡ address
+      → ((last : Core64)
+          → IsLooking last
+          → last.register X0 ≡ address + 8 * count + 8
+          → Performs task Rest last)
+      → Performs task (SkipsList ▹ Rest) s
+  skips_list count address best highest it looking is_at afterwards = labeled_first λ next.
+      marks next ◀ λ again.
+      seeks_null next again count address best highest it looking is_at afterwards
+
+  mod _ (missing : Label)
+      (gives_up : (s : Core64)
+        → IsLooking s
+        → RunsFrom task (label_address task.site.at missing) s) where
+    abbrev IsInside : (base : ℕ) → Core64 → Type 0
+    IsInside base s = IsLooking s × (s.register X7 ≡ base)
+
+    abbrev UsesLibrary : Fragment → Type 0
+    UsesLibrary Rest =
+        (last : Core64) (base : ℕ)
+        → HasLibrary fixed ram IsClock base
+        → IsInside base last
+        → Performs task Rest last
+
+    seeks_library : {Rest : Fragment} (next : Label)
+        → Repeats next (SeeksLibrary missing next ▹ Rest)
+        → UsesLibrary Rest
+        → (pairs : List (Bits 64 × Bits 64)) (address : ℕ) {s : Core64}
+        → HasPairs fixed ram address pairs
+        → ((it : Bits 64 × Bits 64)
+            → it ∈ pairs
+            → toNat it.0 ≡ 33
+            → HasLibrary fixed ram IsClock (toNat it.1))
+        → IsLooking s
+        → s.register X0 ≡ address
+        → Performs task (SeeksLibrary missing next ▹ Rest) s
+    seeks_library _ _ _ [] address it _ looking is_at =
+        let second : (address + 8) % 2 ^ 64 ≡ address + 8 = omega only (it.1.is_low) in
+        let step : (address + 16) % 2 ^ 64 ≡ address + 16 = omega only (it.1.is_low) in
+        reads looking tt it.0 (omega only (is_at, it.0.is_low))
+        ◀ reads looking tt it.1 (omega only (is_at, it.1.is_low))
+        ◀ regroups ◁ operates_on tt (
+          rw (is_at, step)
+            (regroups ◁ branches_if_zero missing (λ _. gives_up _ looking)
+              λ more. absurd (grind_qf only (more, it.2))))
+    seeks_library next again afterwards (pair ∷ rest) address it each looking is_at =
+        let second : (address + 8) % 2 ^ 64 ≡ address + 8 = omega only (it.1.is_low) in
+        let step : (address + 16) % 2 ^ 64 ≡ address + 8 + 8 = omega only (it.1.is_low) in
+        reads looking tt it.0 (omega only (is_at, it.0.is_low))
+        ◀ reads looking tt it.1 (omega only (is_at, it.1.is_low))
+        ◀ regroups ◁ operates_on tt (
+          rw (is_at, step)
+            (regroups ◁ branches_if_zero missing (λ _. gives_up _ looking)
+              λ _.
+                regroups
+                ◁ operates_on tt (
+                  branches_to {c = NotEqual} next refl
+                    (λ _. again _ (
+                      seeks_library next again afterwards rest _ it.4
+                        (λ other member. each other (◌∈◌.tail member)) looking refl))
+                    λ found.
+                      let key : toNat pair.0 ≡ 33 = grind_qf only (found, it.2) in
+                      afterwards _ _ (each pair ◌∈◌.head key) (looking, it.3))))
+
+    finds_library : {Rest : Fragment} {s : Core64}
+        → CanLookUp fixed ram IsClock (s.register X19)
+        → IsLooking s
+        → UsesLibrary Rest
+        → Performs task (FindsLibrary missing ▹ Rest) s
+    finds_library {s} can looking afterwards = labeled_first λ next.
+        let it = can.strings in
+        let step : (s.register X19 + 8) % 2 ^ 64 ≡ s.register X19 + 8 =
+          omega only (it.has_first.0.is_low) in
+        regroups
+        ◁ operates_on tt (
+          regroups
+          ◁ rw step
+            (skips_list it.arguments _ 0 it.last_argument it.has_arguments looking refl
+              λ _ second is_second.
+                skips_list it.variables _ it.last_argument it.last it.has_variables second is_second
+                ◀ λ _ third is_third. marks next ◀ λ again.
+                    seeks_library next again afterwards can.pairs _ can.has_pairs
+                      can.has_library third is_third))
+
+    keeps_looking : {base : ℕ} (s t : Core64)
+        → IsInside base s
+        → Unchanged s t
+        → IsLooking t
+    keeps_looking _ _ inside kept =
+        ((kept.0 ∙ inside.0.0.0, kept.10 ∙ inside.0.0.1, kept.11 ∙ inside.0.0.2,
+            kept.12 ∙ inside.0.0.3),
+          kept.5 ∙ inside.0.1)
+
+    keeps_inside : {base : ℕ} (s t : Core64)
+        → IsInside base s
+        → Unchanged s t
+        → IsInside base t
+    keeps_inside s t inside kept = (keeps_looking s t inside kept, kept.6 ∙ inside.1)
+
+    mod _ {base : ℕ} (library : HasLibrary fixed ram IsClock base) where
+      abbrev field : (offset size : ℕ) → ℕ
+      field = File-uint library.file
+
+      is_low : base + 4096 ≤ 2 ^ 48
+      is_low = library.may_read.is_low
+
+      mod _ {Rest : Fragment} {s : Core64} (inside : IsInside base s) where
+        reads_field : {w : Width} {t : Register} {a : Address} (offset : ℕ)
+            → StackOk a.base s
+            → offset + byte_count w ≤ 4096 × byte_count w ≤ 8 × (effective a s ≡ base + offset)
+            → Performs task Rest (write_zr t (field offset (byte_count w)) s)
+            → Performs task (Is (Load w t a) ▹ Rest) s
+        reads_field {w} offset stack (fits, short, is_at) =
+            let it = is_readable inside.0.0.0 (part_passes library offset (byte_count w) fits) in
+            loads_to _ _ stack is_at it.0
+              (it.1 ∙ has_field library (byte_count w) offset short fits)
+
+      -- The branch that follows a comparison with the most that a value may be.
+      bounded : {Rest : Fragment} {s : Core64} {value most : ℕ}
+          → IsInside base s
+          → s.flags ≡ compared value most
+          → (value ≤ most → Performs task Rest s)
+          → Performs task (RefersToLabel (BranchIf Above) missing ▹ Rest) s
+      bounded inside is_compared next =
+          branches_to {c = Above} missing (rw is_compared refl)
+            (λ _. gives_up _ inside.0)
+            λ not_above. next (grind_qf only (not_above, is_compared))
+
+      -- `cmp x9, #4032`, a branch, and `add x9, x9, x7`.
+      locates : {Rest : Fragment} {s : Core64} (offset : ℕ)
+          → IsInside base s
+          → s.register X9 ≡ offset
+          → (offset ≤ 4032
+              → Performs task Rest (
+                set_register X9 (base + offset) (set_flags (compared offset 4032) s)))
+          → Performs task (Locates missing ▹ Rest) s
+      locates offset inside is_at next =
+          regroups
+          ◁ operates_on tt (
+            regroups ◁ bounded inside refl λ small.
+              let fits : offset ≤ 4032 = omega only (small, is_at) in
+              let sum : (offset + base) % 2 ^ 64 ≡ base + offset = omega only (fits, is_low) in
+              operates tt (rw (is_at, inside.1, sum) (next fits)))
+
+      -- One record: stop when none is left, else count it and find where it lies.
+      takes_record : {Rest : Fragment} {s : Core64} {size : ℕ} (left offset : ℕ)
+          → IsInside base s
+          → (s.register X3 ≡ left) × (s.register X0 ≡ offset) × left < 2 ^ 32 × size ≤ 64
+          → (0 < left × offset ≤ 4032
+              → (flags : Flags64)
+              → Performs task Rest (
+                  set_register X0 (offset + size) (
+                    set_register X9 (base + offset) (
+                      set_flags flags (
+                        set_register X9 (s.register X0) (set_register X3 (left - 1) s))))))
+          → ((t : Core64)
+              → t.register X0 ≡ offset
+              → (offset ≤ 4032)
+              → ((value : ℕ)
+                  → value ≡ offset + size
+                  → Performs task Rest (set_register X0 value t))
+              → Performs task (AddNumber X0 X0 (pos size) ▹ Rest) t)
+          → Performs task (TakesRecord size missing ▹ Rest) s
+      takes_record {size} left offset inside has next advances =
+          regroups
+          ◁ branches_if_zero missing (λ _. gives_up _ inside.0) λ not_zero.
+          let more : 0 < left = grind_qf only (not_zero, has.0) in
+          let less : (left + (2 ^ 64 - 1 % 2 ^ 64)) % 2 ^ 64 ≡ left - 1 = omega only (has, more) in
+          regroups
+          ◁ operates_on tt (
+            rw (has.0, less)
+              (regroups
+              ◁ plainly (
+                regroups ◁ locates offset inside has.1 λ fits.
+                  advances _ has.1 fits (λ value is_value.
+                    (rw (← is_value) at (next (more, fits) (compared offset 4032)))))))
+
+      is_small : (count offset : ℕ)
+          → count ≤ 8
+          → offset + count ≤ 4096
+          → field offset count < 256 ^ count
+      is_small count offset short fits =
+          subst (◌< 256 ^ count) (has_field library count offset short fits)
+            (load-lt count (base + offset) ram)
+
+      -- `ldr` into `x1`, the word into `x2`, a comparison and a branch.
+      expects : {Rest : Fragment} {s : Core64} {offset word : ℕ} {w : Width}
+          (otherwise : Label) (start : ℕ)
+          → IsInside base s
+          → start + byte_count w ≤ 4096
+              × byte_count w ≤ 8
+              × offset < 64
+              × (s.register X9 + offset ≡ base + start)
+          → WritesWord task word
+          → (((t : Core64)
+                → IsInside base t
+                → Unchanged s t
+                → eqb (field start (byte_count w)) word ≡ false
+                → RunsFrom task (label_address task.site.at otherwise) t))
+          → (((t : Core64)
+                → IsInside base t
+                → Unchanged s t
+                → field start (byte_count w) ≡ word
+                → Performs task Rest t))
+          → Performs task (Expects offset w word otherwise ▹ Rest) s
+      expects {s = s} {offset} {word} {w} otherwise start inside has writes differs matches =
+          let is_at : (s.register X9 + offset % 2 ^ 64) % 2 ^ 64 ≡ base + start = omega only (has, is_low) in
+          regroups
+          ◁ reads_field inside start tt (has.0, has.1, is_at)
+          ◁ regroups
+          ◁ writes _ _ λ t kept one two.
+              let u = set_flags (compared (t.register X1) (t.register X2)) t in
+              let s1 = write_zr X1 (field start (byte_count w)) s in
+              regroups
+              ◁ operates tt (
+                branches_to {c = NotEqual} otherwise refl
+                  (λ other. differs u (keeps_inside s1 u inside kept) kept
+                    (grind_qf only (other, one, two)))
+                  λ found. matches u (keeps_inside s1 u inside kept) kept
+                    (grind_qf only (found, one, two)))
+
+      checks_header : {Rest : Fragment} {s : Core64}
+          → IsInside base s
+          → ((last : Core64)
+              → IsInside base last
+              → isElf library.file ≡ true
+              → field 54 2 ≡ 56
+              → Performs task Rest last)
+          → Performs task (ChecksHeader missing ▹ Rest) s
+      unfolding File-uint File-bytes
+      checks_header {s = s} inside afterwards =
+          let m = execute64 (Mov X9 X7) 0 0 s in
+          let near : (base + 0) % 2 ^ 64 ≡ base = omega only (is_low) in
+          regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ expects missing 0 inside (omega only (inside.1, is_low)) writes_elf
+              (λ t i _ _. gives_up t i.0)
+              λ first in_first k a.
+                  regroups
+                  ◁ expects missing 4 in_first (omega only (k.7, inside.1, is_low)) writes_class
+                      (λ t i _ _. gives_up t i.0)
+                      λ second in_second k2 b.
+                          regroups
+                          ◁ expects missing 18 in_second (omega only (k2.7, k.7, inside.1, is_low))
+                              writes_machine
+                              (λ t i _ _. gives_up t i.0)
+                              λ third in_third k3 c.
+                                  let both =
+                                    spells library 4 0 2 omega omega a
+                                      (spells library 2 4 0 {rest = []} omega omega b refl) in
+                                  expects missing 54 in_third
+                                    (omega only (k3.7, k2.7, k.7, inside.1, is_low)) writes_headers
+                                    (λ t i _ _. gives_up t i.0)
+                                    λ fourth in_fourth _ d.
+                                        afterwards fourth in_fourth
+                                          (is_an_elf library.file (omega only (library.has_page)) both
+                                            c)
+                                          d
+
+      abbrev HasSection : (start size : ℕ) → Core64 → Type 0
+      HasSection start size s =
+          IsInside base s
+          × (s.register X4 ≡ start)
+          × (s.register X5 ≡ size + start)
+          × size + start ≤ 4096
+
+      abbrev UsesSection : Fragment → Type 0
+      UsesSection Rest =
+          (last : Core64) (start size : ℕ)
+          → IsDynamic library.file start size
+          → HasSection start size last
+          → Performs task Rest last
+
+      seeks_section : {Rest : Fragment} (next : Label)
+          → Repeats next (SeeksDynamicSection missing next ▹ Rest)
+          → UsesSection Rest
+          → (left index : ℕ) {s : Core64} → IsInside base s
+          → SeeksHeader library.file index left
+          → (s.register X3 ≡ left) × (s.register X0 ≡ header_at library.file index) × left ≤ 36
+          → Performs task (SeeksDynamicSection missing next ▹ Rest) s
+      seeks_section _ _ _ zero index inside _ has =
+          regroups ◁ takes_record {size = 56} 0 _ inside (has.0, has.1, omega, omega)
+            (λ never _. absurd (omega only never))
+            λ t at_x0 short rest.
+                let step : (t.register X0 + 56) % 2 ^ 64 ≡ header_at library.file index + 56 =
+                  omega only (at_x0, short) in
+                operates_on tt (rest _ step)
+      seeks_section next again afterwards (suc left) index {s} inside seeks has =
+          let header = header_at library.file index in
+          let start = field (header + 8) 8 in
+          let size = field (header + 32) 8 in
+          regroups
+          ◁ takes_record {size = 56} (suc left) header inside (omega only has)
+              (λ fits _.
+                  let kind_at : (base + header + 0) % 2 ^ 64 ≡ base + header =
+                    omega only (fits, is_low) in
+                  regroups
+                  ◁ reads_field inside header tt (omega only (fits), omega, kind_at)
+                  ◁ regroups
+                  ◁ operates_on tt (
+                    regroups
+                    ◁ branches_to {c = NotEqual} next refl
+                        (λ other. again _ (
+                          seeks_section next again afterwards left (suc index) inside
+                            (skips_header library.file seeks (grind_qf only other))
+                            (omega only has)))
+                        λ found.
+                            let start_at : (base + header + 8) % 2 ^ 64 ≡ base + (header + 8) =
+                              omega only (fits, is_low) in
+                            let file_at : (base + header + 16) % 2 ^ 64 ≡ base + (header + 16) =
+                              omega only (fits, is_low) in
+                            let size_at : (base + header + 32) % 2 ^ 64 ≡ base + (header + 32) =
+                              omega only (fits, is_low) in
+                            regroups
+                            ◁ reads_field inside (header + 8) tt (omega only fits, omega, start_at)
+                            ◁ regroups
+                            ◁ reads_field inside (header + 16) tt (omega only fits, omega, file_at)
+                            ◁ regroups
+                            ◁ operates tt (
+                              regroups
+                              ◁ branches_to {c = NotEqual} missing refl (λ _. gives_up _ inside.0)
+                                  λ same.
+                                      regroups
+                                      ◁ reads_field inside (header + 32) tt
+                                          (omega only fits, omega, size_at)
+                                      ◁ regroups ◁ regroups
+                                      ◁ operates_on tt (
+                                        bounded inside refl λ is_near.
+                                            regroups ◁ regroups
+                                            ◁ operates_on tt (
+                                              bounded inside refl λ is_short.
+                                                  let sum : (size + start) % 2 ^ 64 ≡ size + start =
+                                                    omega only (is_near, is_short) in
+                                                  regroups
+                                                  ◁ operates tt (
+                                                    rw sum (
+                                                      regroups
+                                                      ◁ operates_on tt (
+                                                        bounded inside refl λ is_fits.
+                                                            afterwards _ start size
+                                                              (takes_header library.file seeks
+                                                                (grind_qf only found,
+                                                                  grind_qf only same,
+                                                                  omega only
+                                                                    (is_near, is_short, is_fits,
+                                                                      library.has_page)))
+                                                              (inside, refl, refl, omega only is_fits)))))))))
+              (λ t at_x0 short rest.
+                  let step : (t.register X0 + 56) % 2 ^ 64 ≡ header + 56 =
+                    omega only (at_x0, short) in
+                  operates_on tt (rest _ step))
+
+      finds_section : {Rest : Fragment} {s : Core64}
+          → IsInside base s
+          → field 54 2 ≡ 56
+          → UsesSection Rest
+          → Performs task (FindsDynamicSection missing ▹ Rest) s
+      finds_section {s} inside has_size afterwards = labeled_first λ next.
+          let near : (base + 32) % 2 ^ 64 ≡ base + 32 = omega only is_low in
+          let count : (base + 56) % 2 ^ 64 ≡ base + 56 = omega only is_low in
+          let phoff_at : (s.register X7 + 32) % 2 ^ 64 ≡ base + 32 = omega only (inside.1, near) in
+          let phnum_at : (s.register X7 + 56) % 2 ^ 64 ≡ base + 56 = omega only (inside.1, count) in
+          regroups
+          ◁ reads_field inside 32 tt (omega, omega, phoff_at)
+          ◁ regroups
+          ◁ reads_field inside 56 tt (omega, omega, phnum_at)
+          ◁ regroups ◁ regroups
+          ◁ operates_on tt (
+            bounded inside refl λ is_near.
+                regroups ◁ regroups
+                ◁ operates_on tt (
+                  bounded inside refl λ are_few.
+                      marks next ◀ λ again.
+                      seeks_section next again afterwards (field 56 2) 0 inside
+                        (starts_headers library.file (library.has_page, has_size, is_near, are_few))
+                        (omega only are_few)))
+
+      wraps : (sum other : ℕ) → sum ≡ other + base → wrap (sum % 2 ^ 64) ≡ wrap (base + other)
+      unfolding wrap
+      wraps _ _ same = omega only (same)
+
+      field_at : (start own size : ℕ)
+          → start ≡ own → field start size ≡ field own size
+      field_at _ _ size same = ap (λ k. field k size) same
+
+      mod _ (start size : ℕ) (is_dynamic : IsDynamic library.file start size) where
+        abbrev Holds : (x3 x20 x21 : ℕ) → Core64 → Type 0
+        Holds x3 x20 x21 s =
+            (s.register X3 ≡ x3) × (s.register X20 ≡ x20) × (s.register X21 ≡ x21)
+
+        abbrev UsesTable : (tag x3 x20 x21 : ℕ) → Fragment → Type 0
+        UsesTable tag x3 x20 x21 Rest =
+            (last : Core64) (value : ℕ)
+            → HasTable library.file tag value
+            → HasSection start size last
+            → (last.register X9 ≡ value) × value ≤ 2047
+            → Holds x3 x20 x21 last
+            → Performs task Rest last
+
+        -- `cmp x2, #tag`
+        abbrev ComparesTag : (tag : ℕ) → Type 1
+        ComparesTag tag =
+            (Rest : Fragment) (t : Core64)
+            → Performs task Rest (set_flags (compared (t.register X2) tag) t)
+            → Performs task (CompareNumber X2 (pos tag) ▹ Rest) t
+
+        seeks_tag : {Rest : Fragment} {tag x3 x20 x21 : ℕ} (next : Label)
+            → Repeats next (SeeksTag tag missing next ▹ Rest)
+            → UsesTable tag x3 x20 x21 Rest
+            → ComparesTag tag
+            → (left index : ℕ) {s : Core64} → HasSection start size s
+            → SeeksPair library.file tag start index left
+            → (s.register X0 ≡ start + 16 * index) × (index + left ≡ size / 16)
+                × start + size ≤ 4096
+            → Holds x3 x20 x21 s
+            → Performs task (SeeksTag tag missing next ▹ Rest) s
+        seeks_tag _ _ _ _ zero index {s} section _ has _ =
+            let pair = start + 16 * index in
+            regroups
+            ◁ plainly (
+              regroups
+              ◁ locates pair section.0 has.0 λ fits.
+                  let step : (pair + 16) % 2 ^ 64 ≡ pair + 16 = omega only (fits) in
+                  regroups
+                  ◁ operates_on tt (
+                    regroups
+                    ◁ operates tt (
+                      regroups
+                      ◁ bounded section.0 refl λ not_above.
+                          absurd (grind_qf only (not_above, section.2, has.1, step, has.0))))
+                )
+        seeks_tag next again afterwards compares (suc left) index {s} section seeks has holds =
+            let inside = section.0 in
+            let pair = start + 16 * index in
+            regroups
+            ◁ plainly (
+              regroups
+              ◁ locates pair inside has.0 λ fits.
+                  let step : (pair + 16) % 2 ^ 64 ≡ start + 16 * suc index = omega only (fits) in
+                  regroups
+                  ◁ operates_on tt (
+                    regroups
+                    ◁ operates tt (
+                      regroups
+                      ◁ bounded inside refl λ within_section.
+                          let key_at : (base + pair + 0) % 2 ^ 64 ≡ base + pair =
+                            omega only (fits, is_low) in
+                          regroups
+                          ◁ reads_field inside pair tt (omega only fits, omega, key_at)
+                          ◁ regroups
+                          ◁ branches_if_zero missing (λ _. gives_up _ inside.0) λ not_zero.
+                              let goes_on : 0 < field pair 8 = grind_qf only not_zero in
+                              regroups
+                              ◁ compares _ _ (
+                                regroups
+                                ◁ branches_to {c = NotEqual} next refl
+                                    (λ other. again _ (
+                                      seeks_tag next again afterwards compares left (suc index)
+                                        section
+                                        (skips_pair library.file seeks goes_on
+                                          (grind_qf only other))
+                                        (omega only has, omega only has, omega only has) holds))
+                                    λ found.
+                                        let value_at : (base + pair + 8) % 2 ^ 64
+                                            ≡ base + (pair + 8) =
+                                          omega only (fits, is_low) in
+                                        regroups
+                                        ◁ reads_field inside (pair + 8) tt
+                                            (omega only fits, omega, value_at)
+                                        ◁ regroups
+                                        ◁ operates_on tt (
+                                          bounded inside refl λ is_near.
+                                            afterwards _ _
+                                              (takes_pair library.file seeks goes_on
+                                                (grind_qf only found))
+                                              section (refl, is_near) holds)))))
+
+        finds_table : {Rest : Fragment} {s : Core64} {tag : ℕ}
+            → HasSection start size s
+            → UsesTable tag (s.register X3) (s.register X20) (s.register X21) Rest
+            → ComparesTag tag
+            → Performs task (FindsTable tag missing ▹ Rest) s
+        finds_table {tag} section afterwards compares = labeled_first λ next.
+            regroups ◁ plainly (
+              regroups ◁ marks next λ again.
+                seeks_tag next again afterwards compares (size / 16) 0 section (is_dynamic tag)
+                  (omega, omega, omega only section.3) (refl, refl, refl))
+
+        abbrev IsAtSymbol : Tables library.file → (left index : ℕ) → Core64 → Type 0
+        IsAtSymbol it left index s =
+            (s.register X3 ≡ left)
+            × (s.register X0 ≡ it.symbols + 24 * index)
+            × (s.register X20 ≡ it.strings)
+            × (s.register X21 ≡ it.strings_size)
+            × left ≤ 85
+
+        compares_hashes : ComparesTag 4
+        compares_hashes _ _ next = operates_on tt next
+
+        compares_strings : ComparesTag 5
+        compares_strings _ _ next = operates_on tt next
+
+        compares_size : ComparesTag 10
+        compares_size _ _ next = operates_on tt next
+
+        compares_symbols : ComparesTag 6
+        compares_symbols _ _ next = operates_on tt next
+
+        finds_symbols : {Rest : Fragment} {s : Core64}
+            → HasSection start size s
+            → ((last : Core64) (it : Tables library.file)
+                → IsInside base last
+                → IsAtSymbol it (field (it.hashes + 4) 4) 0 last
+                → Performs task Rest last)
+            → Performs task (FindsSymbols missing ▹ Rest) s
+        finds_symbols section afterwards = regroups ◁ finds_table section
+            (λ first hashes has_hashes second a _.
+              regroups
+              ◁ locates hashes second.0 a.0 λ _.
+                  let count_at : (base + hashes + 4) % 2 ^ 64 ≡ base + (hashes + 4) =
+                    omega only (a, is_low) in
+                  regroups
+                  ◁ reads_field second.0 (hashes + 4) tt (omega only a, omega, count_at)
+                  ◁ regroups ◁ regroups
+                  ◁ operates_on tt (
+                    bounded second.0 refl λ are_few.
+                      regroups
+                      ◁ finds_table second
+                          (λ _ strings has_strings third b after_b.
+                            regroups
+                            ◁ plainly (
+                              regroups
+                              ◁ finds_table third
+                                  (λ _ strings_size has_size fourth c after_c.
+                                    regroups
+                                    ◁ plainly (
+                                      regroups
+                                      ◁ finds_table fourth
+                                          (λ _ symbols has_symbols fifth d after_d.
+                                            plainly (
+                                              afterwards _
+                                                (record {
+                                                  hashes = hashes;
+                                                  strings = strings;
+                                                  strings_size = strings_size;
+                                                  symbols = symbols;
+                                                  are_listed =
+                                                    (has_hashes, has_strings, has_size,
+                                                      has_symbols);
+                                                  are_near =
+                                                    (a.1, b.1, c.1, d.1, are_few);
+                                                })
+                                                fifth.0
+                                                (after_d.0 ∙ after_c.0 ∙ after_b.0, d.0 ∙ omega only,
+                                                  after_d.1 ∙ after_c.1 ∙ b.0, after_d.2 ∙ c.0,
+                                                  are_few)))
+                                          compares_symbols))
+                                  compares_size))
+                          compares_strings))
+            compares_hashes
+
+        mod _ {Rest : Fragment} (it : Tables library.file)
+            (afterwards : (last : Core64)
+              → Keeps last
+              → IsClock (wrap (last.register X6))
+              → Performs task Rest last) where
+          seeks_clock : (next : Label)
+              → Repeats next (SeeksClock missing next ▹ Rest)
+              → (left index : ℕ) {s : Core64} → IsInside base s
+              → SeeksSymbol library.file it index left
+              → IsAtSymbol it left index s
+              → Performs task (SeeksClock missing next ▹ Rest) s
+          unfolding File-bytes
+          seeks_clock _ _ zero index inside _ has =
+              regroups ◁ takes_record {size = 24} 0 _ inside (has.0, has.1, omega, omega)
+                (λ never _. absurd (omega only never))
+                λ t at_x0 short rest.
+                    let step : (t.register X0 + 24) % 2 ^ 64 ≡ it.symbols + 24 * index + 24 =
+                      omega only (at_x0, short) in
+                    operates_on tt (rest _ step)
+          seeks_clock next again (suc left) index inside seeks has =
+              let symbol = it.symbols + 24 * index in
+              let name = it.strings + field symbol 4 in
+              let offset = field (symbol + 8) 8 in
+              let counts : (suc left - 1 ≡ left)
+                  × (symbol + 24 ≡ it.symbols + 24 * suc index)
+                  × left ≤ 85 =
+                omega only has.4 in
+              let skips : (other : Core64)
+                  → IsInside base other
+                  → IsAtSymbol it left (suc index) other
+                  → ¬ HasWords library.file name (it.strings_size - field symbol 4)
+                  → RunsFrom task (label_address task.site.at next) other =
+                λ other still is_at never. again other (
+                  seeks_clock next again left (suc index) still
+                    (skips_symbol library.file it seeks never) is_at) in
+              regroups ◁ takes_record {size = 24} (suc left) symbol inside (omega only has)
+                (λ fits _.
+                  let value_at : (base + symbol + 8) % 2 ^ 64 ≡ base + (symbol + 8) =
+                    omega only (fits, is_low) in
+                  let name_at_ : (base + symbol + 0) % 2 ^ 64 ≡ base + symbol =
+                    omega only (fits, is_low) in
+                  regroups
+                  ◁ reads_field inside (symbol + 8) tt (omega only fits, omega, value_at)
+                  ◁ regroups
+                  ◁ reads_field inside symbol tt (omega only fits, omega, name_at_)
+                  ◁ regroups
+                  ◁ plainly (
+                    let small : field symbol 4 < 256 ^ 4 =
+                      is_small 4 symbol omega (omega only fits) in
+                    let sum : (field symbol 4 + it.strings) % 2 ^ 64 ≡ name =
+                      omega only (small, it.are_near) in
+                    regroups
+                    ◁ operates tt (
+                      rw (has.2, sum) (
+                        regroups
+                        ◁ locates name inside refl λ near.
+                            let at_0 : base + name + 0 ≡ base + (name + 0) = omega only near in
+                            regroups
+                            ◁ expects next (name + 0) inside (omega only near) writes_first
+                                (λ t i k no. skips t i
+                                    (k.2 ∙ counts.0, k.1 ∙ counts.1, k.8 ∙ has.2, k.9 ∙ has.3,
+                                      counts.2)
+                                    λ words. grind_qf only (no, words.0))
+                                λ one in_one k1 a.
+                                    regroups
+                                    ◁ expects next (name + 8) in_one (omega only (near, k1.7))
+                                        writes_second
+                                        (λ t i k no. skips t i
+                                            (k.2 ∙ k1.2 ∙ counts.0, k.1 ∙ k1.1 ∙ counts.1,
+                                              k.8 ∙ k1.8 ∙ has.2, k.9 ∙ k1.9 ∙ has.3, counts.2)
+                                            λ words. grind_qf only (no, words.1))
+                                        λ two in_two k2 b.
+                                            regroups
+                                            ◁ expects next (name + 16) in_two (omega only (near, k2.7, k1.7)) writes_third
+                                                (λ t i k no. skips t i
+                                                    (k.2 ∙ k2.2 ∙ k1.2 ∙ counts.0,
+                                                      k.1 ∙ k2.1 ∙ k1.1 ∙ counts.1,
+                                                      k.8 ∙ k2.8 ∙ k1.8 ∙ has.2,
+                                                      k.9 ∙ k2.9 ∙ k1.9 ∙ has.3, counts.2)
+                                                    λ words. grind_qf only (no, words.2))
+                                                λ three in_three k3 c.
+                                                    let finds_at : three.register X9 ≡ base + name =
+                                                      k3.7 ∙ k2.7 ∙ k1.7 in
+                                                    let index_is : three.register X5 ≡ field symbol 4 =
+                                                      k3.4 ∙ k2.4 ∙ k1.4 in
+                                                    regroups
+                                                    ◁ expects next (name + 20) in_three
+                                                        (omega only (near, finds_at))
+                                                        writes_fourth
+                                                        (λ t i k no. skips t i
+                                                            (k.2 ∙ k3.2 ∙ k2.2 ∙ k1.2 ∙ counts.0,
+                                                              k.1 ∙ k3.1 ∙ k2.1 ∙ k1.1
+                                                              ∙ counts.1,
+                                                              k.8 ∙ k3.8 ∙ k2.8 ∙ k1.8 ∙ has.2,
+                                                              k.9 ∙ k3.9 ∙ k2.9 ∙ k1.9 ∙ has.3,
+                                                              counts.2)
+                                                          λ words. grind_qf only (no, words.3))
+                                                        λ four in_four k4 d.
+                                                            let ends : (four.register X5 + 23)
+                                                                  % 2 ^ 64
+                                                                ≡ field symbol 4 + 23 =
+                                                              omega only
+                                                                (k4.4, index_is, small) in
+                                                            regroups
+                                                            ◁ operates_on tt (
+                                                              rw ends (
+                                                                regroups
+                                                                ◁ operates tt (
+                                                                  regroups
+                                                                  ◁ bounded in_four refl λ fits.
+                                                                      let is_whole :
+                                                                          field symbol 4 + 23
+                                                                            ≤ it.strings_size =
+                                                                        grind_qf only
+                                                                          (fits, k4.9, k3.9, k2.9,
+                                                                            k1.9, has.3) in
+                                                                      regroups
+                                                                      ◁ expects next (name + 22)
+                                                                          in_four
+                                                                          (omega only
+                                                                            (near, k4.7, finds_at))
+                                                                          writes_nul
+                                                                          (λ t i k no. skips t i
+                                                                              (k.2 ∙ k4.2 ∙ k3.2
+                                                                                  ∙ k2.2 ∙ k1.2
+                                                                                  ∙ counts.0,
+                                                                                k.1 ∙ k4.1 ∙ k3.1
+                                                                                  ∙ k2.1 ∙ k1.1
+                                                                                  ∙ counts.1,
+                                                                                k.8 ∙ k4.8 ∙ k3.8
+                                                                                  ∙ k2.8 ∙ k1.8
+                                                                                  ∙ has.2,
+                                                                                k.9 ∙ k4.9 ∙ k3.9
+                                                                                  ∙ k2.9 ∙ k1.9
+                                                                                  ∙ has.3,
+                                                                                counts.2)
+                                                                            λ words.
+                                                                              grind_qf only
+                                                                                (no, is_whole,
+                                                                                  words.4))
+                                                                          λ five in_five k5 e.
+                                                                              let has_name =
+                                                                                spells library 8 name
+                                                                                  15 (omega only)
+                                                                                  (omega only near)
+                                                                                  (field_at name (name + 0)
+                                                                                    8 (omega only)
+                                                                                    ∙ a) (
+                                                                                  spells library 8
+                                                                                    (name + 8) 7
+                                                                                    (omega only)
+                                                                                    (omega only near) b (
+                                                                                  spells library 4
+                                                                                    (name + 8 + 8) 3
+                                                                                    (omega only)
+                                                                                    (omega only near)
+                                                                                    (field_at (name + 8 + 8)
+                                                                                      (name + 16) 4
+                                                                                      (omega only)
+                                                                                      ∙ c) (
+                                                                                  spells library 2
+                                                                                    (name + 8 + 8 + 4) 1
+                                                                                    (omega only)
+                                                                                    (omega only near)
+                                                                                    (field_at
+                                                                                      (name + 8 + 8 + 4)
+                                                                                      (name + 20) 2
+                                                                                      (omega only)
+                                                                                      ∙ d) (
+                                                                                  spells library 1
+                                                                                    (name + 8 + 8 + 4
+                                                                                      + 2) 0
+                                                                                    {rest = []}
+                                                                                    (omega only)
+                                                                                    (omega only near)
+                                                                                    (field_at
+                                                                                      (name + 8 + 8 + 4
+                                                                                        + 2)
+                                                                                      (name + 22) 1
+                                                                                      (omega only)
+                                                                                      ∙ e)
+                                                                                    refl)))) in
+                                                                              let is_clock =
+                                                                                library.if_found offset
+                                                                                  (takes_symbol
+                                                                                    library.file it
+                                                                                    seeks is_whole
+                                                                                    has_name) in
+                                                                              let x4 : five.register X4 ≡ offset =
+                                                                                k5.3 ∙ k4.3 ∙ k3.3 ∙ k2.3 ∙ k1.3 in
+                                                                              let value : wrap ((five.register X4
+                                                                                    + five.register X7) % 2 ^ 64)
+                                                                                  ≡ wrap (base + offset) =
+                                                                                wraps _ _ (ap₂ (λ x y. x + y) x4 in_five.1) in
+                                                                              regroups
+                                                                              ◁ plainly (
+                                                                                operates tt (
+                                                                                afterwards _
+                                                                                  in_five.0.0
+                                                                                  (rw (← value)
+                                                                                    at is_clock))))))))))
+                (λ t at_x0 short rest.
+                    let step : (t.register X0 + 24) % 2 ^ 64 ≡ it.symbols + 24 * index + 24 =
+                      omega only (at_x0, short) in
+                    operates_on tt (rest _ step))
+
+          finds_clock : {s : Core64}
+              → isElf library.file ≡ true
+              → IsInside base s
+              → IsAtSymbol it (field (it.hashes + 4) 4) 0 s
+              → Performs task (FindsClock missing ▹ Rest) s
+          finds_clock is_elf inside has = labeled_first λ next.
+              regroups ◁ marks next λ again.
+                seeks_clock next again (field (it.hashes + 4) 4) 0 inside
+                  (starts_symbols library.file it library.has_page is_elf) has
+
+mod _ (task : Task) (first : Core64) {fixed : ℕ → Bool} {ram : ℕ → ℕ} {IsClock : ℕ → Type 0}
+    (may_read : Implies fixed task.readable) (same : SameOn fixed ram first.bytes) where
+  pub records_clock : {Rest : Fragment}
+      → let at = settings_address task.site.at.image in
+        CanLookUp fixed ram IsClock (first.register X19)
+        → AllPass task.writable (range (at + 24) 8)
+        → ((last : Core64) (clock : ℕ)
+            → IsClock (wrap clock)
+            → last.bytes ≡ stored 8 (at + 24) clock first.bytes
+            → (last.register X10 ≡ at)
+              × (last.register X29 ≡ first.register X29)
+              × (last.register Sp ≡ first.register Sp)
+              × (last.register X19 ≡ first.register X19)
+            → Performs task Rest last)
+        → Performs task (RecordsClock ▹ Rest) first
+  records_clock {Rest} can may_write afterwards =
+      let records : (s : Core64)
+          → Keeps task first IsClock may_read same s
+          → IsClock (wrap (s.register X6))
+          → Performs task
+              ((LoadsSettings X10 ▹ Is (Store Bits64 (offset_from X10 (pos 24)) X6)) ▹ Rest) s =
+        λ s keeps is_clock.
+          let at = settings_address task.site.at.image in
+          let sum : (at + 24) % 2 ^ 64 ≡ at + 24 = omega only (may_write.is_low) in
+          regroups
+          ◁ takes_address omega (
+            stores tt (rw sum may_write) (
+              afterwards _ (s.register X6) is_clock (rw (keeps.0, sum))
+                (refl, keeps.1, keeps.2, keeps.3))) in
+      labeled_first {Rest = Rest} λ missing.
+        regroups ◁ regroups
+        ◁ plainly
+        ◁ nothings
+        ◁ looking_ahead
+            (within (later (within (later (within (later (within (later (within (later
+                (within here)))))))))))
+            λ there.
+              let gives_up = λ (s : Core64) (looking : IsLooking task first IsClock may_read same s).
+                there s
+                  (records s looking.0 (subst IsClock (sym (ap wrap looking.1)) can.if_missing)) in
+              regroups
+              ◁ finds_library task first IsClock may_read same missing gives_up can
+                ((refl, refl, refl, refl), refl) λ _ _ library inside.
+              regroups
+              ◁ checks_header task first IsClock may_read same missing gives_up library inside
+                λ _ checked is_elf has_size.
+              regroups
+              ◁ finds_section task first IsClock may_read same missing gives_up library checked has_size
+                λ _ start size is_dynamic section.
+                  regroups
+                  ◁ finds_symbols task first IsClock may_read same missing gives_up library start size
+                    is_dynamic section
+                    λ _ tables still is_at.
+                      regroups
+                      ◁ finds_clock task first IsClock may_read same missing gives_up library start size
+                        is_dynamic tables
+                        (λ last keeps is_clock. regroups ◁ passes missing (records last keeps is_clock)) is_elf
+                        still is_at
+
+mod _ (site : Site) (IsClock : ℕ → Type 0) where
+  abbrev at : ℕ
+  at = settings_address site.at.image
+
+  pub record HasLookedUp (Rest : Fragment) (top rsp pc : ℕ) (s : Core64) : Type 0 where
+    pub to : ℕ
+    pub code : Rest site.at pc to
+    pub holds_clock : IsClock (load 8 (settings_address site.at.image + 24) s.bytes)
+    pub has_settings : s.register X10 ≡ settings_address site.at.image
+    pub has_words : (s.register X29 ≡ top) × (s.register Sp ≡ rsp) × (s.register X19 ≡ rsp)
+
+  pub may_record :
+      {Rest : Fragment} {top rsp : ℕ} {fixed : ℕ → Bool} {ram : ℕ → ℕ}
+      (readable writable : ℕ → Bool) (s : Core64) (has_clock : Bool)
+      → CanLookUp fixed ram IsClock rsp
+      → Implies fixed readable
+      → SameOn fixed ram s.bytes
+      → (has_clock ≡ false → (address : ℕ) → IsClock address)
+      → AllPass writable (range (settings_address site.at.image + 24) 8)
+      → s.register X10 ≡ settings_address site.at.image
+      → (s.register X29 ≡ top) × (s.register Sp ≡ rsp) × (s.register X19 ≡ rsp)
+      → Performs
+          (record {
+            site = site;
+            readable = readable;
+            writable = writable;
+            Then = HasLookedUp Rest top rsp;
+          })
+          (When has_clock RecordsClock ▹ Rest)
+          s
+  may_record _ _ _ false _ _ _ any_will_do _ is_at has = does_nothing ◁ record {
+    from = λ code. stops (record {
+      to = _;
+      code = code;
+      holds_clock = any_will_do refl _;
+      has_settings = is_at;
+      has_words = has;
+    });
+  }
+  may_record {fixed} {ram} _ _ s true can may_read same _ may_write _ has =
+      records_clock _ s may_read same (subst (CanLookUp fixed ram IsClock) (sym has.2) can)
+        may_write
+        λ _ clock is_clock has_bytes keeps. record {
+          from = λ code. stops (record {
+            to = _;
+            code = code;
+            holds_clock = rw (has_bytes, load-stored 8 (at + 24) clock s.bytes) is_clock;
+            has_settings = keeps.0;
+            has_words = (keeps.1 ∙ has.0, keeps.2 ∙ has.1, keeps.3 ∙ has.2);
+          });
+        }

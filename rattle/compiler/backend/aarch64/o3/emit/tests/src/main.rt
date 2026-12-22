@@ -1,0 +1,177 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where the stack is checked, and which references a function lists, with layout and the assembler of
+//! the AArch64 twins under `emit`.
+//!
+//! It looks only at what `emit` writes: a function checks the stack before anything else, with `sub
+//! x9, sp, #n`, `cmp x9, x27` and a branch to the runtime, and each call is a `Branch26` at its `bl`.
+//! What layout and the assembler write between them is theirs.
+
+use base::ItemId;
+use ids::{At, FnId, Label, Run, Signature, Signatures};
+use low_func::build;
+use machine::Reg;
+use o3_emit::{Tables, emit};
+use o3_graph::{Callee, Graph, Target};
+use object::{Code, Field, Runtime, Symbol};
+use wide_low::Loc;
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst, Term};
+use x64::{Cond, Op, RAX, RDI, Rm};
+use machine::Width;
+use x64_machine::X64;
+
+const FUNCTION: u32 = 1;
+
+const ROUTINE: u32 = 2;
+
+const PANIC: u32 = 3;
+
+/// `cmp x9, x27`.
+const CMP_X9_X27: u32 = 0xEB1B_013F;
+
+/// `sub x9, sp, #n`, with `n` and its shift left out.
+const SUB_X9_SP: u32 = 0xD100_03E9;
+
+const SUB_X9_SP_BITS: u32 = 0xFF80_03FF;
+
+/// Each callee takes rdi and returns in rax, but for the trap.
+fn tables() -> (Graph, &'static Signatures) {
+    let targets = [
+        Symbol::Function(ItemId::from_bits(1)),
+        Symbol::Function(ItemId::from_bits(2)),
+        Symbol::Runtime(Runtime::MapPages),
+        Symbol::Runtime(Runtime::Panic),
+    ];
+    let mut graph = Graph::new();
+    let sigs: &mut Signatures = zeroed();
+    graph.locations = vec![At::Gpr { n: 7 }, At::Gpr { n: 0 }];
+    sigs.nats = 2;
+    sigs.ats[0] = graph.locations[0];
+    sigs.ats[1] = graph.locations[1];
+    for k in 0..targets.len() {
+        let len = (k as u32 != PANIC) as u32;
+        let (params, results) = (Run { first: 0, len }, Run { first: 1, len });
+        graph.callees.push(Callee {
+            target: Target::Symbol(targets[k]),
+            parameters: params,
+            results,
+            leaves: false,
+        });
+        sigs.of[k] = Signature {
+            params,
+            results,
+            in_line: false,
+            step: ids::Atomic::None,
+        };
+    }
+    (graph, sigs)
+}
+
+fn mov(f: &mut Func, dst: Reg, src: Reg) {
+    let (dst, src) = (Loc::Gpr { reg: dst }, Loc::Gpr { reg: src });
+    build::push(f, Inst::Move { dst, src });
+}
+
+/// It returns its word at once if that is 0, and else keeps it in slots across a call. If `saves`,
+/// the first of the slots is written at the entry.
+fn write(f: &mut Func, callee: u32, slots: u32, saves: bool) {
+    let slot = Reg { n: FIRST_VIRTUAL };
+    let block = |id| Label { id };
+    build::clear::<X64>(f, FnId { id: 0 }, 3);
+    f.nregs = FIRST_VIRTUAL + slots;
+    f.nxmms = FIRST_VIRTUAL;
+
+    build::start(f, block(0));
+    if saves {
+        mov(f, slot, RDI);
+    }
+    let (w, a, b) = (Width::W64, Rm::Reg { reg: RDI }, RDI);
+    build::push_op(f, Op::Test { w, a, b });
+    let (cond, yes, no) = (Cond::Ne, block(1), block(2));
+    build::end(f, block(0), Term::Jcc { cond, yes, no }, 1);
+
+    build::start(f, block(1));
+    for k in 0..slots {
+        mov(f, Reg { n: slot.n + k }, RDI);
+    }
+    let callee = FnId { id: callee };
+    build::push(f, Inst::Call { callee });
+    if callee.id == PANIC {
+        build::end(f, block(1), Term::Trap, 0);
+    } else {
+        mov(f, RAX, slot);
+        build::end(f, block(1), Term::Ret, 1);
+    }
+
+    build::start(f, block(2));
+    mov(f, RAX, RDI);
+    build::end(f, block(2), Term::Ret, 1);
+}
+
+fn words(code: &Code) -> Vec<u32> {
+    let mut words = Vec::new();
+    for bytes in code.bytes().chunks(4) {
+        words.push(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    }
+    words
+}
+
+fn checks(code: &Code) -> usize {
+    let mut count = 0;
+    for word in words(code) {
+        if word == CMP_X9_X27 {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn checks_first(code: &Code) -> bool {
+    let words = words(code);
+    words.len() > 3 && words[0] & SUB_X9_SP_BITS == SUB_X9_SP && words[1] == CMP_X9_X27
+}
+
+fn is_branch(code: &Code, field: Field, symbol: Symbol) -> usize {
+    let mut count = 0;
+    for relocation in code.relocations() {
+        if relocation.field() == field && relocation.target() == symbol {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn main() {
+    let (graph, sigs) = tables();
+    let (f, scratch): (&mut Func, &mut Tables) = (zeroed(), zeroed());
+    let overflow = Symbol::Runtime(Runtime::Overflow);
+    let cases = [
+        ("a rare call of a function", FUNCTION, 1, false),
+        ("the same, with a save at the entry", FUNCTION, 1, true),
+        ("the same, with a large frame", FUNCTION, 40, true),
+        ("a rare call of a routine", ROUTINE, 1, false),
+        ("a trap", PANIC, 1, true),
+        ("a trap from a large frame", PANIC, 500, false),
+    ];
+    for (name, callee, slots, saves) in cases {
+        write(f, callee, slots, saves);
+        let code = emit(&graph, f, sigs, &[], scratch).unwrap();
+        let symbol = match graph.callees[callee as usize].target {
+            Target::Symbol(symbol) => symbol,
+            _ => unreachable!(),
+        };
+        println!(
+            "{}: checks {}, first {}, calls {}, to overflow {}",
+            name,
+            checks(&code),
+            checks_first(&code),
+            is_branch(&code, Field::Branch26, symbol),
+            is_branch(&code, Field::Branch26, overflow),
+        );
+    }
+}
+
+fn zeroed<T: Drop + 'static>() -> &'static mut T {
+    (unsafe { fresh_pages::zeroed(size_of::<T>()) }).expect("room for a table")
+}

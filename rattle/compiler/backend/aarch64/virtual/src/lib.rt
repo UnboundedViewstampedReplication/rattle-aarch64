@@ -1,0 +1,123 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The emission layer of AArch64's generators, and the twin of `compiler/backend/x86/assembler`. A
+//! generator writes x86-64's instructions, with the registers that have those roles, and this crate
+//! lowers each to AArch64's. Code that wants AArch64's own instructions writes them beside these, to
+//! the same code. The crate has the name and the public items of x86-64's (`Assembler` and its
+//! methods, and the types of an instruction), and more, which only AArch64's generators use.
+//! `specs/` says what each instruction does and what it lowers to.
+//!
+//! - `instruction.rt`: `Instruction`, `Register`, `Xmm`, `Source`, `Address`, `AluOp`, `ShiftOp`, `BitsOp`,
+//!   `LockedOp`, `FloatOp`, `Condition` and `RelativeOp`, with x86-64's names and shapes.
+//!   `Width`, `Precision`, `Rounding`, `Label`, `Unbound` and `TooLarge` are those of `a64_assembler`.
+//! - `assembler.rt`: `Assembler`, with the methods of x86-64's (`new`, `emit`, `refer`, `jump`,
+//!   `new_label`, `label_here`, `bind`, `clear`, `finish`, `finish_short`, `finish_before`, `append`
+//!   and `offset`), and AArch64's own forms: `emit_native(a64_assembler::Instruction)`,
+//!   `jump_native(a64_assembler::RelativeOp, Label)`, `refer_native(.., Symbol)` and
+//!   `near_jump_native`. `Codegen::emit_native` is the same for a pass. Labels are shared. Nothing is
+//!   known of the flags or `rdx` after a native instruction, so the checks below stop there. A native
+//!   load or store whose offset doesn't fit is not fixed up: take its address from `native_address`,
+//!   and a number from `native_word` and a sum from `native_sum`, which write to `x16`, `x17` and a
+//!   register of the caller's. `native_place` and `real` turn an x86-shaped address and register
+//!   into AArch64's.
+//! - `lower.rt`: `lower_instruction` writes one instruction. `real` gives the AArch64 register of a
+//!   role, and `load_word` and `add_offset` write a number and a sum into one.
+//!
+//! Refusals. The assembler tracks, from the last label on, which instruction set the flags and
+//! whether `rdx` is known. An instruction or a test that the lowering can't give as x86-64 does
+//! is refused: `try_emit`, `try_jump` and `try_refer` return `Err(Unfaithful)` naming the case, and
+//! `emit`, `jump` and `refer` panic on it, so the generator never writes code that differs.
+//! `lower_instruction` takes the native assembler alone, with no tracking, and returns the same `Err`
+//! for the instructions that no earlier one can make right.
+//!
+//! Registers. `Rax x9`, `Rcx x3`, `Rdx x2`, `Rsi x1`, `Rdi x0`, `R8 x4`, `R9 x5`, `R10 x6`,
+//! `R11 x7`, `Rbx x19`, `Rbp x29`, `R12 x20`, `R13 x21`, `R14 x28`, `R15 x27`, `Rsp sp`, `Xmm0` to
+//! `Xmm7` `v0` to `v7`. Any instruction may overwrite `x16` and `x17`, so nothing lives in them from
+//! one instruction to the next, and `v16` to `v19` are scratch for bit counts. Nothing writes `v8`
+//! to `v15`.
+//!
+//! Operands. A memory operand goes through `x16`, a number that no add or subtract holds
+//! (12 bits, shifted by 12 or not) is built in `x16` too, and an offset that a load or store can't
+//! hold is added to the base in `x17`. None of these touches the flags.
+//!
+//! Frames. `sp` is always a multiple of 16, at entry too, and a call leaves the return address in
+//! `x30`, not on the stack. `EnterFrame` is `stp x29, x30, [sp, #-16]!` and `mov x29, sp`: the old
+//! frame is at `[rbp]`, the return address at `[rbp + 8]` and the first stack argument at
+//! `[rbp + 16]`, as after `push rbp; mov rbp, rsp`. `LeaveFrame` is `mov sp, x29`, `ldp x29, x30,
+//! [sp], #16` and `ret`. `Call` is `bl`. Never write below `rsp`, set it to anything but a multiple
+//! of 16, or push or pop.
+//!
+//! Flags. What each x86-64 instruction leaves, and what the test may be afterwards:
+//!
+//! | Instruction | Lowered to | Flags afterwards | Tests allowed |
+//! |---|---|---|---|
+//! | `Cmp`, `Sub`, `Sbb` | `subs`, `sbcs` | those of x86-64 | `Below`, `AboveOrEqual`, `Equal`, `NotEqual`, `BelowOrEqual`, `Above`, `Less`, `GreaterOrEqual`, `LessOrEqual`, `Greater` |
+//! | `Add`, `Adc` | `adds`, `adcs` | all but the carry, which is the same flag | `Equal`, `NotEqual`, the four signed ones, and `Carry`, `NoCarry` |
+//! | `Unary(Neg, ..)` | `negs`; for 8 and 16 bits, at the top of a word, then `bfi` | as `Sub`'s | those of `Sub` |
+//! | `Unary(Inc, ..)`, `Unary(Dec, ..)` | `adds`, `subs` of 1; for 8 and 16 bits, at the top of a word, then `bfi` | all but the carry | `Equal`, `NotEqual`, and the four signed ones |
+//! | `Test` | `tst`; for 8 and 16 bits, `and`, a shift to the top and `tst` | the zero and sign ones | `Equal`, `NotEqual`, and the four signed ones |
+//! | `And`, `Or`, `Xor` | the operation, and `tst` of the result for `Or` and `Xor` | the zero and sign ones | `Equal`, `NotEqual`, and the four signed ones |
+//! | `Ucomis` | `fcmp` | a NaN is `Parity` | `Parity`, `NoParity`, `FloatEqual`, `FloatNotEqual`, `FloatLess`, `FloatLessOrEqual`, `FloatGreater`, `FloatGreaterOrEqual` |
+//! | `Locked(CompareSwap)` | `casal`, and `subs` of the old value from `rax` | as `Cmp rax, [address]` | those of `Cmp` |
+//! | `Shift`, `ShiftImm`, `Imul`, `Mul`, `Div`, `Idiv`, `Bits`, `FloatToInt`, `Locked(Add)`, a call, `Alu` on `Rsp` but `Cmp` | no flag instruction, or one that differs | none | none |
+//!
+//! Everything else leaves the flags as they were. A label makes the flags and `rdx` unknown, and then
+//! any test is allowed. `FloatEqual` is equal and not a NaN, and `FloatNotEqual` is unequal or a NaN;
+//! `Equal` and `NotEqual` after `Ucomis` are refused, since x86-64's `Equal` holds for a NaN. The
+//! four `Float` tests are false for a NaN, and `Less` and `LessOrEqual` there would be true.
+//! `Carry` is `hs` after an `Add`, and after a `Cmp` the carry is `Below`. An `Adc` is refused after
+//! `Cmp`, `Sub`, `Sbb`, `Ucomis` or an instruction that spoils the flags, and an `Sbb` after `Add`,
+//! `Adc`, `And`, `Or`, `Xor`, `Ucomis` or one that spoils them, since the carry is the opposite of
+//! x86-64's there. A chain of `Sub` and `Sbb`, or of `Add` and `Adc`, is as on x86-64.
+//!
+//! `Rsp` is the stack pointer, which AArch64's `csel`, shifts, extends, multiplies and bit counts read
+//! as zero, so it is a register of `Mov`, `Lea`, `Load`, `Store`, `Alu` and `Cmov` only (and a base,
+//! but not of `Locked`, `LoadAcquire` and `StoreRelease`, which would fault if `sp` were misaligned).
+//! `check` refuses it in any other instruction, where `x16` would have to carry it.
+//!
+//! For the quick generator. Quick works on 32 bits and indexes, so there are more instructions:
+//! - 32-bit forms: `Mov32`, `Alu32`, `Imul32`, `Shift32`, `ShiftImm32`, `Rorx32` and `Bits32` work
+//!   on the low 32 bits and zero the rest, and a flag setter sets the flags of 32 bits, which are
+//!   what x86-64's 32-bit forms set, so the same tests hold. Memory is read as 32 bits.
+//!   `Alu32` refuses `Rsp`. `IntToFloat32` and `FloatToInt32` are the same for conversions, and
+//!   `FloatToInt32` gives 0x8000_0000 for a NaN and a number out of range, as x86-64 does.
+//! - `Source::Indexed` and `Indexed {base, index, scale 0 to 3, offset}` are `base + (index << scale)
+//!   + offset`. `LoadIndexed`, `StoreIndexed`, `LeaIndexed` and the float forms take one. Where the
+//!   offset is 0 and the scale is 0 or the access's size it is one instruction, and otherwise the
+//!   sum is made in `x17`.
+//! - `Extend` is `movzx`, `movsx` or `movsxd` from a register or memory. `InsertBits` and
+//!   `ExtractBits` are `bfi`, `ubfx` and `sbfx`. `StoreRelease` is `stlr`.
+//! - `LoadFloat`, `StoreFloat`, `MoveFloat` and `ClearFloat` have no flags. `Xmm8` to `Xmm15` are
+//!   `v20` to `v27`.
+//!
+//! Other instructions.
+//! - `Mul` is unsigned `rdx:rax = rax * r`. `Div` and `Idiv` are refused unless `rdx` is known: the
+//!   instruction right before `Div` sets it to 0, and `Cqo` comes right before `Idiv` with no write
+//!   to `rax` between. They stop with `brk` (`SIGTRAP`, where x86-64 gives `SIGFPE`) for a divisor of
+//!   0, and `Idiv` also for the most negative number divided by -1.
+//! - `Set` changes the low byte only, as x86-64's does. A narrow `Locked` gives its old value
+//!   zero-extended.
+//!   `Locked(CompareSwap)` leaves the old value in `rax`.
+//! - `FloatToInt` gives the most negative number for a NaN or a number out of range, as x86-64 does.
+//! - `Fence` is `dmb ish`, and `LoadAcquire` is `ldar`. A `Locked` instruction here orders only its
+//!   own address.
+//! - Float operations round as x86-64's do, but a NaN that an operation makes has AArch64's bits.
+//! - There are no 32-byte instructions (`LoadWide` and the others) or `Syscall`. `Relative` is there
+//!   for the specs that the two machines share; `refer` and `jump` are what a generator uses.
+//! - `Ud2` is a panic (`SIGILL`), and `Trap` is code that isn't compiled or a stack that overflows
+//!   (`SIGTRAP`).
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![total(derives)]
+
+mod assembler;
+mod lower;
+mod instruction;
+
+pub use assembler::Assembler;
+pub use lower::{add_offset, check, condition, load_word, lower_instruction, native_place, reach, real};
+pub use instruction::{
+    Address, AluOp, BitsOp, Condition, FloatOp, Indexed, Instruction, Label, LockedOp, Precision,
+    Register, RelativeOp, Rounding, ShiftOp, Source, TooLarge, UnaryOp, Unbound, Unfaithful, Width, Xmm,
+};

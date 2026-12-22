@@ -1,0 +1,654 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Division of 128-bit integers, by a divisor of one word or of two. This is the AArch64 twin's copy: its
+-- code is one `Div` of words, one comparison for a divisor with its top bit, or a loop of 128 steps.
+-- `run_divide_naturals` says that the code leaves the quotient in `rdx:rax` and the remainder in `rdi:rsi`.
+-- The loop is proved by the arithmetic of one step (`steps`), which moves `Dividing` on.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Label, Placement, label_address, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, bit, is_known, negate, test, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, Alu, Below, NotEqual, R8, R9, Rax, Rcx, Rdi, Rdx, Reg, Register, Rsi, Sbb, Sub
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Long use
+    ByOneWord, DivideByTopBit, DivideNaturals, ShiftAndSubtract, StepLoop, StopsOnZero
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, go, go_branch, go_jump
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Guessing use parts_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use Changes
+from RattleMachine.Thread use Computation
+from native.Bool use leb, ltb
+from native.Bits use bit_or-eq-zero_iff, two-pow-pos
+from native.Nat use
+    add-mul, add-mul-div_right, add-mul-mod_self_right, div-add-mod', div-div-eq-div-mul, div-lt_iff_lt-mul,
+    div-one, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul_assoc, mul_comm, pow-add, pow-suc, suc-mul
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## The loop
+
+-- After `done` of the 128 steps, `w` is `rdx:rax` and `r` is `rdi:rsi`. The top `done` bits of the dividend
+-- `x` are a number that the divisor `y` goes into `w % 2 ^ done` times with `r` left over (`has_head`), and
+-- the bits of `x` that are not yet taken in are the high part of `w` (`has_tail`).
+record Dividing (x y w r done : ℕ) : Type 0 where
+  is_word : w < 2 ^ 128
+  is_less : r < y
+  has_head : x / 2 ^ (128 - done) ≡ r + w % 2 ^ done * y
+  has_tail : x % 2 ^ (128 - done) ≡ w / 2 ^ done
+
+-- Cuts `x` at `half` and at `half * 2`: the bits of `x` below `half * 2` have a top bit, which is
+-- `x % (half * 2) / half`, and it is the next bit to take in.
+halve : (x half : ℕ)
+    → 0 < half
+    → (x / half ≡ x / (half * 2) * 2 + x % (half * 2) / half)
+      × (x % half ≡ x % (half * 2) % half)
+      × (x % (half * 2) / half < 2)
+halve x half is_positive =
+    let whole : x / (half * 2) * (half * 2) + x % (half * 2) ≡ x = div-add-mod' x (half * 2) in
+    let part : x % (half * 2) < half * 2 = mod-lt x (omega only is_positive) in
+    let rest : x % (half * 2) / half < 2 = (div-lt_iff_lt-mul is_positive).1 (omega only part) in
+    let split : x ≡ x % (half * 2) + x / (half * 2) * 2 * half = omega only whole in
+    let quotient : x / half ≡ x % (half * 2) / half + x / (half * 2) * 2 =
+      ap (λ it. it / half) split ∙ add-mul-div_right _ _ is_positive in
+    (omega only quotient, ap (λ it. it % half) split ∙ add-mul-mod_self_right _ _ half, rest)
+
+-- Doubling `w` in 128 bits, where `place * half` is `2 ^ 127`. The top bit of `w` is shifted out, and
+-- `w % place` is the quotient bits that are in it, which go up one place.
+doubles : (w place half : ℕ)
+    → (0 < place) × (0 < half) × (place * half ≡ 2 ^ 127)
+    → w < 2 ^ 128
+    → (w / 2 ^ 127 ≡ w / place / half)
+      × (w / place / half < 2)
+      × (w * 2 % 2 ^ 128 ≡ w / place % half * (place * 2) + w % place * 2)
+      × (w % place < place)
+      × (w / place % half < half)
+doubles w place half (has_place, has_half, spans) is_word =
+    let (top, rest, quotient) : ℕ × ℕ × ℕ = (w / place / half, w / place % half, w % place) in
+    let by_place : w / place * place + quotient ≡ w = div-add-mod' w place in
+    let upper : top * half + rest ≡ w / place = div-add-mod' (w / place) half in
+    let is_top : w / 2 ^ 127 ≡ top =
+      ap (λ it. w / it) (sym spans) ∙ sym (div-div-eq-div-mul w place half) in
+    let weight : top * half * place ≡ top * 2 ^ 127 =
+      mul_assoc top half place ∙ ap (λ it. top * it) (mul_comm half place ∙ spans) in
+    let lifted : w / place * place ≡ top * half * place + rest * place =
+      ap (λ it. it * place) (sym upper) ∙ add-mul (top * half) rest place in
+    let small : rest * place + place ≤ 2 ^ 127 =
+      let room : suc rest * place ≤ half * place =
+        mul-le-mul_right place (mod-lt (w / place) has_half) in
+      omega only (room, suc-mul rest place, mul_comm half place, spans) in
+    let doubled : w * 2 ≡ (rest * (place * 2) + quotient * 2) + top * 2 ^ 128 =
+      omega only (by_place, lifted, weight, mul_assoc rest place 2) in
+    let fits : rest * (place * 2) + quotient * 2 < 2 ^ 128 =
+      omega only (small, mod-lt w has_place, mul_assoc rest place 2) in
+    let spans_twice : half * 2 * place ≡ 2 ^ 128 =
+      mul_comm (half * 2) place ∙ sym (mul_assoc place half 2) ∙ ap (λ it. it * 2) spans in
+    let head : w / place < half * 2 =
+      (div-lt_iff_lt-mul has_place).1 (omega only (is_word, spans_twice)) in
+    let below : w / place / half < 2 = (div-lt_iff_lt-mul has_half).1 (omega only head) in
+    (is_top, below,
+      ap (λ it. it % 2 ^ 128) doubled ∙ add-mul-mod_self_right _ _ _ ∙ mod-eq_of_lt fits,
+      mod-lt w has_place, mod-lt (w / place) has_half)
+
+distributes : (q y c : ℕ) → (q * 2 + c) * y ≡ q * y * 2 + c * y
+distributes q y c = grind_qf
+
+-- The step of the loop, in numbers. `c` is the bit that joins the quotient, and `r3` is the remainder that
+-- is left: `r3 + c * y` is the doubled remainder with the dividend's next bit.
+steps : (x y w r place half c r3 : ℕ)
+    → (0 < place) × (0 < half) × (place * half ≡ 2 ^ 127)
+    → (w < 2 ^ 128) × (r < y)
+    → (x / (half * 2) ≡ r + w % place * y) × (x % (half * 2) ≡ w / place)
+    → (c < 2) × (r3 + c * y ≡ r + r + w / 2 ^ 127)
+    → let word = w * 2 % 2 ^ 128 + c in
+      (word < 2 ^ 128)
+      × (x / half ≡ r3 + word % (place * 2) * y)
+      × (x % half ≡ word / (place * 2))
+steps x y w r place half c r3 (has_place, has_half, spans) (is_word, is_less) (head, tail)
+    (is_bit, adds_up) =
+    let (is_top, below, doubled, has_quotient, has_rest) =
+      doubles w place half (has_place, has_half, spans) is_word in
+    let (quotient, rest, top) : ℕ × ℕ × ℕ = (w % place, w / place % half, w / place / half) in
+    let (next_head, next_tail, _) = halve x half has_half in
+    let to_top : x % (half * 2) / half ≡ top = ap (λ it. it / half) tail in
+    let gives : x / half ≡ (r + quotient * y) * 2 + top =
+      next_head ∙ ap₂ (λ a b. a * 2 + b) head to_top in
+    let word = w * 2 % 2 ^ 128 + c in
+    let arranged : word ≡ (quotient * 2 + c) + rest * (place * 2) = omega only doubled in
+    let low_fits : quotient * 2 + c < place * 2 = omega only (has_quotient, is_bit) in
+    let (high_is, low_is) = parts_of word (place * 2) rest (quotient * 2 + c) arranged low_fits in
+    let bound : word < 2 ^ 128 =
+      omega only (doubled, mul_assoc rest place 2, mod-lt (w * 2) (two-pow-pos 128), is_bit) in
+    let value : x / half ≡ r3 + (quotient * 2 + c) * y =
+      omega only (gives, distributes quotient y c, adds_up, is_top) in
+    (bound, value ∙ ap (λ it. r3 + it * y) low_is, next_tail ∙ ap (λ it. it % half) tail ∙ high_is)
+
+-- One step of the loop moves `Dividing` on, when it takes `c` as the next bit of the quotient and leaves
+-- `r3` as the remainder.
+steps_on : (x y w r done c r3 : ℕ)
+    → Dividing x y w r done
+    → done < 128
+    → (c < 2) × (r3 < y) × (r3 + c * y ≡ r + r + w / 2 ^ 127)
+    → Dividing x y (w * 2 % 2 ^ 128 + c) r3 (done + 1)
+steps_on x y w r done c r3 before has_room (is_bit, is_less, adds_up) =
+    let has_place : 0 < 2 ^ done = two-pow-pos done in
+    let has_half : 0 < 2 ^ (127 - done) = two-pow-pos (127 - done) in
+    let sums_to : done + (127 - done) ≡ 127 = omega only has_room in
+    let spans : 2 ^ done * 2 ^ (127 - done) ≡ 2 ^ 127 =
+      sym (pow-add 2 done (127 - done)) ∙ ap (λ it. 2 ^ it) sums_to in
+    let one_more : suc (127 - done) ≡ 128 - done = omega only has_room in
+    let twice : 2 ^ (127 - done) * 2 ≡ 2 ^ (128 - done) =
+      sym (pow-suc 2 (127 - done)) ∙ ap (λ it. 2 ^ it) one_more in
+    let lower : 128 - (done + 1) ≡ 127 - done = omega only has_room in
+    let same : done + 1 ≡ suc done = omega only in
+    let grown : 2 ^ (done + 1) ≡ 2 ^ done * 2 = ap (λ it. 2 ^ it) same ∙ pow-suc 2 done in
+    let (is_word, head, tail) =
+      steps x y w r (2 ^ done) (2 ^ (127 - done)) c r3 (has_place, has_half, spans)
+        (before.is_word, before.is_less)
+        (ap (λ it. x / it) twice ∙ before.has_head, ap (λ it. x % it) twice ∙ before.has_tail)
+        (is_bit, adds_up) in
+    record {
+      is_word = is_word;
+      is_less = is_less;
+      has_head = ap (λ it. x / 2 ^ it) lower
+          ∙ head ∙ ap (λ it. r3 + (w * 2 % 2 ^ 128 + c) % it * y) (sym grown);
+      has_tail = ap (λ it. x % 2 ^ it) lower
+          ∙ tail ∙ ap (λ it. (w * 2 % 2 ^ 128 + c) / it) (sym grown);
+    }
+
+-- The same, with the dividend and the remainder named as the registers have them.
+steps_to : (x y w r done c r3 w' r3' : ℕ)
+    → Dividing x y w r done
+    → done < 128
+    → (c < 2) × (r3 < y) × (r3 + c * y ≡ r + r + w / 2 ^ 127)
+    → (w' ≡ w * 2 % 2 ^ 128 + c)
+    → (r3' ≡ r3)
+    → Dividing x y w' r3' (suc done)
+steps_to x y w r done c r3 w' r3' before has_room facts is_word is_rest =
+    let same : done + 1 ≡ suc done = omega only in
+    subst (λ it. Dividing x y w' r3' it) same (
+      subst₂ (λ a b. Dividing x y a b (done + 1)) (sym is_word) (sym is_rest)
+        (steps_on x y w r done c r3 before has_room facts))
+
+-- Before the first step the dividend is all there, and the remainder is nothing.
+starts : (x y : ℕ) → x < 2 ^ 128 → 0 < y → Dividing x y x 0 0
+starts x y is_word is_positive =
+    let empty : x / 2 ^ (128 - 0) ≡ 0 = omega only is_word in
+    let nothing : x % 2 ^ 0 ≡ 0 = omega only in
+    let zeroed : 0 + 0 * y ≡ 0 = omega only in
+    record {
+      is_word = is_word;
+      is_less = is_positive;
+      has_head = empty ∙ sym (ap (λ it. 0 + it * y) nothing ∙ zeroed);
+      has_tail = omega only is_word;
+    }
+
+-- After the last step the registers have the quotient and the remainder.
+finishes : (x y w r : ℕ) → Dividing x y w r 128 → (w ≡ x / y) × (r ≡ x % y)
+finishes x y w r end =
+    let head : x ≡ r + w * y =
+      sym (div-one x) ∙ end.has_head ∙ ap (λ it. r + it * y) (mod-eq_of_lt end.is_word) in
+    parts_of x y w r head end.is_less
+
+-- ## What two words of arithmetic do
+
+abbrev carry : (total : ℕ) → ℕ
+carry total = bit (leb (2 ^ 64) total)
+
+subtracts : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → let borrow = bit (ltb a (c + 0)) in
+      (ltb b (d + borrow) ≡ ltb (b * 2 ^ 64 + a) (d * 2 ^ 64 + c))
+      × (wrap (b + negate (d + borrow)) * 2 ^ 64 + wrap (a + negate (c + 0))
+          ≡ (b * 2 ^ 64 + a + 2 ^ 128 - (d * 2 ^ 64 + c)) % 2 ^ 128)
+subtracts _ _ _ _ are_small = grind_qf only are_small
+
+adds : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → wrap (b + d + carry (a + c + 0)) * 2 ^ 64 + wrap (a + c + 0)
+      ≡ (b * 2 ^ 64 + a + (d * 2 ^ 64 + c)) % 2 ^ 128
+adds _ _ _ _ are_small = grind_qf only are_small
+
+quadruples : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → d * 2 ^ 64 + c < 2 ^ 127
+    → let first = carry (a + a + 0) in
+      let second = carry (b + b + first) in
+      let third = carry (c + c + second) in
+      (wrap (b + b + first) * 2 ^ 64 + wrap (a + a + 0) ≡ (b * 2 ^ 64 + a) * 2 % 2 ^ 128)
+      × (wrap (d + d + third) * 2 ^ 64 + wrap (c + c + second)
+          ≡ (d * 2 ^ 64 + c) * 2 + (b * 2 ^ 64 + a) / 2 ^ 127)
+quadruples _ _ _ _ are_small fits = grind_qf only (are_small, fits)
+
+-- ## The code
+
+abbrev pub both : Register → Register → Core → ℕ
+both high low s = s.register high * 2 ^ 64 + s.register low
+
+abbrev pub worked : List Register
+worked = [ Rax, Rdx, Rsi, Rdi, Rcx, R9 ]
+
+-- The loop, after `done` of its 128 steps and with `left` to go.
+record Stepping (start : Core) (x y done left : ℕ) (s : Core) : Type 0 where
+  changes : Changes [ Rax, Rdx, Rsi, Rdi, Rcx ] start s
+  adds_up : done + left ≡ 128
+  has_left : s.register Rcx ≡ left
+  dividing : Dividing x y (both Rdx Rax s) (both Rdi Rsi s) done
+
+chained : {written : List Register} {s t u : Core}
+    → Changes written s t
+    → Changes written t u
+    → Changes written s u
+chained first second = record {
+  keeps = second.keeps ∙ first.keeps;
+  others = λ r is_other. second.others r is_other ∙ first.others r is_other;
+}
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  -- A divisor that isn't zero goes past the trap.
+  run_stops_on_zero :
+      StopsOnZero at from to
+      → 0 < both R9 R8 s
+      → ((t : Core) → Changes [ Rcx ] s t → At aim tree h to t)
+      → At aim tree h from s
+  run_stops_on_zero labeled is_positive rest = assuming λ _ words.
+      let code = labeled.code in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go_branch NotEqual labeled.label code.rest.rest.first refl
+            (λ differs.
+              let done = code.rest.rest.rest.rest in
+              at_address (done.0 ∙ sym done.1) (
+                rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })))
+            λ is_zero.
+              let nothing : bit_or (s.register R8) (s.register R9) ≡ 0 = grind_qf only is_zero in
+              absurd (omega only (is_positive, (bit_or-eq-zero_iff _ _).0 nothing))))
+
+  -- Doubles the pair `rdx:rax`, and the pair `rdi:rsi` with the top bit of the first coming in.
+  run_double : {m1 m2 m3 : ℕ}
+      → Is (Alu Add Rax (Reg Rax)) at from m1
+      → Is (Alu Adc Rdx (Reg Rdx)) at m1 m2
+      → Is (Alu Adc Rsi (Reg Rsi)) at m2 m3
+      → Is (Alu Adc Rdi (Reg Rdi)) at m3 to
+      → both Rdi Rsi s < 2 ^ 127
+      → ((t : Core)
+          → Changes [ Rax, Rdx, Rsi, Rdi ] s t
+          → (both Rdx Rax t ≡ both Rdx Rax s * 2 % 2 ^ 128)
+            × (both Rdi Rsi t ≡ both Rdi Rsi s * 2 + both Rdx Rax s / 2 ^ 127)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_double on_ax on_dx on_si on_di has_room rest = assuming λ _ words.
+      let doubled =
+        quadruples (s.register Rax) (s.register Rdx) (s.register Rsi) (s.register Rdi)
+          (words.register Rax, words.register Rdx, words.register Rsi, words.register Rdi)
+          has_room in
+      go on_ax tt tt refl (
+        go on_dx refl tt refl (
+          go on_si refl tt refl (
+            go on_di refl tt refl (
+              rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                (doubled.0, doubled.1)))))
+
+  -- Takes a pair of registers from another.
+  run_subtract_pair : {m : ℕ}
+      → Is (Alu Sub Rsi (Reg R8)) at from m
+      → Is (Alu Sbb Rdi (Reg R9)) at m to
+      → ((t : Core)
+          → Changes [ Rsi, Rdi ] s t
+          → (is_known Below t.flags ≡ true)
+            × (test Below t.flags ≡ ltb (both Rdi Rsi s) (both R9 R8 s))
+          → both Rdi Rsi t ≡ (both Rdi Rsi s + 2 ^ 128 - both R9 R8 s) % 2 ^ 128
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_subtract_pair take_low take_high rest = assuming λ _ words.
+      let less =
+        subtracts (s.register Rsi) (s.register Rdi) (s.register R8) (s.register R9)
+          (words.register Rsi, words.register Rdi, words.register R8, words.register R9) in
+      go take_low tt tt refl (
+        go take_high refl tt refl (
+          rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+            (refl, less.0) less.1))
+
+  -- Adds a pair of registers to another.
+  run_add_pair : {m : ℕ}
+      → Is (Alu Add Rsi (Reg R8)) at from m
+      → Is (Alu Adc Rdi (Reg R9)) at m to
+      → ((t : Core)
+          → Changes [ Rsi, Rdi ] s t
+          → both Rdi Rsi t ≡ (both Rdi Rsi s + both R9 R8 s) % 2 ^ 128
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_add_pair add_low add_high rest = assuming λ _ words. go add_low tt tt refl (
+      go add_high refl tt refl (
+        rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+          (adds _ _ _ _
+            (words.register Rsi, words.register Rdi, words.register R8, words.register R9))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  -- The divisor has its top bit, so it goes into the dividend once or not at all.
+  run_divide_by_top_bit :
+      DivideByTopBit at from to
+      → 2 ^ 127 ≤ both R9 R8 s
+      → ((t : Core)
+          → Changes [ Rax, Rdx, Rsi, Rdi ] s t
+          → (both Rdx Rax t ≡ both Rdx Rax s / both R9 R8 s)
+            × (both Rdi Rsi t ≡ both Rdx Rax s % both R9 R8 s)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_divide_by_top_bit labeled has_top rest = assuming λ _ words.
+      let code = labeled.code.code in
+      let bounds : (both Rdx Rax s < 2 ^ 128) × (both R9 R8 s < 2 ^ 128) =
+        omega only (words.register Rax, words.register Rdx, words.register R8, words.register R9) in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              run_subtract_pair at _ code.rest.rest.rest.rest.first
+                code.rest.rest.rest.rest.rest.first λ t1 changed1 flags1 diff1.
+                go_branch Below labeled.label code.rest.rest.rest.rest.rest.rest.first flags1.0
+                  (λ is_less.
+                    let below : both Rdx Rax s < both R9 R8 s = grind_qf only (flags1.1, is_less) in
+                    let (quotient, remainder) =
+                      parts_of (both Rdx Rax s) (both R9 R8 s) 0 (both Rdx Rax s) (omega only)
+                        below in
+                    let put_back = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first in
+                    let done = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+                    at_address (put_back.0 ∙ sym put_back.1) (
+                      run_add_pair at _ code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                        code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                        λ t2 added sum.
+                          at_address done.0 (
+                            rest t2
+                              (record {
+                                keeps = added.keeps ∙ changed1.keeps;
+                                others = λ r is_other.
+                                    added.others r (grind_qf only is_other)
+                                    ∙ changed1.others r (grind_qf only is_other)
+                                    ∙ grind_qf only is_other;
+                              })
+                              (omega only (quotient, added.others Rax refl, added.others Rdx refl,
+                                  changed1.others Rax refl, changed1.others Rdx refl),
+                                omega only (sum, diff1, remainder, below, bounds,
+                                  changed1.others R8 refl, changed1.others R9 refl)))))
+                  λ is_more.
+                    let above : both R9 R8 s ≤ both Rdx Rax s = grind_qf only (flags1.1, is_more) in
+                    let (quotient, remainder) =
+                      parts_of (both Rdx Rax s) (both R9 R8 s) 1 (both Rdx Rax s - both R9 R8 s)
+                        (omega only above) (omega only (above, has_top, bounds)) in
+                    let done = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+                    go code.rest.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                      go_jump labeled.code.label code.rest.rest.rest.rest.rest.rest.rest.rest.first (
+                        at_address (done.0 ∙ sym done.1) (
+                          rest _
+                            (record {
+                              keeps = changed1.keeps;
+                              others = λ r is_other.
+                                  grind_qf only is_other
+                                  ∙ changed1.others r (grind_qf only is_other)
+                                  ∙ grind_qf only is_other;
+                            })
+                            (omega only (quotient, changed1.others Rdx refl),
+                              omega only (diff1, remainder, above, bounds)))))))))
+
+  -- Both are words.
+  run_by_one_word :
+      ByOneWord at from to
+      → 0 < s.register R8
+      → ((t : Core)
+          → Changes [ Rax, Rdx, Rsi, Rdi ] s t
+          → (t.register Rax ≡ s.register Rax / s.register R8)
+            × (t.register Rdx ≡ 0)
+            × (t.register Rsi ≡ s.register Rax % s.register R8)
+            × (t.register Rdi ≡ 0)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_by_one_word code is_positive rest = assuming λ _ words.
+      let alone : 0 + s.register Rax ≡ s.register Rax = omega only in
+      go code.first tt tt refl (
+        go code.rest.first (refl, λ is_zero. absurd (omega only (is_positive, is_zero))) tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.rest tt tt refl (
+                rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                  (ap (λ it. it / s.register R8) alone, refl, ap (λ it. it % s.register R8) alone,
+                    refl))))))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from to : ℕ) (start : Core) (x y : ℕ) (step : Label) (loops_back : label_address at step ≡ from)
+    (rest : (done left : ℕ) (t : Core) → left ≡ 0 → Stepping start x y done left t → At aim tree h to t) where
+  -- The end of a step: counts it, and goes back or leaves.
+  run_close : {m : ℕ} (done left : ℕ) (s : Core)
+      → Stepping start x y done (suc left) s
+      → (Is (Alu Sub Rcx (small 1)) ▹ JumpWhen Rcx NotEqual (small 0) step) at m to
+      → (0 < left → (t : Core) → Stepping start x y (suc done) left t → At aim tree h from t)
+      → (c r3 : ℕ) (u : Core)
+      → Changes [ Rax, Rdx, Rsi, Rdi ] s u
+      → (c < 2) × (r3 < y)
+        × (r3 + c * y ≡ both Rdi Rsi s + both Rdi Rsi s + both Rdx Rax s / 2 ^ 127)
+      → (both Rdx Rax u ≡ both Rdx Rax s * 2 % 2 ^ 128 + c)
+        × (both Rdi Rsi u ≡ r3)
+        × (u.register Rcx ≡ suc left)
+      → At aim tree h m u
+  run_close done left s state code repeat c r3 u changed bits regs =
+      let has_room : done < 128 = omega only state.adds_up in
+      let has_left : wrap (u.register Rcx + negate (1 + 0)) ≡ left = omega only (regs.2, state.adds_up) in
+      let after : (v : Core)
+          → Changes [ Rcx ] u v
+          → (v.register Rcx ≡ left)
+          → Stepping start x y (suc done) left v =
+        λ v moved v_left. record {
+          changes = chained state.changes (record {
+            keeps = moved.keeps ∙ changed.keeps;
+            others = λ r is_other.
+                moved.others r (grind_qf only is_other) ∙ changed.others r (grind_qf only is_other);
+          });
+          adds_up = omega only state.adds_up;
+          has_left = v_left;
+          dividing =
+              steps_to x y (both Rdx Rax s) (both Rdi Rsi s) done c r3 (both Rdx Rax v) (both Rdi Rsi v)
+                state.dividing has_room bits
+                (omega only (regs.0, moved.others Rax refl, moved.others Rdx refl))
+                (omega only (regs.1, moved.others Rdi refl, moved.others Rsi refl));
+        } in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go_branch NotEqual step code.rest.rest refl
+            (λ is_more. at_address (sym loops_back) (
+              repeat (grind_qf only (is_more, has_left)) _ (
+                after _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                  has_left)))
+            λ is_done. rest (suc done) left _ (grind_qf only (is_done, has_left)) (
+              after _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                has_left)))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from to : ℕ) (start : Core) (x y : ℕ) (facts : (0 < y) × (y < 2 ^ 127) × (both R9 R8 start ≡ y))
+    (step add_back next : Label) (code : StepLoop step add_back next at from to)
+    (rest : (done left : ℕ) (t : Core) → left ≡ 0 → Stepping start x y done left t → At aim tree h to t) where
+  -- One step: the remainder takes the next bit, and the divisor goes in once or not at all.
+  run_pass : (done left : ℕ) (s : Core)
+      → Stepping start x y done (suc left) s
+      → (0 < left → (t : Core) → Stepping start x y (suc done) left t → At aim tree h from t)
+      → At aim tree h from s
+  run_pass done left s state repeat =
+      let before = state.dividing in
+      let body = code.rest in
+      let divisor : both R9 R8 s ≡ y =
+        omega only (state.changes.others R8 refl, state.changes.others R9 refl, facts.2) in
+      let top : both Rdx Rax s / 2 ^ 127 < 2 = omega only before.is_word in
+      at_address code.first.0 (
+        run_double at _ body.first body.rest.first body.rest.rest.first body.rest.rest.rest.first
+          (omega only (before.is_less, facts.1)) λ t1 doubled dbl. assuming λ _ words1.
+          run_subtract_pair at _ body.rest.rest.rest.rest.first body.rest.rest.rest.rest.rest.first λ t2 subtracted flags diff.
+            let divisor1 : both R9 R8 t1 ≡ y =
+              omega only (doubled.others R8 refl, doubled.others R9 refl, divisor) in
+            go_branch Below add_back body.rest.rest.rest.rest.rest.rest.first flags.0
+              (λ is_borrow.
+                let below : both Rdi Rsi t1 < y = grind_qf only (flags.1, is_borrow, divisor1) in
+                let put_back = body.rest.rest.rest.rest.rest.rest.rest.rest.rest.first in
+                at_address (put_back.0 ∙ sym put_back.1) (
+                  run_add_pair at _ body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first λ t3 added sum.
+                    at_address body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first.0 (
+                      run_close at aim tree h from to start x y step code.first.1 rest done left s
+                        state body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest repeat 0 (both Rdi Rsi t1) t3
+                        (record {
+                          keeps = added.keeps ∙ subtracted.keeps ∙ doubled.keeps;
+                          others = λ r is_other.
+                              added.others r (grind_qf only is_other)
+                              ∙ subtracted.others r (grind_qf only is_other)
+                              ∙ doubled.others r is_other;
+                        })
+                        (omega only, below, omega only dbl.1)
+                        (omega only (dbl.0, added.others Rax refl, added.others Rdx refl,
+                            subtracted.others Rax refl, subtracted.others Rdx refl),
+                          omega only (sum, diff, below, divisor1, dbl.1, before.is_less, facts.1, top,
+                            subtracted.others R8 refl, subtracted.others R9 refl),
+                          omega only (state.has_left, doubled.others Rcx refl,
+                            subtracted.others Rcx refl, added.others Rcx refl)))))
+              λ no_borrow.
+                let above : y ≤ both Rdi Rsi t1 = grind_qf only (flags.1, no_borrow, divisor1) in
+                go body.rest.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                  go_jump next body.rest.rest.rest.rest.rest.rest.rest.rest.first (
+                    at_address (body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first.0 ∙ sym body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first.1) (
+                      run_close at aim tree h from to start x y step code.first.1 rest done left s
+                        state body.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest repeat 1 (both Rdi Rsi t1 - y) _
+                        (record {
+                          keeps = subtracted.keeps ∙ doubled.keeps;
+                          others = λ r is_other.
+                              grind_qf only is_other
+                              ∙ subtracted.others r (grind_qf only is_other)
+                              ∙ doubled.others r is_other;
+                        })
+                        (omega only, omega only (dbl.1, before.is_less, top, above),
+                          omega only (dbl.1, above))
+                        (omega only (dbl.0, words1.register Rax, words1.register Rdx,
+                            subtracted.others Rax refl, subtracted.others Rdx refl),
+                          omega only (diff, above, divisor1, dbl.1, before.is_less, facts.1, top),
+                          omega only (state.has_left, doubled.others Rcx refl,
+                            subtracted.others Rcx refl))))))
+
+  -- The whole loop, from `left` steps to go.
+  run_steps : (left done : ℕ) (s : Core) → Stepping start x y done (suc left) s → At aim tree h from s
+  run_steps zero done s state = run_pass done 0 s state λ never. absurd (omega only never)
+  run_steps (suc left) done s state = run_pass done (suc left) s state λ _. run_steps left (suc done)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  -- A divisor that is narrower than two words, by 128 steps.
+  run_shift_and_subtract :
+      ShiftAndSubtract at from to
+      → 0 < both R9 R8 s
+      → both R9 R8 s < 2 ^ 127
+      → ((t : Core)
+          → Changes [ Rax, Rdx, Rsi, Rdi, Rcx ] s t
+          → (both Rdx Rax t ≡ both Rdx Rax s / both R9 R8 s)
+            × (both Rdi Rsi t ≡ both Rdx Rax s % both R9 R8 s)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_shift_and_subtract labeled is_positive is_narrow rest = assuming λ _ words.
+      let body = labeled.code.code.code in
+      let is_word : both Rdx Rax s < 2 ^ 128 = omega only (words.register Rax, words.register Rdx) in
+      go body.first tt tt refl (
+        go body.rest.first tt tt refl (
+          go body.rest.rest.first tt tt refl (
+            run_steps at aim tree h _ to s (both Rdx Rax s) (both R9 R8 s)
+              (is_positive, is_narrow, refl) labeled.label labeled.code.label labeled.code.code.label
+              body.rest.rest.rest
+              (λ done left t is_done state.
+                let is_128 : done ≡ 128 = omega only (state.adds_up, is_done) in
+                rest t state.changes (
+                  finishes (both Rdx Rax s) (both R9 R8 s) (both Rdx Rax t) (both Rdi Rsi t)
+                    (subst (λ it. Dividing (both Rdx Rax s) (both R9 R8 s) (both Rdx Rax t) (both Rdi Rsi t) it)
+                      is_128 state.dividing)))
+              127 0 _
+              (record {
+                changes = record { keeps = refl; others = λ _ is_other. grind_qf only is_other };
+                adds_up = refl;
+                has_left = refl;
+                dividing = starts (both Rdx Rax s) (both R9 R8 s) is_word is_positive;
+              }))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (labeled : DivideNaturals at from to)
+    (rest : (t : Core)
+      → Changes worked s t
+      → (both Rdx Rax t ≡ both Rdx Rax s / both R9 R8 s)
+        × (both Rdi Rsi t ≡ both Rdx Rax s % both R9 R8 s)
+      → At aim tree h to t) where
+  pub run_divide_naturals : 0 < both R9 R8 s → At aim tree h from s
+  run_divide_naturals is_positive = assuming λ _ words.
+      let code = labeled.code.code.code in
+      let done = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+      run_stops_on_zero at _ code.first is_positive λ t0 stopped.
+        let ex : both Rdx Rax t0 ≡ both Rdx Rax s =
+          omega only (stopped.others Rdx refl, stopped.others Rax refl) in
+        let ey : both R9 R8 t0 ≡ both R9 R8 s =
+          omega only (stopped.others R9 refl, stopped.others R8 refl) in
+        let low_word : t0.register R8 < 2 ^ 64 = omega only (stopped.others R8 refl, words.register R8) in
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go_branch NotEqual labeled.label code.rest.rest.rest.first refl
+              (λ differs.
+                let binds = code.rest.rest.rest.rest.rest.rest.first in
+                at_address (binds.0 ∙ sym binds.1) (
+                  go code.rest.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                    go code.rest.rest.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                      go code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first.first tt tt refl (
+                        go_branch NotEqual labeled.code.label code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first.rest refl
+                          (λ has_top_bit.
+                            let big : 2 ^ 127 ≤ both R9 R8 t0 = grind_qf only has_top_bit in
+                            let top = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first in
+                            at_address (top.0 ∙ sym top.1) (
+                              run_divide_by_top_bit at _ code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first big λ t divided has.
+                                at_address done.0 (
+                                  rest t
+                                    (record {
+                                      keeps = divided.keeps ∙ stopped.keeps;
+                                      others = λ r is_other.
+                                          divided.others r (grind_qf only is_other)
+                                          ∙ grind_qf only is_other
+                                          ∙ stopped.others r (grind_qf only is_other);
+                                    })
+                                    (has.0 ∙ ap₂ (λ a b. a / b) ex ey,
+                                      has.1 ∙ ap₂ (λ a b. a % b) ex ey))))
+                          λ no_top_bit.
+                            let small_divisor : both R9 R8 t0 < 2 ^ 127 = grind_qf only (no_top_bit, low_word) in
+                            run_shift_and_subtract at _ code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first (omega only (is_positive, ey))
+                              small_divisor λ t divided has.
+                              go_jump labeled.code.code.label code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first (
+                                at_address (done.0 ∙ sym done.1) (
+                                  rest t
+                                    (record {
+                                      keeps = divided.keeps ∙ stopped.keeps;
+                                      others = λ r is_other.
+                                          divided.others r (grind_qf only is_other)
+                                          ∙ grind_qf only is_other
+                                          ∙ stopped.others r (grind_qf only is_other);
+                                    })
+                                    (has.0 ∙ ap₂ (λ a b. a / b) ex ey,
+                                      has.1 ∙ ap₂ (λ a b. a % b) ex ey))))))))
+              λ is_zero.
+                let nothing : bit_or (t0.register Rdx) (t0.register R9) ≡ 0 = grind_qf only is_zero in
+                let zeros : (t0.register Rdx ≡ 0) × (t0.register R9 ≡ 0) =
+                  (bit_or-eq-zero_iff _ _).0 nothing in
+                let sx : both Rdx Rax s ≡ t0.register Rax = omega only (ex, zeros) in
+                let sy : both R9 R8 s ≡ t0.register R8 = omega only (ey, zeros) in
+                run_by_one_word at _ code.rest.rest.rest.rest.first (omega only (is_positive, sy)) λ t divided has.
+                  let low : both Rdx Rax t ≡ t.register Rax = omega only has in
+                  let rem : both Rdi Rsi t ≡ t.register Rsi = omega only has in
+                  go_jump labeled.code.code.label code.rest.rest.rest.rest.rest.first (
+                    at_address (done.0 ∙ sym done.1) (
+                      rest t
+                        (record {
+                          keeps = divided.keeps ∙ stopped.keeps;
+                          others = λ r is_other.
+                              divided.others r (grind_qf only is_other)
+                              ∙ grind_qf only is_other
+                              ∙ stopped.others r (grind_qf only is_other);
+                        })
+                        (low ∙ has.0 ∙ sym (ap₂ (λ a b. a / b) sx sy),
+                          rem ∙ has.2 ∙ sym (ap₂ (λ a b. a % b) sx sy))))))

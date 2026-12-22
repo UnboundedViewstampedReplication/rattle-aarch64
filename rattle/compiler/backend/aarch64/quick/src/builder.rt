@@ -1,0 +1,488 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a function's operations, and simplifies each as it comes.
+//!
+//! The builder knows what a variable holds wherever one `Set` or `Get` comes on every way there,
+//! so most variables need no `Get` at all.
+
+use crate::fold::{self, bytes};
+use crate::table::Table;
+use flat_ir::*;
+use limits::{MAX_CHANGES_KEPT, MAX_IDS, MAX_OFFSET};
+use object::Symbol;
+
+#[derive(Clone, Copy)]
+pub struct Knowledge {
+    pub value: Value,
+    /// It doesn't hold in a loop that starts after this.
+    pub since: u32,
+    /// The position of the variable's latest change.
+    pub changed: u32,
+    pub is_float: bool,
+    /// Its number among the variables that have a `Get`.
+    pub number: u32,
+}
+
+/// What a variable held before a change.
+#[derive(Clone, Copy)]
+struct Change {
+    variable: Variable,
+    position: u32,
+    /// It is known to have held the value between these.
+    from: u32,
+    until: u32,
+    value: Value,
+    since: u32,
+    changed: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    /// The first jump to it, or a loop's own position.
+    pub first: u32,
+    pub jumps: u32,
+}
+
+/// No jump goes to it yet.
+pub const UNAIMED: Target = Target {
+    first: NONE,
+    jumps: 0,
+};
+
+/// A chain of `Select`s gives the number just when the test holds.
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub chain: Value,
+    pub number: u32,
+    pub test: Value,
+}
+
+#[derive(Drop)]
+pub struct Builder {
+    pub(crate) ops: Table<Op>,
+    pub(crate) variables: Table<Knowledge>,
+    pub(crate) targets: Table<Target>,
+    pub(crate) objects: Table<Room>,
+    pub(crate) symbols: Table<Symbol>,
+    pub(crate) read_count: u32,
+    pub(crate) latest_loop: u32,
+    pub is_reached: bool,
+    /// How many of the function's words come on the stack.
+    pub stack_parameters: u32,
+    /// The innermost object whose scope is open.
+    pub scope: Object,
+    changes: Table<Change>,
+    /// By chain, and then by number from the highest.
+    pub(crate) links: Table<Link>,
+}
+
+impl Builder {
+    /// Whether the numbers fit. Operations and variables share the table of lives.
+    pub fn is_small(&self) -> bool {
+        let most = self.ops.len().max(self.variables.len());
+        most.max(self.targets.len()).max(self.objects.len()) <= MAX_IDS / 2
+            && self.stack_parameters <= MAX_OFFSET / 8
+    }
+
+    pub fn new() -> Builder {
+        Builder {
+            ops: Table::new(),
+            variables: Table::new(),
+            targets: Table::new(),
+            objects: Table::new(),
+            symbols: Table::new(),
+            read_count: 0,
+            latest_loop: 0,
+            is_reached: true,
+            stack_parameters: 0,
+            scope: NONE,
+            changes: Table::new(),
+            links: Table::new(),
+        }
+    }
+
+    /// Starts a function with zero and one, which `fold::constant` shares.
+    pub fn clear(&mut self) {
+        self.variables.clear();
+        self.targets.clear();
+        self.objects.clear();
+        self.symbols.clear();
+        self.scope = NONE;
+        self.stack_parameters = 0;
+        self.restart();
+        self.push(fold::byte_constant(0));
+        self.push(fold::byte_constant(1));
+    }
+
+    /// Drops the operations, and keeps everything that they name.
+    pub(crate) fn restart(&mut self) {
+        self.ops.clear();
+        self.ops.push(Op {
+            class: 0,
+            ..marker(Kind::Constant, 0, 0)
+        });
+        self.changes.clear();
+        self.links.clear();
+        self.read_count = 0;
+        self.latest_loop = 0;
+        self.is_reached = true;
+
+        self.forget_values();
+        self.targets.fill(self.targets.len(), UNAIMED);
+    }
+
+    /// For the passes that change operations in place.
+    pub(crate) fn forget_links(&mut self) {
+        self.links.clear();
+    }
+
+    fn forget_values(&mut self) {
+        for index in 0..self.variables.len() {
+            let is_float = self.variables.item(index).is_float;
+            self.variables.put(index, unknown(is_float));
+        }
+    }
+
+    #[inline(always)]
+    pub fn position(&self) -> u32 {
+        self.ops.len()
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, op: Op) -> Value {
+        let position = self.position();
+        self.ops.push(op);
+        position
+    }
+
+    #[inline(always)]
+    pub fn at(&self, value: Value) -> Op {
+        by_fields(&self.ops, value)
+    }
+
+    /// For the passes that change operations in place.
+    #[inline(always)]
+    pub(crate) fn op(&self, position: u32) -> Op {
+        by_fields(&self.ops, position)
+    }
+
+    #[inline(always)]
+    pub(crate) fn entry(&self, variable: Variable) -> Knowledge {
+        self.variables.item(variable)
+    }
+
+    #[inline(always)]
+    pub(crate) fn known(&self, variable: Variable) -> Knowledge {
+        self.variables.item(variable)
+    }
+
+    #[inline(always)]
+    pub fn variable(&mut self, is_float: bool) -> Variable {
+        self.variables.push(unknown(is_float));
+        self.variables.len() - 1
+    }
+
+    /// The object lasts until `scope` is set back.
+    pub fn object(&mut self, size: u32, align: u32) -> Value {
+        self.objects.push(Room {
+            size,
+            align,
+            outer: self.scope,
+        });
+        self.scope = self.objects.len() - 1;
+        self.push(Op {
+            x: 1,
+            ..marker(Kind::Frame, self.scope, 0)
+        })
+    }
+
+    pub fn name(&mut self, symbol: Symbol) -> u32 {
+        self.symbols.push(symbol);
+        self.symbols.len() - 1
+    }
+
+    #[inline(always)]
+    pub fn get(&mut self, variable: Variable) -> Value {
+        let known = self.known(variable);
+        if known.since > self.latest_loop {
+            known.value
+        } else {
+            self.read(variable, false)
+        }
+    }
+
+    /// `is_final` promises that no `Set` of the variable comes later.
+    pub(crate) fn read(&mut self, variable: Variable, is_final: bool) -> Value {
+        let known = self.known(variable);
+        if known.since > self.latest_loop {
+            return known.value;
+        }
+        let op = Op {
+            class: if known.is_float { FLOAT } else { 8 },
+            ..marker(Kind::Get, variable, 0)
+        };
+        self.number(variable);
+        let value = self.position();
+        self.ops.push(op);
+        self.learn(variable, value, is_final);
+        value
+    }
+
+    #[inline(always)]
+    fn number(&mut self, variable: Variable) {
+        let known = self.variables.item(variable);
+        if known.number == NONE {
+            let number = self.read_count;
+            self.variables.put(variable, Knowledge { number, ..known });
+            self.read_count = number + 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, variable: Variable, value: Value, is_final: bool) {
+        self.push(Op {
+            a: value,
+            ..marker(Kind::Set, variable, 0)
+        });
+        self.learn(variable, value, is_final);
+    }
+
+    #[inline(always)]
+    fn learn(&mut self, variable: Variable, value: Value, is_final: bool) {
+        let position = self.position() - 1;
+        let old = self.variables.item(variable);
+        self.changes.push(Change {
+            variable,
+            position,
+            from: old.changed,
+            until: position,
+            value: old.value,
+            since: old.since,
+            changed: old.changed,
+        });
+
+        let since = if is_final { NONE } else { position };
+        self.variables.put(
+            variable,
+            Knowledge {
+                value,
+                since,
+                changed: position,
+                ..old
+            },
+        );
+    }
+
+    /// Goes back to what was known at a position. If runs from later on come here too, whatever
+    /// they have changed is unknown instead.
+    fn rewind(&mut self, start: u32, position: u32, is_only_way: bool) {
+        let (now, mut kept) = (self.position(), start);
+        for index in start..self.changes.len() {
+            let change = self.changes.item(index);
+            if change.changed > position {
+                continue;
+            }
+            let still_holds = is_only_way
+                && change.from <= position
+                && position <= change.until
+                && !self.was_read(change);
+            if !still_holds & (kept - start >= MAX_CHANGES_KEPT) {
+                self.restore(Change { since: 0, ..change }, false);
+                continue;
+            }
+            self.restore(change, still_holds);
+
+            // A later label must still see that the variable has changed on some way.
+            if change.since != 0 {
+                self.changes.put(
+                    kept,
+                    Change {
+                        position: now,
+                        ..change
+                    },
+                );
+                kept += 1;
+            }
+        }
+        self.changes.truncate(kept);
+    }
+
+    /// The value came from the variable. To read it again is as good, and needs no register over
+    /// the code between.
+    #[inline(always)]
+    fn was_read(&self, change: Change) -> bool {
+        let op = self.at(change.value);
+        matches!(op.kind, Kind::Get) && op.c == change.variable
+    }
+
+    /// Finds the first change after the position. Those that undo no knowledge keep what is known
+    /// now, for the label of a jump that goes over this one.
+    fn renew_after(&mut self, position: u32) -> u32 {
+        let mut start = self.changes.len();
+        while start > 0 && self.changes.item(start - 1).position > position {
+            start -= 1;
+            self.renew(start, position);
+        }
+        start
+    }
+
+    #[inline(always)]
+    fn renew(&mut self, index: u32, position: u32) {
+        let change = self.changes.item(index);
+        if change.since == 0 && change.changed <= position {
+            let latest = self.known(change.variable);
+            let renewed = Change {
+                from: latest.changed,
+                until: self.position() - 1,
+                value: latest.value,
+                since: latest.since,
+                ..change
+            };
+            self.changes.put(index, renewed);
+        }
+    }
+
+    #[inline(always)]
+    fn restore(&mut self, change: Change, still_holds: bool) {
+        let changed = if change.since != 0 {
+            self.position()
+        } else {
+            change.changed
+        };
+        self.variables.put(
+            change.variable,
+            Knowledge {
+                value: change.value,
+                since: if still_holds { change.since } else { 0 },
+                changed,
+                ..self.known(change.variable)
+            },
+        );
+    }
+
+    pub fn label(&mut self) -> Label {
+        self.targets.push(UNAIMED);
+        self.targets.len() - 1
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        let target = self.targets.item(label);
+        let end = self.position() - 1;
+        let last = self.at(end);
+        if !is_jump(last, label) {
+            if target.jumps > 0 {
+                let is_only_way = is_only_jump(target, self.is_reached);
+                self.place_label(label, target, is_only_way);
+            }
+            return;
+        }
+
+        let kind = Kind::Nothing;
+        self.ops.put(end, Op { kind, ..last });
+        self.is_reached = true;
+        if target.jumps != 1 {
+            self.place_label(label, target, false);
+        }
+    }
+
+    fn place_label(&mut self, label: Label, target: Target, is_only_way: bool) {
+        let start = self.renew_after(target.first);
+        self.rewind(start, target.first, is_only_way);
+        self.push(marker(Kind::Label, label, 0));
+        self.is_reached = true;
+    }
+
+    pub fn start_loop(&mut self, label: Label) {
+        let first = self.push(marker(Kind::Loop, label, 0));
+        let target = self.targets.item(label);
+        self.targets.put(label, Target { first, ..target });
+        self.latest_loop = first;
+        self.is_reached = true;
+    }
+
+    /// Comes after the loop's last jump.
+    pub fn end_loop(&mut self, label: Label) {
+        self.push(marker(Kind::EndLoop, label, 0));
+    }
+
+    #[inline(always)]
+    fn aim(&mut self, op: Op) {
+        let position = self.push(op);
+        let target = self.targets.item(op.c);
+        self.targets.put(
+            op.c,
+            Target {
+                first: target.first.min(position),
+                jumps: target.jumps + 1,
+            },
+        );
+    }
+
+    pub fn jump(&mut self, label: Label) {
+        if self.is_reached {
+            self.aim(marker(Kind::Jump, label, 0));
+            self.is_reached = false;
+        }
+    }
+
+    pub fn branch(&mut self, condition: u8, width: u8, left: Value, right: Value, label: Label) {
+        if !self.is_reached {
+            return;
+        }
+        let test = bytes::test(self, condition, width, left, right);
+
+        match test.kind {
+            Kind::Constant if test.c != 0 => self.jump(label),
+            Kind::Constant => {}
+            _ => self.aim(Op {
+                kind: Kind::Branch,
+                c: label,
+                ..test
+            }),
+        }
+    }
+
+    /// Ends a run, by a `Return`, an `Unreachable` or a call for good.
+    pub fn stop(&mut self, op: Op) {
+        self.push(op);
+        self.is_reached = false;
+    }
+}
+
+#[inline(always)]
+fn is_jump(op: Op, label: Label) -> bool {
+    matches!(op.kind, Kind::Jump) && op.c == label
+}
+
+#[inline(always)]
+fn is_only_jump(target: Target, is_reached: bool) -> bool {
+    target.jumps == 1 && !is_reached
+}
+
+#[inline(always)]
+fn unknown(is_float: bool) -> Knowledge {
+    Knowledge {
+        value: ANY,
+        since: 0,
+        changed: 0,
+        is_float,
+        number: NONE,
+    }
+}
+
+/// The optimizer then loads only the fields that are used.
+#[inline(always)]
+fn by_fields(ops: &Table<Op>, position: u32) -> Op {
+    let op = ops.lend(position);
+    Op {
+        kind: op.kind,
+        width: op.width,
+        x: op.x,
+        class: op.class,
+        a: op.a,
+        b: op.b,
+        c: op.c,
+        d: op.d,
+    }
+}

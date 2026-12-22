@@ -1,0 +1,579 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines that make one system call and return.
+--
+-- This is x86-64's file over the twin's code. Linux changes `x0` alone, a routine gives its word in
+-- `x9` and returns through `x30`, and `wait` puts its timeout in 16 bytes that it takes off `sp`.
+
+from A64.Base use is_negative
+from A64Native.Chip64 use AllPass
+from A64Small.Core64 use Core64, IsUserAddress, read_zr, set_register
+from A64Small.Machine64 use carry_in, execute64, operate
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, When, ◌▹◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.a64_assembler.specs.Sequences use Constant
+from Rattle.a64_assembler.specs.Instructions use
+    Add, Alu, AluImm, Sub, Below, Above, AboveOrEqual, BranchIf, BranchIfNonzero, BranchIfZero, Condition, Equal, Register, Sp, X0, X1,
+    X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X2, X20, X21, X22, X23, X24, X25, X26, X27,
+    X28, X29, X3, X30, X4, X5, X6, X7, X8, X9, ZeroExtend, Zr, Bits32, Ret
+from Rattle.linux.specs.Observe use is_page_advice
+from Rattle.runtime.specs.Routines use
+    AdvisesOnHugePages, AtLeastOneByte, Calls, CallsMmap, ClearsIfOdd, RemapCode, SystemCallCode,
+    UnmapCode, WaitCode, WakeCode
+from Rattle.runtime_theory.specs.Convention64 use callee_saved
+from Rattle.runtime_theory.specs.Linux use Names
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    CallsLinux, Goal, HasFrame, IsBack, IsIntact, IsRequest, Returning, SameOn, checks,
+    mmap_words, requests, resume, returns, returns_last, saved_registers, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Has, Performs, Runs, Site, Task, branches, branches_if_nonzero, branches_if_zero, branches_to,
+    does_nothing, falls_through, here, labeled, labeled_first, later, looking_ahead, operates,
+    operates_on, passes, plainly, regroups, selects, stores_pair, within, ◌◁◌
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Where `wait` stores its timeout, or 0 if it has none.
+abbrev pub timeout_address : (start : Core64) → ℕ
+timeout_address start = cond (eqb (start.register X2 % 256) 0) 0 (start.register Sp - 16)
+
+abbrev pub has_no_time : (start : Core64) → Bool
+has_no_time start = not (eqb (start.register X2 % 256) 0) && eqb (start.register X3) 0
+
+abbrev pub highest_start : Core64 → ℕ
+highest_start s = max (2 ^ 47 - 8192 - s.register X2) (s.register Sp)
+
+abbrev pub asks_to_remap : Core64 → Bool
+asks_to_remap s =
+    ltb 0 (s.register X1)
+    && leb (s.register X1) (s.register X2)
+    && leb (s.register X2 + 8192) (2 ^ 47)
+    && ltb (s.register X0) (highest_start s)
+
+-- Zero for a multiple of a quarter of a huge page, but for one huge page.
+abbrev below_quarter : (size : ℕ) → ℕ
+below_quarter size = cond (eqb size 0x20_0000) size (size * 2 ^ 45 % 2 ^ 64)
+
+abbrev pub needs_no_advice : (size : ℕ) → Bool
+needs_no_advice size = eqb (below_quarter size) 0
+
+abbrev pub advice_for : (size : ℕ) → ℕ
+advice_for size = cond (eqb size 0x20_0000) 14 15
+
+pub is_advice : (size : ℕ) → is_page_advice (advice_for size) ≡ true
+is_advice size = by_test (eqb size 0x20_0000)
+  where
+    by_test : (is_one : Bool) → is_page_advice (cond is_one 14 15) ≡ true
+    by_test true = refl
+    by_test false = refl
+
+abbrev pub cleared : (bits word : ℕ) → ℕ
+cleared bits word = cond (eqb (bits % 2) 1) (word % 2 ^ 32) word
+
+abbrev pub passed_words : (narrow : ℕ) → Core64 → List ℕ
+passed_words narrow s = [ cleared narrow (s.register X0), cleared (narrow / 2) (s.register X1),
+    cleared (narrow / 4) (s.register X2), cleared (narrow / 8) (s.register X3),
+    cleared (narrow / 16) (s.register X4), cleared (narrow / 32) (s.register X5) ]
+
+abbrev all_registers : List Register
+all_registers = [ X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17,
+    X18, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30, Sp, Zr ]
+
+is_numbered : (r : Register) → get_or all_registers (number r) X0 ≡ r
+is_numbered X0 = refl
+is_numbered _ = refl
+
+set_to_itself : (r : Register) (s : Core64) → set_register r (s.register r) s ≡ s
+set_to_itself r s = λ i. record s { register = λ other. same other _ refl i }
+  where
+    same : (other : Register) (b : Bool)
+        → eqb (number other) (number r) ≡ b
+        → cond b (s.register r) (s.register other) ≡ s.register other
+    same _ false _ = refl
+    same other true is_it =
+        let numbers : number r ≡ number other = grind_qf only is_it in
+        ap s.register
+          (sym (is_numbered r) ∙ ap (λ n. get_or all_registers n X0) numbers ∙ is_numbered other)
+
+sixteen_below : (a : ℕ) → 16 ≤ a × a < 2 ^ 48 → (a + (2 ^ 64 - 16 % 2 ^ 64)) % 2 ^ 64 ≡ a - 16
+sixteen_below a fits = omega only fits
+
+pub sixteen_above : (a top : ℕ) → a + 16 ≡ top → IsUserAddress top → (a + 16) % 2 ^ 64 ≡ top
+sixteen_above a top is_top is_low = omega only (is_top, is_low)
+
+past_advice : {A B C D E F G Code Rest : Fragment} {label : Label}
+    → Has (G ▹ Code) label Rest
+    → Has ((A ▹ B ▹ C ▹ D ▹ E ▹ F ▹ G) ▹ Code) label Rest
+past_advice has =
+    within (later (within (later (within (later (within (later (within (later (within (later
+      has)))))))))))
+
+mod _ {task : Task} {Rest : Fragment} {s : Core64} where
+  -- What `Constant` writes for the parts that it leaves as they are.
+  pub nothings : Performs task Rest s
+      → Performs task ((((((Nothing ▹ Nothing) ▹ Nothing) ▹ Nothing) ▹ Nothing)) ▹ Rest) s
+  nothings next = regroups ◁ regroups ◁ regroups ◁ regroups ◁ does_nothing ◁ does_nothing
+      ◁ does_nothing ◁ does_nothing ◁ does_nothing next
+
+  -- A jump ahead on a register that is zero, or that isn't.
+  pub nonzero_jumps : {r : Register} {label : Label} {Other : Fragment}
+      → Has Rest label Other
+      → (eqb (read_zr r s) 0 ≡ false → Performs task Other s)
+      → (eqb (read_zr r s) 0 ≡ true → Performs task Rest s)
+      → Performs task (RefersToLabel (BranchIfNonzero r) label ▹ Rest) s
+  nonzero_jumps {r} {label} has taken not_taken =
+      looking_ahead (later has)
+        λ there. branches_if_nonzero label (λ fails. there s (taken fails)) not_taken
+
+  zero_jumps : {r : Register} {label : Label} {Other : Fragment}
+      → Has Rest label Other
+      → (eqb (read_zr r s) 0 ≡ true → Performs task Other s)
+      → (eqb (read_zr r s) 0 ≡ false → Performs task Rest s)
+      → Performs task (RefersToLabel (BranchIfZero r) label ▹ Rest) s
+  zero_jumps {r} {label} has taken not_taken =
+      looking_ahead (later has)
+        λ there. branches_if_zero label (λ holds. there s (taken holds)) not_taken
+
+  -- `sub x9, x9, m`, and `sub sp, sp, #16` and back.
+  pub subtracts_x9 : {m : Register} (value : ℕ)
+      → operate 64 Sub (s.register X9) (read_zr m s) (carry_in s) ≡ value
+      → Performs task Rest (set_register X9 value s)
+      → Performs task (Is (Alu Sub X9 X9 m) ▹ Rest) s
+  subtracts_x9 {m} value is_value next =
+      operates tt (rw (← is_value) at next)
+
+  pub lowers_stack : 16 ≤ s.register Sp × s.register Sp < 2 ^ 48
+      → Performs task Rest (set_register Sp (s.register Sp - 16) s)
+      → Performs task (Is (AluImm Sub Sp Sp 16 false) ▹ Rest) s
+  lowers_stack fits next =
+      operates_on tt (
+        rw (sixteen_below (s.register Sp) fits) next)
+
+  clears : (bits : ℕ) (r : Register)
+      → Performs task Rest (set_register r (cleared bits (s.register r)) s)
+      → eqb (reg_field r) 31 ≡ false
+      → Performs task (ClearsIfOdd bits r ▹ Rest) s
+  clears bits r =
+      elim (eqb (bits % 2) 1)
+        as (λ b.
+          Performs task Rest (set_register r (cond b (s.register r % 2 ^ 32) (s.register r)) s)
+          → eqb (reg_field r) 31 ≡ false
+          → Performs task (When b (Is (ZeroExtend r r Bits32)) ▹ Rest) s) [
+            | true ↦ λ next is_real. plainly (subst⁻¹ (Performs task Rest) (written r is_real) next)
+            | false ↦ λ next _. does_nothing (subst (Performs task Rest) (set_to_itself r s) next)
+          ]
+    where
+      written : (r : Register)
+          → eqb (reg_field r) 31 ≡ false
+          → execute64 (ZeroExtend r r Bits32) 0 0 s ≡ set_register r (s.register r % 2 ^ 32) s
+      written r is_real = rw is_real refl
+
+mod _ {task : Task} {Rest : Fragment} {s : Core64} where
+  pub at_least_one :
+      ((after : Core64)
+        → after.register X1 ≡ max 1 (s.register X1)
+        → (after.register X9 ≡ s.register X9) × (after.bytes ≡ s.bytes)
+        → IsIntact s after
+        → Performs task Rest after)
+      → Performs task (AtLeastOneByte ▹ Rest) s
+  at_least_one next = labeled_first λ _. regroups (
+      nonzero_jumps (within (later here))
+        (λ some_bytes. next _ (grind_qf only some_bytes) (refl, refl) (refl, refl, refl))
+        λ no_bytes.
+          regroups ◁ regroups ◁ plainly ◁ nothings ◁ passes _
+          ◁ next _ (grind_qf only no_bytes) (refl, refl) (refl, refl, refl))
+
+mod _ {site : Site} {scratch : ℕ → Bool} where
+  -- `mmap` of so many bytes, which `x1` has, with the flags of a region or of a stack.
+  pub requests_pages_with :
+      {s : Core64} {Rest : Fragment} {flags size : ℕ} {Then : (result : ℕ) → Goal}
+      → (flags ≡ 0x22) ⊎ (flags ≡ 0x2_0022)
+      → s.register X1 ≡ size
+      → ((result : ℕ) (after : Core64)
+          → result < 2 ^ 64
+          → after.register X9 ≡ result
+          → (after.register Sp ≡ s.register Sp) × (after.register X1 ≡ size)
+              × (after.register X30 ≡ s.register X30)
+          → saved_registers after ≡ saved_registers s
+          → SameOn scratch s.bytes after.bytes
+          → Performs (task_of site scratch (Then result)) Rest after)
+      → Performs
+          (task_of site scratch (
+            IsRequest site.image scratch (mmap_words flags size)
+              λ result. Runs site.image scratch scratch (Then result)))
+          (CallsMmap flags ▹ Rest)
+          s
+  requests_pages_with (inl is_region) has_size next =
+      rw is_region (
+        regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups
+        ◁ requests (ap (mmap_words 0x22) has_size) λ result other fits same.
+          plainly (next result _ fits refl (refl, has_size, refl) refl same))
+  requests_pages_with (inr is_stack) has_size next =
+      rw is_stack (
+        regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups
+        ◁ does_nothing ◁ does_nothing ◁ plainly ◁ does_nothing ◁ does_nothing
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups
+        ◁ requests (ap (mmap_words 0x2_0022) has_size) λ result other fits same.
+          plainly (next result _ fits refl (refl, has_size, refl) refl same))
+
+mod _ (site : Site) {scratch : ℕ → Bool} {start : Core64} (frame : HasFrame scratch start) where
+  abbrev Once :
+      (words : List ℕ) (Result : (result returned : ℕ) → Type 0) → Fragment → Core64 → Type 0
+  Once words Result = Performs (
+      task_of site scratch (
+        IsRequest site.image scratch words
+          λ result. Returning site.image scratch start (Result result)))
+
+  finishes : {s : Core64} {number : ℕ} {words : List ℕ}
+      → IsIntact start s
+      → Names words (set_register X8 number s).register
+      → Once words (λ result returned. returned ≡ result) (Calls number ▹ Is Ret) s
+  finishes intact names =
+      regroups
+      ◁ requests names λ result other _ same. plainly (returns_last frame intact refl)
+
+  finishes_early : {s : Core64} {number : ℕ} {words : List ℕ} {Rest : Fragment}
+      → IsIntact start s
+      → Names words (set_register X8 number s).register
+      → Once words (λ result returned. returned ≡ result) (Calls number ▹ Is Ret ▹ Rest) s
+  finishes_early intact names =
+      regroups ◁ requests names λ result other _ same. plainly (returns frame intact refl)
+
+  pub runs_system_call : {s : Core64} (number narrow : ℕ)
+      → IsIntact start s
+      → Once
+          (number ∷ passed_words narrow s)
+          (λ result returned. returned ≡ result)
+          (SystemCallCode number narrow)
+          s
+  runs_system_call _ narrow intact =
+      regroups ◁ clears narrow X0
+      (regroups ◁ clears (narrow / 2) X1
+        (regroups ◁ clears (narrow / 4) X2
+          (regroups ◁ clears (narrow / 8) X3
+            (regroups ◁ clears (narrow / 16) X4
+              (clears (narrow / 32) X5 (finishes intact refl) refl)
+              refl)
+            refl)
+          refl)
+        refl)
+      refl
+
+  mod _ {s : Core64} {Rest : Fragment} (intact : IsIntact start s) where
+    pub skips_advice :
+        needs_no_advice (s.register X1) ≡ true
+        → Performs
+            (task_of site scratch (IsBack start λ it. it ≡ s.register X9))
+            (AdvisesOnHugePages ▹ Is Ret ▹ Rest)
+            s
+    skips_advice is_small = labeled_first λ _.
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ plainly
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups
+        ◁ operates tt
+        ◁ regroups
+        ◁ selects refl
+        ◁ regroups
+        ◁ zero_jumps (past_advice here)
+            (λ _. returns frame intact refl)
+            λ is_other. absurd (grind_qf only (is_other, is_small))
+
+    pub gives_advice :
+        needs_no_advice (s.register X1) ≡ false
+        → Once
+            [ 233, s.register X9, s.register X1, advice_for (s.register X1) ]
+            (λ _ returned. returned ≡ s.register X9)
+            (AdvisesOnHugePages ▹ Is Ret ▹ Rest)
+            s
+    gives_advice is_large = labeled_first λ _.
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ plainly
+        ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+        ◁ regroups
+        ◁ operates tt
+        ◁ regroups
+        ◁ selects refl
+        ◁ regroups
+        ◁ zero_jumps (past_advice here)
+            (λ is_zero. absurd (grind_qf only (is_zero, is_large)))
+            λ _.
+              regroups ◁ regroups ◁ plainly ◁ nothings
+              ◁ regroups ◁ regroups ◁ plainly ◁ nothings
+              ◁ regroups
+              ◁ operates tt
+              ◁ regroups
+              ◁ selects refl
+              ◁ regroups
+              ◁ plainly
+              ◁ regroups
+              ◁ requests refl λ result other _ same.
+                passes _ (returns frame intact refl)
+
+  unmaps : {s : Core64} {done : Label} {start_at size : ℕ}
+      → IsIntact start s
+      → (s.register X0 ≡ start_at) × (s.register X1 ≡ size)
+      → Once [ 215, start_at, size ] (λ result returned. returned ≡ result)
+          (Calls 215 ▹ Binds done ▹ Is Ret)
+          s
+  unmaps intact has =
+      regroups
+      ◁ requests (rw (← has.0, ← has.1) refl) λ result other _ same.
+        plainly (passes _ (returns_last frame intact refl))
+
+  pub runs_unmap :
+      0 < start.register X1 × start.register X1 < 0x4_0000
+      → Once
+          [ 215, start.register X0, start.register X1 ]
+          (λ result returned. returned ≡ result)
+          UnmapCode start
+  runs_unmap has_size = labeled λ _. labeled λ _.
+      zero_jumps (later (later (later (later (later (later (later (later here))))))))
+        (λ no_size. absurd (grind_qf only (no_size, has_size)))
+        λ _.
+          operates_on tt
+          ◁ branches {c = Below} (later (later (later (later here)))) refl
+              (λ _. unmaps (refl, refl, refl) (refl, refl))
+              λ is_large. absurd (grind_qf only (is_large, has_size))
+
+  pub runs_discard :
+      0x4_0000 ≤ start.register X1
+      → Performs
+          (task_of site scratch (
+            IsRequest site.image scratch [ 233, start.register X0, start.register X1, 4 ] λ _.
+              CallsLinux site.image scratch [ 215, start.register X0, start.register X1 ]
+                λ result. Returning site.image scratch start λ returned. returned ≡ result))
+          UnmapCode start
+  runs_discard is_large = labeled λ _. labeled λ _.
+      zero_jumps (later (later (later (later (later (later (later (later here))))))))
+        (λ no_size. absurd (grind_qf only (no_size, is_large)))
+        λ _.
+          operates_on tt
+          ◁ falls_through {c = Below} refl (grind_qf only is_large)
+          ◁ plainly
+          ◁ regroups ◁ plainly ◁ nothings
+          ◁ requests refl λ result other _ same.
+            plainly (passes _ (unmaps (refl, refl, refl) (refl, refl)))
+
+  pub runs_empty_unmap :
+      start.register X1 ≡ 0
+      → Performs (task_of site scratch (IsBack start λ _. Unit)) UnmapCode start
+  runs_empty_unmap no_size = labeled λ _. labeled λ _.
+      zero_jumps (later (later (later (later (later (later (later (later here))))))))
+        (λ _. returns_last frame (refl, refl, refl) tt)
+        λ not_zero. absurd (grind_qf only (not_zero, no_size))
+
+  pub runs_wake :
+      Once
+        [ 98, start.register X0, 129, min (start.register X1 % 2 ^ 32) 0x7fff_ffff ]
+        (λ result returned. returned ≡ result)
+        WakeCode start
+  runs_wake =
+      plainly
+      ◁ regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups ◁ does_nothing
+      ◁ does_nothing ◁ plainly ◁ does_nothing ◁ does_nothing
+      ◁ operates tt
+      ◁ selects refl
+      ◁ regroups ◁ plainly ◁ nothings
+      ◁ finishes (refl, refl, refl)
+          (ap (λ count. [ 98, start.register X0, 129, count ]) (grind))
+
+  pub runs_remap :
+      asks_to_remap start ≡ true
+      → Once
+          [ 216, start.register X0, start.register X1, start.register X2, 1 ]
+          (λ result returned. returned ≡ cond (is_negative 64 result) 0 result)
+          RemapCode start
+  runs_remap asks =
+      let size = start.register X1 in
+      let new_size = start.register X2 in
+      labeled λ failed.
+        branches_if_zero failed
+          (λ no_size. absurd (grind_qf only (no_size, asks)))
+          λ _.
+            operates tt
+            ◁ falls_through {c = Above} refl (grind_qf only asks)
+            ◁ regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups ◁ does_nothing
+            ◁ does_nothing ◁ plainly ◁ plainly ◁ does_nothing
+            ◁ operates tt
+            ◁ falls_through {c = Above} refl (grind_qf only asks)
+            ◁ subtracts_x9 (2 ^ 47 - 8192 - new_size) (grind_qf only asks)
+            ◁ plainly
+            ◁ operates tt
+            ◁ selects refl
+            ◁ operates tt
+            ◁ falls_through {c = AboveOrEqual} refl (grind_qf only (asks, frame.is_low))
+            ◁ regroups ◁ plainly ◁ nothings
+            ◁ regroups
+            ◁ requests refl λ result other fits same.
+              plainly (checks (later here) fits
+                (λ failed_call.
+                  regroups ◁ plainly ◁ nothings
+                  ◁ returns_last frame (refl, refl, refl) (grind_qf only (failed_call, fits)))
+                λ succeeded. returns frame (refl, refl, refl) (grind_qf only (succeeded, fits)))
+
+  pub skips_remap :
+      asks_to_remap start ≡ false
+      → Performs (task_of site scratch (IsBack start λ it. it ≡ 0)) RemapCode start
+  skips_remap skips =
+      let size = start.register X1 in
+      let new_size = start.register X2 in
+      labeled λ failed.
+        looking_ahead (four_later (four_later (four_later (four_later here)))) λ leave.
+          branches_if_zero failed (λ _. leave _ (gives_null (refl, refl, refl)))
+            λ has_size.
+              operates tt
+              ◁ branches_to {c = Above} failed refl
+                  (λ _. leave _ (gives_null (refl, refl, refl)))
+                  λ grows.
+                    regroups ◁ plainly ◁ regroups ◁ regroups ◁ regroups ◁ regroups ◁ does_nothing
+                    ◁ does_nothing ◁ plainly ◁ plainly ◁ does_nothing
+                    ◁ operates tt
+                    ◁ branches_to {c = Above} failed refl
+                        (λ _. leave _ (gives_null (refl, refl, refl)))
+                        λ fits.
+                          subtracts_x9 (2 ^ 47 - 8192 - new_size) (grind_qf only fits)
+                          ◁ plainly
+                          ◁ operates tt
+                          ◁ selects refl
+                          ◁ operates tt
+                          ◁ branches_to {c = AboveOrEqual} failed refl
+                              (λ _. leave _ (gives_null (refl, refl, refl)))
+                              λ is_low.
+                                absurd (grind_qf only
+                                  (skips, has_size, grows, fits, is_low, frame.is_low))
+    where
+      four_later : {A B C D Code Rest : Fragment} {label : Label}
+          → Has Code label Rest
+          → Has (A ▹ B ▹ C ▹ D ▹ Code) label Rest
+      four_later has = later (later (later (later has)))
+
+      gives_null : {s : Core64}
+          → IsIntact start s
+          → Performs (task_of site scratch (IsBack start λ it. it ≡ 0)) (Constant X9 0 ▹ Is Ret) s
+      gives_null intact =
+          regroups ◁ plainly ◁ nothings ◁ returns_last frame intact refl
+
+  -- The call, and then the 16 bytes go back to the stack.
+  finishes_popping : {s : Core64} {number : ℕ} {words : List ℕ} {Rest : Fragment}
+      → (s.register Sp + 16 ≡ start.register Sp)
+        × (saved_registers s ≡ saved_registers start)
+        × (s.register X30 ≡ start.register X30)
+      → Names words (set_register X8 number s).register
+      → Once words (λ result returned. returned ≡ result)
+          (Calls number ▹ Is (AluImm Add Sp Sp 16 false) ▹ Is Ret ▹ Rest) s
+  finishes_popping {s} intact names =
+      regroups
+      ◁ requests names λ result other _ same.
+        plainly (operates_on tt (
+          returns frame
+            (sixteen_above (s.register Sp) (start.register Sp) intact.0 frame.is_low.1, intact.1,
+              intact.2)
+            refl))
+
+  pub runs_yield :
+      has_no_time start ≡ true → Once [ 124 ] (λ result returned. returned ≡ result) WaitCode start
+  runs_yield no_time = labeled λ sleep. labeled λ never.
+      lowers_stack (grind_qf only frame.is_low)
+      ◁ regroups ◁ plainly ◁ nothings
+      ◁ plainly
+      ◁ branches_if_zero sleep
+          (λ no_timeout. absurd (grind_qf only (no_timeout, no_time)))
+          λ _.
+            looking_ahead
+              (later (later (later (later (later (later (later (later (later here)))))))))
+              λ leave.
+                branches_if_zero never
+                  (λ _. leave _ (
+                    regroups
+                    ◁ requests refl λ result other _ same.
+                      plainly (operates_on tt (
+                        returns_last frame
+                          (sixteen_above (start.register Sp - 16) (start.register Sp)
+                              (omega only frame.is_low) frame.is_low.1,
+                            refl, refl)
+                          refl))))
+                  λ not_zero. absurd (grind_qf only (not_zero, no_time))
+
+  -- The 16 bytes below `sp` may be written.
+  in_timeout : {address : ℕ}
+      → address ≡ start.register Sp - 16
+      → AllPass scratch (range address 16)
+  in_timeout is_below = record {
+    each = λ byte above below.
+        frame.is_scratch byte (omega only (is_below, above, frame.is_low))
+          (omega only (is_below, below, frame.is_low));
+    is_low = omega only (is_below, frame.is_low);
+  }
+
+  pub runs_wait :
+      has_no_time start ≡ false
+      → Once
+          [ 98, start.register X0, 128, start.register X1 % 2 ^ 32, timeout_address start ]
+          (λ result returned. returned ≡ result)
+          WaitCode start
+  runs_wait has_time =
+      let top = start.register Sp in
+      let words =
+        λ (timeout : ℕ). [ 98, start.register X0, 128, start.register X1 % 2 ^ 32, timeout ] in
+      labeled λ sleep. labeled λ never.
+        lowers_stack (grind_qf only frame.is_low)
+        ◁ regroups ◁ plainly ◁ nothings
+        ◁ plainly
+        ◁ looking_ahead (later (later (later here))) λ awake.
+          branches_if_zero sleep
+            (λ no_timeout. awake _ (
+              plainly
+              ◁ regroups ◁ plainly ◁ nothings
+              ◁ plainly
+              ◁ regroups
+              ◁ requests (ap words (grind_qf only no_timeout)) λ result other _ same.
+                plainly (operates_on tt (
+                  returns frame
+                    (sixteen_above (top - 16) top (omega only frame.is_low) frame.is_low.1,
+                      refl, refl)
+                    refl))))
+            λ has_timeout.
+              branches_if_zero never
+                (λ is_zero. absurd (grind_qf only (has_timeout, is_zero, has_time)))
+                λ _.
+                  regroups ◁ regroups ◁ plainly
+                  ◁ regroups ◁ regroups ◁ regroups ◁ regroups ◁ does_nothing ◁ does_nothing
+                  ◁ plainly ◁ does_nothing ◁ does_nothing
+                  ◁ regroups ◁ plainly
+                  ◁ regroups ◁ plainly
+                  ◁ regroups ◁ plainly
+                  ◁ stores_pair (tt, tt) (in_timeout (omega only frame.is_low))
+                  ◁ passes _
+                  ◁ plainly
+                  ◁ regroups ◁ plainly ◁ nothings
+                  ◁ plainly
+                  ◁ regroups
+                  ◁ requests (ap words (grind_qf only (has_timeout, frame.is_low)))
+                    λ result other _ same.
+                      plainly (operates_on tt (
+                        returns frame
+                          (sixteen_above (top - 16) top (omega only frame.is_low) frame.is_low.1,
+                            refl, refl)
+                          refl))

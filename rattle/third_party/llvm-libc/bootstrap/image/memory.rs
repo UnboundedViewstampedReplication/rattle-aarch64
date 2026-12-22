@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // Modified by Anthropic, 2026-12-14
+// Modified by Paris Moschovakos, 2026-12-20: a portable path for targets other than x86-64
 
 //! Copies, fills and comparisons of memory. They replace musl's, which go by bytes or start slowly.
 //! antt's kernel calls them, so they are trusted.
@@ -18,10 +19,25 @@
 #![allow(suspicious_runtime_symbol_definitions)]
 
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::__m128i;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::_mm_cmpeq_epi8;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::_mm_movemask_epi8;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::_mm_set1_epi8;
+
+// Elsewhere a 16-byte integer stands in for a vector register; on aarch64 it loads and stores as one q register.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(non_camel_case_types)]
+type __m128i = u128;
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn _mm_set1_epi8(value: i8) -> __m128i {
+    u128::from_ne_bytes([value as u8; 16])
+}
 
 /// From this length on, the processor's own string instructions are the faster way.
 const LONG: usize = 2048;
@@ -98,6 +114,13 @@ unsafe fn copy_down(to: *mut u8, from: *const u8, len: usize) {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn copy_long(to: *mut u8, from: *const u8, len: usize) {
+    unsafe { copy_up(to, from, len) }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_long(to: *mut u8, from: *const u8, len: usize) {
     unsafe {
@@ -162,17 +185,11 @@ pub unsafe extern "C" fn memset(to: *mut u8, value: i32, len: usize) -> *mut u8 
             8..=16 => fill_ends(to, word, len),
             17..=32 => fill_ends(to, lanes, len),
             33..=64 => fill_ends(to, (lanes, lanes), len),
-            65..LONG => {
-                let last = len.wrapping_sub(size_of::<Block>());
-                let block = ((lanes, lanes), (lanes, lanes));
-                let mut offset = 0usize;
-                while offset < last {
-                    store(to, offset, block);
-                    offset = offset.wrapping_add(size_of::<Block>());
-                    asm!("", options(nostack, preserves_flags));
-                }
-                store(to, last, block);
-            }
+            #[cfg(target_arch = "x86_64")]
+            65..LONG => fill_blocks(to, lanes, len),
+            #[cfg(not(target_arch = "x86_64"))]
+            65.. => fill_blocks(to, lanes, len),
+            #[cfg(target_arch = "x86_64")]
             _ => asm!(
                 "rep stosb",
                 inout("rcx") len => _,
@@ -185,12 +202,49 @@ pub unsafe extern "C" fn memset(to: *mut u8, value: i32, len: usize) -> *mut u8 
     to
 }
 
+/// For more than a block.
+#[inline(always)]
+unsafe fn fill_blocks(to: *mut u8, lanes: __m128i, len: usize) {
+    unsafe {
+        {
+                let last = len.wrapping_sub(size_of::<Block>());
+                let block = ((lanes, lanes), (lanes, lanes));
+                let mut offset = 0usize;
+                while offset < last {
+                    store(to, offset, block);
+                    offset = offset.wrapping_add(size_of::<Block>());
+                    asm!("", options(nostack, preserves_flags));
+                }
+                store(to, last, block);
+        }
+    }
+}
+
 /// A bit for each of the 16 bytes at this offset that differ.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn differing(left: *const u8, right: *const u8, offset: usize) -> u32 {
     unsafe {
         let equal = _mm_cmpeq_epi8(load(left, offset), load(right, offset));
         !(_mm_movemask_epi8(equal) as u32) & 0xffff
+    }
+}
+
+/// The same, from one comparison of two 16-byte integers: memory is little-endian, so byte `i` is bits `8i..8i+8`.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn differing(left: *const u8, right: *const u8, offset: usize) -> u32 {
+    unsafe {
+        let x = load::<u128>(left, offset) ^ load::<u128>(right, offset);
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < 16 {
+            if (x >> (8 * i)) as u8 != 0 {
+                mask |= 1 << i;
+            }
+            i += 1;
+        }
+        mask
     }
 }
 

@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a processor to do as the small machine of AArch64 says.
+--
+-- It is `x86/assembler/specs/Follows.antt`, over `A64Small`: `Chip64` is a processor without its ABI,
+-- and `Follows64 chip` says that each instruction, run on it, does what `execute64` says. The text is
+-- only stated here. Proving it of the model is `A64Chip`'s (unit D2).
+--
+-- A pair that the linker has filled in (`LoadsPage`) and a veneer (`JumpsFar`) are not one instruction,
+-- so `Follows64` has a statement for each.
+
+from A64Small.Core64 use Core64, IsUserAddress, set_register
+from A64Small.Flags64 use Flags64, unknown_flags
+from A64Small.Machine64 use
+    CanExecute64, MayGive64, access_of64, destination64, execute64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use number
+from Rattle.a64_assembler.specs.Assembler use
+    Is, JumpsFar, LoadsPage, LoadsPageOnly, Placement
+from Rattle.a64_assembler.specs.Instructions use
+    Atomic, Fp, Instruction, Load, LoadAcquire, Register, Store, StoreRelease, X16
+from Rattle.a64_assembler.specs.Loaded use Linked
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, end_of, in_range
+from std.Bool use Bool, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The bytes pass the test, and don't wrap around.
+pub record AllPass (allows : (address : ℕ) → Bool) (part : Range) : Type 0 where
+  pub each : (address : ℕ) → part.start ≤ address → address < end_of part → allows address ≡ true
+  pub is_low : end_of part ≤ 2 ^ 48
+
+abbrev pub range_of : Access → Range
+range_of (reads part) = part
+range_of (writes part) = part
+range_of (updates part) = part
+
+abbrev pub Allows : Rights → Option Access → Type 0
+Allows (plain _ _) none = Unit
+Allows (plain readable _) (some (reads part)) = AllPass readable part
+Allows (plain _ writable) (some (writes part)) = AllPass writable part
+Allows (atomic only) (some made) =
+    (made ≡ only)
+    × ((range_of made).start % (range_of made).size ≡ 0)
+    × end_of (range_of made) ≤ 2 ^ 48
+Allows _ _ = ⊥
+
+-- Only these instructions make an atomic access: a load or a store of one register, the acquiring and
+-- releasing ones, and a read-modify-write.
+abbrev pub Suits : Rights → Instruction → Type 0
+Suits (plain _ _) _ = Unit
+Suits _ (Load _ _ _) = Unit
+Suits _ (Store _ _ _) = Unit
+Suits _ (LoadAcquire _ _ _) = Unit
+Suits _ (StoreRelease _ _ _) = Unit
+Suits _ (Atomic _ _ _ _ _) = Unit
+Suits _ _ = ⊥
+
+-- The linked program's text is the image's code.
+abbrev pub HasCode : Image → Linked → Type 0
+HasCode image linked =
+    (address n : ℕ)
+    → linked.text address ≡ some n
+    → (image.bytes address ≡ some n) × (in_range image.code address ≡ true)
+
+-- A processor without its ABI.
+pub record Chip64 : Type 1 where
+  pub Registers : Type 0
+  pub program_counter : Registers → ℕ
+  pub MayRun : Image → Rights → Cpu Registers → Type 0
+  pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+  pub register : Registers → Register → ℕ
+  pub vector : Registers → Fp → ℕ  -- the low 64 bits
+  pub upper : Registers → Fp → ℕ  -- the high 64 bits
+  pub tpidr : Registers → ℕ
+  pub HasFlags : Registers → Flags64 → Type 0
+
+mod _ (chip : Chip64) where
+  abbrev pub core_of : Cpu chip.Registers → Core64
+  core_of cpu = record {
+    register = chip.register cpu.registers;
+    vector = chip.vector cpu.registers;
+    upper = chip.upper cpu.registers;
+    tpidr = chip.tpidr cpu.registers;
+    flags = unknown_flags;
+    bytes = cpu.bytes;
+  }
+
+  pub record Shows64 (registers : chip.Registers) (pc : ℕ) (s : Core64) : Type 0 where
+    pub is_at : chip.program_counter registers ≡ pc
+    pub register : chip.register registers ≡ s.register
+    pub vector : chip.vector registers ≡ s.vector
+    pub upper : chip.upper registers ≡ s.upper
+    pub tpidr : chip.tpidr registers ≡ s.tpidr
+    pub flags : chip.HasFlags registers s.flags
+
+  pub record Follows64 : Type 0 where
+    pub are_words : (registers : chip.Registers) (r : Register) → chip.register registers r < 2 ^ 64
+    pub are_halves : (registers : chip.Registers) (v : Fp) → chip.vector registers v < 2 ^ 64
+    pub has_unknown_flags : (registers : chip.Registers) → chip.HasFlags registers unknown_flags
+    pub executes :
+        (image : Image) (at : Placement) (rights : Rights) (i : Instruction) (from to : ℕ)
+        (registers : chip.Registers) (s : Core64)
+        → HasCode image at.image
+        → Is i at from to
+        → Shows64 registers from s
+        → ((address : ℕ) → s.bytes address < 256)
+        → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+        → CanExecute64 i to s
+        → Allows rights (access_of64 i s)
+        → Suits rights i
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((after : Cpu chip.Registers)
+              → chip.Step image rights cpu after
+              → (result : ℕ) × MayGive64 i s result
+                × Shows64 after.registers (destination64 i to s) (execute64 i to result s)
+                × (after.bytes ≡ (execute64 i to result s).bytes))
+    -- `adrp` and `add` that the linker filled in: `r` has the address. Two steps, with the same rights
+    -- for both, and neither makes an access.
+    pub loads_page :
+        (image : Image) (at : Placement) (rights : Rights) (r : Register) (address from to : ℕ)
+        (registers : chip.Registers) (s : Core64)
+        → HasCode image at.image
+        → LoadsPage r address at from to
+        → number r < 31
+        → Shows64 registers from s
+        → ((a : ℕ) → s.bytes a < 256)
+        → ((a n : ℕ) → image.bytes a ≡ some n → n < 256)
+        → Allows rights none
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((middle : Cpu chip.Registers)
+              → chip.Step image rights cpu middle
+              → chip.MayRun image rights middle
+                × ((after : Cpu chip.Registers)
+                    → chip.Step image rights middle after
+                    → Shows64 after.registers to (set_register r address s)
+                      × (after.bytes ≡ s.bytes)))
+    -- The `adrp` alone: `r` has the address of the page, and the flags are as they were.
+    pub loads_page_only :
+        (image : Image) (at : Placement) (rights : Rights) (r : Register) (address from to : ℕ)
+        (registers : chip.Registers) (s : Core64)
+        → HasCode image at.image
+        → LoadsPageOnly r address at from to
+        → number r < 31
+        → Shows64 registers from s
+        → ((a : ℕ) → s.bytes a < 256)
+        → ((a n : ℕ) → image.bytes a ≡ some n → n < 256)
+        → Allows rights none
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((after : Cpu chip.Registers)
+              → chip.Step image rights cpu after
+              → Shows64 after.registers to (set_register r (address / 4096 * 4096) s)
+                × (after.bytes ≡ s.bytes))
+    -- A veneer to a user address: three steps, and the program goes on there with `x16` the address.
+    pub goes_far :
+        (image : Image) (at : Placement) (rights : Rights) (address from to : ℕ)
+        (registers : chip.Registers) (s : Core64)
+        → HasCode image at.image
+        → JumpsFar address at from to
+        → IsUserAddress address
+        → address % 4 ≡ 0
+        → Shows64 registers from s
+        → ((a : ℕ) → s.bytes a < 256)
+        → ((a n : ℕ) → image.bytes a ≡ some n → n < 256)
+        → Allows rights none
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((first : Cpu chip.Registers)
+              → chip.Step image rights cpu first
+              → chip.MayRun image rights first
+                × ((second : Cpu chip.Registers)
+                    → chip.Step image rights first second
+                    → chip.MayRun image rights second
+                      × ((after : Cpu chip.Registers)
+                          → chip.Step image rights second after
+                          → Shows64 after.registers address (set_register X16 address s)
+                            × (after.bytes ≡ s.bytes))))

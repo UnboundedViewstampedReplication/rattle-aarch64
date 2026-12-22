@@ -1,0 +1,275 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Products and quotients: `imul`, `mul`, `mulx`, `div`, `idiv` and `cdq`.
+//!
+//! x86-64's `imul`, `mul` and `imul` on the pair `rdx:rax` set the carry and the overflow flag where
+//! the product doesn't fit, and nothing else of the flags. Where they are wanted, `Z` is clear here
+//! if it didn't fit (`Flags::Product`). A division by 0, and of the most negative number by -1, stop
+//! with `brk`, where x86-64 faults.
+
+use crate::operands::operand;
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{LEFT, SCRATCH, SPARE, ZERO, is_sp, real};
+use crate::state::{Spread, State};
+use a64_assembler::{
+    Assembler, AluOp as Machine, Condition as C, Instruction as A, MulOp, Register as Phys, RelativeOp, ShiftOp as Shifting,
+    Width as Access,
+};
+use machine::{Reg, Size, Width};
+use x64::{Rm, WideOp};
+
+fn width_of(s: Size) -> Width {
+    if s == Size::S32 { Width::W32 } else { Width::W64 }
+}
+
+const RAX: Reg = Reg { n: 0 };
+const RDX: Reg = Reg { n: 2 };
+
+/// `dst = dst * src`, where the product of 64 bits is the low half of the full one.
+pub fn imul(asm: &mut Assembler, s: Size, dst: Reg, src: Rm, wanted: bool) -> Result<(), Refusal> {
+    let d = real(dst);
+    if is_sp(d) {
+        return refuse(Why::Operand);
+    }
+    let r = operand(asm, width_of(s), src, SPARE);
+    product(asm, s, d, d, r, wanted);
+    Ok(())
+}
+
+/// `dst = src * imm`.
+pub fn imul_imm(asm: &mut Assembler, s: Size, dst: Reg, src: Rm, imm: i32, wanted: bool) -> Result<(), Refusal> {
+    let d = real(dst);
+    if is_sp(d) {
+        return refuse(Why::Operand);
+    }
+    let r = operand(asm, width_of(s), src, SPARE);
+    // Sign-extended to 64 bits, so that the full product of two numbers of 32 bits is exact.
+    if s == Size::S64 || wanted {
+        crate::words::load_word(asm, LEFT, imm as i64 as u64);
+    } else {
+        crate::words::load_word(asm, LEFT, (imm as u32) as u64);
+    }
+    product(asm, s, d, r, LEFT, wanted);
+    Ok(())
+}
+
+/// `d = a * b`, and where the flags are wanted, `Z` is clear if the product didn't fit. `x16` and
+/// `x15` are scratch, so `a` is neither, and `b` is not `x16`.
+fn product(asm: &mut Assembler, s: Size, d: Phys, a: Phys, b: Phys, wanted: bool) {
+    if s == Size::S64 {
+        if wanted {
+            asm.emit(A::Mul(MulOp::MultiplyHighSigned, SCRATCH, a, b));
+        }
+        asm.emit(A::Mul(MulOp::Multiply, d, a, b));
+        if wanted {
+            // It fits if the high half is the sign of the low one.
+            asm.emit(A::ShiftImm(Shifting::RightSigned, LEFT, d, 63));
+            asm.emit(A::Alu(Machine::SubFlags, ZERO, SCRATCH, LEFT));
+        }
+        return;
+    }
+    if !wanted {
+        asm.emit(A::Mul32(MulOp::Multiply, d, a, b));
+        return;
+    }
+    // The product of two numbers of 32 bits, each sign-extended, fits in 64.
+    asm.emit(A::SignExtend(SCRATCH, a, Access::Bits32));
+    asm.emit(A::SignExtend(LEFT, b, Access::Bits32));
+    asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+    asm.emit(A::SignExtend(LEFT, SCRATCH, Access::Bits32));
+    asm.emit(A::Alu(Machine::SubFlags, ZERO, SCRATCH, LEFT));
+    asm.emit(A::ZeroExtend(d, SCRATCH, Access::Bits32));
+}
+
+/// `mul`, `imul`, `div` and `idiv` of `rdx:rax` by the operand.
+pub fn wide(asm: &mut Assembler, st: State, op: WideOp, s: Size, src: Rm, wanted: bool) -> Result<(), Refusal> {
+    let rax = real(RAX);
+    let rdx = real(RDX);
+    let r = operand(asm, width_of(s), src, SPARE);
+    match op {
+        WideOp::Mul | WideOp::Imul => {
+            let signed = op == WideOp::Imul;
+            if s == Size::S64 {
+                let high = if signed { MulOp::MultiplyHighSigned } else { MulOp::MultiplyHigh };
+                asm.emit(A::Mul(high, SCRATCH, rax, r));
+                asm.emit(A::Mul(MulOp::Multiply, rax, rax, r));
+                asm.emit(A::Mov(rdx, SCRATCH));
+                if wanted {
+                    if signed {
+                        asm.emit(A::ShiftImm(Shifting::RightSigned, LEFT, rax, 63));
+                        asm.emit(A::Alu(Machine::SubFlags, ZERO, rdx, LEFT));
+                    } else {
+                        asm.emit(A::AluImm(Machine::SubFlags, ZERO, rdx, 0, false));
+                    }
+                }
+                return Ok(());
+            }
+            // Both halves of the product of 32 bits are in one register.
+            if signed {
+                asm.emit(A::SignExtend(SCRATCH, rax, Access::Bits32));
+                asm.emit(A::SignExtend(LEFT, r, Access::Bits32));
+            } else {
+                asm.emit(A::ZeroExtend(SCRATCH, rax, Access::Bits32));
+                asm.emit(A::ZeroExtend(LEFT, r, Access::Bits32));
+            }
+            asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+            asm.emit(A::ShiftImm(Shifting::Right, rdx, SCRATCH, 32));
+            asm.emit(A::ZeroExtend(rax, SCRATCH, Access::Bits32));
+            if wanted {
+                if signed {
+                    asm.emit(A::SignExtend(LEFT, SCRATCH, Access::Bits32));
+                    asm.emit(A::Alu(Machine::SubFlags, ZERO, SCRATCH, LEFT));
+                } else {
+                    asm.emit(A::AluImm(Machine::SubFlags, ZERO, rdx, 0, false));
+                }
+            }
+            Ok(())
+        }
+        WideOp::Div | WideOp::Idiv => {
+            let signed = op == WideOp::Idiv;
+            // The dividend is `rdx:rax`, and only a quotient of the part in `rax` is made.
+            let known = if signed {
+                st.spread == if s == Size::S64 { Spread::S64 } else { Spread::S32 }
+            } else {
+                st.is_zero(RDX)
+            };
+            if known {
+                divide(asm, signed, s, rax, rdx, r);
+            } else if signed {
+                return refuse(Why::WideDivide);
+            } else if s == Size::S64 {
+                divide_pair(asm, rax, rdx, r);
+            } else {
+                divide_halves(asm, rax, rdx, r);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Stops if the divisor is 0: the branch skips the `brk` after it.
+fn stop_if_zero(asm: &mut Assembler, s: Size, divisor: Phys) {
+    let mut d = divisor;
+    if s == Size::S32 {
+        // Only the low half is the divisor.
+        asm.emit(A::ZeroExtend(LEFT, divisor, Access::Bits32));
+        d = LEFT;
+    }
+    asm.emit(A::Relative(RelativeOp::BranchIfNonzero(d), 8));
+    asm.emit(A::Breakpoint);
+}
+
+/// The most negative number divided by -1 gives itself on AArch64, and faults on x86-64.
+fn stop_if_overflows(asm: &mut Assembler, s: Size, rax: Phys, divisor: Phys) {
+    if s == Size::S64 {
+        // `cmn divisor, #1` is equal if the divisor is -1, and then `rax` is compared with 1 << 63.
+        asm.emit(A::AluImm(Machine::AddFlags, ZERO, divisor, 1, false));
+        asm.emit(A::Relative(RelativeOp::BranchIf(C::NotEqual), 20));
+        asm.emit(A::MovZero(LEFT, 0x8000, 3));
+        asm.emit(A::Alu(Machine::SubFlags, ZERO, rax, LEFT));
+        asm.emit(A::Relative(RelativeOp::BranchIf(C::NotEqual), 8));
+        asm.emit(A::Breakpoint);
+    } else {
+        asm.emit(A::AluImm32(Machine::AddFlags, ZERO, divisor, 1, false));
+        asm.emit(A::Relative(RelativeOp::BranchIf(C::NotEqual), 20));
+        asm.emit(A::MovZero(LEFT, 0x8000, 1));
+        asm.emit(A::Alu32(Machine::SubFlags, ZERO, rax, LEFT));
+        asm.emit(A::Relative(RelativeOp::BranchIf(C::NotEqual), 8));
+        asm.emit(A::Breakpoint);
+    }
+}
+
+/// `rax = rax / divisor` and `rdx = rax % divisor`, with the dividend of `rdx:rax` known to be `rax`.
+fn divide(asm: &mut Assembler, signed: bool, s: Size, rax: Phys, rdx: Phys, divisor: Phys) {
+    stop_if_zero(asm, s, divisor);
+    if signed {
+        stop_if_overflows(asm, s, rax, divisor);
+    }
+    let op = if signed { MulOp::DivideSigned } else { MulOp::Divide };
+    if s == Size::S64 {
+        asm.emit(A::Mul(op, SCRATCH, rax, divisor));
+        asm.emit(A::MulSub(rdx, SCRATCH, divisor, rax));
+        asm.emit(A::Mov(rax, SCRATCH));
+    } else {
+        asm.emit(A::Mul32(op, SCRATCH, rax, divisor));
+        asm.emit(A::MulSub32(rdx, SCRATCH, divisor, rax));
+        asm.emit(A::ZeroExtend(rax, SCRATCH, Access::Bits32));
+    }
+}
+
+/// Stops unless `high` is below the divisor, so that the quotient fits: x86-64 faults if it doesn't,
+/// which a divisor of 0 always does.
+fn stop_unless_fits(asm: &mut Assembler, high: Phys, divisor: Phys) {
+    asm.emit(A::Alu(Machine::SubFlags, ZERO, high, divisor));
+    asm.emit(A::Relative(RelativeOp::BranchIf(C::Below), 8));
+    asm.emit(A::Breakpoint);
+}
+
+/// An unsigned division of the whole of `rdx:rax`, which AArch64 has no instruction for: long division,
+/// a bit of the quotient at each of 64 turns. `rdx` stays below the divisor.
+fn divide_pair(asm: &mut Assembler, rax: Phys, rdx: Phys, divisor: Phys) {
+    // The divisor may be `rax`, which the loop writes.
+    asm.emit(A::Mov(LEFT, divisor));
+    stop_unless_fits(asm, rdx, LEFT);
+    asm.emit(A::MovZero(SCRATCH, 64, 0));
+    // The turn: shift `rdx:rax` left by one, and take the divisor out of `rdx` if it goes in.
+    asm.emit(A::Alu(Machine::AddFlags, rax, rax, rax));
+    asm.emit(A::Alu(Machine::AddCarryFlags, rdx, rdx, rdx));
+    // A bit carried out of `rdx` means that it goes in.
+    asm.emit(A::Relative(RelativeOp::BranchIf(C::AboveOrEqual), 12));
+    asm.emit(A::Alu(Machine::SubFlags, ZERO, rdx, LEFT));
+    asm.emit(A::Relative(RelativeOp::BranchIf(C::Below), 12));
+    asm.emit(A::Alu(Machine::Sub, rdx, rdx, LEFT));
+    asm.emit(A::AluImm(Machine::Add, rax, rax, 1, false));
+    asm.emit(A::AluImm(Machine::SubFlags, SCRATCH, SCRATCH, 1, false));
+    // Back to the start of the turn, 8 instructions up.
+    asm.emit(A::Relative(RelativeOp::BranchIf(C::NotEqual), 0u32.wrapping_sub(32)));
+}
+
+/// The same for `edx:eax`, whose 64 bits one division takes.
+fn divide_halves(asm: &mut Assembler, rax: Phys, rdx: Phys, divisor: Phys) {
+    asm.emit(A::ZeroExtend(LEFT, divisor, Access::Bits32));
+    asm.emit(A::ZeroExtend(SCRATCH, rdx, Access::Bits32));
+    stop_unless_fits(asm, SCRATCH, LEFT);
+    asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, SCRATCH, 32));
+    asm.emit(A::ZeroExtend(rax, rax, Access::Bits32));
+    asm.emit(A::Alu(Machine::Or, SCRATCH, SCRATCH, rax));
+    asm.emit(A::Mul(MulOp::Divide, rax, SCRATCH, LEFT));
+    asm.emit(A::MulSub(rdx, rax, LEFT, SCRATCH));
+}
+
+/// `cdq` and `cqo`: `rdx` is the sign of `rax` spread over it.
+pub fn cdq(asm: &mut Assembler, s: Size) {
+    let rax = real(RAX);
+    let rdx = real(RDX);
+    if s == Size::S64 {
+        asm.emit(A::ShiftImm(Shifting::RightSigned, rdx, rax, 63));
+    } else {
+        asm.emit(A::ShiftImm32(Shifting::RightSigned, rdx, rax, 31));
+    }
+}
+
+/// `mulx`: the product of `rdx` and the operand, with no flags. Where `high` and `low` are one
+/// register, it has the high half.
+pub fn mulx(asm: &mut Assembler, s: Size, high: Reg, low: Reg, src: Rm) -> Result<(), Refusal> {
+    let h = real(high);
+    let l = real(low);
+    if is_sp(h) || is_sp(l) {
+        return refuse(Why::Operand);
+    }
+    let rdx = real(RDX);
+    let r = operand(asm, width_of(s), src, SPARE);
+    if s == Size::S64 {
+        asm.emit(A::Mul(MulOp::MultiplyHigh, SCRATCH, rdx, r));
+        asm.emit(A::Mul(MulOp::Multiply, l, rdx, r));
+        asm.emit(A::Mov(h, SCRATCH));
+    } else {
+        asm.emit(A::ZeroExtend(SCRATCH, rdx, Access::Bits32));
+        asm.emit(A::ZeroExtend(LEFT, r, Access::Bits32));
+        asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+        asm.emit(A::ZeroExtend(l, SCRATCH, Access::Bits32));
+        asm.emit(A::ShiftImm(Shifting::Right, h, SCRATCH, 32));
+    }
+    Ok(())
+}

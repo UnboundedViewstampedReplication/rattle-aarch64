@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The part of x86-64's `Exec.Interp` that serves the memory, which this model shares. The rest runs
+-- x86-64's processor and is not here.
+use X86.Base.Address.{Bytes-loc, Contents-holds, Loc, newBytes, oldBytes}
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  patchUndefined, repeatedStores, staleOwnCode, streamedCodeMissed,
+}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Exec.Paging.{guardThen}
+use X86.Init.{
+  DecidableEq, List, Nat, Option, [], addNat, eqBits, eqList, eqNat, eqOption, eqPair, false, none,
+  some, suc, zero, !◌,
+  ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, Agent-isProcessor, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite, BufferEntry-passes,
+  MemEvent, Memory, Prefetched-bytes, RmwKind, RmwKind-noticed, StoreKind, eqRmwKind,
+}
+use X86.Machine.Memory.Fence.{buffered, discardPrefetch, discardRewritten, drain, lfence}
+use X86.Machine.Memory.MemEvent.{fence, fetch, load, rmw, store, walkRead, walkUpdate}
+use X86.Std.List
+use X86.Std.Option.{◌>>=◌}
+
+-- 0: from memory, dropping the copies that cannot fail a fetch. 1: from memory or failing, with all
+-- copies kept. Otherwise from copy `k - 2`. `Memory.Serve` has the sources.
+unfoldable pub serveFetch :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) (loc : Loc)
+    (b : Option (List Byte)) (k : Nat)
+    → Option (Memory π)
+serveFetch p m i loc b zero =
+    guardThen (b == Memory.fetched m i loc) (Memory.afterFetch m i [] (Table.get m.prefetched i))
+serveFetch p m i loc b (suc zero) =
+    let stale = List.flatMap (Memory.stale m i) loc in
+    let patched = b == Memory.fetched m i loc || (b == none && List.any stale λ x. ! x.rewritten) in
+    guardThen
+      ((Profile.allows p patchUndefined && patched)
+        || (b == none && Profile.allows p staleOwnCode && List.any stale λ x. x.rewritten)
+        || (b == none
+            && Profile.allows p streamedCodeMissed
+            && (Memory.unsettled m i loc || List.any stale λ x. x.streamed)))
+      m
+serveFetch p m i loc b (suc (suc k)) = do
+  let held = Table.get m.prefetched i
+  x ← List.get? held k
+  let bytes = List.take (List.length loc) (Prefetched-bytes x)
+  guardThen (! x.rewritten && loc == Bytes-loc bytes && b == some (List.map (λ y. y.1) bytes))
+      (Memory.afterFetch m i (List.take k held) (List.drop (k + 1) held))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π)
+    (k : Nat) where
+  unfoldable pub serveMemory : MemEvent → Option (Memory π)
+  serveMemory (load bytes) =
+      guardThen (Memory.canLoad p m i (Bytes-loc bytes) && Contents-holds (Memory.view m i) bytes) m
+  serveMemory (store kind bytes) = some (
+      Memory.noteWrites (Memory.enqueue m i (BufferEntry.write kind bytes)) i kind
+        (Bytes-loc bytes))
+  serveMemory (rmw who changes) =
+      guardThen
+        (Memory.canRmw p m i (List.map (λ x. x.addr) changes) who
+          && Contents-holds m.contents (oldBytes changes))
+        (Memory.noteWrites
+          (Memory.land m (Agent-isProcessor i && who == RmwKind.lock) (newBytes changes)) i
+          StoreKind.plain (RmwKind-noticed changes who))
+  serveMemory (fence (buffered k)) = some (Memory.enqueue m i (BufferEntry.fence k))
+  serveMemory (fence lfence) = guardThen (! Memory.fenced m i) m
+  serveMemory (fence drain) = guardThen (Memory.drained m i) m
+  serveMemory (fence discardPrefetch) = some (Memory.setPrefetched m i [])
+  serveMemory (fence discardRewritten) = some (Memory.dropRewritten m i)
+  serveMemory (fetch loc b) = serveFetch p m i loc b k
+  serveMemory (MemEvent.prefetch a) = some (Memory.addPrefetched m i a)
+  serveMemory (walkRead faults bytes) =
+      guardThen
+        (Contents-holds (Memory.view m i) bytes
+          || (Profile.allows p (Memory.skipChoice faults) && Contents-holds m.contents bytes))
+        m
+  serveMemory (walkUpdate changes) =
+      guardThen
+        (Memory.canWalkUpdate p m i (List.map (λ x. x.addr) changes)
+          && Contents-holds m.contents (oldBytes changes))
+        (Memory.land m false (newBytes changes))
+
+unfoldable pub Interp-propagate :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) (k : Nat)
+    → Option (Memory π)
+Interp-propagate p m i k = do
+  let q = Table.get m.buffer i
+  e ← List.get? q k
+  guardThen (List.all (List.take k q) (BufferEntry-passes p e)) (
+      Memory.setBuffer (Memory.land m (Agent-isProcessor i) (BufferEntry-bytes e)) i
+        (List.take k q ++ List.drop (k + 1) q))
+
+unfoldable pub Interp-repeatStore :
+    {π : Type 0} (p : Profile) (m : Memory π) (i : Agent π) (k : Nat) → Option (Memory π)
+Interp-repeatStore p m i k = do
+  let q = Table.get m.buffer i
+  e ← List.get? q k
+  guardThen
+      (List.all (List.take k q) (BufferEntry-passes p e)
+        && Profile.allows p repeatedStores
+        && BufferEntry-isWrite StoreKind.string e)
+      (Memory.land m (Agent-isProcessor i) (BufferEntry-bytes e))

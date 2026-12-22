@@ -1,0 +1,169 @@
+//===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Modified by Anthropic, 2026-12-14
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+//! Operators on all the floats of a vector at once.
+
+use crate::data::vectors::{packed, unpacked};
+use crate::data::{Datum, Form, Lowerer};
+use crate::fold;
+use crate::lanes::sides::{Side, lane};
+use crate::lanes::tasks::{Each, Recipe};
+use crate::lanes::{filled, on_lanes};
+use flat_ir::*;
+use mir::{BinaryOp, Rounding, UnaryOp};
+
+/// In place of an operation's code: the left side stays as it is.
+const KEEPS: u8 = 255;
+
+// These take more than one operation on the left side.
+const NEGATES: u8 = 254;
+
+const CLEARS_SIGNS: u8 = 253;
+
+const ROUNDS_AWAY: u8 = 252;
+
+/// An operation on lanes, and whether each of its operands is the first.
+#[derive(Clone, Copy)]
+pub struct Way {
+    code: u8,
+    left_is_first: bool,
+    right_is_first: bool,
+}
+
+pub fn way(each: Each, made: Side, a: Side, b: Side) -> Option<Way> {
+    if fills(a, made) && fills(b, made) {
+        way_for(each)
+    } else {
+        None
+    }
+}
+
+pub(super) fn fills(side: Side, made: Side) -> bool {
+    let is_wide = made.lane.size == 4 && made.count == 4 || made.lane.size == 8 && made.count == 2;
+    let is_counted = side.count == made.count || side.count == 0;
+    side.lane.form == Form::Float && is_wide && is_counted && side.lane.size == made.lane.size
+}
+
+fn way_for(each: Each) -> Option<Way> {
+    match each {
+        Each::Computes(Recipe::Copies) => of(KEEPS, true, true),
+        Each::Computes(Recipe::Binary(BinaryOp::Add(_))) => in_order(LANE_FLOAT_ADD),
+        Each::Computes(Recipe::Binary(BinaryOp::Sub(_))) => in_order(LANE_FLOAT_SUB),
+        Each::Computes(Recipe::Binary(BinaryOp::Mul(_))) => in_order(LANE_FLOAT_MULTIPLY),
+        Each::Computes(Recipe::Binary(BinaryOp::Div(_))) => in_order(LANE_FLOAT_DIVIDE),
+        Each::Computes(Recipe::Unary(UnaryOp::Sqrt(_))) => of(LANE_FLOAT_ROOT, true, true),
+        Each::Computes(Recipe::Unary(UnaryOp::Neg)) => of(NEGATES, true, true),
+        Each::Computes(Recipe::Unary(UnaryOp::Abs(_))) => of(CLEARS_SIGNS, true, true),
+        Each::Computes(Recipe::Unary(UnaryOp::ToWhole(_, rounding))) => match rounding {
+            Rounding::TowardZero => of(LANE_FLOAT_TO_ZERO, true, true),
+            Rounding::TowardNegative => of(LANE_FLOAT_DOWN, true, true),
+            Rounding::TowardPositive => of(LANE_FLOAT_UP, true, true),
+            Rounding::TiesAway => of(ROUNDS_AWAY, true, true),
+            Rounding::TiesEven => None,
+        },
+        Each::Tests(Recipe::Binary(BinaryOp::Eq)) => in_order(LANE_FLOAT_EQUAL),
+        Each::Tests(Recipe::Binary(BinaryOp::Ne)) => in_order(LANE_FLOAT_NOT_EQUAL),
+        Each::Tests(Recipe::Binary(BinaryOp::Lt)) => in_order(LANE_FLOAT_LESS),
+        Each::Tests(Recipe::Binary(BinaryOp::Le)) => in_order(LANE_FLOAT_LESS_OR_EQUAL),
+        Each::Tests(Recipe::Binary(BinaryOp::Gt)) => of(LANE_FLOAT_LESS, false, true),
+        Each::Tests(Recipe::Binary(BinaryOp::Ge)) => of(LANE_FLOAT_LESS_OR_EQUAL, false, true),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn in_order(code: u8) -> Option<Way> {
+    of(code, true, false)
+}
+
+#[inline(always)]
+fn of(code: u8, left_is_first: bool, right_is_first: bool) -> Option<Way> {
+    Some(Way {
+        code,
+        left_is_first,
+        right_is_first,
+    })
+}
+
+pub fn at_once(l: &mut Lowerer, way: Way, made: Side, a: Side, b: Side) -> Datum {
+    let first = whole(l, a);
+    let second = whole(l, b);
+    let left = either(way.left_is_first, first, second);
+    let right = either(way.right_is_first, first, second);
+    let vector = operate(l, way.code, made.lane.width(), left, right);
+    unpacked(l, vector)
+}
+
+#[inline(always)]
+fn either(is_first: bool, first: Value, second: Value) -> Value {
+    if is_first { first } else { second }
+}
+
+fn operate(l: &mut Lowerer, code: u8, width: u8, left: Value, right: Value) -> Value {
+    match code {
+        KEEPS => left,
+        // The carry out of a lane's top bit is lost.
+        NEGATES => with_word(l, LANE_ADD, width, left, signs(width)),
+        CLEARS_SIGNS => with_word(l, LANE_AND, width, left, u64::MAX - signs(width)),
+        ROUNDS_AWAY => round_away(l, width, left),
+        _ => on_lanes(l, code, width, left, right),
+    }
+}
+
+/// The second operand has the word in both halves.
+pub(super) fn with_word(
+    l: &mut Lowerer,
+    code: u8,
+    width: u8,
+    value: Value,
+    word: u64,
+) -> Value {
+    let other = filled(l, word);
+    on_lanes(l, code, width, value, other)
+}
+
+/// x86 lacks this one, so move almost a half away from zero and then truncate.
+fn round_away(l: &mut Lowerer, width: u8, value: Value) -> Value {
+    let step = nearly_half(l, width, value);
+    let moved = on_lanes(l, LANE_FLOAT_ADD, width, value, step);
+    on_lanes(l, LANE_FLOAT_TO_ZERO, width, moved, moved)
+}
+
+/// With the sign of each lane.
+fn nearly_half(l: &mut Lowerer, width: u8, value: Value) -> Value {
+    let sign = with_word(l, LANE_AND, width, value, signs(width));
+    with_word(l, LANE_OR, width, sign, halves(width))
+}
+
+/// The top bit of each lane in a word.
+fn signs(width: u8) -> u64 {
+    if width == 4 {
+        0x8000_0000_8000_0000
+    } else {
+        0x8000_0000_0000_0000
+    }
+}
+
+/// The largest number below one half, in each lane of a word.
+fn halves(width: u8) -> u64 {
+    if width == 4 {
+        0x3EFF_FFFF_3EFF_FFFF
+    } else {
+        0x3FDF_FFFF_FFFF_FFFF
+    }
+}
+
+/// A scalar goes in each lane.
+pub(crate) fn whole(l: &mut Lowerer, side: Side) -> Value {
+    if side.count > 0 {
+        return packed(l, side.value);
+    }
+    let word = lane(l, side, 0, Form::Unsigned);
+    fold::vectors::broadcast(&mut l.b, side.lane.width(), word.at)
+}

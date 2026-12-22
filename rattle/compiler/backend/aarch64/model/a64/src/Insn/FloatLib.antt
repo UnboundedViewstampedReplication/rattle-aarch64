@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A5's numbers: what a scalar float instruction computes. A result is the bits for the register
+-- and the bits that the instruction sets in FPSR. The values are `RattleIeee`'s, the same library that
+-- the x86 small machine uses. What this adds is Arm's: which NaN comes out, and which exceptions are
+-- raised.
+--
+-- This is the default FPCR: rounding to nearest with ties to even, no flush to zero, and no default
+-- NaN mode. An operation on a NaN gives that NaN, a signaling one made quiet. An invalid operation
+-- gives the default NaN (`canonical_nan`). `default_fpcr` says whether a state has that FPCR.
+
+from A64.Base use field, flip_sign, is_negative
+from A64.State use State
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Double, FAbs, FAdd, FDiv, FMax, FMin, FMul, FNegate, FRound, FSqrt, FSub, FloatOp, Precision,
+    Rounding, Single, TiesAway, TiesEven, TowardNegative, TowardPositive, TowardZero
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, down, emax, fin, inf, is_nan,
+    is_sign_negative, neg, nan, up
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+use RattleIeee.Arithmetic as Arithmetic
+use RattleIeee.Bits as Bits
+use RattleIeee.Convert as Convert
+
+-- ## Formats
+
+abbrev pub format_of : Precision → Format
+format_of Single = binary32
+format_of Double = binary64
+
+-- The bits of the register that hold a float of this precision.
+abbrev pub width_of : Precision → ℕ
+width_of Single = 32
+width_of Double = 64
+
+abbrev pub other_precision : Precision → Precision
+other_precision Single = Double
+other_precision Double = Single
+
+abbrev pub unpack : Precision → ℕ → Float
+unpack p bits = Bits.of_bits (format_of p) (bits % 2 ^ width_of p)
+
+abbrev pub pack : Precision → Float → ℕ
+pack p x = Bits.to_bits (format_of p) x
+
+-- ## What an instruction sets in FPSR
+
+abbrev pub invalid : ℕ
+invalid = 1
+
+abbrev pub by_zero : ℕ
+by_zero = 2
+
+abbrev pub too_big : ℕ
+too_big = 4
+
+abbrev pub too_small : ℕ
+too_small = 8
+
+abbrev pub inexact : ℕ
+inexact = 16
+
+-- The bits for the register, and the bits that the instruction sets in FPSR.
+pub record Done : Type 0 where
+  pub bits : ℕ
+  pub flags : ℕ
+
+abbrev pub done : (b f : ℕ) → Done
+done b f = record { bits = b; flags = f }
+
+-- ## The FPCR
+
+-- Whether the bits of FPCR that this model reads are all 0: the rounding mode (22 and 23), flush to
+-- zero (24), default NaN (25), the alternative behaviours (0 to 2) and the trap enables (8 to 15). The
+-- other fields don't change a scalar single or double.
+abbrev pub default_fpcr : State → Bool
+default_fpcr s =
+    eqb (field s.fpcr 0 3) 0 && eqb (field s.fpcr 8 8) 0 && eqb (field s.fpcr 22 4) 0
+
+-- ## NaNs
+
+abbrev pub signaling : Float → Bool
+signaling (nan _ q _) = not q
+signaling (inf _) = false
+signaling (fin _ _ _) = false
+
+abbrev pub quieted : Float → Float
+quieted (nan s _ w) = nan s true w
+quieted (inf s) = inf s
+quieted (fin s m e) = fin s m e
+
+abbrev pub is_zero : Float → Bool
+is_zero (fin _ m _) = eqb m 0
+is_zero _ = false
+
+abbrev pub is_infinite : Float → Bool
+is_infinite (inf _) = true
+is_infinite _ = false
+
+-- The NaN that an operation on these gives, if one of them is a NaN: the first signaling one, made
+-- quiet, and otherwise the first quiet one.
+abbrev pub nan_of2 : Float → Float → Option Float
+nan_of2 x y =
+    cond (signaling x) (some (quieted x))
+      (cond (signaling y) (some (quieted y))
+        (cond (is_nan x) (some x) (cond (is_nan y) (some y) none)))
+
+-- The same for three, in the order of a fused multiply-add: the addend, then the two factors.
+abbrev pub nan_of3 : Float → Float → Float → Option Float
+nan_of3 z x y =
+    cond (signaling z) (some (quieted z))
+      (cond (signaling x) (some (quieted x))
+        (cond (signaling y) (some (quieted y))
+          (cond (is_nan z) (some z)
+            (cond (is_nan x) (some x) (cond (is_nan y) (some y) none)))))
+
+abbrev pub is_quiet_nan : Float → Bool
+is_quiet_nan x = is_nan x && not (signaling x)
+
+-- ## Rounding, and what it sets in FPSR
+
+-- The exact result, as num / den.
+pub record Ratio : Type 0 where
+  pub num : ℕ
+  pub den : ℕ
+
+-- What it sets if num / den, which is not a NaN, was rounded to `result`. A result of infinity is an
+-- overflow, and the result is inexact if it differs from num / den. An inexact one is also an underflow if
+-- num / den is below the smallest normal number, before rounding.
+abbrev pub rounding_flags : Format → (num den : ℕ) → Float → ℕ
+rounding_flags f num den (nan _ _ _) = 0
+rounding_flags f num den (inf _) = too_big + inexact
+rounding_flags f num den (fin _ m e) =
+    cond (eqb (m * up e * den) (num * down e)) 0
+      (inexact + cond (ltb (num * 2 ^ (emax f - 1)) den) too_small 0)
+
+-- What an operation sets, when it gave `result` and its exact result was this, if it had one.
+abbrev pub flags_of : Format → Option Ratio → Float → ℕ
+flags_of f (some q) result = rounding_flags f q.num q.den result
+flags_of f none result = cond (is_nan result) invalid 0
+
+abbrev pub sum_ratio : Bool → ℕ → Bool → ℕ → ℕ → Ratio
+sum_ratio s a t b c =
+    record { num = cond (beq s t) (a + b) (cond (ltb a b) (b - a) (a - b)); den = c }
+
+-- The exact results of two finite numbers. There is none if an operand is infinite, or the divisor is 0.
+abbrev pub exact_add : Float → Float → Option Ratio
+exact_add (fin s m e) (fin t n d) =
+    some (sum_ratio s (m * up e * down d) t (n * up d * down e) (down e * down d))
+exact_add _ _ = none
+
+abbrev pub exact_mul : Float → Float → Option Ratio
+exact_mul (fin s m e) (fin t n d) =
+    some (record { num = m * up e * (n * up d); den = down e * down d })
+exact_mul _ _ = none
+
+abbrev pub exact_div : Float → Float → Option Ratio
+exact_div (fin s m e) (fin t n d) =
+    cond (eqb n 0) none (some (record { num = m * up e * down d; den = n * up d * down e }))
+exact_div _ _ = none
+
+-- x * y + z.
+abbrev pub exact_mul_add : Float → Float → Float → Option Ratio
+exact_mul_add (fin s m e) (fin t n d) (fin u k g) =
+    some
+      (sum_ratio (Arithmetic.unlike s t) (m * up e * (n * up d) * down g) u
+         (k * up g * (down e * down d)) (down e * down d * down g))
+exact_mul_add _ _ _ = none
+
+-- A finite number other than 0, divided by 0.
+abbrev pub divides_by_zero : Float → Float → Bool
+divides_by_zero (fin _ m _) (fin _ n _) = eqb n 0 && not (eqb m 0)
+divides_by_zero _ _ = false
+
+-- Whether a square root is inexact: `result` is the root of the operand.
+abbrev pub sqrt_flags : Float → Float → ℕ
+sqrt_flags (fin s m e) (fin t n d) =
+    cond (eqb (n * up d * (n * up d) * down e) (m * up e * (down d * down d))) 0 inexact
+sqrt_flags _ result = cond (is_nan result) invalid 0
+
+-- ## Arithmetic
+
+abbrev pub direction : Rounding → Arithmetic.Rounding
+direction TiesEven = Arithmetic.ties_even
+direction TiesAway = Arithmetic.ties_away
+direction TowardPositive = Arithmetic.toward_positive
+direction TowardNegative = Arithmetic.toward_negative
+direction TowardZero = Arithmetic.toward_zero
+
+abbrev pub zero_of : Bool → Float
+zero_of s = fin s 0 (pos 0)
+
+-- `fmax` of two numbers that are not NaNs. Of two zeros it is the positive one if either is.
+abbrev pub larger : Float → Float → Float
+larger x y =
+    let r = cond (lt y x) x y in
+    cond (is_zero r) (zero_of (is_sign_negative x && is_sign_negative y)) r
+
+-- `fmin`. Of two zeros it is the negative one if either is.
+abbrev pub smaller : Float → Float → Float
+smaller x y =
+    let r = cond (lt x y) x y in
+    cond (is_zero r) (zero_of (is_sign_negative x || is_sign_negative y)) r
+
+-- What an operation on one float gives, unless that is a NaN.
+abbrev pub one_operand : Precision → Float → (Float → Done) → Done
+one_operand p x k = cond (is_nan x) (done (pack p (quieted x)) (cond (signaling x) invalid 0)) (k x)
+
+abbrev pub two_operands : Precision → Float → Float → (Float → Float → Done) → Done
+two_operands p x y k =
+    elim (nan_of2 x y) [
+      | some r ↦ done (pack p r) (cond (signaling x || signaling y) invalid 0)
+      | none ↦ k x y
+    ]
+
+-- The bits of two operands go in, as `a` and `b`. `fabs` and `fneg` only change the sign.
+abbrev pub operate : FloatOp → Precision → (a b : ℕ) → Done
+operate FAbs p a _ = done (a % 2 ^ (width_of p - 1)) 0
+operate FNegate p a _ = done (flip_sign (width_of p) a) 0
+operate FSqrt p a _ =
+    one_operand p (unpack p a)
+      (λ x. let r = Arithmetic.sqrt (format_of p) x in done (pack p r) (sqrt_flags x r))
+operate (FRound way) p a _ =
+    one_operand p (unpack p a)
+      (λ x. done (pack p (Arithmetic.to_whole (direction way) (format_of p) x)) 0)
+operate FAdd p a b =
+    two_operands p (unpack p a) (unpack p b)
+      (λ x y.
+         let r = Arithmetic.add (format_of p) x y in
+         done (pack p r) (flags_of (format_of p) (exact_add x y) r))
+operate FSub p a b =
+    two_operands p (unpack p a) (unpack p b)
+      (λ x y.
+         let r = Arithmetic.sub (format_of p) x y in
+         done (pack p r) (flags_of (format_of p) (exact_add x (neg y)) r))
+operate FMul p a b =
+    two_operands p (unpack p a) (unpack p b)
+      (λ x y.
+         let r = Arithmetic.mul (format_of p) x y in
+         done (pack p r) (flags_of (format_of p) (exact_mul x y) r))
+operate FDiv p a b =
+    two_operands p (unpack p a) (unpack p b)
+      (λ x y.
+         let r = Arithmetic.div (format_of p) x y in
+         done (pack p r)
+           (cond (divides_by_zero x y) by_zero (flags_of (format_of p) (exact_div x y) r)))
+operate FMax p a b =
+    two_operands p (unpack p a) (unpack p b) (λ x y. done (pack p (larger x y)) 0)
+operate FMin p a b =
+    two_operands p (unpack p a) (unpack p b) (λ x y. done (pack p (smaller x y)) 0)
+
+-- Whether the product of the two is invalid: an infinity and a zero.
+abbrev pub product_invalid : Float → Float → Bool
+product_invalid x y = (is_infinite x && is_zero y) || (is_zero x && is_infinite y)
+
+-- `fmadd`: the bits of the addend, then of the two factors, give the addend plus their product,
+-- rounded once.
+abbrev pub fused : Precision → (a b c : ℕ) → Done
+fused p a b c =
+    let z = unpack p a in
+    let x = unpack p b in
+    let y = unpack p c in
+    cond (is_quiet_nan z && product_invalid x y) (done (pack p canonical_nan) invalid)
+      (elim (nan_of3 z x y) [
+        | some r ↦ done (pack p r) (cond (signaling z || signaling x || signaling y) invalid 0)
+        | none ↦
+            let r = Arithmetic.mul_add (format_of p) x y z in
+            done (pack p r) (flags_of (format_of p) (exact_mul_add x y z) r)
+      ])
+
+-- `fcmp`: the bits are the flags as a number, which is 3 for unordered, 6 for equal, 8 for less and 2
+-- for greater.
+abbrev pub compare : Precision → (a b : ℕ) → Done
+compare p a b =
+    let x = unpack p a in
+    let y = unpack p b in
+    cond (is_nan x || is_nan y) (done 3 (cond (signaling x || signaling y) invalid 0))
+      (cond (eq x y) (done 6 0) (cond (lt x y) (done 8 0) (done 2 0)))
+
+-- ## Conversions
+
+-- The number that this many bits of an integer hold, as signed.
+abbrev pub signed_of : (bits n : ℕ) → ℤ
+signed_of bits n =
+    cond (is_negative bits n) (negsuc (2 ^ bits - 1 - n % 2 ^ bits)) (pos (n % 2 ^ bits))
+
+abbrev pub magnitude : ℤ → ℕ
+magnitude (pos n) = n
+magnitude (negsuc n) = n + 1
+
+-- `scvtf`: the rounding of an integer to the nearest float.
+abbrev pub from_integer : Precision → ℤ → Done
+from_integer p z =
+    let r = Convert.of_int (format_of p) z in
+    done (pack p r) (rounding_flags (format_of p) (magnitude z) 1 r)
+
+-- The bits that a signed integer has in this many.
+abbrev pub word_of_integer : (bits : ℕ) → ℤ → ℕ
+word_of_integer bits (pos n) = n % 2 ^ bits
+word_of_integer bits (negsuc n) = 2 ^ bits - 1 - n % 2 ^ bits
+
+-- What `fcvtzs` sets, for a result of h + 1 bits. A NaN, an infinity or a number out of range is
+-- invalid, and a number that is cut is inexact.
+abbrev pub integer_flags : (h : ℕ) → Float → ℕ
+integer_flags h (nan _ _ _) = invalid
+integer_flags h (inf _) = invalid
+integer_flags h (fin s m e) =
+    cond (cond s (ltb (2 ^ h) (m * up e / down e)) (ltb (2 ^ h - 1) (m * up e / down e))) invalid
+      (cond (eqb (m * up e % down e) 0) 0 inexact)
+
+-- `fcvtzs` into this many bits: it rounds toward zero, and a NaN gives 0 and any other number out
+-- of range the nearest end.
+abbrev pub to_integer : (bits : ℕ) → Precision → (a : ℕ) → Done
+to_integer bits p a =
+    let x = unpack p a in
+    done (word_of_integer bits (Convert.to_signed (bits - 1) x)) (integer_flags (bits - 1) x)
+
+-- The payload of a NaN, in the other precision. A signaling NaN is made quiet.
+abbrev pub resize_payload : Precision → ℕ → ℕ
+resize_payload Single w = w / 2 ^ 29
+resize_payload Double w = w * 2 ^ 29
+
+-- The conversion of a float to this precision.
+abbrev pub convert_to : Precision → Float → Done
+convert_to p (nan s q w) = done (pack p (nan s true (resize_payload p w))) (cond q 0 invalid)
+convert_to p (inf s) = done (pack p (inf s)) 0
+convert_to p (fin s m e) =
+    let r = Convert.rounded (format_of p) (fin s m e) in
+    done (pack p r) (rounding_flags (format_of p) (m * up e) (down e) r)

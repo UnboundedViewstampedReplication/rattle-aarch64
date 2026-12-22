@@ -1,0 +1,171 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The operations that move lanes, or take their signs.
+
+use crate::data::{Datum, Form, Lowerer, Type, WORD, parts};
+use crate::fold;
+use crate::fold::arithmetic::alu;
+use crate::fold::bytes::compare;
+use crate::lanes::sides::{Side, element, in_memory, lane, own_lane, pick, sign};
+use flat_ir::*;
+use mir::List;
+
+pub fn add_lane(l: &mut Lowerer, made: Side, index: u32, value: Datum) {
+    l.is_supported &= value.ty.is_scalar() && value.ty.size == made.lane.size;
+    parts::add_field(l, index * made.lane.size, value);
+}
+
+/// An unsigned number of the same size.
+pub fn bits(l: &mut Lowerer, ty: Type, number: u64) -> Datum {
+    let unsigned = Type {
+        form: Form::Unsigned,
+        size: ty.size,
+    };
+    unsigned.at(fold::constant(&mut l.b, number))
+}
+
+/// Compares an integer that isn't negative with a number.
+pub fn is_index(l: &mut Lowerer, index: Datum, condition: u8, number: u32) -> Value {
+    let index = word_of(l, index);
+    let number = fold::constant(&mut l.b, number as u64);
+    compare(&mut l.b, condition, 8, index, number)
+}
+
+fn word_of(l: &mut Lowerer, index: Datum) -> Value {
+    if index.ty.is_float() {
+        l.decline()
+    } else {
+        index.at
+    }
+}
+
+pub fn shuffle(
+    l: &mut Lowerer,
+    indices: List<'_, u32>,
+    ty: Type,
+    made: Side,
+    a: Side,
+    b: Side,
+) -> Datum {
+    if indices.len() != made.count as usize {
+        return WORD.at(l.decline());
+    }
+    let mut index = 0;
+    for from in indices {
+        let value = either(l, a, b, from);
+        add_lane(l, made, index, value);
+        index += 1;
+    }
+    parts::construct(l, ty, ANY)
+}
+
+/// The lanes of the second come after those of the first.
+fn either(l: &mut Lowerer, a: Side, b: Side, from: u32) -> Datum {
+    if from < a.count {
+        lane(l, a, from, Form::Unsigned)
+    } else if from - a.count < b.count {
+        lane(l, b, from - a.count, Form::Unsigned)
+    } else {
+        WORD.at(l.decline())
+    }
+}
+
+pub fn swizzle(
+    l: &mut Lowerer,
+    block: Option<u32>,
+    ty: Type,
+    made: Side,
+    table: Side,
+    indices: Side,
+) -> Datum {
+    let size = block_size(block, table.count);
+    if size == 0 {
+        return WORD.at(l.decline());
+    }
+    let table = in_memory(l, table);
+    for index in 0..made.count {
+        let value = look_up(l, block, size, table, indices, index);
+        add_lane(l, made, index, value);
+    }
+    parts::construct(l, ty, ANY)
+}
+
+#[inline(always)]
+fn block_size(block: Option<u32>, count: u32) -> u32 {
+    match block {
+        Some(size) => size,
+        None => count,
+    }
+}
+
+#[inline(always)]
+fn block_start(block: Option<u32>, index: u32) -> u32 {
+    match block {
+        Some(size) => index / size * size,
+        None => 0,
+    }
+}
+
+fn look_up(
+    l: &mut Lowerer,
+    block: Option<u32>,
+    size: u32,
+    table: Side,
+    indices: Side,
+    index: u32,
+) -> Datum {
+    let wanted = own_lane(l, indices, index);
+    entry(l, table, block_start(block, index), size, wanted)
+}
+
+/// One of so many lanes from the first on, or zero.
+fn entry(l: &mut Lowerer, table: Side, first: u32, size: u32, wanted: Datum) -> Datum {
+    let is_inside = is_index(l, wanted, BELOW, size);
+    let start = bits(l, WORD, 0);
+    let wanted = WORD.at(word_of(l, wanted));
+    let kept = pick(l, is_inside, wanted, start);
+    let first = fold::constant(&mut l.b, first as u64);
+    let place = alu(&mut l.b, ADD, 8, kept.at, first);
+    let found = element(l, table, place, Form::Unsigned);
+    let zero = bits(l, table.lane, 0);
+    pick(l, is_inside, found, zero)
+}
+
+pub fn get(l: &mut Lowerer, a: Side, b: Side) -> Datum {
+    if let Some(known) = constant_below(l, b, a.count) {
+        return own_lane(l, a, known);
+    }
+    let table = in_memory(l, a);
+    fetch(l, table, b)
+}
+
+fn constant_below(l: &Lowerer, side: Side, limit: u32) -> Option<u32> {
+    if side.count == 0
+        && side.value.ty == side.lane
+        && !side.lane.is_float()
+        && let Some(known) = fold::bits(&l.b, side.value.at)
+        && known < limit as u64
+    {
+        Some(known as u32)
+    } else {
+        None
+    }
+}
+
+fn fetch(l: &mut Lowerer, table: Side, b: Side) -> Datum {
+    let index = own_lane(l, b, 0);
+    let index = word_of(l, index);
+    element(l, table, index, table.lane.form)
+}
+
+/// From the last lane down.
+pub fn each_sign(l: &mut Lowerer, source: Side) -> Value {
+    let mut number = fold::constant(&mut l.b, 0);
+    for done in 0..source.count {
+        let bit = sign(l, source, source.count - 1 - done);
+        let twice = alu(&mut l.b, ADD, 8, number, number);
+        number = alu(&mut l.b, ADD, 8, twice, bit);
+    }
+    number
+}

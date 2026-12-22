@@ -1,0 +1,518 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear scan. A life has one register or none for all of its length.
+//!
+//! One that crosses a call gets a register that calls keep. Failing that, if it is used more often
+//! than it crosses, it is loaded again after each call: from a slot that each write also fills, or
+//! from where it is saved before the call. A call that no run comes back from isn't crossed.
+
+mod advice;
+mod objects;
+mod saving;
+mod slots;
+mod survey;
+
+use crate::allocate::advice::Advice;
+use crate::builder::Builder;
+use crate::sweep::{Life, NO_REGISTER, Sweeper};
+use crate::table::Table;
+use flat_ir::*;
+use limits::MAX_OFFSET;
+use slots::{NO_TENANT, Tenant};
+use survey::Survey;
+
+/// `rax`, `r11`, `xmm14` and `xmm15` are scratch. The registers are those of the roles: `rcx` is `x3`,
+/// `rdx` is `x2` and so on, and `xmm8` to `xmm15` are `v20` to `v27`, which calls overwrite as they do
+/// `v0` to `v7`.
+const LOST_WORDS: u32 = 0b0111_1100_0110;
+
+pub const KEPT_WORDS: u32 = 0b11_0000_0010_1000;
+
+const FLOATS: u32 = 0x3FFF << 16;
+
+/// The most bytes between a frame and the words that come on the stack: padding, and the four kept
+/// registers and `x30`, which take 40 bytes and are padded to 48.
+const ABOVE_FRAME: u64 = 15 + 48;
+
+#[derive(Clone, Copy)]
+struct Holder {
+    life: u32,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Drop)]
+pub struct Allocator {
+    holders: [Holder; 32],
+    busy: u32,
+    pub used: u32,
+    pub frame_size: u32,
+    /// One for each word of the frame so far.
+    tenants: Table<Tenant>,
+    /// Where the search for a vacant slot goes on.
+    next_tenant: u32,
+    /// Where the objects' area starts.
+    pub first: u32,
+    /// Where each object starts.
+    pub offsets: Table<u32>,
+    /// The lives that are loaded after calls, each with its start.
+    pub reloaded: Table<(u32, u32)>,
+    /// Where each of them is loaded from.
+    pub sources: Table<u32>,
+    survey: Survey,
+    /// The variables that have yet to start, as that position and their number. The first is last.
+    waiting: Table<u64>,
+    /// The sweeper's calls, but for the direct ones after which no run goes on.
+    pub calls: Table<(u32, u32)>,
+    calls_left: u32,
+    divisions_left: u32,
+    /// An object asked for more alignment than the frame has.
+    pub needs_padding: bool,
+    advice: Advice,
+}
+
+impl Allocator {
+    pub fn new() -> Allocator {
+        Allocator {
+            holders: [Holder {
+                life: 0,
+                start: 0,
+                end: 0,
+            }; 32],
+            busy: 0,
+            used: 0,
+            frame_size: 0,
+            tenants: Table::new(),
+            next_tenant: 0,
+            first: 0,
+            offsets: Table::new(),
+            reloaded: Table::new(),
+            sources: Table::new(),
+            survey: Survey::new(),
+            waiting: Table::new(),
+            calls: Table::new(),
+            calls_left: 0,
+            divisions_left: 0,
+            needs_padding: false,
+            advice: Advice::new(),
+        }
+    }
+
+    /// Says whether an offset reaches all of the frame, and the words above it.
+    pub fn run(&mut self, b: &Builder, s: &mut Sweeper) -> bool {
+        self.advice.give(b, s);
+        let count = b.position();
+        self.survey.run(b, s);
+        let mut soonest = self.start(b, s);
+        for position in 1..count {
+            soonest = self.place_variables(s, count, position, soonest);
+            if self.frame_size > MAX_OFFSET {
+                return false;
+            }
+            self.place_value(s, position, b.op(position));
+        }
+        if self.frame_size > MAX_OFFSET {
+            return false;
+        }
+        if !objects::place(self, b, !s.calls.is_empty()) {
+            return false;
+        }
+        if !is_reached(self.frame_size, b.stack_parameters) {
+            return false;
+        }
+        saving::choose(self, s);
+        true
+    }
+
+    /// Returns the first variable to start.
+    fn start(&mut self, b: &Builder, s: &Sweeper) -> u64 {
+        self.busy = 0;
+        self.used = 0;
+        self.frame_size = s.stack_slots * 8;
+        self.tenants.fill(s.stack_slots, NO_TENANT);
+        self.next_tenant = 0;
+        self.list_calls(b, s);
+        self.calls_left = self.calls.len();
+        self.divisions_left = s.divisions.len();
+        self.reloaded.clear();
+        self.offsets.fill(b.objects.len(), NONE);
+        self.line_up(s);
+        self.next_waiting()
+    }
+
+    fn list_calls(&mut self, b: &Builder, s: &Sweeper) {
+        self.calls.clear();
+        for index in 0..s.calls.len() {
+            let call = s.calls.item(index);
+            if !may_jump(b, call.0) {
+                self.calls.push(call);
+            }
+        }
+    }
+
+    fn line_up(&mut self, s: &Sweeper) {
+        self.waiting.clear();
+        self.waiting.push(u64::MAX);
+        for number in 0..s.assigned.len() {
+            self.waiting.push((s.assigned.item(number).start as u64) << 32 | number as u64);
+        }
+        if s.assigned.len() > 1 {
+            self.waiting.sort_descending();
+        }
+    }
+
+    #[inline(always)]
+    fn next_waiting(&mut self) -> u64 {
+        self.waiting.pop().unwrap()
+    }
+
+    /// Places the variables that start here, and returns the next one to start. It stops early if
+    /// the frame is too large.
+    #[inline(always)]
+    fn place_variables(
+        &mut self,
+        s: &mut Sweeper,
+        count: u32,
+        position: u32,
+        mut soonest: u64,
+    ) -> u64 {
+        while soonest >> 32 == position as u64 {
+            if self.frame_size > MAX_OFFSET {
+                return soonest;
+            }
+            let is_float = s.assigned.item(low(soonest)).is_float;
+            self.place(
+                s,
+                count + low(soonest),
+                position,
+                is_float,
+                NO_REGISTER,
+                ANY,
+            );
+            soonest = self.next_waiting();
+        }
+        soonest
+    }
+
+    #[inline(always)]
+    fn place_value(&mut self, s: &mut Sweeper, position: u32, op: Op) {
+        let life = s.lives.item(position);
+        if life.end <= position || life.shared != 0 {
+            return;
+        }
+        match op.kind {
+            Kind::Constant => {}
+            Kind::Frame => self.offsets.put(op.c, 0),
+            kind => {
+                let wanted = if kind == Kind::Incoming {
+                    op.x
+                } else {
+                    NO_REGISTER
+                };
+                // The instruction adds to its target.
+                let operand = if kind == Kind::FloatMulAdd {
+                    op.c.min(position)
+                } else {
+                    op.a
+                };
+                self.place(s, position, position, op.class == FLOAT, wanted, operand);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn place(
+        &mut self,
+        s: &mut Sweeper,
+        index: u32,
+        position: u32,
+        is_float: bool,
+        wanted: u8,
+        operand: Value,
+    ) {
+        let life = s.lives.item(index);
+        let (call, division) = self.advance(s, position);
+        let crosses = crosses(s, index, call, life.end);
+        let kept = kept_registers(is_float);
+        let offered = self.offered_registers(index, is_float);
+        let lost = self.lost_registers(life, is_float, crosses, division < life.end, offered);
+        let register = self.pick(s, life, position, lost, offered, wanted, operand);
+        if register == NO_REGISTER {
+            return self.spill(s, index, is_float, life.end, self.last_call());
+        }
+        let is_lost = crosses && !is_among(kept, register);
+        self.reload_if(s, index, position, is_float, life.end, is_lost);
+        self.hold(s, index, register, position, life.end);
+    }
+
+    /// Returns the positions of the next call and the next division.
+    #[inline(always)]
+    fn advance(&mut self, s: &Sweeper, position: u32) -> (u32, u32) {
+        self.expire(position);
+        let call = self.next_call(position);
+        (call, self.next_division(s, position))
+    }
+
+    /// Frees the registers of the lives that have ended.
+    #[inline(always)]
+    fn expire(&mut self, position: u32) {
+        let mut left = self.busy;
+        while left != 0 {
+            let register = left.trailing_zeros();
+            left &= left - 1;
+            self.busy ^= if self.holders[register as usize].end <= position {
+                bit(register)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// The position of the first call after this one, or `NONE`.
+    #[inline(always)]
+    fn next_call(&mut self, position: u32) -> u32 {
+        while self.calls_left > 0 {
+            let call = self.calls.item(self.calls_left - 1).0;
+            if call > position {
+                return call;
+            }
+            self.calls_left -= 1;
+        }
+        NONE
+    }
+
+    #[inline(always)]
+    fn next_division(&mut self, s: &Sweeper, position: u32) -> u32 {
+        while self.divisions_left > 0 {
+            let division = s.divisions.item(self.divisions_left - 1);
+            if division > position {
+                return division;
+            }
+            self.divisions_left -= 1;
+        }
+        NONE
+    }
+
+    /// The registers that calls keep and the life may have.
+    #[inline(always)]
+    fn offered_registers(&self, index: u32, is_float: bool) -> u32 {
+        kept_registers(is_float) & self.advice.allowed(index, self.busy)
+    }
+
+    /// The registers that calls overwrite and the life may have.
+    #[inline(always)]
+    fn lost_registers(
+        &self,
+        life: Life,
+        is_float: bool,
+        crosses: bool,
+        divides: bool,
+        kept: u32,
+    ) -> u32 {
+        let free = kept & !self.busy;
+        if crosses
+            && (free & self.used != 0 || !self.are_rare(life.end))
+            && (free != 0 || !self.is_worth_reloading(life.end, life.weight))
+        {
+            return 0;
+        }
+        overwritten_registers(is_float, divides)
+    }
+
+    /// Whether the calls before this position are few, and none is made in most runs.
+    fn are_rare(&self, end: u32) -> bool {
+        for earlier in 0..self.calls_left {
+            let (position, often) = self.calls.item(self.calls_left - 1 - earlier);
+            if position >= end {
+                break;
+            } else if self.survey.weight(position, often) > 0 || earlier == 4 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Either answer is right, so the cost may wrap.
+    fn is_worth_reloading(&self, end: u32, weight: u32) -> bool {
+        let mut cost: u32 = 2;
+        for earlier in 0..self.calls_left {
+            let (position, often) = self.calls.item(self.calls_left - 1 - earlier);
+            if position >= end {
+                break;
+            }
+            let often = self.survey.weight(position, often);
+            cost = cost.wrapping_add(often.wrapping_add(1));
+            if cost >= weight || earlier == 8 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn pick(
+        &mut self,
+        s: &mut Sweeper,
+        life: Life,
+        position: u32,
+        lost: u32,
+        kept: u32,
+        wanted: u8,
+        operand: Value,
+    ) -> u8 {
+        let free = (lost | kept) & !self.busy;
+        if free == 0 {
+            return self.evict(s, lost | kept, life.weight, life.end.wrapping_sub(position));
+        }
+        let (partner, source) = (register_of(s, life.partner), source_of(s, wanted, operand));
+        choose(free, lost, wanted, life.register, partner, source)
+    }
+
+    /// Takes the register of the life that uses it least for its length, unless that one is new.
+    fn evict(&mut self, s: &mut Sweeper, allowed: u32, weight: u32, length: u32) -> u8 {
+        let chosen = self.least_used(s, allowed, density(weight, length));
+        if chosen == NO_REGISTER {
+            return NO_REGISTER;
+        }
+        let loser = self.holders[chosen as usize];
+        self.spill(s, loser.life, chosen >= XMM0, loser.end, 0);
+        chosen
+    }
+
+    #[inline(always)]
+    fn least_used(&self, s: &Sweeper, allowed: u32, mut least: u64) -> u8 {
+        let (mut left, mut chosen) = (allowed, NO_REGISTER);
+        while left != 0 {
+            let register = left.trailing_zeros();
+            left &= left - 1;
+            let holder = self.holders[register as usize];
+            let own = density(
+                s.lives.item(holder.life).weight,
+                holder.end.wrapping_sub(holder.start),
+            );
+            if own < least {
+                least = own;
+                chosen = byte(register);
+            }
+        }
+        chosen
+    }
+
+    /// Keeps the life in the frame alone.
+    #[inline(always)]
+    fn spill(&mut self, s: &mut Sweeper, index: u32, is_float: bool, end: u32, call: u32) {
+        self.give_slot(s, index, is_float, end, call);
+        s.lives.item_mut(index).register = NO_REGISTER;
+    }
+
+    /// Has the life loaded again after each call, if calls overwrite its register.
+    #[inline(always)]
+    fn reload_if(
+        &mut self,
+        s: &mut Sweeper,
+        index: u32,
+        position: u32,
+        is_float: bool,
+        end: u32,
+        is_lost: bool,
+    ) {
+        if is_lost {
+            self.give_slot(s, index, is_float, end, self.last_call());
+            self.reloaded.push((index, position));
+        }
+    }
+
+    #[inline(always)]
+    fn hold(&mut self, s: &mut Sweeper, index: u32, register: u8, position: u32, end: u32) {
+        s.lives.item_mut(index).register = register;
+        self.holders[register as usize] = Holder {
+            life: index,
+            start: position,
+            end,
+        };
+        self.busy |= bit(register as u32);
+        self.used |= bit(register as u32);
+    }
+}
+
+/// Whether a call is direct, and no run goes on after it.
+pub(crate) fn may_jump(b: &Builder, position: u32) -> bool {
+    is_last(b, position) && b.ops.item(position).x == 0
+}
+
+/// Whether no run goes on from the next operation.
+pub(crate) fn is_last(b: &Builder, position: u32) -> bool {
+    position < b.ops.len().saturating_sub(1)
+        && matches!(b.ops.item(position + 1).kind, Kind::Unreachable)
+}
+
+fn is_reached(frame_size: u32, stack_parameters: u32) -> bool {
+    frame_size as u64 + ABOVE_FRAME + 8 * stack_parameters as u64 <= MAX_OFFSET as u64
+}
+
+#[inline(always)]
+fn crosses(s: &Sweeper, life: u32, call: u32, end: u32) -> bool {
+    call < end && s.may_cross(life)
+}
+
+#[inline(always)]
+fn kept_registers(is_float: bool) -> u32 {
+    if is_float { 0 } else { KEPT_WORDS }
+}
+
+#[inline(always)]
+fn overwritten_registers(is_float: bool, divides: bool) -> u32 {
+    let lost = if is_float { FLOATS } else { LOST_WORDS };
+    if divides {
+        lost & !bit(RDX as u32)
+    } else {
+        lost
+    }
+}
+
+#[inline(always)]
+fn register_of(s: &Sweeper, index: u32) -> u8 {
+    let life = s.lives.item(index);
+    if life.shared == 0 {
+        life.register
+    } else {
+        s.lives.item(life.shared).register
+    }
+}
+
+/// What comes in `rax` moves out of the way of other results and of arguments.
+#[inline(always)]
+fn source_of(s: &Sweeper, wanted: u8, operand: Value) -> u8 {
+    if wanted == RAX {
+        R10
+    } else {
+        register_of(s, operand)
+    }
+}
+
+/// The first hint that is free, or else a register that calls overwrite, since it needn't be saved.
+#[inline(always)]
+fn choose(free: u32, lost: u32, wanted: u8, own: u8, partner: u8, source: u8) -> u8 {
+    if is_among(free, wanted) {
+        wanted
+    } else if is_among(free, own) {
+        own
+    } else if is_among(free, partner) {
+        partner
+    } else if is_among(free, source) {
+        source
+    } else {
+        byte((if free & lost != 0 { free & lost } else { free }).trailing_zeros())
+    }
+}
+
+#[inline(always)]
+fn is_among(registers: u32, register: u8) -> bool {
+    register < 32 && has(registers, register as u32)
+}
+
+/// It only ranks lives, so any numbers are right.
+fn density(weight: u32, length: u32) -> u64 {
+    ((weight as u64) << 16) / (length as u64 + 8)
+}

@@ -1,0 +1,311 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that enter the kernel: x86-64's `refinement/x86/lemmas/Entry.antt` over AArch64. Such
+-- an instruction is fetched and ends: `svc` in the kernel, `udf` and `brk` in a fault.
+
+from A64.State use Outcome, Trap, advance
+from A64.Step use access_of, decode
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use Breakpoint, Instruction, Syscall, Undefined
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAllowed, IsGranted, KeepsControl, Progress, Registers,
+    beginning, begins, continues, fetches, grants, has_byte, has_code, is_code, is_kernel_entry,
+    physical, svc_bytes, translates
+from Rattle.x86_processor.specs.Lemmas.SystemCall use
+    IsSystemCall, after_call, system_call
+from Rattle.x86_processor.specs.Lemmas.Text use
+    IsTrapFault, byte_in_image, decode_brk, decode_svc, decode_udf, trap_bytes
+from RattleFunction.Processor use Cpu, Image, Rights
+use X86.Base.Address
+from X86.Base.Address use Contents, Loc
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Init use ◌∈◌
+from X86.Isa use
+    UserRegs-toState, a64Isa, execute, fetched, finish, instruction, locate, perform, translated, userAccess
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_harmless : Req → Bool
+is_harmless (Req.translate _ _) = true
+is_harmless (Req.fetch _) = true
+is_harmless _ = false
+
+-- ## The three words
+
+abbrev fault_of : (is_panic : Bool) → Exception
+fault_of true = Exception.undefined
+fault_of false = Exception.breakpoint
+
+abbrev word_of : (is_panic : Bool) → ℕ
+word_of true = 0
+word_of false = 0xD4200000
+
+decoded : (r : Regs) (word : ℕ) (it : Instruction) → decode word ≡ some it
+    → execute r word ≡ perform r word (access_of it (UserRegs-toState r.user (λ _. 0)))
+unfolding execute
+decoded _ _ _ is = rw is refl
+
+traps : (r : Regs) (is_panic : Bool)
+    → execute r (word_of is_panic) ≡ Prog.exit (Exit.raise (fault_of is_panic))
+unfolding perform finish X86.Isa.fault A64.Insn.Atomic.first
+traps r true = decoded r 0 Undefined decode_udf
+traps r false = decoded r 0xD4200000 Breakpoint decode_brk
+
+calls_kernel : (r : Regs)
+    → execute r 0xD4000001
+    ≡ finish r
+      (Outcome.trapped Trap.syscall (advance (UserRegs-toState r.user (λ _. 0))))
+unfolding perform A64.Insn.Atomic.first
+calls_kernel r = decoded r 0xD4000001 Syscall decode_svc
+
+-- The code that a fetch of these four bytes reads.
+word_is : (a b c d : Byte) (w x y z : ℕ)
+    → toNat a ≡ w → toNat b ≡ x → toNat c ≡ y → toNat d ≡ z
+    → (w < 256) × (x < 256) × (y < 256) × (z < 256)
+    → toNat (Bits.ofBytes 32 [ a, b, c, d ]) ≡ w + 256 * x + 65536 * y + 16777216 * z
+unfolding Bits.ofBytes Bits.ofList
+word_is a b c d w x y z has_a has_b has_c has_d small =
+    let value : toNat (Bits.ofBytes 32 [ a, b, c, d ])
+        ≡ (toNat a + 256 * (toNat b + 256 * (toNat c + 256 * (toNat d + 256 * 0)))) % 2 ^ 32 =
+      BitVec.toNat_ofNat 32 _ in
+    value ∙ rw (has_a, has_b, has_c, has_d) (mod-eq_of_lt omega ∙ omega)
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) where
+  abbrev pub IsEntering : (saved : Regs) → Prog Regs → Type 0
+  IsEntering saved (Prog.ret r) =
+      (saved ≡ attempt.start)
+      × (has_code image cpu.registers.pc svc_bytes ≡ true)
+      × IsSystemCall attempt.start r
+  IsEntering saved (Prog.exit (Exit.raise fault)) =
+      (saved ≡ attempt.start)
+      × (IsAllowed attempt (Prog.exit (Exit.raise fault))
+          ⊎ ((is_panic : Bool) × IsTrapFault is_panic fault
+              × (has_code image cpu.registers.pc (trap_bytes is_panic) ≡ true)))
+  IsEntering _ (Prog.exit _) = ⊥
+  IsEntering saved (Prog.ask request next) =
+      KeepsControl attempt saved
+      × IsAllowed attempt (Prog.ask request next)
+      × (is_harmless request ≡ true)
+
+  -- What is left of the attempt, whatever it is answered. Nothing is saved or written on the way.
+  data Walk : Prog Regs → Type 0 where
+    ends : {r : Regs} → IsEntering attempt.start (Prog.ret r) → Walk (Prog.ret r)
+    fails : {exit : Exit} → IsEntering attempt.start (Prog.exit exit) → Walk (Prog.exit exit)
+    asks : {request : Req} {next : Req-Ans request → Prog Regs}
+        → IsAllowed attempt (Prog.ask request next)
+        → is_harmless request ≡ true
+        → ((answer : Req-Ans request) (saved : Regs) (contents : Contents)
+            → Answers attempt attempt.start attempt.contents request answer saved contents
+            → saved ≡ attempt.start)
+        → ((answer : Req-Ans request) (saved : Regs) (contents : Contents)
+            → Answers attempt attempt.start attempt.contents request answer saved contents
+            → contents ≡ attempt.contents)
+        → ((answer : Req-Ans request) (saved : Regs) (contents : Contents)
+            → Answers attempt attempt.start attempt.contents request answer saved contents
+            → Walk (next answer))
+        → Walk (Prog.ask request next)
+
+  walked : (rest : Prog Regs) → Walk rest → IsEntering attempt.start rest
+  walked _ (ends it) = it
+  walked _ (fails it) = it
+  walked _ (asks allowed harmless _ _ _) = (refl, allowed, harmless)
+
+  abbrev IsOnWalk : Progress → Type 0
+  IsOnWalk now =
+      (now.saved ≡ attempt.start) × (now.contents ≡ attempt.contents) × Walk now.rest
+
+  from_the_start : {request : Req} {answer : Req-Ans request} {saved new_saved : Regs}
+      {contents new_contents : Contents}
+      → saved ≡ attempt.start → contents ≡ attempt.contents
+      → Answers attempt saved contents request answer new_saved new_contents
+      → Answers attempt attempt.start attempt.contents request answer new_saved new_contents
+  from_the_start {request} {answer} {saved} {new_saved} {contents} {new_contents} same_saved
+      same_contents answers =
+      subst (λ s. Answers attempt s attempt.contents request answer new_saved new_contents)
+        same_saved
+        (subst (λ c. Answers attempt saved c request answer new_saved new_contents) same_contents
+          answers)
+
+  stays_on_walk : Walk (beginning attempt).rest → (now : Progress) → GetsTo attempt now → IsOnWalk now
+  stays_on_walk first _ begins = (refl, refl, first)
+  stays_on_walk first _
+      (continues {request} {next} {answer} {saved} {new_saved} {contents} {new_contents} before answers)
+      = after (stays_on_walk first _ before)
+    where
+      after : (saved ≡ attempt.start) × (contents ≡ attempt.contents) × Walk (Prog.ask request next)
+          → (new_saved ≡ attempt.start) × (new_contents ≡ attempt.contents) × Walk (next answer)
+      after (same_saved, same_contents, asks _ _ stays keeps goes_on) =
+          let moved : Answers attempt attempt.start attempt.contents request answer new_saved
+              new_contents =
+            from_the_start same_saved same_contents answers in
+          (stays _ _ _ moved, keeps _ _ _ moved, goes_on _ _ _ moved)
+
+  abbrev pc : ℕ
+  pc = cpu.registers.pc
+
+  start_pc : toNat attempt.start.pc ≡ pc
+  start_pc = ap (λ (it : Registers). it.pc) attempt.has_registers
+
+  -- A byte of the code, where the fetch finds it.
+  abbrev IsCodeByte : (address byte : ℕ) → Type 0
+  IsCodeByte address byte =
+      (grants image rights AccessKind.execute address ≡ true)
+      × (address < 2 ^ 48)
+      × (toNat (Table.get attempt.contents (physical attempt.frame_of address)) ≡ byte)
+
+  code_byte : (address byte : ℕ) → has_byte image address byte ≡ true → IsCodeByte address byte
+  code_byte address byte found =
+      let (has, inside) = byte_in_image image address byte found in
+      let code : is_code image address ≡ true = grind_qf only (has, inside) in
+      let may_read : grants image rights AccessKind.read address ≡ true = grind_qf only code in
+      let facts = attempt.has_bytes address may_read in
+      (code, omega only facts.2, facts.0 ∙ (attempt.has_image address byte has inside).0)
+
+  address_of : (address byte : ℕ) → IsCodeByte address byte
+      → toNat (Bits.ofNat 64 address) ≡ address
+  address_of address _ byte = BitVec.toNat_ofNat 64 address ∙ omega only byte.1
+
+  translating : (address byte : ℕ) → IsCodeByte address byte
+      → (next : Translation → Prog Regs)
+      → ((cause : PageFaultCause)
+          → next (Translation.pageFault cause)
+          ≡ Prog.exit (Exit.raise (Exception.accessFault (Bits.ofNat 64 address)
+              (userAccess AccessKind.execute) cause)))
+      → Walk (next (Translation.ok (physical attempt.frame_of address)))
+      → Walk (Prog.ask (Req.translate (Bits.ofNat 64 address) (userAccess AccessKind.execute)) next)
+  unfolding userAccess X86.State.Translation.Access-isUser X86.State.Translation.Access-isShadow
+  translating address _ byte next faults goes_on =
+      let is_address = address_of address _ byte in
+      asks (refl, refl, rw (is_address) byte.0) refl (λ found _ _ it. (answered found it).0)
+        (λ found _ _ it. (answered found it).1) (λ found _ _ it. (answered found it).2)
+    where
+      answered : (found : Translation) {saved : Regs} {contents : Contents}
+          → Answers attempt attempt.start attempt.contents
+              (Req.translate (Bits.ofNat 64 address) (userAccess AccessKind.execute)) found saved
+              contents
+          → (saved ≡ attempt.start) × (contents ≡ attempt.contents) × Walk (next found)
+      answered (Translation.ok found) (translates says) =
+          let is_there : found ≡ physical attempt.frame_of address =
+            says (rw (address_of address _ byte) byte.0) ∙ ap (physical attempt.frame_of) (address_of address _ byte) in
+          (refl, refl, rw is_there goes_on)
+      answered (Translation.pageFault cause) (translates says) =
+          (refl, refl,
+              rw (faults cause)
+                (fails
+                    (refl,
+                      inl
+                        (rw (address_of address _ byte) byte.0,
+                          says (rw (address_of address _ byte) byte.0)))))
+      answered Translation.unmodelled (translates never) = absurd never
+
+  abbrev word_loc : Loc
+  word_loc =
+      [ physical attempt.frame_of (pc + 0), physical attempt.frame_of (pc + 1),
+        physical attempt.frame_of (pc + 2), physical attempt.frame_of (pc + 3) ]
+
+  -- The fetch of a word of the code, and what comes after it.
+  fetching : (a b c d : ℕ)
+      → IsCodeByte (pc + 0) a → IsCodeByte (pc + 1) b → IsCodeByte (pc + 2) c → IsCodeByte (pc + 3) d
+      → (next : Req-Ans (Req.fetch word_loc) → Prog Regs)
+      → Walk (next (some (List.map (Table.get attempt.contents) word_loc)))
+      → Walk (Prog.ask (Req.fetch word_loc) next)
+  fetching a b c d first second third fourth next goes_on =
+      asks granted refl (λ _ _ _ it. (answered it).0) (λ _ _ _ it. (answered it).1)
+        (λ _ _ _ it. (answered it).2)
+    where
+      granted : IsGranted attempt AccessKind.execute word_loc
+      granted _ ◌∈◌.head = (pc + 0, refl, first.0)
+      granted _ (◌∈◌.tail ◌∈◌.head) = (pc + 1, refl, second.0)
+      granted _ (◌∈◌.tail (◌∈◌.tail ◌∈◌.head)) = (pc + 2, refl, third.0)
+      granted _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head))) = (pc + 3, refl, fourth.0)
+      granted _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail never)))) = elim never [ ]
+
+      answered : {answer : Req-Ans (Req.fetch word_loc)} {saved : Regs} {contents : Contents}
+          → Answers attempt attempt.start attempt.contents (Req.fetch word_loc) answer saved contents
+          → (saved ≡ attempt.start) × (contents ≡ attempt.contents) × Walk (next answer)
+      answered fetches = (refl, refl, goes_on)
+
+  four : (a b c d : ℕ) → has_code image pc [ a, b, c, d ] ≡ true
+      → (has_byte image (pc + 0) a ≡ true) × (has_byte image (pc + 1) b ≡ true)
+        × (has_byte image (pc + 2) c ≡ true) × (has_byte image (pc + 3) d ≡ true)
+  four a b c d found =
+      let each : (has_byte image pc a ≡ true) × (has_byte image (pc + 1) b ≡ true)
+          × (has_byte image (pc + 1 + 1) c ≡ true)
+          × (has_byte image (pc + 1 + 1 + 1) d ≡ true) =
+        grind_qf only found in
+      let at_zero : pc + 0 ≡ pc = omega in
+      let at_two : pc + 2 ≡ pc + 1 + 1 = omega in
+      let at_three : pc + 3 ≡ pc + 1 + 1 + 1 = omega in
+      (rw (at_zero) each.0, each.1, rw (at_two) each.2, rw (at_three) each.3)
+
+  -- A word of the code is fetched, and then the walk is that of what it does.
+  walks : (a b c d : ℕ)
+      → pc % 4 ≡ 0
+      → has_code image pc [ a, b, c, d ] ≡ true
+      → (a < 256) × (b < 256) × (c < 256) × (d < 256)
+      → Walk (execute attempt.start (a + 256 * b + 65536 * c + 16777216 * d))
+      → Walk (beginning attempt).rest
+  unfolding a64Isa instruction locate translated X86.Isa.fault X86.Machine.Prog.mapM
+      X86.Machine.Prog.bind X86.Machine.Prog.request fetched X86.Std.List.range'
+  walks a b c d is_aligned found small runs =
+      let each : (has_byte image (pc + 0) a ≡ true) × (has_byte image (pc + 1) b ≡ true)
+          × (has_byte image (pc + 2) c ≡ true) × (has_byte image (pc + 3) d ≡ true) =
+        four a b c d found in
+      let first = code_byte (pc + 0) a each.0 in
+      let second = code_byte (pc + 1) b each.1 in
+      let third = code_byte (pc + 2) c each.2 in
+      let fourth = code_byte (pc + 3) d each.3 in
+      let value : toNat (Bits.ofBytes 32 (List.map (Table.get attempt.contents) word_loc))
+          ≡ a + 256 * b + 65536 * c + 16777216 * d =
+        word_is _ _ _ _ a b c d first.2 second.2 third.2 fourth.2 small in
+      let aligned : toNat attempt.start.pc % 4 ≡ 0 = rw (start_pc) is_aligned in
+      rw (aligned, start_pc)
+        (translating (pc + 0) a first _ (λ _. refl)
+          (translating (pc + 1) b second _ (λ _. refl)
+            (translating (pc + 2) c third _ (λ _. refl)
+              (translating (pc + 3) d fourth _ (λ _. refl)
+                (fetching a b c d first second third fourth _ (rw value runs))))))
+
+  first_walk : cpu.registers.pc % 4 ≡ 0 → is_kernel_entry image cpu.registers.pc ≡ true
+      → Walk (beginning attempt).rest
+  first_walk is_aligned is_entry =
+      let (ordinary, _, quiet) = attempt.is_ordinary in
+      let cases : (has_code image pc svc_bytes ≡ true) ⊎ (has_code image pc (trap_bytes true) ≡ true)
+          ⊎ (has_code image pc (trap_bytes false) ≡ true) =
+        grind_qf only is_entry in
+      elim cases [
+        | inl has ↦
+            let done = system_call attempt.start (λ _. 0) ordinary quiet in
+            walks 0x01 0x00 0x00 0xD4 is_aligned has omega
+              (rw (calls_kernel attempt.start, done.1) (ends (refl, has, done.0)))
+        | inr (inl has) ↦
+            walks 0x00 0x00 0x00 0x00 is_aligned has omega
+              (rw (traps attempt.start true) (fails (refl, inr (true, refl, has))))
+        | inr (inr has) ↦
+            walks 0x00 0x00 0x20 0xD4 is_aligned has omega
+              (rw (traps attempt.start false) (fails (refl, inr (false, refl, has))))
+      ]
+
+  pub enters :
+      cpu.registers.pc % 4 ≡ 0
+      → is_kernel_entry image cpu.registers.pc ≡ true
+      → (now : Progress) → GetsTo attempt now
+      → IsEntering now.saved now.rest
+  enters is_aligned is_entry now gets =
+      let on = stays_on_walk (first_walk is_aligned is_entry) now gets in
+      subst (λ s. IsEntering s now.rest) (sym on.0) (walked now.rest on.2)

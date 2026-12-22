@@ -1,0 +1,110 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Addresses, and the operations on memory.
+
+use crate::data::memory::LONGEST_UNROLLED;
+use crate::emit::places::{fetch, in_register};
+use crate::emit::{Place, places};
+use crate::encode::{Encoder, Rm, floats, memory, words};
+use flat_ir::*;
+use limits::MAX_OFFSET;
+
+/// So many bytes after where the pointer points.
+#[inline(always)]
+fn displaced(out: &mut Encoder, pointer: Place, scratch: u8, more: u32) -> Rm {
+    match pointer {
+        Place::Frame(offset) if can_add(offset, more) => memory(RSP, offset.wrapping_add(more)),
+        _ => memory(in_register(out, pointer, scratch), more),
+    }
+}
+
+/// Whether one displacement from `rsp` reaches `offset + more`, with room left for an unrolled
+/// copy. `more` is signed, and a negative one always fits.
+#[inline(always)]
+fn can_add(offset: u32, more: u32) -> bool {
+    let end = offset as u64 + more as u64 + LONGEST_UNROLLED as u64;
+    more > MAX_OFFSET || end <= MAX_OFFSET as u64
+}
+
+/// For a store, this leaves `r11` free.
+#[inline(always)]
+fn address(out: &mut Encoder, op: Op, base: Place, index: Place) -> Rm {
+    let rm = displaced(out, base, RAX, op.d);
+    if op.b == ANY {
+        return rm;
+    }
+    let rm = Rm {
+        base: rm.base,
+        index: in_register(out, index, if rm.base == RAX { R11 } else { RAX }),
+        scale: op.x,
+        offset: rm.offset,
+    };
+    if rm.index == R11 && op.kind == Kind::Store {
+        words::lea(out, 8, RAX, rm);
+        return memory(RAX, 0);
+    }
+    rm
+}
+
+#[inline(always)]
+pub fn pointer(out: &mut Encoder, op: Op, base: Place, index: Place, to: u8) {
+    let from = address(out, op, base, index);
+    words::lea(out, 8, to, from);
+}
+
+#[inline(always)]
+pub fn load(out: &mut Encoder, op: Op, base: Place, index: Place, to: u8) {
+    let from = address(out, op, base, index);
+    if op.class == FLOAT {
+        floats::load_float(out, op.width, to, from);
+    } else {
+        words::extend(out, to, from, op.width, op.c != 0);
+    }
+}
+
+#[inline(always)]
+pub fn store(out: &mut Encoder, op: Op, base: Place, index: Place, value: Place) {
+    let to = address(out, op, base, index);
+    places::store(out, to, op.width, value, R11);
+}
+
+pub fn copy(out: &mut Encoder, size: u32, to: Place, from: Place) {
+    let to = displaced(out, to, RAX, 0);
+    let from = displaced(out, from, R11, 0);
+    copy_bytes(out, size, to, from);
+}
+
+/// In words of 8 bytes, as there are no moves of 16. The last one may overlap the one before it. The two
+/// sides don't overlap, so a load never reads what a store has just written.
+#[inline(always)]
+fn copy_bytes(out: &mut Encoder, size: u32, to: Rm, from: Rm) {
+    for count in 0..size.div_ceil(8) {
+        let done = (count * 8).min(size - 8);
+        let source = memory(from.base, from.offset.wrapping_add(done));
+        floats::load_float(out, 8, XMM15, source);
+        let target = memory(to.base, to.offset.wrapping_add(done));
+        floats::store_float(out, 8, target, XMM15);
+    }
+}
+
+/// Gives the register with the result, of which only the low bytes mean anything.
+pub fn atomic(out: &mut Encoder, op: Op, pointer: Place, operand: Place, new: Place) -> u8 {
+    let word = displaced(out, pointer, R11, 0);
+    fetch(out, RAX, operand);
+
+    match op.x {
+        // A store that releases, and a load that acquires, as the other orders of memory need.
+        ATOMIC_STORE => words::store_release(out, op.width, word, RAX),
+        ATOMIC_LOAD | SWAP | FETCH_ADD => words::sync(out, op.x, op.width, word, RAX),
+        _ => {
+            // This needs a third register, which waits in an `xmm` one.
+            let third = if word.base == RCX { RDX } else { RCX };
+            floats::to_xmm(out, 8, XMM15, third);
+            fetch(out, third, new);
+            words::sync(out, COMPARE_SWAP, op.width, word, third);
+            floats::from_xmm(out, 8, third, XMM15);
+        }
+    }
+    RAX
+}

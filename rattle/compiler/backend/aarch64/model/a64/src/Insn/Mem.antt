@@ -1,0 +1,358 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unit A2. Loads and stores of general and float registers: widths, offsets, indexed forms, pairs, acquire and release.
+--
+-- What each instruction does:
+--
+-- - `Load` reads 1, 2, 4 or 8 bytes at the address and zero-extends them into the register.
+--   `LoadSigned` sign-extends them to 64 bits instead. `Store` writes the low bytes of the register.
+--   A write to register 31 is lost and a read of it is zero. The address's base is the stack pointer
+--   if it is register 31.
+-- - `LoadIndexed` and `StoreIndexed` add the index register to the base, shifted left by the size's
+--   log if `scaled` is set. Their index register 31 is the zero register.
+-- - `LoadPair` and `StorePair` move two 64-bit registers to the 16 bytes at the address, the first at
+--   the lowest address. The offset form leaves the base alone, the pre-indexed form adds the offset
+--   to the base first and keeps the sum there, and the post-indexed one accesses the base and then
+--   keeps the sum. The architecture leaves two cases unspecified, so the model gives no answer: a pair
+--   load of one register twice, and a writeback with a base that is also one of the pair, unless the
+--   base is the stack pointer.
+-- - `LoadFp` and `LoadFpIndexed` zero the rest of the vector register. `StoreFp` and
+--   `StoreFpIndexed` write the low 4 or 8 bytes. `LoadVector` and `StoreVector` move all 16 bytes.
+-- - `LoadAcquire` and `StoreRelease` have no offset: an instruction that has one has no word and
+--   no meaning here. They fault if the address is not a multiple of the size.
+--
+-- Every access whose base is the stack pointer faults if the stack pointer is not a multiple of 16:
+-- the check is on the stack pointer before any writeback, not on the address.
+--
+-- Nothing here checks that the address is mapped or allowed: that is the layer above's, which
+-- reads the access from `access_of`. A pair is one access of 16 bytes.
+--
+-- A word that is a load or store of one of these forms decodes. That includes a word that `encode`
+-- never writes, the unscaled form with an offset that the scaled form holds, since it means the same.
+
+from A64.Base use field, sign_extend, wrap
+from A64.Registers use
+    effective, fp_of, read_scalar, read_sp, read_zr, register_of, write_scalar, write_sp, write_zr,
+    zero_register_of
+from A64.State use
+    Access, Outcome, State, acquire, advance, faulted, load_bytes, misaligned_access, misaligned_stack,
+    plain, reads, release, stepped, store_bytes, unmodelled, writes
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use is_zero, number, size_of
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Double, Indexed, Instruction, Load, LoadAcquire, LoadFp,
+    LoadFpIndexed, LoadIndexed, LoadPair, LoadSigned, LoadVector, Offset, PairMode, PostIndex, PreIndex,
+    Precision, Register, Single, Store, StoreFp, StoreFpIndexed, StoreIndexed, StorePair, StoreRelease,
+    StoreVector, Width
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## Sizes
+
+-- The number of bytes of a width.
+abbrev pub bytes_of : Width → ℕ
+bytes_of w = 2 ^ size_of w
+
+-- The log of the number of bytes of a float.
+abbrev pub float_log : Precision → ℕ
+float_log Single = 2
+float_log Double = 3
+
+abbrev pub float_bytes : Precision → ℕ
+float_bytes p = 2 ^ float_log p
+
+-- ## Faults
+
+-- Whether the stack pointer, if it is the base, is a multiple of 16.
+abbrev pub stack_ok : Register → State → Bool
+stack_ok base s = cond (eqb (number base) 31) (eqb (s.sp % 16) 0) true
+
+-- The outcome of an access that has this base, in the state `s` where it started: it is `outcome` but
+-- for a stack pointer that is not a multiple of 16.
+abbrev pub guarded : Register → State → Outcome → Outcome
+guarded base s outcome = cond (stack_ok base s) outcome (faulted misaligned_stack)
+
+-- Whether an address is a multiple of the size.
+abbrev pub aligned : (address size : ℕ) → Bool
+aligned address size = eqb (address % size) 0
+
+-- ## Addresses
+
+-- Where an access with a base and an index register goes. The index, shifted left by the log of the
+-- size if `scaled` is set, is added to the base, and register 31 is the zero register as the index.
+abbrev pub indexed_address : (log : ℕ) → Indexed → State → ℕ
+indexed_address log a s =
+    wrap (read_sp a.base s + read_zr a.index s * cond a.scaled (2 ^ log) 1)
+
+-- Whether the base is written back.
+abbrev pub writes_back : PairMode → Bool
+writes_back Offset = false
+writes_back PreIndex = true
+writes_back PostIndex = true
+
+-- Where a pair goes: the base plus the offset, but for the post-indexed form, which goes to the base.
+abbrev pub pair_at : PairMode → Address → State → ℕ
+pair_at Offset a s = effective a s
+pair_at PreIndex a s = effective a s
+pair_at PostIndex a s = read_sp a.base s
+
+-- The state `after` an access, and the base's writeback, which is the base plus the offset of the
+-- state `s` where the instruction started.
+abbrev pub written_back : PairMode → Address → (s after : State) → State
+written_back mode a s after = cond (writes_back mode) (write_sp a.base (effective a s) after) after
+
+-- Whether the architecture leaves the result of a pair unspecified: a load of one register twice, or
+-- a writeback with a base that is also one of the pair, unless the base is the stack pointer.
+abbrev pub unspecified_pair : (load : Bool) → PairMode → (t t2 : Register) → Address → Bool
+unspecified_pair load mode t t2 a =
+    (load && eqb (number t) (number t2))
+    || (writes_back mode && not (eqb (number a.base) 31)
+        && (eqb (number t) (number a.base) || eqb (number t2) (number a.base)))
+
+-- ## Running
+
+-- The outcome of an access that has this base, with `after` the state once its effects are in.
+abbrev pub ran : (base : Register) (s after : State) → Option Outcome
+ran base s after = some (guarded base s (stepped (advance after)))
+
+-- The state once the register has the `count` bytes at the address, zero-extended.
+abbrev pub load_into : Register → (count address : ℕ) → State → State
+load_into t count address s = write_zr t (load_bytes count address s) s
+
+-- The state once the register has the `count` bytes at the address, sign-extended.
+abbrev pub load_signed_into : Register → (count address : ℕ) → State → State
+load_signed_into t count address s =
+    write_zr t (sign_extend (8 * count) (load_bytes count address s)) s
+
+-- The state once the register's low `count` bytes are at the address.
+abbrev pub store_from : Register → (count address : ℕ) → State → State
+store_from t count address s = store_bytes count address (read_zr t s) s
+
+-- An acquire or release access, which has no offset and has to be aligned.
+abbrev pub ordered : (base : Register) (offset : ℤ) (s : State) (address size : ℕ) (after : State) → Option Outcome
+ordered base offset s address size after =
+    cond (is_zero offset)
+      (some (guarded base s (cond (aligned address size) (stepped (advance after)) (faulted misaligned_access))))
+      (some (faulted unmodelled))
+
+-- The state after the instruction, or `none` if this group doesn't describe it.
+abbrev pub exec : Instruction → State → Option Outcome
+exec (Load w t a) s = ran a.base s (load_into t (bytes_of w) (effective a s) s)
+exec (LoadSigned w t a) s = ran a.base s (load_signed_into t (bytes_of w) (effective a s) s)
+exec (LoadIndexed w t a) s = ran a.base s (load_into t (bytes_of w) (indexed_address (size_of w) a s) s)
+exec (Store w a t) s = ran a.base s (store_from t (bytes_of w) (effective a s) s)
+exec (StoreIndexed w a t) s = ran a.base s (store_from t (bytes_of w) (indexed_address (size_of w) a s) s)
+exec (LoadAcquire w t a) s =
+    ordered a.base a.offset s (effective a s) (bytes_of w)
+      (load_into t (bytes_of w) (effective a s) s)
+exec (StoreRelease w a t) s =
+    ordered a.base a.offset s (effective a s) (bytes_of w)
+      (store_from t (bytes_of w) (effective a s) s)
+exec (LoadPair mode t t2 a) s =
+    cond (unspecified_pair true mode t t2 a)
+      (some (faulted unmodelled))
+      (ran a.base s (
+        written_back mode a s (
+          load_into t2 8 (pair_at mode a s + 8) (load_into t 8 (pair_at mode a s) s))))
+exec (StorePair mode t t2 a) s =
+    cond (unspecified_pair false mode t t2 a)
+      (some (faulted unmodelled))
+      (ran a.base s (
+        written_back mode a s (
+          store_bytes 8 (pair_at mode a s + 8) (read_zr t2 s)
+            (store_bytes 8 (pair_at mode a s) (read_zr t s) s))))
+exec (LoadFp p v a) s =
+    ran a.base s (write_scalar v (load_bytes (float_bytes p) (effective a s) s) (8 * float_bytes p) s)
+exec (LoadFpIndexed p v a) s =
+    ran a.base s
+      (write_scalar v (load_bytes (float_bytes p) (indexed_address (float_log p) a s) s) (8 * float_bytes p) s)
+exec (StoreFp p a v) s =
+    ran a.base s
+      (store_bytes (float_bytes p) (effective a s) (read_scalar (8 * float_bytes p) v s) s)
+exec (StoreFpIndexed p a v) s =
+    ran a.base s
+      (store_bytes (float_bytes p) (indexed_address (float_log p) a s) (read_scalar (8 * float_bytes p) v s) s)
+exec (LoadVector v a) s = ran a.base s (write_scalar v (load_bytes 16 (effective a s) s) 128 s)
+exec (StoreVector a v) s = ran a.base s (store_bytes 16 (effective a s) (read_scalar 128 v s) s)
+exec _ _ = none
+
+-- What it does to memory, if anything. An acquire or release access with an offset has no word, so none.
+abbrev pub access_of : Instruction → State → Option Access
+access_of (Load w _ a) s = some (reads plain (effective a s) (bytes_of w))
+access_of (LoadSigned w _ a) s = some (reads plain (effective a s) (bytes_of w))
+access_of (LoadIndexed w _ a) s = some (reads plain (indexed_address (size_of w) a s) (bytes_of w))
+access_of (Store w a _) s = some (writes plain (effective a s) (bytes_of w))
+access_of (StoreIndexed w a _) s = some (writes plain (indexed_address (size_of w) a s) (bytes_of w))
+access_of (LoadAcquire w _ a) s =
+    cond (is_zero a.offset) (some (reads acquire (effective a s) (bytes_of w))) none
+access_of (StoreRelease w a _) s =
+    cond (is_zero a.offset) (some (writes release (effective a s) (bytes_of w))) none
+access_of (LoadPair mode _ _ a) s = some (reads plain (pair_at mode a s) 16)
+access_of (StorePair mode _ _ a) s = some (writes plain (pair_at mode a s) 16)
+access_of (LoadFp p _ a) s = some (reads plain (effective a s) (float_bytes p))
+access_of (LoadFpIndexed p _ a) s = some (reads plain (indexed_address (float_log p) a s) (float_bytes p))
+access_of (StoreFp p a _) s = some (writes plain (effective a s) (float_bytes p))
+access_of (StoreFpIndexed p a _) s = some (writes plain (indexed_address (float_log p) a s) (float_bytes p))
+access_of (LoadVector _ a) s = some (reads plain (effective a s) 16)
+access_of (StoreVector a _) s = some (writes plain (effective a s) 16)
+access_of _ _ = none
+
+-- ## Decoding
+
+-- The first answer, if there is one.
+abbrev pub either : Option Instruction → Option Instruction → Option Instruction
+either (some i) _ = some i
+either none other = other
+
+-- The width that the size field says.
+abbrev pub width_of : ℕ → Width
+width_of size = cond (eqb size 0) Bits8 (cond (eqb size 1) Bits16 (cond (eqb size 2) Bits32 Bits64))
+
+-- The precision that the size field says, for a float register: a single or a double.
+abbrev pub precision_of : ℕ → Option Precision
+precision_of size = cond (eqb size 2) (some Single) (cond (eqb size 3) (some Double) none)
+
+-- A load or store of a general register, from the size field, the opcode field and the register's
+-- number. The opcode 0 is a store, 1 a load, and 2 a load that sign-extends, which has no 64-bit form.
+abbrev pub general : (size opc t : ℕ) → Address → Option Instruction
+general size opc t a =
+    cond (eqb opc 0) (some (Store (width_of size) a (zero_register_of t)))
+      (cond (eqb opc 1) (some (Load (width_of size) (zero_register_of t) a))
+        (cond (eqb opc 2 && ltb size 3) (some (LoadSigned (width_of size) (zero_register_of t) a)) none))
+
+-- A load or store of a float register, which is of 32 or 64 bits, or of 128 bits for the size field 0
+-- and the opcodes 2 and 3, and one of those that the compiler uses.
+abbrev pub scalar : (size opc t : ℕ) → Address → Option Instruction
+scalar size opc t a =
+    elim (fp_of t) [
+      | none ↦ none
+      | some v ↦
+          (cond (eqb size 0)
+            (cond (eqb opc 2) (some (StoreVector a v)) (cond (eqb opc 3) (some (LoadVector v a)) none))
+            (elim (precision_of size) [
+              | none ↦ none
+              | some p ↦
+                  cond (eqb opc 0) (some (StoreFp p a v)) (cond (eqb opc 1) (some (LoadFp p v a)) none)
+            ]))
+    ]
+
+-- The log of the size that scales a number offset: 4 for a 128-bit float register, which has the size
+-- field 0 and an opcode above 1, and otherwise the size field.
+abbrev pub offset_log : ℕ → ℕ
+offset_log w =
+    cond (eqb (field w 26 1) 1 && eqb (field w 30 2) 0 && ltb 1 (field w 22 2)) 4 (field w 30 2)
+
+-- The address of a load or store with an offset in 12 bits, multiplied by the size.
+abbrev pub scaled_address : ℕ → Address
+scaled_address w = record {
+  base = register_of (field w 5 5);
+  offset = pos (field w 10 12 * 2 ^ offset_log w);
+}
+
+-- The address of a load or store with an offset in 9 bits of two's complement.
+abbrev pub unscaled_address : ℕ → Address
+unscaled_address w = record {
+  base = register_of (field w 5 5);
+  offset = cond (ltb (field w 12 9) 256) (pos (field w 12 9)) (negsuc (511 - field w 12 9));
+}
+
+-- The instruction that a word is, once its address is known: bit 26 is set for a float register.
+abbrev pub with_address : ℕ → Address → Option Instruction
+with_address w a =
+    cond (eqb (field w 26 1) 0)
+      (general (field w 30 2) (field w 22 2) (field w 0 5) a)
+      (scalar (field w 30 2) (field w 22 2) (field w 0 5) a)
+
+-- A load or store with an offset that is a number: the bits 27 to 29 are 111, and then bits 24 and 25
+-- are 01 for the scaled offset, and 00, with bit 21 and bits 10 and 11 clear, for the unscaled one.
+abbrev pub immediate : ℕ → Option Instruction
+immediate w =
+    cond (eqb (field w 27 3) 7)
+      (cond (eqb (field w 24 2) 1)
+        (with_address w (scaled_address w))
+        (cond (eqb (field w 24 2) 0 && eqb (field w 21 1) 0 && eqb (field w 10 2) 0)
+          (with_address w (unscaled_address w))
+          none))
+      none
+
+-- The base and index of a load or store with an index register, and whether the index is shifted.
+abbrev pub indexing : ℕ → Indexed
+indexing w = record {
+  base = register_of (field w 5 5);
+  index = zero_register_of (field w 16 5);
+  scaled = eqb (field w 12 1) 1;
+}
+
+-- A load or store with an index register: bit 21 is set, the bits 10 and 11 are 10, and the extension
+-- is bits 13 to 15, which are 011 for a shift of the whole register.
+abbrev pub indexed : ℕ → Option Instruction
+indexed w =
+    cond
+      (eqb (field w 27 3) 7 && eqb (field w 24 2) 0 && eqb (field w 21 1) 1 && eqb (field w 10 2) 2
+       && eqb (field w 13 3) 3)
+      (cond (eqb (field w 26 1) 0)
+        (cond (eqb (field w 22 2) 0)
+          (some (StoreIndexed (width_of (field w 30 2)) (indexing w) (zero_register_of (field w 0 5))))
+          (cond (eqb (field w 22 2) 1)
+            (some (LoadIndexed (width_of (field w 30 2)) (zero_register_of (field w 0 5)) (indexing w)))
+            none))
+        (elim (precision_of (field w 30 2)) [
+          | none ↦ none
+          | some p ↦
+              (elim (fp_of (field w 0 5)) [
+                | none ↦ none
+                | some v ↦
+                    cond (eqb (field w 22 2) 0) (some (StoreFpIndexed p (indexing w) v))
+                      (cond (eqb (field w 22 2) 1) (some (LoadFpIndexed p v (indexing w))) none)
+              ])
+        ]))
+      none
+
+-- The address of an acquire or a release, which is the base.
+abbrev pub base_only : ℕ → Address
+base_only w = record {
+  base = register_of (field w 5 5);
+  offset = pos 0;
+}
+
+-- `ldar` and `stlr`: the bits 10 to 29 are those of the opcodes, and the size is in bits 30 and 31.
+abbrev pub ordered_word : ℕ → Option Instruction
+ordered_word w =
+    cond (eqb (field w 10 20) (0x08DFFC00 / 2 ^ 10))
+      (some (LoadAcquire (width_of (field w 30 2)) (zero_register_of (field w 0 5)) (base_only w)))
+      (cond (eqb (field w 10 20) (0x089FFC00 / 2 ^ 10))
+        (some (StoreRelease (width_of (field w 30 2)) (base_only w) (zero_register_of (field w 0 5))))
+        none)
+
+-- The address of a pair: an offset in 7 bits of two's complement, multiplied by 8.
+abbrev pub pair_address : ℕ → Address
+pair_address w = record {
+  base = register_of (field w 5 5);
+  offset =
+    cond (ltb (field w 15 7) 64) (pos (field w 15 7 * 8)) (negsuc ((128 - field w 15 7) * 8 - 1));
+}
+
+-- `stp` and `ldp` of two 64-bit registers: bits 22 to 31 say which, and for the load, and for the
+-- offset, pre-indexed and post-indexed forms.
+abbrev pub pair_word : ℕ → Option Instruction
+pair_word w =
+    cond (eqb (field w 22 10) (0xA9000000 / 2 ^ 22))
+      (some (StorePair Offset (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+      (cond (eqb (field w 22 10) (0xA9400000 / 2 ^ 22))
+        (some (LoadPair Offset (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+        (cond (eqb (field w 22 10) (0xA9800000 / 2 ^ 22))
+          (some (StorePair PreIndex (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+          (cond (eqb (field w 22 10) (0xA9C00000 / 2 ^ 22))
+            (some (LoadPair PreIndex (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+            (cond (eqb (field w 22 10) (0xA8800000 / 2 ^ 22))
+              (some (StorePair PostIndex (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+              (cond (eqb (field w 22 10) (0xA8C00000 / 2 ^ 22))
+                (some (LoadPair PostIndex (zero_register_of (field w 0 5)) (zero_register_of (field w 10 5)) (pair_address w)))
+                none)))))
+
+-- The instruction that has this word, if it is of this group.
+abbrev pub decode : ℕ → Option Instruction
+decode w = either (immediate w) (either (indexed w) (either (ordered_word w) (pair_word w)))

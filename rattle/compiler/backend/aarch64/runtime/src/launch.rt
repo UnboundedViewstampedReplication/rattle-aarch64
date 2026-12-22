@@ -1,0 +1,215 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Claiming the stack that Linux made, as far down as `RLIMIT_STACK` and the machine's memory allow.
+//!
+//! Linux grows this stack on demand, and may refuse to. Growing it once, before `main` runs, means
+//! that all of it above the limit in `x27` can be used.
+//!
+//! The start code keeps the address of the settings in `x10`, and a system call gives its answer in `x0`
+//! and so leaves no register that holds the settings, as it does on x86-64.
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { use Rattle.runtime.specs.Launch as spec };
+ghost { from Rattle.a64_assembler.specs.Labels use IsMade, SettlesWithin };
+
+use crate::linux::{self, SYS_GETRLIMIT, SYS_RT_SIGPROCMASK, SYS_SYSINFO};
+use crate::{ops, pages, thread};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{Alu, AluImm, Load, Mov, Select, ShiftImm};
+use a64_assembler::Register::{
+    X0, X1, X2, X3, X4, X5, X6, X9, X10, X19, X20, X21, X28, X29,
+};
+use a64_assembler::{AluOp, Assembler, Label, RelativeOp, ShiftOp, Width};
+
+/// The most room that Linux is sure to leave, about 43 TiB: a sixth of the address space, which has
+/// 48 bits, less the guard gap, the stack's two random shifts (the pages of `STACK_RND_MASK`, and
+/// less than a page) and the heap's.
+pub const MAX_STACK_BYTES: u64 = (1 << 48) / 6 - ((1 << 20) + 0x3_ffff * 4096 + 4096 + (1 << 30));
+
+/// Offsets in the answer of `sysinfo`, which counts in bytes on 64-bit Linux.
+const TOTAL_MEMORY: i32 = 32;
+
+const TOTAL_SWAP: i32 = 64;
+
+const RLIMIT_STACK: u64 = 3;
+
+/// `rt_sigprocmask` reads the set at `x1`, and only then refuses this operation with `EINVAL`.
+const NO_SUCH_OPERATION: u64 = 3;
+
+const EINVAL: i32 = 22;
+
+/// At least what lies between the program's path and the top of the stack.
+const BYTES_ABOVE_PATH: i32 = 9216;
+
+/// Puts in `x29` an address at or above the top of the stack. `x19` has the first stack pointer,
+/// where Linux put the number of arguments, their addresses and those of the environment variables.
+/// Each list ends with a null. The program's path follows the last of those strings.
+///
+/// On the way it puts the arguments' start in `x2`, their end in `x3`, and the variables' end in
+/// `x4`. The same three for the lists go in `x5`, `x6` and `x0`.
+pub fn find_top(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.FindsTop }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(AluImm(AluOp::Add, X0, X19, 8, false));
+    asm.emit(Mov(X5, X0));
+    asm.emit(Load(Width::Bits64, X2, ops::at(X0, 0)));
+    ops::constant(asm, X1, 0);
+    keep_highest(asm);
+    asm.emit(Mov(X4, X1));
+    skip_string(asm);
+    asm.emit(Mov(X3, X1));
+    asm.emit(Mov(X6, X0));
+
+    // With no variables, the last argument is the last string.
+    asm.emit(Mov(X1, X4));
+    keep_highest(asm);
+    skip_string(asm);
+    asm.emit(Mov(X4, X1));
+
+    skip_string(asm);
+    ops::add(asm, X1, X1, BYTES_ABOVE_PATH);
+    pages::round_down_to_pages(asm);
+    asm.emit(Mov(X29, X1));
+}
+
+/// Moves `x0` past a list of addresses, and raises `x1` to the highest.
+fn keep_highest(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.KeepsHighest }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let next = asm.label_here();
+    asm.emit(Load(Width::Bits64, X9, ops::at(X0, 0)));
+    asm.emit(AluImm(AluOp::Add, X0, X0, 8, false));
+    ops::compare_registers(asm, X9, X1);
+    asm.emit(Select(Condition::Above, X1, X9, X1));
+    asm.jump(RelativeOp::BranchIfNonzero(X9), next);
+}
+
+/// Moves `x1` past the next zero byte.
+fn skip_string(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.SkipsString }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let next = asm.label_here();
+    asm.emit(Load(Width::Bits8, X9, ops::at(X1, 0)));
+    asm.emit(AluImm(AluOp::Add, X1, X1, 1, false));
+    asm.jump(RelativeOp::BranchIfNonzero(X9), next);
+}
+
+/// Linux writes its answer at the settings, which are filled in later. This leaves their address in
+/// `x10`.
+pub fn ask_for_memory(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.AsksForMemory }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    thread::load_settings(asm, X10);
+    asm.emit(Mov(X0, X10));
+    linux::call(asm, SYS_SYSINFO);
+}
+
+/// Puts the default in `x21`, and the most to claim in `x28`. That is the machine's memory and swap.
+/// Linux usually grants that at no cost. Strict overcommit refuses it, up to a ratio of about 100.
+/// The settings are at `x10`.
+pub fn pick_most(asm: &mut Assembler, default: u64)
+    ensures appends { Appends asm.old asm.new (spec.PicksMost default) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::constant(asm, X21, default.min(MAX_STACK_BYTES));
+    asm.emit(Load(Width::Bits64, X28, ops::at(X10, TOTAL_MEMORY)));
+    asm.emit(Load(Width::Bits64, X9, ops::at(X10, TOTAL_SWAP)));
+    asm.emit(Alu(AluOp::Add, X28, X28, X9));
+    ops::compare_registers(asm, X28, X21);
+    asm.emit(Select(Condition::Below, X28, X21, X28));
+    ops::constant(asm, X3, MAX_STACK_BYTES);
+    ops::compare_registers(asm, X28, X3);
+    asm.emit(Select(Condition::Above, X28, X3, X28));
+}
+
+/// Linux writes the limit at the settings too, and the answer of `getrlimit` is in `x9`.
+pub fn ask_for_limit(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.AsksForLimit }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::constant(asm, X0, RLIMIT_STACK);
+    asm.emit(Mov(X1, X10));
+    linux::call(asm, SYS_GETRLIMIT);
+}
+
+/// Puts the size to try first in `x20`, and the size for other threads in `x28`. Both are the limit.
+/// If that is above the most to claim, they are the most and the default.
+pub fn pick_sizes(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.PicksSizes }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Load(Width::Bits64, X20, ops::at(X10, 0)));
+    ops::compare(asm, X9, 0);
+    asm.emit(Select(Condition::Less, X20, X21, X20));
+    ops::compare_registers(asm, X20, X28);
+    asm.emit(Select(Condition::Above, X20, X28, X20));
+    asm.emit(Mov(X28, X20));
+    asm.emit(Select(Condition::Above, X28, X21, X28));
+}
+
+/// Grows the stack to `x20` bytes below `x29`, and leaves its lowest address in `x21`. Each time
+/// that Linux refuses, it tries half the size, and at most the default. It leaves the size for other
+/// threads in `x20`.
+pub fn claim_stack(asm: &mut Assembler, reserve: i32, failed: Label)
+    requires { IsMade asm.old failed }
+    ensures appends { Appends asm.old asm.new (spec.ClaimsStack reserve failed) }
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let claimed = asm.new_label();
+    let to_claimed = claimed.label();
+
+    let again = asm.label_here();
+    probe(asm, reserve, failed);
+    ops::compare(asm, X9, 0 - EINVAL);
+    asm.jump(RelativeOp::BranchIf(Condition::Equal), to_claimed);
+
+    asm.emit(ShiftImm(ShiftOp::Right, X20, X20, 1));
+    ops::compare_registers(asm, X20, X21);
+    asm.emit(Select(Condition::Above, X20, X21, X20));
+    asm.jump(RelativeOp::Branch, again);
+
+    asm.bind(claimed);
+    asm.emit(Mov(X21, X19));
+    ops::compare_registers(asm, X20, X28);
+    asm.emit(Select(Condition::Above, X20, X28, X20));
+}
+
+/// Has Linux read the lowest page, so that a refusal is an error and not a fault. The stack ends
+/// a page above that, at `x19`. It jumps to `failed` if that leaves no room for a call.
+fn probe(asm: &mut Assembler, reserve: i32, failed: Label)
+    requires { IsMade asm.old failed }
+    ensures appends { Appends asm.old asm.new (spec.Probes reserve failed) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Mov(X1, X20));
+    // A kernel's page may have 64 KiB, and it counts the stack's limit in whole pages.
+    asm.emit(ShiftImm(ShiftOp::Right, X1, X1, 16));
+    asm.emit(ShiftImm(ShiftOp::Left, X1, X1, 16));
+    asm.emit(Alu(AluOp::Sub, X19, X29, X1));
+    asm.emit(Mov(X1, X19));
+    ops::add(asm, X19, X19, 4096);
+
+    ops::add(asm, X3, X19, reserve);
+    ops::add(asm, X3, X3, 16);
+    ops::compare_stack_pointer(asm, X3);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), failed);
+
+    ops::constant(asm, X0, NO_SUCH_OPERATION);
+    ops::constant(asm, X2, 0);
+    ops::constant(asm, X3, linux::SIGNAL_SET_BYTES as u64);
+    linux::call(asm, SYS_RT_SIGPROCMASK);
+}

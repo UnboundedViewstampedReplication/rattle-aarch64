@@ -1,6 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 //! The last step, which links the crates' theorems.
 
 mod assembling;
@@ -29,8 +29,9 @@ use crate::layers::stack;
 use crate::layouts::{Shown, crate_is_typed, explain_untyped};
 use crate::link::routines::Routines;
 use crate::link::slices::{add_slices, cut_to_slices};
+use crate::link::stubs::code_id;
 use crate::select::find_missing;
-use crate::target::{all_for_the_build, for_the_build};
+use crate::target::{all_for_target, for_target, instance};
 use crate::verdict::staged::{Host, define_crates, is_verified, program_path, quote_limits};
 use crate::{Error, Prover, Theorem};
 use antt::{Interface, Later, Module, Project, StoredInterface, Term};
@@ -41,10 +42,12 @@ pub use layer::Assembled;
 use layer::{Layer, layers_of};
 use limits::CompilationConfig;
 use quote::{cite, quote_id};
+use resolve::BuildTarget;
 
-/// MIR that antt has found to meet `main`'s contract, on x86-64 Linux with these limits.
+/// MIR that antt has found to meet `main`'s contract, on Linux for this target, with these limits.
 #[derive(Drop)]
 pub struct Verdict<level l> logic l {
+    target: BuildTarget,
     crates: Vec<Unit>,
     main: ItemId,
     limits: CompilationConfig,
@@ -54,7 +57,7 @@ pub struct Verdict<level l> logic l {
     kept: Vec<Name>,
     axioms: Vec<String>,
     pub ghost was_checked: {
-        ∥ (WasChecked {l}) crates main limits uses_avx512
+        ∥ (WasChecked {l}) target crates main limits uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
 }
@@ -66,6 +69,7 @@ impl Prover {
         mut theorems: Vec<Theorem>,
         proved: &[StoredInterface],
         main_crate: &str,
+        target: BuildTarget,
         limits: CompilationConfig,
         allows_avx512: bool,
     ) -> Result<Verdict, Vec<Error>>
@@ -88,7 +92,7 @@ impl Prover {
 
         let routines = Routines::of(&theorems);
         routines.check_processor(allows_avx512)?;
-        add_typing_with(&mut project, &theorems, &routines, limits);
+        add_typing_with(&mut project, &theorems, &routines, target, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
         let (layers, assembled) = (layers_of(&stacked), routines.assembled());
@@ -101,6 +105,7 @@ impl Prover {
             &layers,
             &assembled,
             main_crate,
+            target,
             limits,
             uses_avx512,
         );
@@ -114,6 +119,7 @@ impl Prover {
         };
 
         Ok(Verdict {
+            target,
             crates: mir_of(layers),
             main: main_of(main_crate),
             limits,
@@ -127,6 +133,14 @@ impl Prover {
 }
 
 impl Verdict {
+    /// What the program was checked for. Only x86-64 has a theorem about its executable.
+    #[total]
+    pub fn target(&self) -> BuildTarget
+        ensures { result ≡ self.now.target }
+    {
+        self.target
+    }
+
     /// The crates' layers, in the order that the theorem lists them.
     #[total]
     pub fn crates(&self) -> &[Unit]
@@ -147,6 +161,31 @@ impl Verdict {
         ensures { result ≡ self.now.main }
     {
         self.main
+    }
+
+    /// The crates for a target that can't run an `asm fn`'s machine code, which is x86-64's: each stub is
+    /// replaced by the function's reference, which has the stub's header and meets the same contract.
+    /// Without an `asm fn` these are the crates, copied.
+    #[never_panics]
+    pub fn crates_with_references(&self) -> Vec<Unit> {
+        let references = self.references.functions();
+        let mut crates = Vec::new();
+        for unit in &self.crates {
+            let mut functions = Vec::new();
+            for it in unit.functions() {
+                let code = code_id(it.id());
+                match references.iter().find(|own| own.id() == code) {
+                    Some(reference) => functions.push(Named::new(
+                        it.id(),
+                        it.name().clone(),
+                        reference.item().clone(),
+                    )),
+                    None => functions.push(it.clone()),
+                }
+            }
+            crates.push(Unit::new(functions, unit.declarations().to_vec()));
+        }
+        crates
     }
 
     /// The machine code that each `asm fn`'s stub calls.
@@ -233,6 +272,7 @@ fn add_typing_with<level l>(
     project: &mut Project,
     theorems: &[Theorem],
     routines: &Routines,
+    target: BuildTarget,
     limits: CompilationConfig,
 )
     logic l
@@ -241,16 +281,23 @@ fn add_typing_with<level l>(
 {
     if routines.is_empty() {
         let typed: Vec<&Theorem> = theorems.iter().collect();
-        return add_typing(project, &typed, limits);
+        return add_typing(project, &typed, target, limits);
     }
     let stand_ins = routines.add_stand_ins(project);
     let mut typed: Vec<&Theorem> = theorems.iter().collect();
     typed.push(&stand_ins);
-    add_typing(project, &typed, limits);
+    add_typing(project, &typed, target, limits);
 }
 
-/// A slice, or a crate whose typing step was skipped or ran with other limits, is checked here.
-fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: CompilationConfig)
+/// A slice, or a crate whose typing step was skipped or ran with other limits, is checked here. A
+/// typing step's own work isn't marked with its target, so it has to be run for the one that the
+/// verdict is for, or else antt refuses what it has.
+fn add_typing<level l>(
+    project: &mut Project,
+    theorems: &[&Theorem],
+    target: BuildTarget,
+    limits: CompilationConfig,
+)
     logic l
     ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
     panics_only_if { AnttMayPanic }
@@ -259,7 +306,7 @@ fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: Com
 
     let mut number: u32 = 0;
     for &it in theorems {
-        add_typing_of(project, it, number, &all, limits);
+        add_typing_of(project, it, number, &all, target, limits);
         number = number.saturating_add(1);
     }
 }
@@ -269,6 +316,7 @@ fn add_typing_of<level l>(
     theorem: &Theorem,
     number: u32,
     all: &[Shown<'_>],
+    target: BuildTarget,
     limits: CompilationConfig,
 )
     logic l
@@ -278,7 +326,7 @@ fn add_typing_of<level l>(
     if !matches!(theorem.typed_with, Some(own) if own.is_same(limits)) {
         project.add_module(
             theorem.place().path(Library::Typing),
-            crate_is_typed(theorem, number, all, limits),
+            crate_is_typed(theorem, number, all, target, limits),
         );
     } else if theorem.lower.is_none() {
         project.add_interface(&Interface::from_bytes(theorem.typing.as_slice().to_vec()));
@@ -292,9 +340,10 @@ fn main_of(main_crate: &str) -> ItemId
     ItemId::root(main_crate).child("main")
 }
 
-/// `theorem : IsVerified x86_64 limits linux_calls linux_loader code main main-guarantee`
+/// `theorem : IsVerified target limits linux_calls linux_loader code main main-guarantee`, where the target
+/// is `x86_64` or `aarch64`.
 ///
-/// With machine code, it is `IsVerifiedWith routines` of the same.
+/// With machine code, it is `IsVerifiedWith routines` of the same, and the build is for x86-64.
 #[never_panics]
 fn program_theorem<level l>(
     theorems: &[Theorem],
@@ -303,6 +352,7 @@ fn program_theorem<level l>(
     layers: &[Layer],
     routines: &[Assembled],
     main_crate: &str,
+    target: BuildTarget,
     limits: CompilationConfig,
     uses_avx512: bool,
 ) -> Module
@@ -310,7 +360,8 @@ fn program_theorem<level l>(
     ensures stated {
         (IsStated {l})
           (definitions_of result)
-          ((statement {l}) (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+          ((statement {l})
+            target (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
     }
     ensures assembled {
         0 < length routines.now
@@ -320,19 +371,20 @@ fn program_theorem<level l>(
     let mut program = Module::new();
     program.take_level();
     let host = Host {
+        target,
         limits,
         has_routines: !routines.is_empty(),
         has_imports: false,
     };
 
-    let about = statement(routines, Term::Innermost(0), main_crate, limits);
+    let about = statement(target, routines, Term::Innermost(0), main_crate, limits);
     define_crates(&mut program, theorems, added);
     let proof = is_verified(&mut program, stacked, main_crate, &host);
     let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
-    all_for_the_build(&mut program);
+    all_for_target(&mut program, target);
 
-    let stated = statement(routines, quoting::code(layers), main_crate, limits);
-    let (stated, proof) = (for_the_build(stated), for_the_build(carried));
+    let stated = statement(target, routines, quoting::code(layers), main_crate, limits);
+    let (stated, proof) = (for_target(target, stated), for_target(target, carried));
     assembling::define(&mut program, routines, uses_avx512);
     program.define_opaque("theorem", stated, proof, None);
     program
@@ -352,6 +404,7 @@ fn claim<level l>(routines: &[Assembled]) -> Term
 
 #[never_panics]
 fn statement<level l>(
+    target: BuildTarget,
     routines: &[Assembled],
     code: Term,
     main_crate: &str,
@@ -359,14 +412,15 @@ fn statement<level l>(
 ) -> Term
     logic l
     ensures {
-        term_of result ≡ (statement_of {l}) (length routines.now) limits (term_of code) main_crate.now
+        term_of result
+          ≡ (statement_of {l}) target (length routines.now) limits (term_of code) main_crate.now
     }
 {
     let contracts = ItemPath::root("Rattle")
         .child(main_crate)
         .child("contracts");
     claim(routines)
-        .apply(cite("RattleLanguage", "Target", "x86_64"))
+        .apply(instance(target))
         .apply(quote_limits(limits))
         .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
         .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))

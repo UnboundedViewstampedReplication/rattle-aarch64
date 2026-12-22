@@ -1,0 +1,272 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The operations on words. Those that give a register give the one with the result.
+
+use crate::emit::Place;
+use crate::emit::places::{fetch, fetch_as, in_register, is_in, small, source};
+use crate::encode::{Encoder, Rm, control, direct, memory, words};
+use flat_ir::*;
+use object::Symbol;
+
+#[inline(always)]
+fn is_zero(place: Place) -> bool {
+    matches!(place, Place::Constant(0))
+}
+
+fn alu(out: &mut Encoder, operator: u8, width: u8, to: u8, from: Place) {
+    if let Some(word) = small(from, width) {
+        return words::immediate(out, operator, width, direct(to), word);
+    }
+    let rm = source(out, from, R11);
+    words::alu(out, operator, width, to, rm);
+}
+
+fn shift(out: &mut Encoder, operator: u8, width: u8, register: u8, count: u8) {
+    let count = count % 64;
+    if count > 0 {
+        words::shift(out, operator, width, register, count);
+    }
+}
+
+/// Leaves some low bytes in a register, that many bytes up.
+pub fn low_part(out: &mut Encoder, to: u8, from: Place, width: u8, up: u8) {
+    if let Place::Constant(word) = from {
+        return fetch(
+            out,
+            to,
+            Place::Constant(shifted_up(word & mask(width), up * 8)),
+        );
+    }
+    if width + up >= 8 {
+        fetch(out, to, from);
+    } else if width.is_power_of_two() {
+        let rm = source(out, from, to);
+        words::extend(out, to, rm, width, false);
+    } else {
+        fetch(out, to, from);
+        shift(out, SHL, 8, to, 64 - width * 8);
+        return shift(out, SHR, 8, to, 64 - width * 8 - up * 8);
+    }
+    shift(out, SHL, 8, to, up * 8);
+}
+
+/// Leaves the word in `r11` without some of its bytes, and without those above unless it keeps
+/// them.
+fn clear(out: &mut Encoder, word: Place, start: u8, width: u8, keeps: bool) {
+    if !keeps {
+        return low_part(out, R11, word, start, 0);
+    }
+    // Rotate the old bytes to the bottom, shift them out, and rotate back.
+    fetch(out, R11, word);
+    shift(out, 0, 8, R11, 64 - start * 8);
+    shift(out, SHR, 8, R11, width * 8);
+    shift(out, 0, 8, R11, (start + width) * 8);
+}
+
+/// `classes` are those of the word and the part.
+pub fn insert(
+    out: &mut Encoder,
+    op: Op,
+    classes: (u8, u8),
+    word: Place,
+    part: Place,
+    to: u8,
+) -> u8 {
+    let is_clean = classes.0 <= op.x;
+    let to = if is_in(word, to) { RAX } else { to };
+    let is_whole = op.d != 0 || classes.1 <= op.width;
+    low_part(out, to, part, if is_whole { 8 } else { op.width }, op.x);
+
+    if is_clean {
+        if !is_zero(word) {
+            alu(out, OR, 8, to, word);
+        }
+        return to;
+    }
+    clear(out, word, op.x, op.width, op.d == 0);
+    alu(out, OR, 8, to, Place::Register(R11));
+    to
+}
+
+#[inline(always)]
+pub fn extend(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    let from = source(out, value, RAX);
+    words::extend(out, to, from, op.width, op.x != 0);
+}
+
+pub fn compare(out: &mut Encoder, width: u8, left: Place, right: Place) {
+    weigh(out, width, left, right);
+}
+
+pub fn weigh(out: &mut Encoder, width: u8, left: Place, right: Place) {
+    let first = left;
+    if let Place::Register(own) = first
+        && is_zero(right)
+    {
+        words::test(out, width, own);
+    } else if let Some(word) = small(right, width) {
+        let rm = source(out, left, RAX);
+        words::immediate(out, CMP, width, rm, word);
+    } else {
+        let left = in_register(out, left, RAX);
+        let rm = source(out, right, R11);
+        words::alu(out, CMP, width, left, rm);
+    }
+}
+
+/// Whether the flags meet the condition. A byte is merged with what its register had, so that is
+/// cleared first, and waits for nothing.
+pub fn from_flags(out: &mut Encoder, condition: u8, to: u8) {
+    words::constant(out, to, 0);
+    words::set_byte(out, condition, to);
+}
+
+/// An `Alu` or a `Multiply`.
+pub fn binary(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) -> u8 {
+    if op.kind == Kind::Multiply
+        && let Some(word) = small(right, op.width)
+    {
+        if let Place::Register(factor) = left
+            && let Some(scale) = scale_for(word)
+        {
+            let scaled = Rm {
+                base: factor,
+                index: factor,
+                scale,
+                offset: 0,
+            };
+            words::lea(out, op.width, to, scaled);
+            return to;
+        }
+        let from = source(out, left, RAX);
+        words::multiply_by(out, op.width, to, from, word);
+        return to;
+    }
+    let (first, second) = (left, right);
+    if op.kind == Kind::Alu
+        && op.x == ADD
+        && let Place::Register(base) = first
+        && base != to
+    {
+        if let Some(word) = small(right, op.width) {
+            words::lea(out, op.width, to, memory(base, low(word)));
+            return to;
+        } else if let Place::Register(index) = second
+            && index != to
+        {
+            words::lea(
+                out,
+                op.width,
+                to,
+                Rm {
+                    base,
+                    index,
+                    scale: 0,
+                    offset: 0,
+                },
+            );
+            return to;
+        }
+    }
+
+    if op.x != SUB && is_better_first(right, left, op.width, to) {
+        in_place(out, op, right, left, to)
+    } else {
+        in_place(out, op, left, right, to)
+    }
+}
+
+/// An address adds a register to 2, 4 or 8 times itself, which is quicker than a product.
+#[inline(always)]
+fn scale_for(word: u64) -> Option<u8> {
+    match word {
+        3 => Some(1),
+        5 => Some(2),
+        9 => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether it is cheaper to start from this operand than from the other.
+#[inline(always)]
+fn is_better_first(operand: Place, other: Place, width: u8, to: u8) -> bool {
+    let is_large = matches!(operand, Place::Constant(_))
+        && small(operand, width).is_none()
+        && !is_in(other, to);
+    is_in(operand, to) || is_large
+}
+
+/// Fetches the left operand, and applies the right one to it.
+#[inline(always)]
+fn in_place(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) -> u8 {
+    let to = if !is_in(right, to) || is_in(left, to) {
+        to
+    } else {
+        RAX
+    };
+    fetch_as(out, to, left, op.width);
+
+    if op.kind == Kind::Alu {
+        alu(out, op.x, op.width, to, right);
+    } else {
+        let from = source(out, right, R11);
+        words::multiply(out, op.width, to, from);
+    }
+    to
+}
+
+pub fn address_of(out: &mut Encoder, symbol: Symbol, is_local: bool, to: u8) {
+    control::address_of(out, to, symbol);
+    if is_local {
+        alu(out, ADD, 8, to, Place::Register(14));
+    }
+}
+
+pub fn shift_by_constant(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    fetch_as(out, to, value, op.width);
+    shift(out, op.x, op.width, to, byte(op.d));
+}
+
+pub fn rotate(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    fetch_as(out, to, value, op.width);
+    shift(out, 0, op.width, to, byte(op.d));
+}
+
+pub fn shift_by_value(out: &mut Encoder, op: Op, value: Place, count: Place, to: u8) {
+    let (from, count) = (source(out, value, RAX), in_register(out, count, R11));
+    words::shift_by(out, op.x, op.width, to, from, count);
+}
+
+pub fn count(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    if op.x == SWAP_BYTES {
+        fetch_as(out, to, value, op.width);
+        return words::swap_bytes(out, op.width, to);
+    }
+    let from = source(out, value, RAX);
+    words::count(out, op.x, op.width, to, from);
+}
+
+pub fn multiply_high(out: &mut Encoder, op: Op, left: Place, right: Place) -> u8 {
+    let from = source(out, left, R11);
+    fetch(out, RAX, right);
+    words::wide(out, product_by(op.x), 8, from);
+    RDX
+}
+
+#[inline(always)]
+fn product_by(how: u8) -> u8 {
+    if how == SIGNED { 5 } else { 4 }
+}
+
+pub fn divide(out: &mut Encoder, op: Op, left: Place, right: Place) -> u8 {
+    fetch(out, R11, right);
+    fetch(out, RAX, left);
+    if op.x & SIGNED == 0 {
+        fetch(out, RDX, Place::Constant(0));
+    } else {
+        words::spread_sign(out);
+    }
+    words::wide(out, (op.x & SIGNED) + 6, op.width, direct(R11));
+    if op.x & REMAINDER == 0 { RAX } else { RDX }
+}

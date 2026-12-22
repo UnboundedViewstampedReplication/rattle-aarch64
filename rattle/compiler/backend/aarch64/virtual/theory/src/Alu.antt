@@ -1,0 +1,994 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lowered code of `Alu` does on the small machine, against what `Machine.antt` says, flags and
+-- all. `Flagged` is `Moves.Lowered` for an instruction that changes the
+-- flags: instead of leaving the native flags, it leaves ones that agree with the virtual ones.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Core64 as C
+use A64Small.Flags64 as F
+use A64Small.Machine64 as N
+from A64.Base use load as base_load
+from A64Chip.Basics use load_lt
+from A64Small.Core64 use Core64, read_sp, read_zr, set_flags, set_register
+from A64Small.Machine64 use execute64
+from A64Small.Flags64 use Flags64
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.assembler.specs.Instructions use
+    Adc, Add, Address, Alu, AluOp, And, Bits64, Cmp, Imm, Indexed, Mem, Or, Reg, Register, Rsp, Sbb,
+    Source, Sub, Xor, Carry, Below, Rsp
+from Rattle.assembler.specs.Lowering use is_sp, real, place, reach, reach_code, load_indexed_code, sum_code, machine_op, copy, operand, operand_code, sets_test, word_of
+from Rattle.assembler.types use instruction-Indexed as IndexedAddress
+from VirtualTheory.Addressing use
+    alu_imm_add, alu_imm_sub, Keeps, Leaves, leaves_value, add_offset_runs, magnitude_zero, keeps_refl, keeps_set, keeps_trans, keeps_widen, load_word_runs, mov_leaves, on_bool, read_sp_is,
+    real_is_not_scratch, real_is_ordinary, run_cons, run_nil, same_register, touch, real_field
+from VirtualTheory.Flags use
+    FlagsAgree, above_is_not_below, agree_added, agree_added_negative, agree_borrowed, agree_compared,
+    agree_compared_negative, agree_known, agree_masked, agree_test, agree_unknown
+from VirtualTheory.Moves use load_agrees, load_step, Matches, Words, Small, address_agrees, immediate_agrees, immediate_small, load_leaves, loaded_agrees, matches_after, real_is_free, real_is_not_address, word_of_agrees, words_read
+from VirtualTheory.Skeleton use run_append, run_code
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bits use bit_and-le_left, bit_and_self, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a lowering that changes the flags leaves
+
+pub record Flagged (touched : ℕ → Bool) (s' : V.Core) (n n' : Core64) : Type 0 where
+  pub matches : Matches s' n'
+  pub registers : (r : A.Register) → touched (number r) ≡ false → n'.register r ≡ n.register r
+  pub vector : n'.vector ≡ n.vector
+  pub tpidr : n'.tpidr ≡ n.tpidr
+  pub flags : FlagsAgree s'.flags n'.flags
+
+-- `after` has `value` in `to` and these flags, and is `s` in all else but the registers `touched` names.
+pub record Sets (to : A.Register) (value : ℕ) (flags : Flags64) (touched : ℕ → Bool) (s after : Core64)
+    : Type 0 where
+  pub has_value : after.register to ≡ value
+  pub has_flags : after.flags ≡ flags
+  pub registers : (r : A.Register) → eqb (number r) (number to) ≡ false → touched (number r) ≡ false
+      → after.register r ≡ s.register r
+  pub vector : after.vector ≡ s.vector
+  pub tpidr : after.tpidr ≡ s.tpidr
+  pub bytes : after.bytes ≡ s.bytes
+
+-- ## The operand
+
+-- The numbers that an instruction names fit, and an index is not the stack pointer, which no address of
+-- x86-64 can have.
+abbrev pub SourceSmall : Source → Type 0
+SourceSmall (Reg _) = Unit
+SourceSmall (Mem a) = Small a.offset
+SourceSmall (Imm d) = Small d
+SourceSmall (Indexed ix) = Small ix.offset × (is_sp (real ix.index) ≡ false)
+
+-- The register `m` holds `value`, and only the scratch registers have changed.
+pub record Fetched (m : A.Register) (value : ℕ) (s after : Core64) : Type 0 where
+  pub has_value : read_zr m after ≡ value
+  pub keeps : Keeps (touch A.X16) s after
+  pub not_address : eqb (number m) 17 ≡ false
+
+pub read_zr_of : (r : A.Register) (t : Core64) → eqb (reg_field r) 31 ≡ false → read_zr r t ≡ t.register r
+read_zr_of r t h = rw h refl
+
+pub field_of_real : (r : Register) → is_sp (real r) ≡ false → eqb (reg_field (real r)) 31 ≡ false
+field_of_real r e = grind_qf
+
+pub fetched_reg : (r : Register) (s : V.Core) (n : Core64) → Matches s n
+    → Fetched (operand (Reg r)) (s.register r) n (run_code (operand_code (Reg r)) n)
+fetched_reg r s n m =
+    elim (on_bool (is_sp (real r))) [
+      | inl e ↦
+          let l = mov_leaves A.X16 (real r) n (touch A.X16) refl refl in
+          rw (e, run_cons _ _ n, run_nil)
+            (record {
+              has_value = l.has_value ∙ read_sp_is (real r) (real_is_ordinary r) n ∙ m.registers r;
+              keeps = l.keeps;
+              not_address = refl;
+            })
+      | inr e ↦
+          rw (e, run_nil n)
+            (record {
+              has_value = read_zr_of (real r) n (field_of_real r e) ∙ m.registers r;
+              keeps = keeps_refl _ _;
+              not_address = real_is_not_address r;
+            })
+    ]
+
+pub fetched_mem : (a : Address) (s : V.Core) (n : Core64) → Matches s n → Words n → Small a.offset
+    → Fetched A.X16 (V.load 8 (V.effective a s) s.bytes) n (run_code (operand_code (Mem a)) n)
+fetched_mem a s n m ws h =
+    let l = load_leaves A.Bits64 (place a) A.X16 A.X16 n
+              (real_is_not_scratch a.base) (real_is_ordinary a.base) (words_read {n = n} ws a.base) refl grind_qf in
+    rw (run_append _ _ n, run_cons _ _ _, run_nil)
+      (record {
+        has_value = l.has_value ∙ loaded_agrees Bits64 a m h;
+        keeps = l.keeps;
+        not_address = refl;
+      })
+
+pub fetched_imm : (d : ℤ) (s : V.Core) (n : Core64) → Small d
+    → Fetched A.X16 (V.immediate_word d) n (run_code (operand_code (Imm d)) n)
+fetched_imm d s n h =
+    let l = load_word_runs A.X16 (word_of d) n refl in
+    record {
+      has_value = l.has_value ∙ fits d h;
+      keeps = keeps_widen (λ x hx. grind_qf) l.keeps;
+      not_address = refl;
+    }
+  where
+    fits : (d : ℤ) → Small d → word_of d % 2 ^ 64 ≡ V.immediate_word d
+    fits d h = rw (word_of_agrees d) (grind (immediate_small d h))
+
+-- ## Arithmetic
+
+pub alu_reg_step : (op : A.AluOp) (d a b : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → execute64 (A.Alu op d a b) 0 0 t
+      ≡ set_flags
+          (N.operate_flags 64 op (read_zr a t) (read_zr b t) (N.carry_in t)
+            (N.operate 64 op (read_zr a t) (read_zr b t) (N.carry_in t)) t.flags)
+          (set_register d (N.operate 64 op (read_zr a t) (read_zr b t) (N.carry_in t)) t)
+alu_reg_step op d a b t h = rw h refl
+
+-- A comparison writes to the zero register, which has the stack pointer's number.
+pub compare_step : (a b : A.Register) (t : Core64)
+    → execute64 (A.Alu A.SubFlags A.Zr a b) 0 0 t ≡ set_flags (F.compared (read_zr a t) (read_zr b t)) t
+compare_step a b t = refl
+
+pub test_step : (a : A.Register) (t : Core64)
+    → execute64 (A.Alu A.AndFlags A.Zr a a) 0 0 t
+      ≡ set_flags (F.masked 64 (bit_and (read_zr a t) (read_zr a t))) t
+test_step a t = refl
+
+abbrev pub is_or_xor : AluOp → Bool
+is_or_xor op = eqb (L.op_number op) 1 || eqb (L.op_number op) 6
+
+-- The flags after the operation, and after the `tst` that follows an `or` or an `xor`.
+abbrev pub final_flags : AluOp → (a b carry : ℕ) → Flags64 → Flags64
+final_flags op a b k f =
+    let w = N.operate 64 (machine_op op) a b k in
+    cond (is_or_xor op) (F.masked 64 (bit_and w w)) (N.operate_flags 64 (machine_op op) a b k w f)
+
+pub run_append3 : (xs ys zs : List A.Instruction) (t : Core64)
+    → run_code (xs ++ ys ++ zs) t ≡ run_code zs (run_code (xs ++ ys) t)
+run_append3 xs ys zs t = run_append (xs ++ ys) zs t
+
+abbrev pub tail_code : AluOp → Register → A.Register → List A.Instruction
+tail_code op left m =
+    [ A.Alu (machine_op op) (copy (real left)) (copy (real left)) m ]
+    ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ]
+    ++ cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []
+
+pub copy_field : (left : Register) → eqb (reg_field (copy (real left))) 31 ≡ false
+copy_field left = grind_qf
+
+-- One operation: its word in `d`, and its flags.
+pub alu_sets : (op : A.AluOp) (d m : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → let w = N.operate 64 op (t.register d) (read_zr m t) (N.carry_in t) in
+      Sets d w (N.operate_flags 64 op (t.register d) (read_zr m t) (N.carry_in t) w t.flags) (λ _. false) t
+        (execute64 (A.Alu op d d m) 0 0 t)
+alu_sets op d m t h =
+    rw (alu_reg_step op d d m t h, read_zr_of d t h)
+      (record {
+        has_value = grind_qf;
+        has_flags = refl;
+        registers = λ r h1 h2. grind_qf;
+        vector = refl;
+        tpidr = refl;
+        bytes = refl;
+      })
+
+-- The `tst` of the word after an `or` or an `xor`.
+pub sets_tested : {d : A.Register} {w : ℕ} {f : Flags64} {t after : Core64} → eqb (reg_field d) 31 ≡ false
+    → Sets d w f (λ _. false) t after
+    → Sets d w (F.masked 64 (bit_and w w)) (λ _. false) t (execute64 (A.Alu A.AndFlags A.Zr d d) 0 0 after)
+sets_tested {d} {w} {f} {t} {after} h one =
+    rw (test_step d after)
+      (record {
+        has_value = one.has_value;
+        has_flags = rw (read_zr_of d after h, one.has_value) refl;
+        registers = one.registers;
+        vector = one.vector;
+        tpidr = one.tpidr;
+        bytes = one.bytes;
+      })
+
+-- The operation and its test, on the copy.
+pub body_runs : (op : AluOp) (d m : A.Register) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → let k = N.carry_in t in
+      let w = N.operate 64 (machine_op op) (t.register d) (read_zr m t) k in
+      Sets d w (final_flags op (t.register d) (read_zr m t) k t.flags) (λ _. false) t
+        (run_code ([ A.Alu (machine_op op) d d m ] ++ sets_test op [ A.Alu A.AndFlags A.Zr d d ]) t)
+body_runs op d m t h =
+    elim (on_bool (is_or_xor op)) [
+      | inl e ↦ rw (e, run_cons _ _ t, run_cons _ _ _, run_nil) (sets_tested h (alu_sets (machine_op op) d m t h))
+      | inr e ↦ rw (e, run_cons _ _ t, run_nil) (alu_sets (machine_op op) d m t h)
+    ]
+
+pub tail_split : (op : AluOp) (left : Register) (m : A.Register) (u : Core64)
+    → run_code (tail_code op left m) u
+      ≡ run_code (cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] [])
+          (run_code ([ A.Alu (machine_op op) (copy (real left)) (copy (real left)) m ]
+            ++ sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ]) u)
+tail_split op left m u =
+    run_append3 [ A.Alu (machine_op op) (copy (real left)) (copy (real left)) m ]
+      (sets_test op [ A.Alu A.AndFlags A.Zr (copy (real left)) (copy (real left)) ])
+      (cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []) u
+
+-- What follows: a move of the copy into `rsp`, or nothing.
+pub moved_back : (left : Register) {w : ℕ} {f : Flags64} {t t1 : Core64} → copy (real left) ≡ A.X17
+    → Sets (copy (real left)) w f (λ _. false) t t1
+    → Sets (real left) w f (touch (real left)) t (execute64 (A.Mov (real left) A.X17) 0 0 t1)
+moved_back left {w} {f} {t} {t1} e b =
+    let l = mov_leaves (real left) A.X17 t1 (touch (real left)) (real_is_ordinary left) grind_qf in
+    record {
+      has_value = l.has_value ∙ read_sp_is A.X17 refl t1 ∙ rw (e) at b.has_value;
+      has_flags = l.keeps.flags ∙ b.has_flags;
+      registers = λ r h1 h2. l.keeps.registers r h2 ∙ b.registers r (rw e grind_qf) refl;
+      vector = l.keeps.vector ∙ b.vector;
+      tpidr = l.keeps.tpidr ∙ b.tpidr;
+      bytes = l.keeps.bytes ∙ b.bytes;
+    }
+
+pub in_place : (left : Register) {w : ℕ} {f : Flags64} {t t1 : Core64} → copy (real left) ≡ real left
+    → Sets (copy (real left)) w f (λ _. false) t t1
+    → Sets (real left) w f (touch (real left)) t t1
+in_place left e b = record {
+  has_value = rw e at b.has_value;
+  has_flags = b.has_flags;
+  registers = λ r h1 h2. b.registers r (rw e h1) refl;
+  vector = b.vector;
+  tpidr = b.tpidr;
+  bytes = b.bytes;
+}
+
+pub back_runs : (left : Register) {w : ℕ} {f : Flags64} {t t1 : Core64}
+    → Sets (copy (real left)) w f (λ _. false) t t1
+    → Sets (real left) w f (touch (real left)) t
+        (run_code (cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []) t1)
+back_runs left {w} {f} {t} {t1} b =
+    elim (on_bool (is_sp (real left))) [
+      | inl e ↦
+          subst (λ x. Sets (real left) w f (touch (real left)) t x) (sym (moves e t1))
+            (moved_back left (copy_sp e) b)
+      | inr e ↦
+          subst (λ x. Sets (real left) w f (touch (real left)) t x) (sym (stays e t1))
+            (in_place left (copy_other e) b)
+    ]
+  where
+    moves : is_sp (real left) ≡ true → (u : Core64)
+        → run_code (cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []) u
+          ≡ execute64 (A.Mov (real left) A.X17) 0 0 u
+    moves e u = rw (e, run_cons _ _ u, run_nil) refl
+
+    stays : is_sp (real left) ≡ false → (u : Core64)
+        → run_code (cond (is_sp (real left)) [ A.Mov (real left) A.X17 ] []) u ≡ u
+    stays e u = rw (e, run_nil u) refl
+
+    copy_sp : is_sp (real left) ≡ true → copy (real left) ≡ A.X17
+    copy_sp e = rw e refl
+
+    copy_other : is_sp (real left) ≡ false → copy (real left) ≡ real left
+    copy_other e = rw e refl
+
+pub tail_runs : (op : AluOp) (left : Register) (m : A.Register) (t : Core64)
+    → let d = copy (real left) in
+      let k = N.carry_in t in
+      let w = N.operate 64 (machine_op op) (t.register d) (read_zr m t) k in
+      Sets (real left) w (final_flags op (t.register d) (read_zr m t) k t.flags) (touch (real left)) t
+        (run_code (tail_code op left m) t)
+tail_runs op left m t =
+    let d = copy (real left) in
+    subst (λ x. Sets (real left)
+            (N.operate 64 (machine_op op) (t.register (copy (real left))) (read_zr m t) (N.carry_in t))
+            (final_flags op (t.register (copy (real left))) (read_zr m t) (N.carry_in t) t.flags) (touch (real left)) t x)
+      (sym (tail_split op left m t))
+      (back_runs left (body_runs op d m t (copy_field left)))
+
+-- What is there before the operation: the left operand in the copy, the right one in `m`.
+pub record Prepared (left : Register) (m : A.Register) (a b : ℕ) (s after : Core64) : Type 0 where
+  pub left_value : after.register (copy (real left)) ≡ a
+  pub right_value : read_zr m after ≡ b
+  pub keeps : Keeps (touch A.X17) s after
+
+pub prepared : (left : Register) (m : A.Register) (v : ℕ) (s : V.Core) (n n1 : Core64) → Matches s n
+    → Fetched m v n n1
+    → Prepared left m (s.register left) v n
+        (run_code (cond (is_sp (real left)) [ A.Mov A.X17 (real left) ] []) n1)
+prepared left m v s n n1 mm f =
+    let read_left = f.keeps.registers (real left)
+                      (rw (real_is_not_scratch left, real_is_not_address left) grind_qf)
+                    ∙ mm.registers left in
+    elim (on_bool (is_sp (real left))) [
+      | inl e ↦
+          let l = mov_leaves A.X17 (real left) n1 (λ k. eqb k 17) refl refl in
+          rw (e, run_cons _ _ n1, run_nil)
+            (record {
+              left_value = rw e (l.has_value ∙ read_sp_is (real left) (real_is_ordinary left) n1 ∙ read_left);
+              right_value = read_kept m f.not_address l.keeps ∙ f.has_value;
+              keeps = keeps_trans (keeps_widen (λ x hx. grind_qf) f.keeps) (keeps_widen (λ x hx. grind_qf) l.keeps);
+            })
+      | inr e ↦
+          rw (e, run_nil n1)
+            (record {
+              left_value = rw e read_left;
+              right_value = f.has_value;
+              keeps = keeps_widen (λ x hx. grind_qf) f.keeps;
+            })
+    ]
+  where
+    read_kept : (m : A.Register) → eqb (number m) 17 ≡ false
+        → {a b : Core64} → Keeps (λ k. eqb k 17) a b → read_zr m b ≡ read_zr m a
+    read_kept m h k =
+        elim (on_bool (eqb (reg_field m) 31)) [
+          | inl e ↦ rw e refl
+          | inr e ↦ rw e (k.registers m h)
+        ]
+
+-- ## The indexed operand
+
+pub add_zero_word : (w : ℕ) → w < 2 ^ 64 → w ≡ (w + C.immediate_word (pos 0)) % 2 ^ 64
+add_zero_word w h = grind
+
+pub mod_lt_word : (w : ℕ) → w % 2 ^ 64 < 2 ^ 64
+mod_lt_word w = omega
+
+pub sum_word : (b i o : ℕ) → ((b + i % 2 ^ 64) % 2 ^ 64 + o) % 2 ^ 64 ≡ (b + i + o) % 2 ^ 64
+sum_word b i o = omega
+
+pub zero_offset : (ix : IndexedAddress) → L.is_form A.Bits64 ix ≡ true → eqb (L.magnitude ix.offset) 0 ≡ true
+zero_offset ix f = grind_qf
+
+pub shifted_add : (d a b : A.Register) (amount : ℕ) (t : Core64) → eqb (reg_field d) 31 ≡ false
+    → eqb (reg_field a) 31 ≡ false → eqb (reg_field b) 31 ≡ false
+    → execute64 (A.AluShifted A.Add d a b amount) 0 0 t
+      ≡ set_register d ((t.register a + (t.register b * 2 ^ amount) % 2 ^ 64) % 2 ^ 64) t
+shifted_add d a b amount t hd ha hb = rw (hd, ha, hb) refl
+
+pub cond_no : (b : Bool) → b ≡ false → (x y : List A.Instruction) → cond b x y ≡ y
+cond_no b e x y = rw e refl
+
+-- `sum_code` leaves the address in `x17`.
+pub sum_runs : (ix : IndexedAddress) (s : V.Core) (n : Core64) → Matches s n → Words n → Small ix.offset
+    → is_sp (real ix.index) ≡ false
+    → Leaves A.X17 (V.indexed_effective ix s) (touch A.X17) n (run_code (sum_code ix) n)
+sum_runs ix s n m ws h hi =
+    elim (on_bool (is_sp (real ix.base))) [
+      | inl e ↦
+          let l1 = mov_leaves A.X17 (real ix.base) n (touch A.X17) refl refl in
+          let n1 = execute64 (A.Mov A.X17 (real ix.base)) 0 0 n in
+          let base = l1.has_value ∙ read_sp_is (real ix.base) (real_is_ordinary ix.base) n ∙ m.registers ix.base in
+          let index = l1.keeps.registers (real ix.index)
+                        (rw (real_is_not_scratch ix.index, real_is_not_address ix.index) grind_qf)
+                      ∙ m.registers ix.index in
+          rw (e, run_append _ _ n, run_append _ _ n, run_cons _ _ n, run_nil, run_cons _ _ _, run_nil)
+            (rest n1 A.X17 l1.keeps base index refl)
+      | inr e ↦
+          rw (e, run_append _ _ n, run_append _ _ n, run_nil, run_cons _ _ n, run_nil)
+            (rest n (real ix.base) (keeps_refl (touch A.X17) n) (m.registers ix.base)
+              (m.registers ix.index) (grind_qf (field_of_real ix.base e)))
+    ]
+  where
+    offset_runs : (n2 : Core64) → n2.register A.X17 < 2 ^ 64
+        → Leaves A.X17 (C.wrap (n2.register A.X17 + C.immediate_word ix.offset)) (touch A.X17) n2
+            (run_code (cond (eqb (L.magnitude ix.offset) 0) [] (L.add_offset A.X17 A.X17 ix.offset)) n2)
+    offset_runs n2 hw =
+        elim (on_bool (eqb (L.magnitude ix.offset) 0)) [
+          | inl e ↦
+              rw (e, run_nil n2)
+                (record {
+                  has_value = rw (magnitude_zero ix.offset e)
+                                (add_zero_word _ hw);
+                  keeps = keeps_refl _ _;
+                })
+          | inr e ↦
+              let l = add_offset_runs A.X17 A.X17 ix.offset n2 refl refl refl refl
+                        (rw (read_sp_is A.X17 refl n2) hw) in
+              let v = leaves_value (ap (λ x. C.wrap (x + C.immediate_word ix.offset))
+                        (read_sp_is A.X17 refl n2)) l in
+              subst (λ c. Leaves A.X17 (C.wrap (n2.register A.X17 + C.immediate_word ix.offset)) (touch A.X17) n2
+                        (run_code c n2))
+                (sym (cond_no _ e [] (L.add_offset A.X17 A.X17 ix.offset))) v
+        ]
+
+    rest : (n1 : Core64) (b : A.Register)
+        → Keeps (touch A.X17) n n1
+        → n1.register b ≡ s.register ix.base → n1.register (real ix.index) ≡ s.register ix.index
+        → eqb (reg_field b) 31 ≡ false
+        → Leaves A.X17 (V.indexed_effective ix s) (touch A.X17) n
+            (run_code (cond (eqb (L.magnitude ix.offset) 0) [] (L.add_offset A.X17 A.X17 ix.offset))
+              (execute64 (A.AluShifted A.Add A.X17 b (real ix.index) ix.scale) 0 0 n1))
+    rest n1 b k base index hb =
+        let n2 = execute64 (A.AluShifted A.Add A.X17 b (real ix.index) ix.scale) 0 0 n1 in
+        let sum = (s.register ix.base + (s.register ix.index * 2 ^ ix.scale) % 2 ^ 64) % 2 ^ 64 in
+        let step = shifted_add A.X17 b (real ix.index) ix.scale n1 refl hb (field_of_real ix.index hi) in
+        let value : n2.register A.X17 ≡ sum =
+            ap (λ (t : Core64). t.register A.X17) step ∙ rw (base, index) refl
+        in
+        let k2 : Keeps (touch A.X17) n1 n2 =
+            subst (λ (t : Core64). Keeps (touch A.X17) n1 t) (sym step) (keeps_set (touch A.X17) A.X17 _ n1 refl)
+        in
+        let off = offset_runs n2 (rw (value) (mod_lt_word _)) in
+        record {
+          has_value = off.has_value ∙ rw (value, sym (immediate_agrees ix.offset h))
+                        (sum_word (s.register ix.base) (s.register ix.index * 2 ^ ix.scale)
+                          (V.immediate_word ix.offset));
+          keeps = keeps_trans k (keeps_trans k2 off.keeps);
+        }
+
+-- The load of an address that the instruction can name.
+pub form_address : (ix : IndexedAddress) (s : V.Core) (n : Core64) → Matches s n
+    → L.is_form A.Bits64 ix ≡ true → is_sp (real ix.index) ≡ false
+    → C.index_address 8 (L.form ix) n ≡ V.indexed_effective ix s
+form_address ix s n m f hi =
+    rw (read_sp_is (real ix.base) (real_is_ordinary ix.base) n,
+        read_zr_of (real ix.index) n (field_of_real ix.index hi),
+        m.registers ix.base, m.registers ix.index,
+        magnitude_zero ix.offset (zero_offset ix f))
+      (grind)
+
+pub fetched_indexed : (ix : IndexedAddress) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → Small ix.offset → is_sp (real ix.index) ≡ false
+    → Fetched A.X16 (V.load 8 (V.indexed_effective ix s) s.bytes) n
+        (run_code (operand_code (Indexed ix)) n)
+fetched_indexed ix s n m ws h hi =
+    elim (on_bool (L.is_form A.Bits64 ix)) [
+      | inl e ↦
+          rw (e, run_cons _ _ n, run_nil, indexed_step A.X16 (L.form ix) n refl)
+            (record {
+              has_value = rw (form_address ix s n m e hi, m.bytes,
+                              load_agrees 8 (V.indexed_effective ix s) s.bytes) grind_qf;
+              keeps = keeps_set (touch A.X16) A.X16 _ n refl;
+              not_address = refl;
+            })
+      | inr e ↦
+          let sum = sum_runs ix s n m ws h hi in
+          let n1 = run_code (sum_code ix) n in
+          rw (e, run_append _ _ n, run_cons _ _ _, run_nil, load_step A.Bits64 A.X16 L.at_address n1 refl)
+            (record {
+              has_value = rw (at_effective n1 (V.indexed_effective ix s) sum.has_value
+                                (mod_lt_word _),
+                              sum.keeps.bytes, m.bytes,
+                              load_agrees 8 (V.indexed_effective ix s) s.bytes) grind_qf;
+              keeps = keeps_trans (keeps_widen (λ x hx. grind_qf) sum.keeps)
+                        (keeps_set (touch A.X16) A.X16 _ n1 refl);
+              not_address = refl;
+            })
+    ]
+  where
+    indexed_step : (t : A.Register) (a : A.Indexed) (u : Core64) → eqb (reg_field t) 31 ≡ false
+        → execute64 (A.LoadIndexed A.Bits64 t a) 0 0 u
+          ≡ set_register t (base_load 8 (C.index_address 8 a u) u.bytes) u
+    indexed_step t a u ht = rw ht refl
+
+    at_effective : (u : Core64) (address : ℕ) → u.register A.X17 ≡ address → address < 2 ^ 64
+        → C.effective L.at_address u ≡ address
+    at_effective u address e hb = rw (read_sp_is A.X17 refl u, e) grind
+
+pub fetched_source : (src : Source) (s : V.Core) (n : Core64) → Matches s n → Words n → SourceSmall src
+    → Fetched (operand src) (V.source_word src s) n (run_code (operand_code src) n)
+fetched_source (Reg r) s n m ws h = fetched_reg r s n m
+fetched_source (Mem a) s n m ws h = fetched_mem a s n m ws h
+fetched_source (Imm d) s n m ws h = fetched_imm d s n h
+fetched_source (Indexed ix) s n m ws h = fetched_indexed ix s n m ws h.0 h.1
+
+-- A value that a source gives is a word.
+pub source_small : (src : Source) (s : V.Core) (n : Core64) → Matches s n → Words n → SourceSmall src
+    → V.source_word src s < 2 ^ 64
+source_small (Reg r) s n m ws h = rw (sym (m.registers r)) (ws (real r))
+source_small (Mem a) s n m ws h = rw (load_agrees 8 (V.effective a s) s.bytes) (load_lt 8 _ _)
+source_small (Imm d) s n m ws h = immediate_small d h
+source_small (Indexed ix) s n m ws h =
+    rw (load_agrees 8 (V.indexed_effective ix s) s.bytes) (load_lt 8 _ _)
+
+-- ## What `Machine.antt` says of each operation
+
+abbrev pub alu_result : AluOp → Register → (right : ℕ) → V.Core → V.Core
+alu_result Add r v s = V.add_with r v 0 s
+alu_result Adc r v s = V.add_with r v (V.bit (V.test Carry s.flags)) s
+alu_result Sub r v s = V.subtract_with r v 0 s
+alu_result Sbb r v s = V.borrow_with r v (V.bit (V.test Below s.flags)) s
+alu_result And r v s = V.mask_with r v s
+alu_result Or r v s = V.join_with r v s
+alu_result Xor r v s = V.compute r (bit_xor (s.register r) v) s
+alu_result Cmp r v s = V.set_flags (V.compared (s.register r) v) s
+
+pub alu_is : (op : AluOp) (r : Register) (src : Source) (next result : ℕ) (s : V.Core)
+    → V.execute (Alu op r src) next result s ≡ alu_result op r (V.source_word src s) s
+alu_is Add r src next result s = refl
+alu_is Adc r src next result s = refl
+alu_is Sub r src next result s = refl
+alu_is Sbb r src next result s = refl
+alu_is And r src next result s = refl
+alu_is Or r src next result s = refl
+alu_is Xor r src next result s = refl
+alu_is Cmp r src next result s = refl
+
+-- What `CanExecute` asks of the flags.
+abbrev pub CarryKnown : AluOp → V.Flags → Type 0
+CarryKnown Adc f = V.is_known Carry f ≡ true
+CarryKnown Sbb f = V.is_known Below f ≡ true
+CarryKnown _ _ = Unit
+
+-- An add or a subtract to `rsp` leaves its virtual flags unknown (`V.flags_of`).
+pub agree_flags_of : {virtual : V.Flags} {native : Flags64} (r : Register) → FlagsAgree virtual native
+    → FlagsAgree (V.flags_of r virtual) native
+agree_flags_of {virtual} {native} r agree =
+    elim (on_bool (L.is_rsp r)) [
+      | inl e ↦ rw (e) (agree_unknown native)
+      | inr e ↦ rw (e) agree
+    ]
+
+-- The destination is written and the flags are set.
+pub flagged_write : {s : V.Core} {n n2 n' : Core64} {w : ℕ} {f : Flags64} (left : Register) (value : ℕ)
+    (virtual : V.Flags)
+    → Matches s n → Keeps (touch (real left)) n n2
+    → Sets (real left) w f (touch (real left)) n2 n'
+    → w ≡ value → FlagsAgree virtual f
+    → Flagged (touch (real left)) (V.set_flags virtual (V.set_register left value s)) n n'
+flagged_write {s} {n} {n2} {n'} {w} {f} left value virtual m k sets e agree =
+    let outside : (r : A.Register) → touch (real left) (number r) ≡ false → n'.register r ≡ n.register r =
+        λ r h. sets.registers r (grind_qf) h ∙ k.registers r h
+    in
+    let l : Leaves (real left) value (touch (real left)) n (set_flags n.flags n') =
+        record {
+                      has_value = sets.has_value ∙ e;
+                      keeps = record {
+                        registers = λ r h. outside r h;
+                        vector = sets.vector ∙ k.vector;
+                        tpidr = sets.tpidr ∙ k.tpidr;
+                        flags = refl;
+                        bytes = sets.bytes ∙ k.bytes;
+                      };
+                    }
+    in
+    let written = matches_after left value m l in
+    record {
+      matches = record { registers = written.registers; bytes = written.bytes };
+      registers = outside;
+      vector = sets.vector ∙ k.vector;
+      tpidr = sets.tpidr ∙ k.tpidr;
+      flags = rw (sets.has_flags) agree;
+    }
+
+pub carry_of : {virtual : V.Flags} {n2 : Core64} {f : Flags64} → FlagsAgree virtual f → n2.flags ≡ f
+    → V.is_known Carry virtual ≡ true
+    → N.carry_in n2 ≡ V.bit (V.test Carry virtual)
+carry_of {virtual} {n2} {f} agree e known =
+    let t : F.test A.AboveOrEqual f ≡ V.test Carry virtual =
+        agree_test agree Carry known
+    in
+    rw (e, t) refl
+
+pub no_borrow_of : {virtual : V.Flags} {n2 : Core64} {f : Flags64} → FlagsAgree virtual f → n2.flags ≡ f
+    → V.is_known Below virtual ≡ true
+    → N.carry_in n2 ≡ 1 - V.bit (V.test Below virtual)
+no_borrow_of {virtual} {n2} {f} agree e known =
+    let t : F.test A.Below f ≡ V.test Below virtual =
+        agree_test agree Below known
+    in
+    rw (e, above_is_not_below f (agree_known agree Below known), t)
+      (elim (on_bool (V.test Below virtual)) [
+         | inl t ↦ rw t refl
+         | inr t ↦ rw t refl
+       ])
+
+pub wrap_add : (a b : ℕ) → (a + b) % 2 ^ 64 ≡ V.wrap (a + b + 0)
+wrap_add a b = grind
+
+pub wrap_sub : (a b : ℕ) → b < 2 ^ 64 → (a + (2 ^ 64 - b % 2 ^ 64)) % 2 ^ 64 ≡ V.wrap (a + V.negate (b + 0))
+wrap_sub a b h = grind
+
+pub wrap_borrow : (a b k : ℕ) → b < 2 ^ 64 → k ≤ 1
+    → (a + F.invert_bits 64 b + (1 - k)) % 2 ^ 64 ≡ V.wrap (a + V.negate (b + k))
+wrap_borrow a b k h hk = grind
+
+pub plus_zero : (b : ℕ) → b + 0 ≡ b
+plus_zero b = omega
+
+pub agree_compared_zero : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → FlagsAgree (V.compared a (b + 0)) (F.compared a b)
+agree_compared_zero a b ha hb = rw (plus_zero b) (agree_compared a b ha hb)
+
+pub compare_lowered : (left : Register) (m : A.Register) (v : ℕ) (s : V.Core) (n n2 : Core64) → Matches s n
+    → s.register left < 2 ^ 64 → v < 2 ^ 64
+    → Prepared left m (s.register left) v n n2
+    → Flagged (touch (real left)) (V.set_flags (V.compared (s.register left) v) s) n
+        (run_code [ A.Alu A.SubFlags A.Zr (copy (real left)) m ] n2)
+compare_lowered left m v s n n2 mm ha hv p =
+    rw (run_cons _ _ n2, run_nil, compare_step (copy (real left)) m n2,
+        read_zr_of (copy (real left)) n2 (copy_field left), p.left_value, p.right_value)
+      (record {
+        matches = record {
+          registers = λ x. p.keeps.registers (real x)
+                             (rw (real_is_not_scratch x, real_is_not_address x) grind_qf)
+                           ∙ mm.registers x;
+          bytes = p.keeps.bytes ∙ mm.bytes;
+        };
+        registers = λ r h. p.keeps.registers r (grind_qf);
+        vector = p.keeps.vector;
+        tpidr = p.keeps.tpidr;
+        flags = agree_compared _ _ ha hv;
+      })
+
+-- ## `Alu` on registers
+
+pub tail_lowered : (op : AluOp) (left : Register) (m : A.Register) (v : ℕ) (s : V.Core) (n n2 : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → v < 2 ^ 64 → FlagsAgree s.flags n.flags
+    → CarryKnown op s.flags
+    → Prepared left m (s.register left) v n n2
+    → Flagged (touch (real left)) (alu_result op left v s) n
+        (run_code (cond (L.is_compare op) [ A.Alu A.SubFlags A.Zr (copy (real left)) m ] (tail_code op left m)) n2)
+tail_lowered Cmp left m v s n n2 mm ha hv agree can p =
+    compare_lowered left m v s n n2 mm ha hv p
+tail_lowered Add left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Add left m n2 in
+    let u = rw (p.left_value, p.right_value) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u
+      (wrap_add (s.register left) v)
+      (agree_flags_of left (agree_added (s.register left) v 0 ha hv))
+tail_lowered Adc left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Adc left m n2 in
+    let k = carry_of {n2 = n2} agree p.keeps.flags can in
+    let u = rw (p.left_value, p.right_value, k) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u
+      refl
+      (agree_flags_of left (agree_added (s.register left) v _ ha hv))
+tail_lowered Sub left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Sub left m n2 in
+    let u = rw (p.left_value, p.right_value) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u
+      (wrap_sub (s.register left) v hv)
+      (agree_flags_of left (agree_compared_zero (s.register left) v ha hv))
+tail_lowered Sbb left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Sbb left m n2 in
+    let k = no_borrow_of {n2 = n2} agree p.keeps.flags can in
+    let b = V.bit (V.test Below s.flags) in
+    let small : b ≤ 1 =
+        elim (on_bool (V.test Below s.flags)) [ | inl e ↦ rw e grind | inr e ↦ rw e grind ]
+    in
+    let u = rw (p.left_value, p.right_value, k) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u
+      (wrap_borrow (s.register left) v b hv small)
+      (agree_borrowed (s.register left) v b ha hv small)
+tail_lowered And left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs And left m n2 in
+    let small : bit_and (s.register left) v < 2 ^ 64 =
+        omega (bit_and-le_left (s.register left) v)
+    in
+    let u = rw (p.left_value, p.right_value) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u refl (agree_masked _ small)
+tail_lowered Or left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Or left m n2 in
+    let small : bit_or (s.register left) v < 2 ^ 64 =
+        bit_or-lt-two-pow 64 (s.register left) v ha hv
+    in
+    let u = rw (p.left_value, p.right_value) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u refl
+      (rw (bit_and_self (bit_or (s.register left) v)) (agree_masked _ small))
+tail_lowered Xor left m v s n n2 mm ha hv agree can p =
+    let t = tail_runs Xor left m n2 in
+    let u = rw (p.left_value, p.right_value) at t in
+    flagged_write left _ _ mm (keeps_widen (λ x h. grind_qf) p.keeps) u refl (agree_unknown _)
+
+pub alu_split : (op : AluOp) (left : Register) (src : Source) (n : Core64)
+    → run_code (L.alu_registers op left src) n
+      ≡ run_code (cond (L.is_compare op) [ A.Alu A.SubFlags A.Zr (copy (real left)) (operand src) ]
+            (tail_code op left (operand src)))
+          (run_code (cond (is_sp (real left)) [ A.Mov A.X17 (real left) ] [])
+            (run_code (operand_code src) n))
+alu_split op left src n =
+    run_append3 (operand_code src) (cond (is_sp (real left)) [ A.Mov A.X17 (real left) ] [])
+        (cond (L.is_compare op) [ A.Alu A.SubFlags A.Zr (copy (real left)) (operand src) ]
+          (tail_code op left (operand src))) n
+    ∙ rw (run_append (operand_code src) (cond (is_sp (real left)) [ A.Mov A.X17 (real left) ] []) n) refl
+
+pub alu_registers_lowered : (op : AluOp) (left : Register) (src : Source) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → FlagsAgree s.flags n.flags → SourceSmall src → CarryKnown op s.flags
+    → Flagged (touch (real left)) (alu_result op left (V.source_word src s) s) n
+        (run_code (L.alu_registers op left src) n)
+alu_registers_lowered op left src s n mm ws agree small can =
+    let f = fetched_source src s n mm ws small in
+    let p = prepared left (operand src) (V.source_word src s) s n _ mm f in
+    rw (alu_split op left src n)
+      (tail_lowered op left (operand src) (V.source_word src s) s n _ mm
+        (rw (sym (mm.registers left)) (ws (real left))) (source_small src s n mm ws small) agree can p)
+
+-- ## `Alu` with a number that the instruction holds
+
+pub adds_step : (to d : A.Register) (k : ℕ) (sh : Bool) (t : Core64)
+    → execute64 (A.AluImm A.AddFlags to d k sh) 0 0 t
+      ≡ set_flags (F.added 64 (read_sp d t) (N.immediate k sh) 0)
+          (C.write_zr to ((read_sp d t + N.immediate k sh) % 2 ^ 64) t)
+adds_step to d k sh t = refl
+
+pub subs_step : (to d : A.Register) (k : ℕ) (sh : Bool) (t : Core64)
+    → execute64 (A.AluImm A.SubFlags to d k sh) 0 0 t
+      ≡ set_flags (F.compared (read_sp d t) (N.immediate k sh))
+          (C.write_zr to ((read_sp d t + (2 ^ 64 - N.immediate k sh % 2 ^ 64)) % 2 ^ 64) t)
+subs_step to d k sh t = refl
+
+pub written_sets : (left : Register) (w : ℕ) (f : Flags64) (n : Core64)
+    → Sets (real left) w f (touch (real left)) n (set_flags f (set_register (real left) w n))
+written_sets left w f n = record {
+  has_value = grind_qf;
+  has_flags = refl;
+  registers = λ r h1 h2. grind_qf;
+  vector = refl;
+  tpidr = refl;
+  bytes = refl;
+}
+
+pub unchanged : (n : Core64) (left : Register) (f : Flags64) (s : V.Core) (virtual : V.Flags) → Matches s n
+    → FlagsAgree virtual f → Flagged (touch (real left)) (V.set_flags virtual s) n (set_flags f n)
+unchanged n left f s virtual m agree = record {
+  matches = record { registers = m.registers; bytes = m.bytes };
+  registers = λ r h. refl;
+  vector = refl;
+  tpidr = refl;
+  flags = agree;
+}
+
+pub negate_word : (m : ℕ) → 0 < m → m < 2 ^ 63 → V.wrap (2 ^ 64 - m) ≡ 2 ^ 64 - m
+negate_word m h1 h2 = grind
+
+-- The word that `immediate_word` makes of a negative number.
+pub negative_word : (j : ℕ) → Small (negsuc j) → V.immediate_word (negsuc j) ≡ 2 ^ 64 - (j + 1)
+negative_word j h = grind
+
+pub positive_word : (k : ℕ) → Small (pos k) → V.immediate_word (pos k) ≡ k
+positive_word k h = grind
+
+pub add_positive : (a k : ℕ) → (a + k) % 2 ^ 64 ≡ V.wrap (a + k + 0)
+add_positive a k = wrap_add a k
+
+pub add_negative : (a m : ℕ) → 0 < m → m < 2 ^ 63
+    → (a + (2 ^ 64 - m % 2 ^ 64)) % 2 ^ 64 ≡ V.wrap (a + (2 ^ 64 - m) + 0)
+add_negative a m h1 h2 = grind
+
+pub sub_positive : (a m : ℕ) → m < 2 ^ 63
+    → (a + (2 ^ 64 - m % 2 ^ 64)) % 2 ^ 64 ≡ V.wrap (a + V.negate (m + 0))
+sub_positive a m h = wrap_sub a m (grind)
+
+pub sub_negative : (a m : ℕ) → 0 < m → m < 2 ^ 63
+    → (a + m) % 2 ^ 64 ≡ V.wrap (a + V.negate (2 ^ 64 - m + 0))
+sub_negative a m h1 h2 = grind
+
+pub agree_added_negative_zero : (a m : ℕ) → a < 2 ^ 64 → 0 < m → m < 2 ^ 63
+    → FlagsAgree (V.carried (leb (2 ^ 64) (a + (2 ^ 64 - m) + 0))) (F.compared a m)
+agree_added_negative_zero a m ha h1 h2 =
+    rw (plus_zero (a + (2 ^ 64 - m))) (agree_added_negative a m ha h1 h2)
+
+pub agree_compared_negative_zero : (a m : ℕ) → a < 2 ^ 64 → 0 < m → m < 2 ^ 63
+    → FlagsAgree (V.compared a (2 ^ 64 - m + 0)) (F.added 64 a m 0)
+agree_compared_negative_zero a m ha h1 h2 =
+    rw (plus_zero (2 ^ 64 - m)) (agree_compared_negative a m ha h1 h2)
+
+pub add_immediate : (left : Register) (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d → is_sp (real left) ≡ false
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch (real left)) (V.add_with left (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Add (real left) true d field sh) n)
+add_immediate left (pos k) field sh s n m ha small e hm bound =
+    let a = read_sp (real left) n in
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    rw (e, run_cons _ _ n, run_nil, adds_step (real left) (real left) field sh n, hm, same, field_of_real left e,
+        positive_word k small)
+      (flagged_write left _ _ m (keeps_refl _ _) (written_sets left ((s.register left + k) % 2 ^ 64) _ n)
+        (add_positive (s.register left) k)
+        (agree_flags_of left (agree_added (s.register left) k 0 ha (grind))))
+add_immediate left (negsuc j) field sh s n m ha small e hm bound =
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    let h1 : 0 < j + 1 = omega in
+    let h2 : j + 1 < 2 ^ 63 = bound in
+    rw (e, run_cons _ _ n, run_nil, subs_step (real left) (real left) field sh n, hm, same, field_of_real left e,
+        negative_word j small)
+      (flagged_write left _ _ m (keeps_refl _ _)
+        (written_sets left ((s.register left + (2 ^ 64 - (j + 1) % 2 ^ 64)) % 2 ^ 64) _ n)
+        (add_negative (s.register left) (j + 1) h1 h2)
+        (agree_flags_of left (agree_added_negative_zero (s.register left) (j + 1) ha h1 h2)))
+
+pub sub_immediate : (left : Register) (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d → is_sp (real left) ≡ false
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch (real left)) (V.subtract_with left (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Sub (real left) false d field sh) n)
+sub_immediate left (pos k) field sh s n m ha small e hm bound =
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    let h : k < 2 ^ 63 = small in
+    rw (e, run_cons _ _ n, run_nil, subs_step (real left) (real left) field sh n, hm, same, field_of_real left e,
+        positive_word k small)
+      (flagged_write left _ _ m (keeps_refl _ _)
+        (written_sets left ((s.register left + (2 ^ 64 - k % 2 ^ 64)) % 2 ^ 64) _ n)
+        (sub_positive (s.register left) k h)
+        (agree_flags_of left (agree_compared_zero (s.register left) k ha (grind))))
+sub_immediate left (negsuc j) field sh s n m ha small e hm bound =
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    let h1 : 0 < j + 1 = omega in
+    let h2 : j + 1 < 2 ^ 63 = bound in
+    rw (e, run_cons _ _ n, run_nil, adds_step (real left) (real left) field sh n, hm, same, field_of_real left e,
+        negative_word j small)
+      (flagged_write left _ _ m (keeps_refl _ _) (written_sets left ((s.register left + (j + 1)) % 2 ^ 64) _ n)
+        (sub_negative (s.register left) (j + 1) h1 h2)
+        (agree_flags_of left (agree_compared_negative_zero (s.register left) (j + 1) ha h1 h2)))
+
+-- To `rsp` the lowering writes `add sp` or `sub sp`, which leave the native flags, and the virtual ones
+-- are then unknown.
+pub rsp_written : (s : V.Core) (n : Core64) (w value : ℕ) → Matches s n → w ≡ value
+    → Flagged (touch A.Sp) (V.set_flags V.unknown_flags (V.set_register Rsp value s)) n (set_register A.Sp w n)
+rsp_written s n w value m e =
+    flagged_write Rsp value V.unknown_flags m (keeps_refl _ _) (written_sets Rsp w n.flags n) e (agree_unknown _)
+
+pub rsp_add : (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64) → Matches s n → Small d
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch A.Sp) (V.add_with Rsp (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Add A.Sp true d field sh) n)
+rsp_add (pos k) field sh s n m small hm bound =
+    rw (run_cons _ _ n, run_nil, alu_imm_add A.Sp A.Sp field sh n refl, hm, read_sp_is A.Sp refl n, m.registers Rsp,
+        positive_word k small)
+      (rsp_written s n _ _ m (add_positive (s.register Rsp) k))
+rsp_add (negsuc j) field sh s n m small hm bound =
+    let h1 : 0 < j + 1 = omega in
+    let h2 : j + 1 < 2 ^ 63 = bound in
+    rw (run_cons _ _ n, run_nil, alu_imm_sub A.Sp A.Sp field sh n refl, hm, read_sp_is A.Sp refl n, m.registers Rsp,
+        negative_word j small)
+      (rsp_written s n _ _ m (add_negative (s.register Rsp) (j + 1) h1 h2))
+
+pub rsp_sub : (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64) → Matches s n → Small d
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch A.Sp) (V.subtract_with Rsp (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Sub A.Sp false d field sh) n)
+rsp_sub (pos k) field sh s n m small hm bound =
+    let h : k < 2 ^ 63 = small in
+    rw (run_cons _ _ n, run_nil, alu_imm_sub A.Sp A.Sp field sh n refl, hm, read_sp_is A.Sp refl n, m.registers Rsp,
+        positive_word k small)
+      (rsp_written s n _ _ m (sub_positive (s.register Rsp) k h))
+rsp_sub (negsuc j) field sh s n m small hm bound =
+    let h1 : 0 < j + 1 = omega in
+    let h2 : j + 1 < 2 ^ 63 = bound in
+    rw (run_cons _ _ n, run_nil, alu_imm_add A.Sp A.Sp field sh n refl, hm, read_sp_is A.Sp refl n, m.registers Rsp,
+        negative_word j small)
+      (rsp_written s n _ _ m (sub_negative (s.register Rsp) (j + 1) h1 h2))
+
+pub rsp_is : (r : Register) → is_sp (real r) ≡ true → r ≡ Rsp
+rsp_is r e = grind_qf
+
+pub add_any : (left : Register) (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch (real left)) (V.add_with left (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Add (real left) true d field sh) n)
+add_any left d field sh s n m ha small hm bound =
+    elim (on_bool (is_sp (real left))) [
+      | inl e ↦ rw (rsp_is left e) (rsp_add d field sh s n m small hm bound)
+      | inr e ↦ add_immediate left d field sh s n m ha small e hm bound
+    ]
+
+pub sub_any : (left : Register) (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d
+    → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch (real left)) (V.subtract_with left (V.immediate_word d) 0 s) n
+        (run_code (L.immediate_of true Sub (real left) false d field sh) n)
+sub_any left d field sh s n m ha small hm bound =
+    elim (on_bool (is_sp (real left))) [
+      | inl e ↦ rw (rsp_is left e) (rsp_sub d field sh s n m small hm bound)
+      | inr e ↦ sub_immediate left d field sh s n m ha small e hm bound
+    ]
+
+-- A comparison writes nothing, so it may be of `rsp` too.
+pub cmp_immediate : (left : Register) (d : ℤ) (field : ℕ) (sh : Bool) (s : V.Core) (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d → N.immediate field sh ≡ L.magnitude d → L.magnitude d < 2 ^ 63
+    → Flagged (touch (real left)) (V.set_flags (V.compared (s.register left) (V.immediate_word d)) s) n
+        (run_code (L.immediate_of true Cmp (real left) false d field sh) n)
+cmp_immediate left (pos k) field sh s n m ha small hm bound =
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    let h : k < 2 ^ 63 = small in
+    rw (run_cons _ _ n, run_nil, subs_step A.Zr (real left) field sh n, hm, same, positive_word k small)
+      (unchanged n left _ s _ m (agree_compared (s.register left) k ha (grind)))
+cmp_immediate left (negsuc j) field sh s n m ha small hm bound =
+    let same = read_sp_is (real left) (real_is_ordinary left) n ∙ m.registers left in
+    let h1 : 0 < j + 1 = omega in
+    let h2 : j + 1 < 2 ^ 63 = bound in
+    rw (run_cons _ _ n, run_nil, adds_step A.Zr (real left) field sh n, hm, same, negative_word j small)
+      (unchanged n left _ s _ m (agree_compared_negative (s.register left) (j + 1) ha h1 h2))
+
+-- The number fits in one of the two forms.
+pub record Held (op : AluOp) (d : A.Register) (is_add : Bool) (number : ℤ) (code : List A.Instruction)
+    : Type 0 where
+  pub field : ℕ
+  pub shifted : Bool
+  pub is_magnitude : N.immediate field shifted ≡ L.magnitude number
+  pub is_code : code ≡ L.immediate_of true op d is_add number field shifted
+  pub bound : L.magnitude number < 2 ^ 63
+
+pub some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = grind
+
+pub shifted_back : (m : ℕ) → eqb (m % 4096) 0 ≡ true → m / 4096 * 4096 ≡ m
+shifted_back m e = grind
+
+pub held : (op : AluOp) (d : A.Register) (is_add : Bool) (number : ℤ) (code : List A.Instruction)
+    → L.immediate_with true op d is_add number ≡ some code → Held op d is_add number code
+held op d is_add number code e =
+    elim (on_bool (ltb (L.magnitude number) 4096)) [
+      | inl e1 ↦
+          record {
+            field = L.magnitude number;
+            shifted = false;
+            is_magnitude = refl;
+            is_code = sym (some_is (rw (e1) at e));
+            bound = grind_qf;
+          }
+      | inr e1 ↦
+          elim (on_bool (eqb (L.magnitude number % 4096) 0 && ltb (L.magnitude number / 4096) 4096)) [
+            | inl e2 ↦
+                record {
+                  field = L.magnitude number / 4096;
+                  shifted = true;
+                  is_magnitude = shifted_back (L.magnitude number) (grind_qf);
+                  is_code = sym (some_is (rw (e1, e2) at e));
+                  bound = grind_qf;
+                }
+            | inr e2 ↦ absurd (grind (rw (e1, e2) at e))
+          ]
+    ]
+
+pub immediate_lowered : (op : AluOp) (left : Register) (d : ℤ) (code : List A.Instruction) (s : V.Core)
+    (n : Core64)
+    → Matches s n → s.register left < 2 ^ 64 → Small d
+    → L.immediate true op (real left) d ≡ some code
+    → Flagged (touch (real left)) (alu_result op left (V.immediate_word d) s) n (run_code code n)
+immediate_lowered Add left d code s n m ha small found =
+    let h = held Add (real left) true d code found in
+    rw (h.is_code) (add_any left d h.field h.shifted s n m ha small h.is_magnitude h.bound)
+immediate_lowered Sub left d code s n m ha small found =
+    let h = held Sub (real left) false d code found in
+    rw (h.is_code) (sub_any left d h.field h.shifted s n m ha small h.is_magnitude h.bound)
+immediate_lowered Cmp left d code s n m ha small found =
+    let h = held Cmp (real left) false d code found in
+    rw (h.is_code) (cmp_immediate left d h.field h.shifted s n m ha small h.is_magnitude h.bound)
+immediate_lowered Adc left d code s n m ha small found = absurd (grind found)
+immediate_lowered Sbb left d code s n m ha small found = absurd (grind found)
+immediate_lowered And left d code s n m ha small found = absurd (grind found)
+immediate_lowered Or left d code s n m ha small found = absurd (grind found)
+immediate_lowered Xor left d code s n m ha small found = absurd (grind found)
+
+-- ## `Alu`
+
+pub alu_lowered : (op : AluOp) (left : Register) (src : Source) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → FlagsAgree s.flags n.flags → SourceSmall src → CarryKnown op s.flags
+    → Flagged (touch (real left)) (alu_result op left (V.source_word src s) s) n
+        (run_code (L.alu op left src) n)
+alu_lowered op left (Imm d) s n mm ws agree small can =
+    let ha : s.register left < 2 ^ 64 = rw (sym (mm.registers left)) (ws (real left)) in
+    elim (on_option (L.immediate true op (real left) d)) [
+      | inl h ↦
+          rw (h.1) (immediate_lowered op left d h.0 s n mm ha small h.1)
+      | inr h ↦ rw (h) (alu_registers_lowered op left (Imm d) s n mm ws agree small can)
+    ]
+  where
+    on_option : (o : Option (List A.Instruction))
+        → ((code : List A.Instruction) × (o ≡ some code)) ⊎ (o ≡ none)
+    on_option none = inr refl
+    on_option (some code) = inl (code, refl)
+alu_lowered op left (Reg r) s n mm ws agree small can =
+    alu_registers_lowered op left (Reg r) s n mm ws agree small can
+alu_lowered op left (Mem a) s n mm ws agree small can =
+    alu_registers_lowered op left (Mem a) s n mm ws agree small can
+alu_lowered op left (Indexed ix) s n mm ws agree small can =
+    alu_registers_lowered op left (Indexed ix) s n mm ws agree small can
+
+pub alu_executes : (op : AluOp) (left : Register) (src : Source) (next result : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → FlagsAgree s.flags n.flags → SourceSmall src → CarryKnown op s.flags
+    → Flagged (touch (real left)) (V.execute (Alu op left src) next result s) n
+        (run_code (L.lower_spec (Alu op left src)) n)
+unfolding L.lower_spec
+alu_executes op left src next result s n mm ws agree small can =
+    rw (alu_is op left src next result s) (alu_lowered op left src s n mm ws agree small can)

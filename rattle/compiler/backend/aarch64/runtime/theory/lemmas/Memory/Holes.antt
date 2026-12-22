@@ -1,0 +1,340 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copying tables' addresses from the statics' globals into the statics.
+--
+-- x86-64's file over AArch64's `FillsHoles`. A word at a large offset is reached through `x17`
+-- (`LoadsAt`, `StoresAt`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from A64.Base use load, stored
+from A64Native.Chip64 use AllPass
+from A64Native.Steps use set_register-same
+from A64Small.Core64 use
+    Core64, StackOk, effective, immediate_word, read_sp, set_bytes, set_register
+from Rattle.a64_assembler.specs.Assembler use Fragment, Is, ◌▹◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.a64_assembler.specs.Loaded use Linked
+from Rattle.a64_assembler.specs.Sequences use LoadsAt, StoresAt, is_direct, offset_from, is_stack_pointer
+from Rattle.a64_assembler.specs.Instructions use Load, Register, Store
+from Rattle.a64_assembler.types use Bits64, Sp, X0, X1, X16, X17, X19, X27, X28, X29, X3
+from Rattle.link.specs.Link use is_from_linux
+from Rattle.link.specs.Memory use rights_of
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use FillsHoleCode, FillsHoles, Hole
+from Rattle.runtime_theory.specs.Lemmas.Arithmetic use Sets, adds_number, chooses
+from Rattle.runtime_theory.specs.Lemmas.Bytes use load_cong
+from Rattle.runtime_theory.specs.Lemmas.Memory.Finished use IsInVariable, skips_cache
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    image_is_low,
+    Mapped, Owns, address_of, cache_range, is_in_item, is_present, item_is_inside, linked_of,
+    may_be_written, stack_is_above
+from Rattle.runtime_theory.specs.Lemmas.Environment use strings_are_above, strings_end, top_is_low
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use writable_is_present
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, place_is_real
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, Site, Task, loads, regroups, stops, stores, takes_address, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One word at an offset from a register
+
+kept_by : {value : ℕ} {s after : Core64} → Sets X17 value s after
+    → map after.register [ X19, X27, X28, X29, Sp ] ≡ map s.register [ X19, X27, X28, X29, Sp ]
+kept_by sets =
+    let keeps = λ (r : Register)
+        (differs : ¬ (number r ≡ number X17) × ¬ (number r ≡ number X16)).
+      sets.keeps r differs.0 differs.1 differs.0 in
+    rw (keeps X19 (λ e. omega only e, λ e. omega only e),
+      keeps X27 (λ e. omega only e, λ e. omega only e),
+      keeps X28 (λ e. omega only e, λ e. omega only e),
+      keeps X29 (λ e. omega only e, λ e. omega only e),
+      keeps Sp (λ e. omega only e, λ e. omega only e))
+
+reads : {task : Task} {Rest : Fragment} {s : Core64} {from : Register} {k : ℕ} (address value : ℕ)
+    → (effective (offset_from from (pos k)) s ≡ address)
+    → StackOk from s
+    → AllPass task.readable (range address 8)
+    → load 8 address s.bytes ≡ value
+    → Performs task Rest (set_register X3 value s)
+    → Performs task (Is (Load Bits64 X3 (offset_from from (pos k))) ▹ Rest) s
+reads _ _ reaches stack allowed holds next =
+    loads stack (rw reaches allowed) (rw (reaches, holds) next)
+
+writes : {task : Task} {Rest : Fragment} {s : Core64} {from : Register} {k : ℕ} (address : ℕ)
+    → (effective (offset_from from (pos k)) s ≡ address)
+    → StackOk from s
+    → AllPass task.writable (range address 8)
+    → Performs task Rest (set_bytes 8 address (s.register X3) s)
+    → Performs task (Is (Store Bits64 (offset_from from (pos k)) X3) ▹ Rest) s
+writes _ reaches stack allowed next = stores stack (rw reaches allowed) (rw reaches next)
+
+mod _ {task : Task} {Rest : Fragment} {s : Core64} (base : Register) (offset address : ℕ)
+    (is_plain : (base ≡ X0) ⊎ (base ≡ X1))
+    (is_at : s.register base + offset ≡ address)
+    (is_small : (offset < 2 ^ 31) × (address < 2 ^ 63)) where
+  -- `LoadsAt` into `x3`.
+  pub loads_at : (value : ℕ)
+      → AllPass task.readable (range address 8)
+      → load 8 address s.bytes ≡ value
+      → ((after : Core64)
+          → after.register X3 ≡ value
+          → map after.register [ X19, X27, X28, X29, Sp ]
+            ≡ map s.register [ X19, X27, X28, X29, Sp ]
+          → after.bytes ≡ s.bytes
+          → Performs task Rest after)
+      → Performs task (LoadsAt Bits64 X3 base offset ▹ Rest) s
+  loads_at value allowed holds next =
+      chooses (is_direct Bits64 offset)
+        (λ _.
+          reads address value reaches stack allowed holds
+            (next _ grind refl refl))
+        λ _.
+          regroups
+          ◁ adds_number offset address (omega only is_small) plain
+              (omega only (is_at, is_small))
+              λ built sets.
+                reads address value (omega only (sets.result, is_small)) tt allowed
+                  (ap (load 8 address) sets.bytes ∙ holds)
+                  (next _ grind (kept_by sets) sets.bytes)
+    where
+      stack : StackOk base s
+      stack = elim is_plain [ | inl same ↦ rw same tt | inr same ↦ rw same tt ]
+
+      reaches : effective (offset_from base (pos offset)) s ≡ address
+      reaches =
+          let from_base : read_sp base s ≡ s.register base =
+            elim is_plain [ | inl same ↦ rw same refl | inr same ↦ rw same refl ] in
+          let word : immediate_word (pos offset) ≡ offset % 2 ^ 64 = refl in
+          let sum : effective (offset_from base (pos offset)) s
+              ≡ (read_sp base s + immediate_word (pos offset)) % 2 ^ 64 = refl in
+          omega only (sum, from_base, word, is_at, is_small)
+
+      plain : (eqb (reg_field X17) 31 ≡ false) × (eqb (reg_field base) 31 ≡ false)
+          × (is_stack_pointer base ≡ false)
+          × ¬ (number base ≡ number X16) × ¬ (number base ≡ number X17)
+      plain = elim is_plain [ | inl same ↦ rw same (refl, refl, refl, λ e. omega only e,
+            λ e. omega only e)
+        | inr same ↦ rw same (refl, refl, refl, λ e. omega only e, λ e. omega only e) ]
+
+
+  -- `StoresAt` from `x3`.
+  pub stores_at :
+      AllPass task.writable (range address 8)
+      → ((after : Core64)
+          → after.bytes ≡ stored 8 address (s.register X3) s.bytes
+          → map after.register [ X19, X27, X28, X29, Sp ]
+            ≡ map s.register [ X19, X27, X28, X29, Sp ]
+          → Performs task Rest after)
+      → Performs task (StoresAt Bits64 base offset X3 ▹ Rest) s
+  stores_at allowed next =
+      chooses (is_direct Bits64 offset)
+        (λ _. writes address reaches stack allowed (next _ refl refl))
+        λ _.
+          regroups
+          ◁ adds_number offset address (omega only is_small) plain (omega only (is_at, is_small))
+              λ built sets.
+                writes address (omega only (sets.result, is_small)) tt allowed (
+                  next _
+                    (ap₂ (λ word bytes. stored 8 address word bytes)
+                      (sets.keeps X3 (λ e. omega only e) (λ e. omega only e) (λ e. omega only e))
+                      sets.bytes)
+                    (kept_by sets))
+    where
+      stack : StackOk base s
+      stack = elim is_plain [ | inl same ↦ rw same tt | inr same ↦ rw same tt ]
+
+      reaches : effective (offset_from base (pos offset)) s ≡ address
+      reaches =
+          let from_base : read_sp base s ≡ s.register base =
+            elim is_plain [ | inl same ↦ rw same refl | inr same ↦ rw same refl ] in
+          let word : immediate_word (pos offset) ≡ offset % 2 ^ 64 = refl in
+          let sum : effective (offset_from base (pos offset)) s
+              ≡ (read_sp base s + immediate_word (pos offset)) % 2 ^ 64 = refl in
+          omega only (sum, from_base, word, is_at, is_small)
+
+      plain : (eqb (reg_field X17) 31 ≡ false) × (eqb (reg_field base) 31 ≡ false)
+          × (is_stack_pointer base ≡ false)
+          × ¬ (number base ≡ number X16) × ¬ (number base ≡ number X17)
+      plain = elim is_plain [ | inl same ↦ rw same (refl, refl, refl, λ e. omega only e,
+            λ e. omega only e)
+        | inr same ↦ rw same (refl, refl, refl, λ e. omega only e, λ e. omega only e) ]
+
+
+-- Only the symbols of routines are rounded to a word, and a static's is none.
+not_rounded : (b : Bool) (rounded plain : ℕ) → cond (not b && false) rounded plain ≡ plain
+not_rounded true _ _ = refl
+not_rounded false _ _ = refl
+
+mod _ (mapped : Mapped) where
+  abbrev pub slot_of : Hole → ℕ
+  slot_of hole = address_of mapped (Symbols.Shortcut hole.id) + hole.slot
+
+  abbrev pub entry_for : (cache : ℕ → ℕ) → Hole → Entry
+  entry_for cache hole = record {
+    place = address_of mapped (Symbols.Static hole.id) + hole.offset;
+    target = load 8 (slot_of hole) cache;
+  }
+
+  pub record HoleFits (hole : Hole) : Type 0 where
+    pub place : (cache : ℕ → ℕ) → IsInVariable mapped (entry_for cache hole)
+    pub slot : (i : ℕ) → i < 8 → in_range (cache_range mapped) (slot_of hole + i) ≡ true
+
+  pub holes_are_in_variables : (cache : ℕ → ℕ) (holes : List Hole)
+      → Each HoleFits holes
+      → Each (IsInVariable mapped) (map (entry_for cache) holes)
+  holes_are_in_variables _ [] _ = tt
+  holes_are_in_variables cache (_ ∷ rest) (first, others) =
+      (first.place cache, holes_are_in_variables cache rest others)
+
+  may_write : {entry : Entry}
+      → IsInVariable mapped entry
+      → AllPass (may_be_written mapped) (range entry.place 8)
+  may_write {entry} own =
+      let owns : (address : ℕ)
+          → entry.place ≤ address
+          → address < entry.place + 8
+          → Owns mapped own.it address =
+        λ _ above below. record {
+          is_item = own.is_item;
+          is_inside = omega only (above, below, own.is_inside);
+        } in
+      record {
+        each = λ address above below. rw (
+            is_in_item mapped (λ it. (rights_of it).may_write) (owns address above below)
+              (ap (λ it. (rights_of it).may_write) own.is_variable.1));
+        is_low = omega only (own.is_inside, place_is_real mapped own.is_item);
+      }
+
+  may_read : {hole : Hole} → HoleFits hole → AllPass (is_present mapped) (range (slot_of hole) 8)
+  may_read {hole} fits =
+      let each : (address : ℕ)
+          → slot_of hole ≤ address
+          → address < slot_of hole + 8
+          → is_present mapped address ≡ true =
+        λ address above below.
+          let inside : in_range (cache_range mapped) address ≡ true =
+            grind_qf only (above, below, fits.slot 0 omega, fits.slot 7 omega) in
+          writable_is_present mapped address (grind_qf only inside) in
+      record {
+        each = each;
+        is_low =
+            let last : slot_of hole + 7 < (cache_range mapped).start + (cache_range mapped).size =
+              grind_qf only (fits.slot 7 omega) in
+            omega only (last, mapped.program.has_cache.is_in_range,
+              mapped.program.has_bounds.has_locals, stack_is_above mapped,
+              strings_are_above mapped.is_valid, strings_end mapped.is_valid,
+              top_is_low mapped.is_valid);
+      }
+
+  abbrev pub HasFilled : (to : ℕ) (wanted : ℕ → ℕ) (start : Core64) (pc : ℕ) → Core64 → Type 0
+  HasFilled to wanted start pc t =
+      (pc ≡ to)
+      × (t.bytes ≡ wanted)
+      × (map t.register [ X19, X27, X28, X29, Sp ]
+          ≡ map start.register [ X19, X27, X28, X29, Sp ])
+
+  fills_from : (site : Site)
+      → site.at.image ≡ linked_of mapped
+      → (cache : ℕ → ℕ) (wanted : ℕ → ℕ) (start : Core64)
+      → (holes : List Hole) → Each HoleFits holes
+      → {from to : ℕ} (s : Core64) → FillsHoles holes site.at from to
+      → ((address : ℕ)
+          → in_range (cache_range mapped) address ≡ true
+          → s.bytes address ≡ cache address)
+      → filled_in 0 (map (entry_for cache) holes) s.bytes ≡ wanted
+      → map s.register [ X19, X27, X28, X29, Sp ]
+        ≡ map start.register [ X19, X27, X28, X29, Sp ]
+      → Runs site.image
+          (is_present mapped)
+          (may_be_written mapped)
+          (HasFilled to wanted start)
+          from s
+  unfolding linked_of
+  fills_from _ _ _ _ _ [] _ _ code _ filled kept = stops (sym code, filled, kept)
+  fills_from site is_ours cache wanted start (hole ∷ rest) (fits, others) {to} s code has_cache
+      filled kept =
+      let entry = entry_for cache hole in
+      let at = λ (symbol : Symbol). ap (λ (it : Linked). it.address symbol) is_ours in
+      let readable = may_read fits in
+      let writable = may_write (fits.place cache) in
+      let task : Task = record {
+        site = site;
+        readable = is_present mapped;
+        writable = may_be_written mapped;
+        Then = HasFilled to wanted start;
+      } in
+      let Rest : Fragment = λ own start_at end. FillsHoles rest own start_at end × (end ≡ to) in
+      let limits = mapped.program.has_bounds in
+      let is_small = code.first.0 in
+      let in_cache_word = fits.slot 7 omega in
+      let slot_small : (hole.slot < 2 ^ 31) × (slot_of hole < 2 ^ 63) =
+        grind_qf only
+          (is_small, in_cache_word, mapped.program.has_cache.is_in_range, mapped.program.below,
+            limits.in_user_space, image_is_low mapped, limits.has_locals) in
+      let variable = fits.place cache in
+      let offset_small : (hole.offset < 2 ^ 31) × (entry.place < 2 ^ 63) =
+        omega only (is_small, variable.is_inside, item_is_inside mapped variable.is_item,
+          mapped.program.below, limits.in_user_space, image_is_low mapped) in
+      let shortcut = site.at.image.address (Symbols.Shortcut hole.id) in
+      let static_at = site.at.image.address (Symbols.Static hole.id) in
+      let runs : Performs task (FillsHoleCode hole ▹ Rest) s =
+        regroups
+        ◁ takes_address omega
+        ◁ regroups
+        ◁ loads_at {s = set_register X1 shortcut s} X1 hole.slot (slot_of hole) (inr refl)
+            (omega only (set_register-same X1 shortcut s, at (Symbols.Shortcut hole.id))) slot_small
+            entry.target readable
+            (load_cong 8 (slot_of hole) (slot_of hole) cache s.bytes
+              λ i below. ap (λ byte. byte % 256) (has_cache _ (fits.slot i below)))
+            λ loaded has_word kept_loaded bytes_loaded.
+              regroups
+              ◁ takes_address omega
+              ◁ stores_at {s = set_register X0 static_at loaded} X0 hole.offset entry.place
+                  (inl refl)
+                  (omega only (set_register-same X0 static_at loaded, at (Symbols.Static hole.id),
+                    not_rounded (is_from_linux (Symbols.Static hole.id))
+                      (mapped.program.offset (Symbols.Static hole.id) / 4 * 4)
+                      (mapped.program.offset (Symbols.Static hole.id))))
+                  offset_small writable
+                  λ after is_stored kept_stored.
+                    let written : stored 8 entry.place entry.target s.bytes
+                        ≡ filled_in 0 [ entry ] s.bytes =
+                      ap₂ (λ a b. stored 8 a b s.bytes) (omega only) (omega only) in
+                    let same : after.bytes ≡ filled_in 0 [ entry ] s.bytes =
+                      is_stored
+                      ∙ (λ i. stored 8 entry.place (has_word i) (bytes_loaded i))
+                      ∙ written in
+                    record {
+                      from = λ {from} later.
+                          fills_from site is_ours cache wanted start rest others after
+                            (subst (FillsHoles rest site.at from) later.1 later.0)
+                            (λ address inside.
+                              (λ i. same i address)
+                              ∙ skips_cache mapped [ entry ] (variable, tt) address inside s.bytes
+                              ∙ has_cache address inside)
+                            (ap (filled_in 0 (map (entry_for cache) rest)) same ∙ filled)
+                            (kept_stored ∙ kept_loaded ∙ kept);
+                    } in
+      runs.from (record { middle = code.middle; first = code.first.1; rest = (code.rest, refl) })
+
+  pub fills_holes : (site : Site)
+      → site.at.image ≡ linked_of mapped
+      → (cache : ℕ → ℕ) (holes : List Hole) → Each HoleFits holes
+      → {from to : ℕ} (s : Core64) → FillsHoles holes site.at from to
+      → ((address : ℕ)
+          → in_range (cache_range mapped) address ≡ true
+          → s.bytes address ≡ cache address)
+      → Runs site.image
+          (is_present mapped)
+          (may_be_written mapped)
+          (HasFilled to (filled_in 0 (map (entry_for cache) holes) s.bytes) s)
+          from s
+  fills_holes site is_ours cache holes fits s code has_cache =
+      fills_from site is_ours cache _ s holes fits s code has_cache refl refl

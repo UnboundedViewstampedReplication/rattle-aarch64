@@ -1,9 +1,10 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 use base::{ItemId, Name};
 use layout::{ItemMap, Layouts};
 use limits::CompilationConfig;
+use flat::WRITES_AARCH64;
 use mir::BinaryOp::{Eq, Lt};
 use mir::Operand::{Constant, Copy};
 use mir::{
@@ -549,8 +550,66 @@ fn specialized(session: &mut Session<'_>) -> Option<Code> {
     }
 }
 
+/// The code's AArch64 instructions.
+fn words(code: &[u8]) -> Vec<u32> {
+    let word = |it: &[u8]| u32::from_le_bytes([it[0], it[1], it[2], it[3]]);
+    code.chunks_exact(4).map(word).collect()
+}
+
+/// Whether an instruction reads the flags of the one before it: a `b.cond`, `csel` or `cset`.
+fn reads_flags(it: u32) -> bool {
+    it & 0xFF00_0010 == 0x5400_0000 || it & 0x3FE0_0800 == 0x1A80_0000
+}
+
+/// A comparison with 0 or 1 that something reads, or a `cbz` or `cbnz`. A byte is compared in the top
+/// of `x15` with what a `mov` puts in `x16`. A `tst` that nothing reads only keeps x86-64's flags.
+fn compares_with_a_bit(code: &[u8]) -> bool {
+    let all = words(code);
+    for index in 0..all.len() {
+        let it = all[index];
+        if it & 0x7E00_0000 == 0x3400_0000 {
+            return true;
+        }
+        if index + 1 >= all.len() || !reads_flags(all[index + 1]) {
+            continue;
+        }
+        // `cmp r, #0` or `#1`, `tst r, r`, and a byte's `tst x15, x16`.
+        let is_number = it & 0x7FFF_F81F == 0x7100_001F;
+        let is_itself = it & 0x7FE0_FC1F == 0x6A00_001F && (it >> 5) & 0x1F == (it >> 16) & 0x1F;
+        let is_byte = it == 0xEA10_01FF;
+        // `cmp x15, x16` after `mov x16, #0` or `#1 << 56`.
+        let is_moved = it == 0xEB10_01FF
+            && index > 0
+            && (all[index - 1] == 0xD280_0010 || all[index - 1] == 0xD2E0_2010);
+        if is_number || is_itself || is_byte || is_moved {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the code holds the number: in a byte on x86-64, and in a `mov` on AArch64.
+fn holds(code: &[u8], number: u8) -> bool {
+    if WRITES_AARCH64 {
+        let moved = 0x5280_0000 | (number as u32) << 5;
+        return words(code).iter().any(|it| *it & 0x7FFF_FFE0 == moved);
+    }
+    code.contains(&number)
+}
+
 /// Whether an opcode after `0F` is from this one up to the fifteenth after it.
 fn has_opcode(code: &[u8], first: u8) -> bool {
+    if WRITES_AARCH64 {
+        return words(code).iter().any(|it| match first {
+            // `setcc`: `cset`.
+            0x90 => *it & 0x7FFF_0FE0 == 0x1A9F_07E0,
+            // A long `jcc`: any `b.cond`, `cbz` or `cbnz`.
+            0x80 => *it & 0xFF00_0010 == 0x5400_0000 || *it & 0x7E00_0000 == 0x3400_0000,
+            // `movzx` from memory: `ldrb`, `ldrh`, `ldurb` or `ldurh`.
+            0xB0 => *it & 0xBFC0_0000 == 0x3940_0000 || *it & 0xBFE0_0C00 == 0x3840_0000,
+            _ => panic!("no such opcode here"),
+        });
+    }
     for index in 1..code.len() {
         if code[index - 1] == 0x0F && code[index] & 0xF0 == first {
             return true;
@@ -561,12 +620,29 @@ fn has_opcode(code: &[u8], first: u8) -> bool {
 
 /// It reads the flags into a register, and is too short to do much else.
 fn is_straight(code: &[u8], most_bytes: usize) -> bool {
-    has_opcode(code, 0x90) && !has_opcode(code, 0x80) && code.len() <= most_bytes
+    let mut most = most_bytes;
+    if WRITES_AARCH64 {
+        // For the tag's test: two extensions, `cmp`, a clear, `cset`, the result's move and `ret`.
+        // For the tag itself: three times `cmp` or `fcmp`, a clear and `cset`, two products by a
+        // byte of 7 instructions each, as `imul` with its flags is written, two adds, a move and `ret`.
+        most = 4 * if most_bytes == 24 { 7 } else { 27 };
+    }
+    has_opcode(code, 0x90) && !has_opcode(code, 0x80) && code.len() <= most
 }
 
 /// How often `jb` or `jae` follows a comparison with a small constant.
 fn halvings(code: &[u8]) -> usize {
     let mut count = 0usize;
+    if WRITES_AARCH64 {
+        let all = words(code);
+        for index in 1..all.len() {
+            // `cmp`, with a number or a register, and then `b.hs` or `b.lo`.
+            let before = all[index - 1];
+            let compares = before & 0x7F80_001F == 0x7100_001F || before & 0x7F20_001F == 0x6B00_001F;
+            count = count.wrapping_add((compares && all[index] & 0xFF00_001E == 0x5400_0002) as usize);
+        }
+        return count;
+    }
     for index in 0..code.len() {
         match code[index..] {
             [0x80 | 0x83, 0xF8..=0xFF, _, 0x72 | 0x73, ..] => count = count.wrapping_add(1),
@@ -579,6 +655,9 @@ fn halvings(code: &[u8]) -> usize {
 
 /// Whether a register is compared with zero or one.
 fn tests_tag(code: &[u8]) -> bool {
+    if WRITES_AARCH64 {
+        return compares_with_a_bit(code);
+    }
     for index in 0..code.len() {
         match code[index..] {
             [0x80 | 0x83, 0xF8..=0xFF, 0 | 1, ..] | [0x84 | 0x85, 0xC0..=0xFF, ..] => return true,
@@ -591,6 +670,10 @@ fn tests_tag(code: &[u8]) -> bool {
 /// How often `jmp rax` follows the sum of a table's address and an offset.
 fn tables(code: &[u8]) -> usize {
     let mut count = 0usize;
+    if WRITES_AARCH64 {
+        // `br x16`, after `adr` and the sum of the table's address and four times the case.
+        return words(code).iter().filter(|it| **it == 0xD61F_0200).count();
+    }
     for index in 0..code.len() {
         if let [0x49, 0x03, 0xC3, 0xFF, 0xE0, ..] = code[index..] {
             count = count.wrapping_add(1);
@@ -601,6 +684,18 @@ fn tables(code: &[u8]) -> usize {
 
 /// Whether `ret` comes before `call r10`.
 fn returns_first(code: &[u8]) -> bool {
+    if WRITES_AARCH64 {
+        for it in words(code).iter() {
+            // `ret`, or a `blr`.
+            if *it == 0xD65F_03C0 {
+                return true;
+            }
+            if *it & 0xFFFF_FC1F == 0xD63F_0000 {
+                return false;
+            }
+        }
+        return false;
+    }
     for index in 0..code.len() {
         match code[index..] {
             [0xC3, ..] => return true,
@@ -690,7 +785,7 @@ fn many_joins_take_little_time() {
 
     // It is still built again, which folds the mask into the constant.
     code.truncate(200);
-    assert!(!code.contains(&(MASK as u8)));
+    assert!(!holds(&code, MASK as u8));
 }
 
 #[test]
@@ -707,7 +802,7 @@ fn a_way_around_a_test_folds_what_it_knows() {
         from_mir(&optional_constant()),
         from_code(&optional_constant()),
     ] {
-        assert!(!code.contains(&(MASK as u8)) && code.contains(&0x6F));
+        assert!(!holds(&code, MASK as u8) && holds(&code, 0x6F));
     }
 }
 
@@ -717,7 +812,7 @@ fn a_jump_over_a_dead_end_keeps_what_it_knows() {
         from_mir(&set_before_a_dead_end()),
         from_code(&set_before_a_dead_end()),
     ] {
-        assert!(!code.contains(&(MASK as u8)) && code.contains(&0x6F));
+        assert!(!holds(&code, MASK as u8) && holds(&code, 0x6F));
     }
 }
 
@@ -728,8 +823,8 @@ fn the_length_of_a_range_is_known() {
             from_mir(&is_shorter_than(length)),
             from_code(&is_shorter_than(length)),
         ] {
-            assert!(code.contains(&0x6F) == is_shorter);
-            assert!(code.contains(&(MASK as u8)) != is_shorter);
+            assert!(holds(&code, 0x6F) == is_shorter);
+            assert!(holds(&code, MASK as u8) != is_shorter);
         }
     }
 }

@@ -1,0 +1,791 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's Linux is as the runtime needs.
+--
+-- This is x86-64's file on AArch64: the number is in `x8`, the arguments in `x0` to `x5`, and the
+-- kernel is entered by `svc`, `udf`, or `brk`.
+
+use A64.State as M
+from A64.State use nzcv_number
+use A64.Step as Model
+use A64Native.Running
+from A64Native.Running use processor_of
+from A64Processor.Chip use a64_chip
+from A64Small.Machine64 use IsTarget
+from A64Processor.Instruction use MayRun
+use A64Processor.Registers as Processor
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Register, Sp, Syscall, Undefined, Zr, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30
+from Rattle.a64_assembler.specs.Instructions use Breakpoint, Instruction
+from Rattle.a64_assembler.specs.Encoding use encode, encode_word
+from Rattle.linux.specs.Lemmas.Clock use
+    Clock, HasReadClock, ResumesIf, ResumesIn, clock_service, is_at_clock, service_in
+from Rattle.linux.specs.Lemmas.Listed use has_known_flags, list_service
+from Rattle.linux.specs.Lemmas.Operands use
+    by_its_row, for_rows, is_clear, is_transfer_of, service_for, was_asked, arguments_of, itself, operands_of
+use Rattle.linux.specs.Lemmas.Services
+use Rattle.linux.specs.Lemmas.Operands as Operands
+from RattleLists.Cases use both_true, both_true as and_right
+from RattleLinux.Calls use command_index
+from RattleLinux.SystemCalls use command_of, has_command, padded, passes_test
+from Rattle.runtime.specs.Calls use routine_of
+from Rattle.runtime.specs.Object use ignore_action
+from Rattle.runtime_theory.specs.Lemmas.Words use sign_of
+from Rattle.runtime_theory.specs.Linux use
+    HasClock, IsAt, IsLinux, Means, aapcs_saved, survives_call, to_advise, to_claim_stack, to_clone,
+    to_discard, to_end_thread, to_exit, to_map, to_map_stack, to_read_limit, to_read_memory,
+    to_remap, to_transfer, to_unmap, to_use_list, to_wait, to_wake, to_yield
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind, find, is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLinux.Proofs use
+    Indirect, Row, by_attribute, by_header, by_list, indirect_row, rows
+from RattleLinux.Vectored use at_cursor, at_offset, with_flags
+from RattleLists.Cases use by_test as by_bool
+from RattleThreads.Kernel use Kernel, Service, ends_process, sets_up
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleLanguage.Syntax use i32, i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Machine use code_bytes
+from Rattle.x86_processor.specs.Instruction use registers_of
+from X86User.Linux.Execve.Loaded use ProcessImage, ProcessImage-rsp
+from X86.Base.Bits use toNat
+use X86.Base.Table
+use X86.State.Regs
+use X86.Std.BitVec
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub linux_kernel : (abi : Running.Abi a64_chip)
+    → Clock
+    → Image
+    → Kernel (processor_of a64_chip abi)
+linux_kernel _ clock image = record {
+  service_at = service_in clock image;
+  Resumes = ResumesIn clock image;
+  Forks = Services.Forks;
+}
+
+-- ## The bytes at an instruction
+
+has_front : (image : Image) (start : ℕ) (front rest : List ℕ)
+    → ((i : ℕ)
+        → i < length (front ++ rest)
+        → (image.bytes (start + i) ≡ some (get_or (front ++ rest) i 0))
+          × (in_range image.code (start + i) ≡ true))
+    → Services.has_code image start front ≡ true
+has_front _ _ [] _ _ = refl
+has_front image start (_ ∷ front) rest has =
+    let first = rw (add-zero start) at (has 0 omega) in
+    rw (first.1, first.0)
+      (grind_qf only (
+        has_front image (start + 1) front rest λ i inside.
+          let same : start + suc i ≡ start + 1 + i = omega in
+          rw same at (has (suc i) (omega only inside))))
+
+append_nil : (l : List ℕ) → l ++ [] ≡ l
+append_nil [] = refl
+append_nil (first ∷ rest) = λ i. first ∷ append_nil rest i
+
+of_byte : (byte : Option ℕ) (code : Bool) (b : ℕ)
+    → code && elim byte [ some n ↦ eqb n b | none ↦ false ] ≡ true
+    → byte ≡ some b
+of_byte (some n) _ b has =
+    let same : n ≡ b = grind_qf only has in
+    λ i. some (same i)
+of_byte none _ _ has = absurd (grind_qf only has)
+
+byte_of : (image : Image) (address b : ℕ)
+    → Services.has_byte image address b ≡ true
+    → image.bytes address ≡ some b
+byte_of image address b = of_byte (image.bytes address) (in_range image.code address) b
+
+another : (byte : Option ℕ) (code : Bool) (b other : ℕ)
+    → code && elim byte [ some n ↦ eqb n b | none ↦ false ] ≡ true
+    → eqb b other ≡ false
+    → code && elim byte [ some n ↦ eqb n other | none ↦ false ] ≡ false
+another (some _) _ _ _ has differs = grind_qf only (has, differs)
+another none _ _ _ has _ = absurd (grind_qf only has)
+
+-- A byte of the code is one number.
+not_byte : (image : Image) (address b other : ℕ)
+    → Services.has_byte image address b ≡ true
+    → eqb b other ≡ false
+    → Services.has_byte image address other ≡ false
+not_byte image address =
+    another (image.bytes address) (in_range image.code address)
+
+parts : (image : Image) (start : ℕ) (a b c d : ℕ)
+    → Services.has_code image start [ a, b, c, d ] ≡ true
+    → (Services.has_byte image start a ≡ true)
+      × (Services.has_byte image (start + 1) b ≡ true)
+      × (Services.has_byte image (start + 1 + 1) c ≡ true)
+      × (Services.has_byte image (start + 1 + 1 + 1) d ≡ true)
+parts _ _ _ _ _ _ has = (grind_qf only has, grind_qf only has, grind_qf only has, grind_qf only has)
+
+has_instruction : {image : Image} {i : Instruction} {pc : ℕ} (it : IsAt image i pc)
+    (bytes : List ℕ)
+    → encode i ≡ bytes
+    → (Services.has_code image pc bytes ≡ true) × (it.next ≡ pc + length bytes)
+has_instruction {image = image} {pc = pc} it bytes is_encoding =
+    let text = rw is_encoding at it.is.has_text in
+    let empty : bytes ++ [] ≡ bytes = append_nil bytes in
+    (has_front image pc bytes [] (λ i inside.
+        let small : i < length bytes = rw empty at inside in
+        rw empty (it.has_code _ _ (text.byte i small))),
+      rw is_encoding at it.is.ends)
+
+encode-Syscall : encode Syscall ≡ Services.svc_bytes
+unfolding encode encode_word
+encode-Syscall = refl
+
+encode-Undefined : encode Undefined ≡ Services.udf_bytes
+unfolding encode encode_word
+encode-Undefined = refl
+
+-- `svc` starts with 1, `udf` and `brk` with 0, and `udf` has a zero where `brk` has 0x20.
+not_svc : (image : Image) (pc : ℕ)
+    → Services.has_byte image pc 0 ≡ true
+    → Services.has_code image pc Services.svc_bytes ≡ false
+not_svc image pc has =
+    let no = not_byte image pc 0 1 has refl in grind_qf only no
+
+not_udf : (image : Image) (pc : ℕ)
+    → Services.has_byte image (pc + 1 + 1) 0x20 ≡ true
+    → Services.has_code image pc Services.udf_bytes ≡ false
+not_udf image pc has =
+    let no = not_byte image (pc + 1 + 1) 0x20 0 has refl in grind_qf only no
+
+decode_svc : Model.decode 0xD4000001 ≡ some Syscall
+unfolding A64.Insn.Atomic.first
+decode_svc = refl
+
+decode_udf : Model.decode 0 ≡ some Undefined
+unfolding A64.Insn.Atomic.first
+decode_udf = refl
+
+decode_brk : Model.decode 0xD4200000 ≡ some Breakpoint
+unfolding A64.Insn.Atomic.first
+decode_brk = refl
+
+abbrev IsAtCall : Image → Processor.Registers → Type 0
+IsAtCall image registers =
+    (call : Option Service) → Services.service_with image registers call ≡ call
+
+-- These also keep the table out of a search.
+with_any_call : (image : Image) (registers : Processor.Registers) {found : Option Service}
+    → ((call : Option Service) → Services.service_with image registers call ≡ found)
+    → Services.service_with image registers (Services.checked_call image registers) ≡ found
+with_any_call image registers holds = holds (Services.checked_call image registers)
+
+-- ## The call that the number and the arguments name
+
+abbrev look : List (ℕ × Option Service) → ℕ → Option Service
+look table number = bind (find (λ (it : ℕ × Option Service). eqb it.0 number) table) λ it. it.1
+
+abbrev service_named : (value : Regs.Gpr → ℕ) → Option Service
+service_named value = look (Services.services value) (value Regs.x8)
+
+abbrev has_key : List ℕ → ℕ → Bool
+has_key [] _ = false
+has_key (first ∷ rest) number = eqb first number || has_key rest number
+
+has_key_parts : (front back : List ℕ) (number : ℕ)
+    → has_key (front ++ back) number ≡ false
+    → (has_key front number ≡ false) × (has_key back number ≡ false)
+has_key_parts [] _ _ none_has = (refl, none_has)
+has_key_parts (first ∷ front) back number none_has =
+    let differs : eqb first number ≡ false = grind_qf only none_has in
+    let later = has_key_parts front back number (grind_qf only none_has) in
+    (rw (differs, later.0), later.1)
+
+past : (front back : List (ℕ × Option Service)) (number : ℕ)
+    → has_key (map (λ (it : ℕ × Option Service). it.0) front) number ≡ false
+    → look (front ++ back) number ≡ look back number
+past [] _ _ _ = refl
+past (first ∷ front) back number none_has =
+    let differs : eqb first.0 number ≡ false = grind_qf only none_has in
+    rw differs (past front back number (grind_qf only none_has))
+
+in_numbers : (value : Regs.Gpr → ℕ) (table : List (ℕ × ℕ)) (number own : ℕ)
+    → bind (find (λ (it : ℕ × ℕ). eqb it.0 number) table) (λ it. some it.1) ≡ some own
+    → look
+        (map
+          (λ (it : ℕ × ℕ). (it.0, Services.row_service value it.1 (Services.is_probe value it.0)))
+          table)
+        number
+      ≡ Services.row_service value own (Services.is_probe value number)
+in_numbers _ [] _ own never = absurd (none-ne-some own never)
+in_numbers value (first ∷ rest) number own found =
+    by_bool (eqb first.0 number)
+      (λ same.
+        let at_first : first.0 ≡ number = grind_qf only same in
+        let is_own : first.1 ≡ own = some-injective first.1 own (rw same at found) in
+        rw same λ i. Services.row_service value (is_own i) (Services.is_probe value (at_first i)))
+      λ differs. rw differs (in_numbers value rest number own (rw differs at found))
+
+abbrev own_keys : List ℕ
+own_keys = map (λ (it : ℕ × Option Service). it.0) (Services.own_services λ _. 0)
+
+abbrev list_keys : List ℕ
+list_keys = map (λ (it : ℕ × Option Service). it.0) (Services.list_services λ _. 0)
+
+abbrev is_reached : Row → Bool
+is_reached row =
+    not (leb (routine_of row.name).2 1)
+    || not (has_key (own_keys ++ list_keys) (routine_of row.name).0)
+
+-- `Operands.by_its_row`, over the rows that are passed on.
+matched : (seen wanted : Bool) → cond wanted seen (not seen) ≡ true → seen ≡ wanted
+matched true true _ = refl
+matched false false _ = refl
+matched true false holds = absurd (grind_qf only holds)
+matched false true holds = absurd (grind_qf only holds)
+
+by_passed_row : (word : ℕ → ℕ) {row : Row} (service : Service)
+    → row ∈ rows
+    → leb (routine_of row.name).2 1 ≡ true
+    → Operands.service_for row word ≡ some service
+    → Operands.service_among word Services.passed row.number ≡ some service
+by_passed_row word {row} service member form found =
+    let arguments = λ (it : Row). arguments_of itself (operands_of itself it word λ _. 0) in
+    let lows = Operands.lows_in word in
+    let apart = (was_asked row word service found).0 in
+    let passes = (and_right (Operands.is_apart row word) _ apart).1 in
+    let starts =
+      for_rows member (Operands.is_commanded lows)
+        (λ it. has_command (it.name, it.call) (arguments it)) refl
+      ∙ (both_true _ (passes_test (row.name, row.call) (padded (arguments row))) passes).0 in
+    let (rest, is_split) =
+      Operands.with_command (command_index row.call) (command_of row.name) lows starts in
+    let is_wanted =
+      matched (Operands.sees_null row.number (map word [ 0, 1, 2, 3, 4, 5 ]))
+        (Operands.wants_null row) (Operands.was_addressed word member apart) in
+    let searched = for_rows member
+          (λ it. cond (Services.is_passed it)
+            (find
+              (Operands.is_chosen_by word it.number
+                (Operands.with_tail (command_index it.call) lows (command_of it.name ++ rest))
+                (Operands.wants_null it))
+              Services.passed)
+            (some it))
+          (λ it. some it) refl in
+    let is_passed : Services.is_passed row ≡ true = form in
+    let is_it : find (Operands.is_chosen word row.number lows) Services.passed ≡ some row =
+      (λ i. find (Operands.is_chosen_by word row.number (is_split i) (is_wanted i))
+          Services.passed)
+      ∙ sym (rw is_passed refl)
+      ∙ searched in
+    ap (λ (chosen : Option Row). bind chosen λ it. Operands.service_for it word) is_it ∙ found
+
+-- A row's number is no number of the runtime's own calls.
+reaches_row : (value : Regs.Gpr → ℕ) {row : Row}
+    → row ∈ rows
+    → leb (routine_of row.name).2 1 ≡ true
+    → look (Services.services value) (routine_of row.name).0
+      ≡ Services.row_service value row.number (Services.is_probe value (routine_of row.name).0)
+reaches_row value {row} member made =
+    let holds : is_reached row ≡ true = for_rows member is_reached (λ _. true) refl in
+    let number = (routine_of row.name).0 in
+    let is_new : has_key (own_keys ++ list_keys) number ≡ false = grind_qf only (holds, made) in
+    let split = has_key_parts own_keys list_keys number is_new in
+    past (Services.own_services value)
+      (Services.list_services value
+        ++ map
+            (λ (it : ℕ × ℕ).
+              (it.0, Services.row_service value it.1 (Services.is_probe value it.0)))
+            Services.numbers)
+      number split.0
+    ∙ past (Services.list_services value)
+        (map
+          (λ (it : ℕ × ℕ). (it.0, Services.row_service value it.1 (Services.is_probe value it.0)))
+          Services.numbers)
+        number split.1
+    ∙ in_numbers value Services.numbers number row.number (Services.translated member made)
+
+value_at : (value : Regs.Gpr → ℕ) (names : List Regs.Gpr) (i : ℕ)
+    → value (get_or names i Regs.x5) ≡ get_or (map value names) i (value Regs.x5)
+value_at _ [] _ = refl
+value_at _ (_ ∷ _) zero = refl
+value_at value (_ ∷ rest) (suc i) = value_at value rest i
+
+-- This keeps the table of calls out of a later search.
+by_number : (value : Regs.Gpr → ℕ) {number : ℕ} {found : Option Service}
+    → value Regs.x8 ≡ number
+    → look (Services.services value) number ≡ found
+    → service_named value ≡ found
+by_number value is_number is_found = ap (look (Services.services value)) is_number ∙ is_found
+
+is_list_service : (value : Regs.Gpr → ℕ) (call : Indirect)
+    → look (Services.services value) (routine_of (indirect_row call).name).0
+      ≡ list_service call λ i. value (Services.argument_register i)
+is_list_service _ (by_list (true, at_cursor)) = refl
+is_list_service _ (by_list (false, at_cursor)) = refl
+is_list_service _ (by_list (true, at_offset)) = refl
+is_list_service _ (by_list (false, at_offset)) = refl
+is_list_service _ (by_list (true, with_flags)) = refl
+is_list_service _ (by_list (false, with_flags)) = refl
+is_list_service _ (by_header true) = refl
+is_list_service _ (by_header false) = refl
+is_list_service _ (by_attribute true) = refl
+is_list_service _ (by_attribute false) = refl
+
+same_word_at : (i : ℕ) {xs ys : List ℕ} → xs ≡ ys → Path ℕ (get_or xs i 0) (get_or ys i 0)
+same_word_at i = ap λ words. get_or words i 0
+
+is_service : (value : Regs.Gpr → ℕ) {words : List ℕ} {service : Service}
+    → Means words service
+    → take
+        (length words)
+        (map value [ Regs.x8, Regs.x0, Regs.x1, Regs.x2, Regs.x3, Regs.x4, Regs.x5 ])
+      ≡ words
+    → service_named value ≡ some service
+is_service value (to_transfer {row} member made found) names =
+    let word = λ (i : ℕ). value (Services.argument_register i) in
+    let serves =
+      ap (service_for row) (fun_ext (value_at value [ Regs.x0, Regs.x1, Regs.x2, Regs.x3, Regs.x4 ]))
+      ∙ ap (λ (all : List ℕ). service_for row λ i. get_or (take 5 (drop 1 all)) i (get_or all 6 0))
+          names
+      ∙ found in
+    let form : leb (routine_of row.name).2 1 ≡ true = (grind_qf only made.1) in
+    let is_number : value Regs.x8 ≡ (routine_of row.name).0 = same_word_at 0 names ∙ sym made.0 in
+    by_number value is_number (
+      reaches_row value member form
+      ∙ ap (Services.row_service value row.number)
+          (Services.row_is_no_probe value member (was_asked row word _ serves).0)
+      ∙ by_passed_row word _ member form serves)
+is_service value (to_use_list call made found) names =
+    let is_number : value Regs.x8 ≡ (routine_of (indirect_row call).name).0 =
+      same_word_at 0 names ∙ sym made.0 in
+    by_number value is_number (
+      is_list_service value call
+      ∙ ap (list_service call) (fun_ext (value_at value [ Regs.x0, Regs.x1, Regs.x2, Regs.x3, Regs.x4 ]))
+      ∙ ap (λ (all : List ℕ). list_service call λ i. get_or (take 5 (drop 1 all)) i (get_or all 6 0))
+          names
+      ∙ found)
+is_service value (to_map has_size is_small) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names,
+        same_word_at 6 names)
+      (grind_qf only (has_size, is_small)))
+is_service value (to_map_stack has_size is_small) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names,
+        same_word_at 6 names)
+      (grind_qf only (has_size, is_small)))
+is_service value (to_unmap is_aligned has_size) names =
+    by_number value (same_word_at 0 names)
+      (rw (same_word_at 1 names, same_word_at 2 names) (grind_qf only (is_aligned, has_size)))
+is_service value (to_advise is_page has_size is_advice) names =
+    by_number value (same_word_at 0 names) (
+      rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names)
+        (grind_qf only (is_page, has_size, is_advice)))
+is_service value (to_discard is_aligned has_size) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names)
+      (grind_qf only (is_aligned, has_size)))
+is_service value (to_remap grows) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names)
+      (grind_qf only grows))
+is_service value (to_clone has_stack) names =
+    by_number value (same_word_at 0 names)
+      (rw (same_word_at 1 names, same_word_at 2 names) (grind_qf only has_stack))
+is_service value (to_read_limit has_place) names =
+    by_number value (same_word_at 0 names)
+      (rw (same_word_at 1 names, same_word_at 2 names) (grind_qf only has_place))
+is_service value (to_read_memory has_place) names =
+    by_number value (same_word_at 0 names) (rw (same_word_at 1 names) (grind_qf only has_place))
+is_service value (to_claim_stack has_place) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names)
+      (grind_qf only has_place))
+is_service value to_end_thread names = by_number value (same_word_at 0 names) refl
+is_service value (to_wait is_small) names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names)
+      (grind_qf only is_small))
+is_service value to_yield names = by_number value (same_word_at 0 names) refl
+is_service value (to_wake is_small) names =
+    by_number value (same_word_at 0 names) (
+      rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names)
+        (grind_qf only is_small))
+is_service value to_exit names = by_number value (same_word_at 0 names) (rw (same_word_at 1 names))
+
+is_setting_up : (value : Regs.Gpr → ℕ) (action : ℕ)
+    → 0 < action
+    → map value [ Regs.x8, Regs.x0, Regs.x1, Regs.x2, Regs.x3 ] ≡ [ 134, 13, action, 0, 8 ]
+    → service_named value ≡ some (sets_up (range action 32))
+is_setting_up value _ is_above names = by_number value (same_word_at 0 names) (
+    rw (same_word_at 1 names, same_word_at 2 names, same_word_at 3 names, same_word_at 4 names)
+      (grind_qf only is_above))
+
+needs_no_settings : {words : List ℕ} {service : Service} (image : Image)
+    → Means words service
+    → Services.has_settings image service ≡ true
+needs_no_settings image (to_transfer {row} {a} {b} {c} {d} {e} {f} {service} _ _ found) =
+    ap (Services.has_settings image)
+      (sym (is_transfer_of row (λ i. get_or [ a, b, c, d, e ] i f) service found))
+needs_no_settings {service} image (to_use_list {a} {b} {c} {d} {e} {f} call _ found) =
+    let word = λ (i : ℕ). get_or [ a, b, c, d, e ] i f in
+    ap (Services.has_settings image) (
+      sym
+        (only_if_found (is_clear (indirect_row call) word && has_known_flags call word) _ found).1)
+needs_no_settings _ _ = refl
+
+is_checked : {service : Service} (image : Image) (registers : Processor.Registers)
+    → Services.service_of_call registers ≡ some service
+    → Services.has_settings image service ≡ true
+    → Services.checked_call image registers ≡ some service
+is_checked image _ is_named passes =
+    ap (λ found. bind found λ service. only_if (Services.has_settings image service) service)
+      is_named
+    ∙ rw passes
+
+-- ## The kernel
+
+keeps_register : {before after : Processor.Registers}
+    → ((g : Regs.Gpr) → ¬ (g ≡ Regs.x0)
+        → Services.register after g ≡ Services.register before g)
+    → after.sp ≡ before.sp
+    → (r : Register) → survives_call r ≡ true
+    → a64_chip.register after r ≡ a64_chip.register before r
+unfolding X86.State.Regs.Gpr-number
+keeps_register _ _ X0 survives = cc only survives
+keeps_register kept _ X1 _ = kept Regs.x1 cc
+keeps_register kept _ X2 _ = kept Regs.x2 cc
+keeps_register kept _ X3 _ = kept Regs.x3 cc
+keeps_register kept _ X4 _ = kept Regs.x4 cc
+keeps_register kept _ X5 _ = kept Regs.x5 cc
+keeps_register kept _ X6 _ = kept Regs.x6 cc
+keeps_register kept _ X7 _ = kept Regs.x7 cc
+keeps_register kept _ X8 _ = kept Regs.x8 cc
+keeps_register kept _ X9 _ = kept Regs.x9 cc
+keeps_register kept _ X10 _ = kept Regs.x10 cc
+keeps_register kept _ X11 _ = kept Regs.x11 cc
+keeps_register kept _ X12 _ = kept Regs.x12 cc
+keeps_register kept _ X13 _ = kept Regs.x13 cc
+keeps_register kept _ X14 _ = kept Regs.x14 cc
+keeps_register kept _ X15 _ = kept Regs.x15 cc
+keeps_register kept _ X16 _ = kept Regs.x16 cc
+keeps_register kept _ X17 _ = kept Regs.x17 cc
+keeps_register kept _ X18 _ = kept Regs.x18 cc
+keeps_register kept _ X19 _ = kept Regs.x19 cc
+keeps_register kept _ X20 _ = kept Regs.x20 cc
+keeps_register kept _ X21 _ = kept Regs.x21 cc
+keeps_register kept _ X22 _ = kept Regs.x22 cc
+keeps_register kept _ X23 _ = kept Regs.x23 cc
+keeps_register kept _ X24 _ = kept Regs.x24 cc
+keeps_register kept _ X25 _ = kept Regs.x25 cc
+keeps_register kept _ X26 _ = kept Regs.x26 cc
+keeps_register kept _ X27 _ = kept Regs.x27 cc
+keeps_register kept _ X28 _ = kept Regs.x28 cc
+keeps_register kept _ X29 _ = kept Regs.x29 cc
+keeps_register kept _ X30 _ = kept Regs.x30 cc
+keeps_register _ stack Sp _ = stack
+keeps_register _ _ Zr _ = refl
+
+pub stack_pointer : (process : ProcessImage)
+    → a64_chip.register (registers_of process.regs) Sp ≡ ProcessImage-rsp process
+unfolding ProcessImage-rsp
+stack_pointer _ = refl
+
+abbrev plain_kernel : (abi : Running.Abi a64_chip)
+    → Image
+    → Kernel (processor_of a64_chip abi)
+plain_kernel _ image = record {
+  service_at = Services.service_at image;
+  Resumes = Services.Resumes;
+  Forks = Services.Forks;
+}
+
+-- An instruction that the processor may run doesn't enter the kernel.
+runs_on : (image : Image) (rights : Rights) (cpu : Cpu Processor.Registers)
+    → MayRun image rights cpu
+    → Services.is_kernel_entry image cpu.registers.pc ≡ false
+runs_on image _ cpu may_run =
+    let pc = cpu.registers.pc in
+    let svc = Services.has_code image pc Services.svc_bytes in
+    let udf = Services.has_code image pc Services.udf_bytes in
+    let brk = Services.has_code image pc Services.brk_bytes in
+    let no_svc : svc ≡ false = by_bool svc (λ has. absurd (traps svc_word 1 0 0 0xD4 refl has))
+      (λ no. no) in
+    let no_udf : udf ≡ false = by_bool udf (λ has. absurd (traps udf_word 0 0 0 0 refl has))
+      (λ no. no) in
+    let no_brk : brk ≡ false = by_bool brk (λ has. absurd (traps brk_word 0 0 0x20 0xD4 refl has))
+      (λ no. no) in
+    rw (no_svc, no_udf, no_brk)
+  where
+    Traps : ℕ → Type 0
+    Traps word = (instruction : Instruction) → Model.decode word ≡ some instruction
+      → (after : M.State) → Model.exec instruction (Processor.state_of cpu) ≡ M.stepped after → ⊥
+
+    svc_word : Traps 0xD4000001
+    svc_word instruction decodes after steps =
+        let same : Syscall ≡ instruction = some-injective Syscall instruction (sym decode_svc ∙ decodes) in
+        cc only (rw (sym same) at steps)
+
+    udf_word : Traps 0
+    udf_word instruction decodes after steps =
+        let same : Undefined ≡ instruction = some-injective Undefined instruction (sym decode_udf ∙ decodes) in
+        cc only (rw (sym same) at steps)
+
+    brk_word : Traps 0xD4200000
+    brk_word instruction decodes after steps =
+        let same : Breakpoint ≡ instruction = some-injective Breakpoint instruction (sym decode_brk ∙ decodes) in
+        cc only (rw (sym same) at steps)
+
+    traps : {word : ℕ} → Traps word → (a b c d : ℕ)
+        → word ≡ a + 256 * b + 65536 * c + 16777216 * d
+        → Services.has_code image cpu.registers.pc [ a, b, c, d ] ≡ true
+        → ⊥
+    traps {word} kind a b c d is_sum has =
+        let pc = cpu.registers.pc in
+        let fetched = may_run.fetches in
+        let (first, second, third, fourth) = parts image pc a b c d has in
+        let two : pc + 1 + 1 ≡ pc + 2 = omega in
+        let three : pc + 1 + 1 + 1 ≡ pc + 3 = omega in
+        let at0 : fetched.byte0 ≡ a =
+          some-injective _ _ (sym fetched.has0 ∙ byte_of image pc a first) in
+        let at1 : fetched.byte1 ≡ b =
+          some-injective _ _ (sym fetched.has1 ∙ byte_of image (pc + 1) b second) in
+        let at2 : fetched.byte2 ≡ c =
+          some-injective _ _ (sym fetched.has2 ∙ byte_of image (pc + 2) c (rw two at third)) in
+        let at3 : fetched.byte3 ≡ d =
+          some-injective _ _ (sym fetched.has3 ∙ byte_of image (pc + 3) d (rw three at fourth)) in
+        let is_word : may_run.word ≡ word = omega only (fetched.is_word, at0, at1, at2, at3, is_sum) in
+        kind may_run.instruction (rw is_word at may_run.decodes) may_run.after may_run.steps
+
+-- An instruction that the image holds is below 2 ^ 48.
+below : {image : Image} {i : Instruction} {pc : ℕ} → IsAt image i pc → pc < 2 ^ 48
+below it =
+    let top = it.is.has_text.in_user_space in
+    omega only top
+
+plain_is_linux : (abi : Running.Abi a64_chip) (image : Image)
+    → IsLinux a64_chip abi (plain_kernel abi image) image
+unfolding Services.service_at replicate X86.State.Regs.Gpr-number
+plain_is_linux _ image = record {
+  is_not_run = λ rights cpu may_run.
+      Services.no_service image cpu.registers (runs_on image rights cpu may_run);
+  panics = λ registers pc trap is_at.
+      let has = (has_instruction trap Services.udf_bytes encode-Undefined).0 in
+      let no = not_svc image pc (parts image pc 0 0 0 0 has).0 in
+      let top = below trap in
+      let small : registers.pc < 2 ^ 48 = omega only (is_at, top) in
+      let here : registers.pc ≡ pc = is_at in
+      let is_call : Services.service_at image registers ≡ some (ends_process panicked) =
+        with_any_call image registers λ _. rw (here, no, has) in
+      is_call;
+  overflows = λ registers pc linked has_code text is_at _.
+      let has : Services.has_code image pc Services.brk_bytes ≡ true =
+        has_front image pc Services.brk_bytes Services.udf_bytes λ i inside.
+          has_code _ _ (text.byte i inside) in
+      let next : Services.has_code image (pc + 4) Services.udf_bytes ≡ true =
+        has_front image (pc + 4) Services.udf_bytes [] λ i inside.
+          let small : i < 4 = omega only inside in
+          let same : pc + (4 + i) ≡ pc + 4 + i = omega in
+          let it = has_code _ _ (text.byte (4 + i) (omega only small)) in
+          rw same at (rw (udf_after i small) at it) in
+      let four = parts image pc 0 0 0x20 0xD4 has in
+      let no_svc = not_svc image pc four.0 in
+      let no_udf = not_udf image pc four.2 in
+      let top = text.in_user_space in
+      let small : registers.pc < 2 ^ 48 = omega only (top, is_at) in
+      let here : registers.pc ≡ pc = is_at in
+      let is_call : Services.service_at image registers ≡ some (ends_process overflowed) =
+        with_any_call image registers λ _. rw (here, no_svc, no_udf, has, next) in
+      is_call;
+  serves = λ registers pc words service call is_at names means.
+      let has = (has_instruction call Services.svc_bytes encode-Syscall).0 in
+      let top = below call in
+      let small : registers.pc < 2 ^ 48 = omega only (is_at, top) in
+      let here : registers.pc ≡ pc = is_at in
+      let at_svc : IsAtCall image registers = λ _. rw (here, has) in
+      let value = Services.register registers in
+      let named : take
+          (length words)
+          (map value [ Regs.x8, Regs.x0, Regs.x1, Regs.x2, Regs.x3, Regs.x4, Regs.x5 ])
+          ≡ words =
+        ap (take (length words)) (arguments_of registers) ∙ names in
+      let is_call : Services.service_at image registers ≡ some service =
+        at_svc (Services.checked_call image registers)
+        ∙ (is_checked image registers (is_service value means named)
+            (needs_no_settings image means)) in
+      is_call;
+  ignores = λ registers pc action linked call is_at names is_above has_code text.
+      let has = (has_instruction call Services.svc_bytes encode-Syscall).0 in
+      let top = below call in
+      let small : registers.pc < 2 ^ 48 = omega only (is_at, top) in
+      let here : registers.pc ≡ pc = is_at in
+      let at_svc : IsAtCall image registers = λ _. rw (here, has) in
+      let value = Services.register registers in
+      let named : map value [ Regs.x8, Regs.x0, Regs.x1, Regs.x2, Regs.x3 ]
+          ≡ [ 134, 13, action, 0, 8 ] =
+        ap (take 5) (arguments_of registers) ∙ names in
+      let is_call : Services.service_at image registers
+          ≡ some (sets_up (range action 32)) =
+        at_svc (Services.checked_call image registers)
+        ∙ (is_checked image registers (is_setting_up value action is_above named)
+            (has_front image action [ 1, 0, 0, 0, 0, 0, 0, 0 ] (drop 8 ignore_action.bytes)
+              λ i inside. has_code _ _ (text.byte i inside))) in
+      is_call;
+  resumes = λ before after pc result call is_at resumed.
+      let top = below call in
+      let small : before.pc < 2 ^ 48 = omega only (is_at, top) in
+      let next = resumed.is_next in
+      let from : before.pc ≡ pc = is_at in
+      let ends = (has_instruction call Services.svc_bytes encode-Syscall).1 in
+      (omega only (next, from, ends),
+        resumed.has_result,
+        keeps_register {before = before} {after = after} resumed.keeps_others resumed.keeps_stack);
+  forks = λ parent child pc call is_at forked.
+      let top = below call in
+      let small : parent.pc < 2 ^ 48 = omega only (is_at, top) in
+      let next = forked.is_next in
+      let from : parent.pc ≡ pc = is_at in
+      let ends = (has_instruction call Services.svc_bytes encode-Syscall).1 in
+      let zero : from_bits i64 (child.x 0) ≡ pos 0 =
+        forked.has_result in
+      (omega only (next, from, ends),
+        (sign_of _ (child.x_small 0) (pos 0) zero).0,
+        (forked.keeps_others Regs.x1 cc,
+          forked.keeps_others Regs.x2 cc,
+          forked.keeps_others Regs.x4 cc,
+          forked.keeps_others Regs.x5 cc));
+}
+  where
+    arguments_of : (registers : Processor.Registers)
+        → map (Services.register registers)
+            [ Regs.x8, Regs.x0, Regs.x1, Regs.x2, Regs.x3, Regs.x4, Regs.x5 ]
+          ≡ map (a64_chip.register registers) [ X8, X0, X1, X2, X3, X4, X5 ]
+    arguments_of _ = refl
+
+    udf_after : (i : ℕ) → i < 4
+        → get_or (Services.brk_bytes ++ Services.udf_bytes) (4 + i) 0
+          ≡ get_or (Services.udf_bytes ++ []) i 0
+    udf_after zero _ = refl
+    udf_after (suc zero) _ = refl
+    udf_after (suc (suc zero)) _ = refl
+    udf_after (suc (suc (suc zero))) _ = refl
+    udf_after (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+runs_elsewhere : (clock : Clock) (image : Image) (rights : Rights) (cpu : Cpu Processor.Registers)
+    → MayRun image rights cpu
+    → is_at_clock clock image cpu.registers ≡ false
+runs_elsewhere clock image _ cpu may_run =
+    let fetched = may_run.fetches in
+    let pc = cpu.registers.pc in
+    let is_read : code_bytes image pc ≡ some fetched.byte0 =
+      rw (fetched.first_is_code, fetched.has0) in
+    let nowhere : is_some (code_bytes image cpu.registers.pc) ≡ true = rw is_read in
+    grind_qf only (nowhere)
+
+mod _ (clock : Clock) (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_place : (registers : Processor.Registers)
+      → is_at_clock clock new registers ≡ is_at_clock clock old registers
+  same_place registers =
+      λ i. clock.is_entry registers.pc && not (is_some (same i registers.pc))
+
+  pub same_services_in : service_in clock new ≡ service_in clock old
+  same_services_in = λ i registers.
+      let value = Services.register registers in
+      cond (eqb (registers.pc % 4) 0)
+        (cond (same_place registers i)
+          (clock_service (value Regs.x0) (value Regs.x1) registers.sp
+            (value Regs.x30))
+          (Services.same_services old new same i registers))
+        none
+
+  pub same_resuming : ResumesIn clock new ≡ ResumesIn clock old
+  same_resuming = λ i before. ResumesIf clock (same_place before i) before
+
+mod _ (abi : Running.Abi a64_chip) (clock : Clock) (image : Image) where
+  is_in_code : (registers : Processor.Registers) {pc : ℕ}
+      → registers.pc ≡ pc
+      → pc < 2 ^ 64
+      → {byte : ℕ} → Services.has_byte image pc byte ≡ true
+      → is_at_clock clock image registers ≡ false
+  is_in_code registers {pc} is_at small {byte} has =
+      let in_code : in_range image.code pc ≡ true = grind_qf only has in
+      let is_read : code_bytes image pc ≡ some byte = rw (in_code, byte_of image pc byte has) in
+      let nowhere : is_some (code_bytes image registers.pc) ≡ true = rw (is_at, is_read) in
+      grind_qf only (nowhere)
+
+  aligned_at : (registers : Processor.Registers) {i : Instruction} {pc : ℕ}
+      → IsAt image i pc → registers.pc ≡ pc → eqb (registers.pc % 4) 0 ≡ true
+  aligned_at _ it is_at =
+      let aligned = it.is.is_aligned in
+      rw (is_at, aligned)
+
+  pub model_is_linux : IsLinux a64_chip abi (linux_kernel abi clock image) image
+  model_is_linux =
+      let it = plain_is_linux abi image in
+      let at_call =
+        λ (registers : Processor.Registers) (pc : ℕ) (call : IsAt image Syscall pc)
+            (is_at : registers.pc ≡ pc).
+          let top = below call in
+          is_in_code registers is_at (omega only top) {byte = 1}
+            (parts image pc 1 0 0 0xD4
+              (has_instruction call Services.svc_bytes encode-Syscall).0).0 in
+      record {
+        is_not_run = λ rights cpu may_run.
+            let plain : Services.service_at image cpu.registers ≡ none =
+              it.is_not_run rights cpu may_run in
+            by_bool (eqb (cpu.registers.pc % 4) 0)
+              (λ aligned. rw (aligned, runs_elsewhere clock image rights cpu may_run) plain)
+              λ unaligned. rw unaligned;
+        panics = λ registers pc trap is_at.
+            let has = (has_instruction trap Services.udf_bytes encode-Undefined).0 in
+            let top = below trap in
+            rw (aligned_at registers trap is_at, is_in_code registers is_at (omega only top) {byte = 0}
+                  (parts image pc 0 0 0 0 has).0)
+              (it.panics registers pc trap is_at);
+        overflows = λ registers pc linked has_code text is_at is_aligned.
+            let aligned : eqb (registers.pc % 4) 0 ≡ true = rw (is_at, is_aligned) in
+            let first = rw (add-zero pc) at (has_code _ _ (text.byte 0 omega)) in
+            let top = text.in_user_space in
+            rw (aligned, is_in_code registers is_at (omega only top) {byte = 0} (rw (first.1, first.0)))
+              (it.overflows registers pc linked has_code text is_at is_aligned);
+        serves = λ registers pc words service call is_at names means.
+            rw (aligned_at registers call is_at, at_call registers pc call is_at)
+              (it.serves registers pc words service call is_at names means);
+        ignores = λ registers pc action linked call is_at names is_above has_code text.
+            rw (aligned_at registers call is_at, at_call registers pc call is_at)
+              (it.ignores registers pc action linked call is_at names is_above has_code text);
+        resumes = λ before after pc result call is_at resumed.
+            it.resumes before after pc result call is_at
+              (subst (λ test. ResumesIf clock test before result after)
+                (at_call before pc call is_at) resumed);
+        forks = it.forks;
+      }
+
+  pub model_has_clock :
+      ((address : ℕ)
+        → clock.is_entry address ≡ true
+        → IsTarget address × (is_some (code_bytes image address) ≡ false))
+      → HasClock a64_chip abi (linux_kernel abi clock image) clock
+  unfolding X86.State.Regs.Gpr-number
+  model_has_clock each =
+      let at_clock : (registers : Processor.Registers)
+          → clock.is_entry registers.pc ≡ true
+          → is_at_clock clock image registers ≡ true =
+        λ registers is_entry.
+          let outside : is_some (code_bytes image registers.pc) ≡ false = (each _ is_entry).1 in
+          grind_qf only (is_entry, outside) in
+      record {
+        is_low = λ address is_entry. (each address is_entry).0;
+        serves = λ registers is_entry.
+            let aligned : eqb (registers.pc % 4) 0 ≡ true =
+              grind_qf only ((each registers.pc is_entry).0.1) in
+            rw (aligned, at_clock registers is_entry);
+        returns = λ before after result is_entry resumed.
+            let it : HasReadClock clock before result after =
+              subst (λ test. ResumesIf clock test before result after)
+                (at_clock before is_entry) resumed in
+            (it.is_back, it.has_result, it.keeps_stack, it.keeps_others);
+      }

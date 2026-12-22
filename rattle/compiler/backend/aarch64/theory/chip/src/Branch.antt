@@ -1,0 +1,445 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Control and the rest of the system, on the model and on the small machine: relative jumps and calls,
+-- `adr` and `adrp`, indirect jumps, return, `nop` and `yield`, the thread pointer, and the three that
+-- hand control to the kernel or to a signal handler.
+--
+-- A jump that can run sets `pc` where the small machine says. The target is the instruction's own
+-- address and a distance, the same on both sides, which is the model's `s.pc` and the small machine's
+-- `to - 4`. A call writes `to`, the address that follows it, to x30. A conditional jump goes by the
+-- flags that the core says, so they have to be exact. `svc`, `udf` and `brk` have no run: the small
+-- machine says that they can't execute, and the model hands them over, which `*_traps` states.
+
+use A64.Base as B
+use A64.Insn.Branch as G
+use A64.Registers as R
+use A64.State as M
+from A64.State use Nzcv, State
+use A64.Step as Step
+from A64.Conditions use holds
+from A64Chip.Basics use
+    pc_advance, pc_write_zr, read_zr_eq, shows_advance, shows_write_zr, wf_advance, wf_write_zr
+from A64Chip.IntShift use read_zr_lt
+from A64Chip.Shows use FlagsShown, Runs, Shows, Wf
+from A64Small.Core64 use Core64
+use A64Small.Core64 as C
+use A64Small.Flags64 as F
+use A64Small.Machine64 as Small
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink, Breakpoint, CallIndirect, Condition,
+    JumpIndirect, LoadAddress, LoadPage, Nop, Pause, ReadThreadPointer, Register, Relative, Ret,
+    Syscall, SyscallNamed, Undefined, WriteThreadPointer, X30
+from Rattle.a64_assembler.specs.Loaded use displace, sign_extend as native_sign_extend
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Where a jump goes
+
+-- The distance of the small machine, from the instruction's own address, is the model's.
+pub sign_extend_eq : (a : ℕ) → native_sign_extend 32 a ≡ B.sign_extend 32 a
+unfolding native_sign_extend
+sign_extend_eq a = grind
+
+-- The target, for an instruction that ends at `to`.
+pub target_eq : (offset to : ℕ) (st : State) → to ≡ st.pc + 4
+    → displace (Small.start_of to) offset ≡ G.target_of offset st
+target_eq offset to st pc = grind (sign_extend_eq offset)
+
+-- The target of `adrp`: the page of the instruction, and a distance in pages.
+pub page_eq : (offset to : ℕ) (st : State) → to ≡ st.pc + 4
+    → Small.page_of (Small.start_of to) offset ≡ G.page_target_of offset st
+page_eq offset to st pc = grind
+
+-- The address that a call keeps is the one that follows it.
+pub link_eq : (to : ℕ) (st : State) → to ≡ st.pc + 4 → to < 2 ^ 64 → G.link_of st ≡ to
+link_eq to st pc room = grind
+
+pub target_small : (offset : ℕ) (st : State) → G.target_of offset st < 2 ^ 64
+target_small offset st = grind
+
+pub page_small : (offset : ℕ) (st : State) → G.page_target_of offset st < 2 ^ 64
+page_small offset st = grind
+
+-- ## What a jump leaves alone
+
+pub wf_jump : (target : ℕ) {s : State} → Wf s → Wf (M.jump target s)
+wf_jump target wf = record {
+  x_words = wf.x_words;
+  sp_word = wf.sp_word;
+  pc_word = grind;
+  vec_words = wf.vec_words;
+  tpidr_word = wf.tpidr_word;
+  fpcr_word = wf.fpcr_word;
+  fpsr_word = wf.fpsr_word;
+  byte_values = wf.byte_values;
+}
+
+pub shows_jump : (target : ℕ) {s : State} {core : Core64} → Shows s core → Shows (M.jump target s) core
+shows_jump target sh = record {
+  register = sh.register;
+  vector = sh.vector;
+  upper = sh.upper;
+  tpidr = sh.tpidr;
+  bytes = sh.bytes;
+  flags = sh.flags;
+}
+
+pub pc_jump : (target : ℕ) (s : State) → (M.jump target s).pc ≡ B.wrap target
+pc_jump target s = refl
+
+-- The thread pointer is a word, and the model keeps the low 64 bits of what it is given.
+pub wf_set_tpidr : (value : ℕ) {s : State} → Wf s → Wf (record s { tpidr = B.wrap value })
+wf_set_tpidr value wf = record {
+  x_words = wf.x_words;
+  sp_word = wf.sp_word;
+  pc_word = wf.pc_word;
+  vec_words = wf.vec_words;
+  tpidr_word = grind;
+  fpcr_word = wf.fpcr_word;
+  fpsr_word = wf.fpsr_word;
+  byte_values = wf.byte_values;
+}
+
+pub shows_set_tpidr : (m c : ℕ) {s : State} {core : Core64} → m ≡ c → c < 2 ^ 64 → Shows s core
+    → Shows (M.advance (record s { tpidr = B.wrap m })) (C.set_tpidr c core)
+shows_set_tpidr m c same small sh = record {
+  register = sh.register;
+  vector = sh.vector;
+  upper = sh.upper;
+  tpidr = grind;
+  bytes = sh.bytes;
+  flags = sh.flags;
+}
+
+-- A register that gets the same word on both sides.
+pub shows_write_zr_same : (r : Register) (m c : ℕ) {s : State} {core : Core64} → m ≡ c → c < 2 ^ 64
+    → Shows s core → Shows (R.write_zr r m s) (C.write_zr r c core)
+shows_write_zr_same r m c {s} {core} same small sh =
+    subst (λ it. Shows (R.write_zr r it s) (C.write_zr r c core)) (sym same)
+      (shows_write_zr r c small sh)
+
+-- ## Jumps and calls
+
+pub branch_runs : (offset to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core
+    → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (Relative Branch offset) to core
+    → Runs (Relative Branch offset) to st core
+branch_runs offset to st core wf sh pc room ok = record {
+  after = M.jump (G.target_of offset st) st;
+  exec_is = refl;
+  wf = wf_jump _ wf;
+  pc_is = grind (target_eq offset to st pc);
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+
+-- `bl` writes the address that follows it to x30, and jumps.
+pub call_runs : (offset to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core
+    → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (Relative BranchLink offset) to core
+    → Runs (Relative BranchLink offset) to st core
+call_runs offset to st core wf sh pc room ok = record {
+  after = M.jump (G.target_of offset st) (R.write_zr X30 (G.link_of st) st);
+  exec_is = refl;
+  wf = wf_jump _ (wf_write_zr X30 _ wf);
+  pc_is = grind (target_eq offset to st pc);
+  result = 0;
+  may_give = tt;
+  shows =
+      rw (link_eq to st pc room) (shows_jump _ (shows_write_zr X30 to room sh));
+  access = tt;
+}
+
+-- ## Conditional jumps
+
+-- The model's flags hold the condition as the core's say, where the core's say anything.
+pub holds_eq : (c : Condition) (f : F.Flags64) (n : Nzcv) → FlagsShown n f
+    → F.is_known c f ≡ true → holds c n ≡ F.test c f
+holds_eq c F.unknown_flags n h known = absurd (false≢true known)
+holds_eq c (F.compared a b) n h known = rw h.0 (sym (F.test_holds c (F.compared a b) known h.1))
+holds_eq c (F.compared32 a b) n h known =
+    rw h.0 (sym (F.test_holds c (F.compared32 a b) known h.1))
+holds_eq c (F.added bits a b k) n h known =
+    rw h.0 (sym (F.test_holds c (F.added bits a b k) known h.1))
+holds_eq c (F.masked bits r) n h known =
+    rw h.0 (sym (F.test_holds c (F.masked bits r) known h.1))
+holds_eq c (F.compared_floats x y) n h known =
+    rw h.0 (sym (F.test_holds c (F.compared_floats x y) known h.1))
+
+-- `b.cond`, once the condition is `taken` on both sides.
+pub branch_if_by : (c : Condition) (taken : Bool) (offset to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → holds c st.nzcv ≡ taken → F.test c core.flags ≡ taken
+    → Runs (Relative (BranchIf c) offset) to st core
+branch_if_by c true offset to st core wf sh pc room by_model by_core = record {
+  after = M.jump (G.target_of offset st) st;
+  exec_is = rw by_model refl;
+  wf = wf_jump _ wf;
+  pc_is = rw by_core (grind (target_eq offset to st pc));
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+branch_if_by c false offset to st core wf sh pc room by_model by_core = record {
+  after = M.advance st;
+  exec_is = rw by_model refl;
+  wf = wf_advance wf;
+  pc_is = rw by_core grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance sh;
+  access = tt;
+}
+
+pub branch_if_runs : (c : Condition) (offset to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Small.CanExecute64 (Relative (BranchIf c) offset) to core
+    → Runs (Relative (BranchIf c) offset) to st core
+branch_if_runs c offset to st core wf sh pc room ok =
+    branch_if_by c (holds c st.nzcv) offset to st core wf sh pc room refl
+      (sym (holds_eq c core.flags st.nzcv sh.flags ok.1))
+
+-- `cbz`: the register is zero on both sides.
+pub branch_zero_by : (r : Register) (zero : Bool) (offset to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → eqb (R.read_zr r st) 0 ≡ zero → eqb (C.read_zr r core) 0 ≡ zero
+    → Runs (Relative (BranchIfZero r) offset) to st core
+branch_zero_by r true offset to st core wf sh pc room by_model by_core = record {
+  after = M.jump (G.target_of offset st) st;
+  exec_is = rw by_model refl;
+  wf = wf_jump _ wf;
+  pc_is = rw by_core (grind (target_eq offset to st pc));
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+branch_zero_by r false offset to st core wf sh pc room by_model by_core = record {
+  after = M.advance st;
+  exec_is = rw by_model refl;
+  wf = wf_advance wf;
+  pc_is = rw by_core grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance sh;
+  access = tt;
+}
+
+pub branch_zero_runs : (r : Register) (offset to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Small.CanExecute64 (Relative (BranchIfZero r) offset) to core
+    → Runs (Relative (BranchIfZero r) offset) to st core
+branch_zero_runs r offset to st core wf sh pc room ok =
+    branch_zero_by r (eqb (R.read_zr r st) 0) offset to st core wf sh pc room refl
+      (rw (read_zr_eq r sh) refl)
+
+-- `cbnz`.
+pub branch_nonzero_by : (r : Register) (zero : Bool) (offset to : ℕ) (st : State) (core : Core64)
+    → Wf st → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → eqb (R.read_zr r st) 0 ≡ zero → eqb (C.read_zr r core) 0 ≡ zero
+    → Runs (Relative (BranchIfNonzero r) offset) to st core
+branch_nonzero_by r false offset to st core wf sh pc room by_model by_core = record {
+  after = M.jump (G.target_of offset st) st;
+  exec_is = rw by_model refl;
+  wf = wf_jump _ wf;
+  pc_is = rw by_core (grind (target_eq offset to st pc));
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+branch_nonzero_by r true offset to st core wf sh pc room by_model by_core = record {
+  after = M.advance st;
+  exec_is = rw by_model refl;
+  wf = wf_advance wf;
+  pc_is = rw by_core grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance sh;
+  access = tt;
+}
+
+pub branch_nonzero_runs : (r : Register) (offset to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Small.CanExecute64 (Relative (BranchIfNonzero r) offset) to core
+    → Runs (Relative (BranchIfNonzero r) offset) to st core
+branch_nonzero_runs r offset to st core wf sh pc room ok =
+    branch_nonzero_by r (eqb (R.read_zr r st) 0) offset to st core wf sh pc room refl
+      (rw (read_zr_eq r sh) refl)
+
+-- ## `adr` and `adrp`
+
+pub adr_runs : (r : Register) (offset to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core
+    → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (Relative (LoadAddress r) offset) to core
+    → Runs (Relative (LoadAddress r) offset) to st core
+adr_runs r offset to st core wf sh pc room ok = record {
+  after = M.advance (R.write_zr r (G.target_of offset st) st);
+  exec_is = refl;
+  wf = wf_advance (wf_write_zr r _ wf);
+  pc_is = pc_advance (R.write_zr r (G.target_of offset st) st) st to (pc_write_zr r _ st) pc room;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (rw (target_eq offset to st pc) (shows_write_zr r _ (target_small offset st) sh));
+  access = tt;
+}
+
+pub adrp_runs : (r : Register) (offset to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core
+    → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (Relative (LoadPage r) offset) to core
+    → Runs (Relative (LoadPage r) offset) to st core
+adrp_runs r offset to st core wf sh pc room ok = record {
+  after = M.advance (R.write_zr r (G.page_target_of offset st) st);
+  exec_is = refl;
+  wf = wf_advance (wf_write_zr r _ wf);
+  pc_is =
+      pc_advance (R.write_zr r (G.page_target_of offset st) st) st to (pc_write_zr r _ st) pc room;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (rw (page_eq offset to st pc) (shows_write_zr r _ (page_small offset st) sh));
+  access = tt;
+}
+
+-- ## Indirect jumps
+
+-- The register that a jump reads is a word, and it is the same one on both sides.
+pub target_of_register : (r : Register) (st : State) (core : Core64) → Wf st → Shows st core
+    → (M.jump (R.read_zr r st) st).pc ≡ C.read_zr r core
+target_of_register r st core wf sh = grind (read_zr_lt r wf, read_zr_eq r sh)
+
+pub call_indirect_runs : (r : Register) (to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (CallIndirect r) to core
+    → Runs (CallIndirect r) to st core
+call_indirect_runs r to st core wf sh pc room ok = record {
+  after = M.jump (R.read_zr r st) (R.write_zr X30 (G.link_of st) st);
+  exec_is = refl;
+  wf = wf_jump _ (wf_write_zr X30 _ wf);
+  pc_is = target_of_register r st core wf sh;
+  result = 0;
+  may_give = tt;
+  shows = rw (link_eq to st pc room) (shows_jump _ (shows_write_zr X30 to room sh));
+  access = tt;
+}
+
+pub jump_indirect_runs : (r : Register) (to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64 → Small.CanExecute64 (JumpIndirect r) to core
+    → Runs (JumpIndirect r) to st core
+jump_indirect_runs r to st core wf sh pc room ok = record {
+  after = M.jump (R.read_zr r st) st;
+  exec_is = refl;
+  wf = wf_jump _ wf;
+  pc_is = target_of_register r st core wf sh;
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+
+pub ret_runs : (to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core → to ≡ st.pc + 4
+    → to < 2 ^ 64 → Small.CanExecute64 Ret to core → Runs Ret to st core
+ret_runs to st core wf sh pc room ok = record {
+  after = M.jump (R.read_zr X30 st) st;
+  exec_is = refl;
+  wf = wf_jump _ wf;
+  pc_is = target_of_register X30 st core wf sh;
+  result = 0;
+  may_give = tt;
+  shows = shows_jump _ sh;
+  access = tt;
+}
+
+-- ## Nothing but `pc`
+
+-- `yield` and `nop` change nothing that the core keeps.
+pub pause_runs : (to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core → to ≡ st.pc + 4
+    → to < 2 ^ 64 → Small.CanExecute64 Pause to core → Runs Pause to st core
+pause_runs to st core wf sh pc room ok = record {
+  after = M.advance st;
+  exec_is = refl;
+  wf = wf_advance wf;
+  pc_is = grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance sh;
+  access = tt;
+}
+
+pub nop_runs : (to : ℕ) (st : State) (core : Core64) → Wf st → Shows st core → to ≡ st.pc + 4
+    → to < 2 ^ 64 → Small.CanExecute64 Nop to core → Runs Nop to st core
+nop_runs to st core wf sh pc room ok = record {
+  after = M.advance st;
+  exec_is = refl;
+  wf = wf_advance wf;
+  pc_is = grind;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance sh;
+  access = tt;
+}
+
+-- ## The thread pointer
+
+pub read_thread_pointer_runs : (r : Register) (to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Small.CanExecute64 (ReadThreadPointer r) to core → Runs (ReadThreadPointer r) to st core
+read_thread_pointer_runs r to st core wf sh pc room ok = record {
+  after = M.advance (R.write_zr r st.tpidr st);
+  exec_is = refl;
+  wf = wf_advance (wf_write_zr r _ wf);
+  pc_is = pc_advance (R.write_zr r st.tpidr st) st to (pc_write_zr r _ st) pc room;
+  result = 0;
+  may_give = tt;
+  shows = shows_advance (shows_write_zr_same r st.tpidr core.tpidr (sym sh.tpidr) (grind (sh.tpidr, wf.tpidr_word)) sh);
+  access = tt;
+}
+
+pub write_thread_pointer_runs : (r : Register) (to : ℕ) (st : State) (core : Core64) → Wf st
+    → Shows st core → to ≡ st.pc + 4 → to < 2 ^ 64
+    → Small.CanExecute64 (WriteThreadPointer r) to core → Runs (WriteThreadPointer r) to st core
+write_thread_pointer_runs r to st core wf sh pc room ok = record {
+  after = M.advance (record st { tpidr = B.wrap (R.read_zr r st) });
+  exec_is = refl;
+  wf = wf_advance (wf_set_tpidr _ wf);
+  pc_is = grind;
+  result = 0;
+  may_give = tt;
+  shows =
+      shows_set_tpidr (R.read_zr r st) (C.read_zr r core) (read_zr_eq r sh)
+        (grind (read_zr_eq r sh, read_zr_lt r wf)) sh;
+  access = tt;
+}
+
+-- ## The three that leave the program
+
+-- The small machine says that these can't execute: the kernel or a signal handler takes over. So there
+-- is no run of them to show. The model hands over as the layer above expects: `svc` at the next
+-- instruction, `udf` and `brk` at the instruction itself.
+pub syscall_runs : (to : ℕ) (st : State) (core : Core64) → Small.CanExecute64 Syscall to core
+    → Runs Syscall to st core
+syscall_runs to st core ok = absurd ok
+
+pub named_runs : (n to : ℕ) (st : State) (core : Core64) → Small.CanExecute64 (SyscallNamed n) to core
+    → Runs (SyscallNamed n) to st core
+named_runs n to st core ok = absurd ok
+
+pub undefined_runs : (to : ℕ) (st : State) (core : Core64) → Small.CanExecute64 Undefined to core
+    → Runs Undefined to st core
+undefined_runs to st core ok = absurd ok
+
+pub breakpoint_runs : (to : ℕ) (st : State) (core : Core64) → Small.CanExecute64 Breakpoint to core
+    → Runs Breakpoint to st core
+breakpoint_runs to st core ok = absurd ok
+
+pub syscall_traps : (st : State) → Step.exec Syscall st ≡ M.trapped M.syscall (M.advance st)
+syscall_traps st = refl
+
+pub named_traps : (n : ℕ) (st : State) → Step.exec (SyscallNamed n) st ≡ M.trapped (M.named n) (M.advance st)
+named_traps n st = refl
+
+pub undefined_traps : (st : State) → Step.exec Undefined st ≡ M.trapped M.undefined st
+undefined_traps st = refl
+
+pub breakpoint_traps : (st : State) → Step.exec Breakpoint st ≡ M.trapped M.breakpoint st
+breakpoint_traps st = refl

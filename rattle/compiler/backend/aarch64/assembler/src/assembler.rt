@@ -1,0 +1,584 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns AArch64 instructions and labels into code. Every instruction is four bytes.
+//!
+//! A jump to a label is filled in by `finish`. A conditional one is a branch on the opposite condition
+//! over a `b`, so it reaches 128 MiB in either direction, as far as a `b` does. A reference to a symbol
+//! is left to the linker: a `b` or `bl` as a `Branch26`, and an address as an `adrp` and an `add`, a
+//! `Page21` and a `Low12`, which reach 4 GiB.
+
+ghost {
+  from Rattle.a64_assembler.specs.Assembler use
+    Draft, IsValid, JumpWord, JumpsInside, JumpsReach, draft, jump_word, label_offset,
+    reference_bytes, reference_relocations, resolve
+};
+ghost { from Rattle.a64_assembler.specs.Labels use AreAimed, IsBoundIn, is_far };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk, IsOk };
+ghost { from native.List use length, get_elem? as slice_get };
+ghost { from std.List use map, ◌++◌, [] };
+ghost { from native.List use set };
+ghost { from std.Option use Option };
+ghost { from Rattle.object.specs.Code use AreInside, overwrite };
+ghost { from Rattle.a64_assembler.specs.Assembler use shifted };
+
+use crate::encode::{condition_code, encode, inverse, reg_field};
+use crate::instruction::{Instruction, RelativeOp};
+use limits::MAX_OFFSET;
+use object::{Code, Field, Relocation, Symbol};
+use std::marker::Model;
+
+/// A place in the code. A jump may name it before it is bound.
+#[derive(Clone, Copy)]
+pub struct Label {
+    index: usize,
+}
+
+impl Model for Label {
+    ghost Value = { ℕ };
+
+    ghost Label = {
+        λ index. index
+    };
+}
+
+/// The right to bind a label. Binding uses it up.
+#[derive(Drop)]
+pub struct Unbound {
+    label: Label,
+}
+
+impl Model for Unbound {
+    ghost Value = { ℕ };
+
+    ghost Unbound = {
+        λ label. label
+    };
+}
+
+impl Unbound {
+    /// What a jump names.
+    #[inline(always)]
+    pub fn label(&self) -> Label
+        ensures { result ≡ self.now }
+    {
+        self.label
+    }
+}
+
+/// There are more than `MAX_OFFSET` bytes of code, a label is too far from a jump to it, a label
+/// isn't bound, or an instruction's numbers don't fit it.
+#[derive(Clone, Copy, Debug)]
+pub struct TooLarge {}
+
+/// A word that `finish` fills in: an instruction that names a label, at this offset.
+#[derive(Clone, Copy)]
+struct Jump {
+    offset: u32,
+    op: RelativeOp,
+    label: Label,
+}
+
+impl Model for Jump {
+    ghost Value = { JumpWord };
+
+    ghost Jump = {
+        λ offset op label. record { offset = offset; op = op; target = label }
+    };
+}
+
+#[derive(Drop)]
+pub struct Assembler {
+    bytes: Vec<u8>,
+    relocations: Vec<Relocation<Symbol>>,
+    jumps: Vec<Jump>,
+    labels: Vec<Option<u32>>,
+    // An instruction didn't encode.
+    failed: bool,
+    ghost invariant: {
+        let it = record (draft bytes relocations jumps labels) { failed = failed } in
+          IsValid it × AreAimed it
+    },
+}
+
+impl Model for Assembler {
+    ghost Value = { Draft };
+
+    ghost Assembler = {
+        λ bytes relocations jumps labels failed.
+            record (draft bytes relocations jumps labels) { failed = failed }
+    };
+}
+
+impl Assembler {
+    ghost {
+      from Rattle.a64_assembler.specs.Assembler use
+        AddsAtMost, Appends, Binds, Fragment, InRange, Is, Jumpable, Meets, Nothing, RefersToLabel,
+        RefersToLabelNear, Writes, Contains, Separately, Names, RefersToSymbol, empty, jump_kind, prefix, ◌▹◌
+    };
+    ghost {
+      from Rattle.a64_assembler.specs.Labels use
+        AllFar, Closes, IsComplete, IsMade, IsOpen, Opens, Settles
+    };
+    ghost { from Rattle.a64_assembler.specs.Encoding use encode };
+    ghost { from RattleLemmas.Results use IfOk, IsOk };
+    ghost { from Rattle.object.specs.Code use little_endian, width };
+
+    pub fn new() -> Assembler
+        ensures value { result ≡ empty }
+        ensures complete { IsComplete result }
+        ensures far { AllFar result }
+    {
+        // These capacities hold a typical function without growing.
+        Assembler {
+            bytes: Vec::with_capacity(1024),
+            relocations: Vec::with_capacity(16),
+            jumps: Vec::with_capacity(16),
+            labels: Vec::with_capacity(16),
+            failed: false,
+        }
+    }
+
+    /// Brings the invariant to a crate that wraps this one. It does nothing.
+    #[inline(always)]
+    pub fn is_valid(&self)
+        ensures valid { IsValid self.now × AreAimed self.now }
+    {
+        let _ = &self.jumps;
+    }
+
+    /// The offset of the next instruction.
+    #[inline(always)]
+    pub fn offset(&self) -> usize
+        ensures { result ≡ length self.now.code.bytes }
+    {
+        self.bytes.len()
+    }
+
+    #[inline(always)]
+    fn word(&mut self, word: u32)
+        ensures bytes {
+            self.new ≡ record self.old { code.bytes = self.old.code.bytes ++ little_endian 4 word }
+        }
+    {
+        self.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    /// Emits a word that the caller encoded itself. Nothing is known of what it does: `specs/Assembler.antt`
+    /// has no meaning for it, so no proof reaches code that uses it, and code that does is a stated hole.
+    pub fn emit_word(&mut self, word: u32)
+        ensures labels { Settles self.old self.new }
+        ensures size { AddsAtMost self.old self.new 4 }
+    {
+        self.word(word);
+    }
+
+    pub fn emit(&mut self, instruction: Instruction)
+        ensures appends { Appends self.old self.new (Is instruction) }
+        ensures labels { Settles self.old self.new }
+        ensures size { AddsAtMost self.old self.new 4 }
+        ensures writes { Writes self.old self.new [ instruction ] }
+        ensures sound { InRange instruction → self.new.failed ≡ self.old.failed }
+    {
+        match encode(instruction) {
+            Some(word) => self.bytes.extend_from_slice(&word.to_le_bytes()),
+            None => {
+                self.failed = true;
+                self.bytes.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+
+    /// Notes that the linker fills `field` in the word that was just written.
+    fn relocate(&mut self, field: Field, symbol: Symbol)
+        requires written { 4 ≤ length self.old.code.bytes }
+        requires narrow { width field ≡ 4 }
+        ensures bytes { self.new.code.bytes ≡ self.old.code.bytes }
+        ensures kept {
+            (self.new.jumps ≡ self.old.jumps) × (self.new.labels ≡ self.old.labels)
+              × (self.new.failed ≡ self.old.failed)
+        }
+        ensures noted {
+            length self.old.code.bytes ≤ 2147483647
+              → self.new ≡ record self.old {
+                  code.relocations = self.old.code.relocations
+                    ++ [ record {
+                           offset = length self.old.code.bytes - 4;
+                           field = field;
+                           target = symbol;
+                         } ]
+                }
+        }
+    {
+        let offset = self.bytes.len() - 4;
+        if offset < MAX_OFFSET as usize {
+            self.relocations.push(Relocation::new(offset as u32, field, symbol));
+        }
+    }
+
+    /// Emits an instruction that refers to a symbol. A conditional branch goes over an unconditional
+    /// one, and an address takes two instructions.
+    pub fn refer(&mut self, op: RelativeOp, symbol: Symbol)
+        requires fits { Jumpable op }
+        ensures appends { Names op → Appends self.old self.new (RefersToSymbol op symbol) }
+        ensures labels { Settles self.old self.new }
+        ensures sound { self.new.failed ≡ self.old.failed }
+        ensures bytes {
+            self.new.code.bytes ≡ self.old.code.bytes ++ reference_bytes op
+        }
+        ensures noted {
+            length self.new.code.bytes < 2147483647
+              → self.new ≡ record self.old {
+                  code.bytes = self.old.code.bytes ++ reference_bytes op;
+                  code.relocations = self.old.code.relocations
+                    ++ reference_relocations (length self.old.code.bytes) op symbol
+                }
+        }
+        ensures size { AddsAtMost self.old self.new 8 }
+    {
+        // This brings in the invariant before anything is written.
+        let _ = &self.jumps;
+        match op {
+            RelativeOp::Branch => {
+                self.word(0x1400_0000);
+                self.relocate(Field::Branch26, symbol);
+            }
+            RelativeOp::BranchLink => {
+                self.word(0x9400_0000);
+                self.relocate(Field::Branch26, symbol);
+            }
+            RelativeOp::LoadAddress(r) => {
+                self.word(0x9000_0000 + reg_field(r));
+                self.relocate(Field::Page21, symbol);
+                self.word(0x9100_0000 + reg_field(r) * 33);
+                self.relocate(Field::Low12, symbol);
+            }
+            RelativeOp::LoadPage(r) => {
+                self.word(0x9000_0000 + reg_field(r));
+                self.relocate(Field::Page21, symbol);
+            }
+            _ => {
+                self.skip_unless(op);
+                self.word(0x1400_0000);
+                self.relocate(Field::Branch26, symbol);
+            }
+        }
+    }
+
+    /// A branch over the next instruction, if the conditional branch `op` wouldn't be taken.
+    fn skip_unless(&mut self, op: RelativeOp)
+        requires { Jumpable op }
+        ensures bytes {
+            self.new ≡ record self.old { code.bytes = self.old.code.bytes ++ prefix op }
+        }
+    {
+        match op {
+            RelativeOp::BranchIf(c) => {
+                self.word(0x5400_0000 + 2 * 32 + inverse(condition_code(c)));
+            }
+            RelativeOp::BranchIfZero(r) => self.word(0xB500_0000 + 2 * 32 + reg_field(r)),
+            RelativeOp::BranchIfNonzero(r) => self.word(0xB400_0000 + 2 * 32 + reg_field(r)),
+            _ => {}
+        }
+    }
+
+    /// Emits an instruction that refers to a label.
+    pub fn jump(&mut self, op: RelativeOp, label: Label)
+        requires made { IsMade self.old label }
+        requires fits { Jumpable op }
+        ensures appends { Appends self.old self.new (RefersToLabel op label) }
+        ensures labels { is_far (jump_kind op) ≡ true → Settles self.old self.new }
+        ensures same_labels { self.new.labels ≡ self.old.labels }
+        ensures size { AddsAtMost self.old self.new 8 }
+        ensures sound { self.new.failed ≡ self.old.failed }
+        ensures bytes {
+            self.new.code.bytes ≡ self.old.code.bytes ++ prefix op ++ little_endian 4 0
+        }
+        ensures noted {
+            length self.new.code.bytes < 2147483647
+              → self.new ≡ record self.old {
+                  code.bytes = self.old.code.bytes ++ prefix op ++ little_endian 4 0;
+                  jumps = self.old.jumps
+                    ++ [ jump_word (length self.old.code.bytes + length (prefix op))
+                           (jump_kind op) label ]
+                }
+        }
+    {
+        // This brings in the invariant before anything is written.
+        let _ = &self.jumps;
+        match op {
+            RelativeOp::Branch | RelativeOp::BranchLink | RelativeOp::LoadAddress(_) => {}
+            _ => self.skip_unless(op),
+        }
+        let kind = match op {
+            RelativeOp::BranchLink | RelativeOp::LoadAddress(_) => op,
+            RelativeOp::LoadPage(r) => RelativeOp::LoadAddress(r),
+            _ => RelativeOp::Branch,
+        };
+        let offset = self.bytes.len();
+        self.word(0);
+        if self.bytes.len() < MAX_OFFSET as usize {
+            self.jumps.push(Jump { offset: offset as u32, op: kind, label });
+        }
+    }
+
+    /// A conditional branch that reaches only 1 MiB, for a short loop whose size is known.
+    pub fn near_jump(&mut self, op: RelativeOp, label: Label)
+        requires { IsMade self.old label }
+        ensures appends { Appends self.old self.new (RefersToLabelNear op label) }
+        ensures same_labels { self.new.labels ≡ self.old.labels }
+        ensures size { AddsAtMost self.old self.new 4 }
+        ensures bytes { self.new.code.bytes ≡ self.old.code.bytes ++ little_endian 4 0 }
+        ensures noted {
+            length self.new.code.bytes < 2147483647
+              → self.new ≡ record self.old {
+                  code.bytes = self.old.code.bytes ++ little_endian 4 0;
+                  jumps = self.old.jumps ++ [ jump_word (length self.old.code.bytes) op label ]
+                }
+        }
+    {
+        let offset = self.bytes.len();
+        self.word(0);
+        if self.bytes.len() < MAX_OFFSET as usize {
+            self.jumps.push(Jump { offset: offset as u32, op, label });
+        }
+    }
+
+    pub fn new_label(&mut self) -> Unbound
+        ensures appends { Appends self.old self.new Nothing }
+        ensures labels { Opens self.old self.new result }
+        ensures state { self.new ≡ record self.old { labels = self.old.labels ++ [ None ] } }
+        ensures size { AddsAtMost self.old self.new 0 }
+        ensures far { AllFar self.old → AllFar self.new }
+    {
+        let index = self.labels.len();
+        self.labels.push(None);
+        Unbound { label: Label { index } }
+    }
+
+    /// A new label before the next instruction, for jumps back to it.
+    pub fn label_here(&mut self) -> Label
+        ensures appends { Appends self.old self.new (Binds result) }
+        ensures labels { Settles self.old self.new × IsMade self.new result }
+        ensures value { result ≡ length self.old.labels }
+        ensures state {
+            (here : ℕ)
+              × (self.new ≡ record self.old { labels = self.old.labels ++ [ Some here ] })
+              × (length self.old.code.bytes < 2 ^ 31 → here ≡ length self.old.code.bytes)
+        }
+        ensures size { AddsAtMost self.old self.new 0 }
+    {
+        let index = self.labels.len();
+        let here = self.here();
+        self.labels.push(Some(here));
+        Label { index }
+    }
+
+    /// Puts a label before the next instruction. Later jumps can still name it.
+    pub fn bind(&mut self, unbound: Unbound)
+        requires { IsOpen self.old unbound }
+        ensures appends { Appends self.old self.new (Binds unbound) }
+        ensures labels { Closes self.old self.new unbound }
+        ensures state {
+            (here : ℕ)
+              × (self.new ≡ record self.old { labels = set self.old.labels unbound (Some here) })
+              × (length self.old.code.bytes < 2 ^ 31 → here ≡ length self.old.code.bytes)
+        }
+        ensures size { AddsAtMost self.old self.new 0 }
+        ensures far { AllFar self.old → AllFar self.new }
+    {
+        let here = self.here();
+        self.labels[unbound.label.index] = Some(here);
+    }
+
+    /// The offset of the next instruction, or the last word's below `MAX_OFFSET` for code that is
+    /// longer, which can't be finished.
+    fn here(&self) -> u32
+        ensures inside { (result ≤ length self.now.code.bytes) × (result < 2 ^ 31) }
+        ensures word { result % 4 ≡ 0 }
+        ensures exact { length self.now.code.bytes < 2 ^ 31 → result ≡ length self.now.code.bytes }
+    {
+        let offset = self.bytes.len();
+        // This brings in the invariant, by which the length is a multiple of four.
+        let _ = &self.jumps;
+        if offset < MAX_OFFSET as usize { offset as u32 } else { MAX_OFFSET as u32 - 3 }
+    }
+
+    /// Empties it, and keeps its buffers.
+    pub fn clear(&mut self)
+        ensures { self.new ≡ empty }
+    {
+        self.bytes.clear();
+        self.relocations.clear();
+        self.jumps.clear();
+        self.labels.clear();
+        self.failed = false;
+    }
+
+    /// Copies the code out and fills in its jumps.
+    pub fn finish<level l>(&self) -> Result<Code, TooLarge>
+    where
+        l >= 1,
+        logic l
+        requires { IsComplete self.now }
+        ensures meets {
+            IfOk result
+              λ code. (fragment : Fragment) → Appends empty self.now fragment → Meets code fragment
+        }
+        ensures size { IfOk result λ code. length code.bytes ≡ length self.now.code.bytes }
+        ensures value {
+            IfOk result
+              λ code. (code.bytes
+                  ≡ resolve (label_offset self.now.labels) self.now.jumps self.now.code.bytes)
+                × (code.relocations ≡ self.now.code.relocations)
+                × JumpsReach (label_offset self.now.labels) self.now.jumps
+                × (self.now.failed ≡ false)
+                × (length self.now.code.bytes < 2147483647)
+        }
+        ensures whole { IfOk result λ code. length code.bytes % 4 ≡ 0 }
+        ensures fits {
+            self.now.failed ≡ false → AllFar self.now → length self.now.code.bytes < 2 ^ 27 → IsOk result
+        }
+        ensures reached {
+            self.now.failed ≡ false
+              → JumpsReach (label_offset self.now.labels) self.now.jumps
+              → length self.now.code.bytes < 2147483647
+              → IsOk result
+        }
+    {
+        if self.failed || self.bytes.len() >= MAX_OFFSET as usize {
+            return Err(TooLarge {});
+        }
+        let bytes = with_jumps(copied(&self.bytes), &self.jumps, &self.labels)?;
+        Ok(Code::new(bytes, copied(&self.relocations)))
+    }
+
+    /// The same for code that is small, has only jumps that reach far, and has no instruction
+    /// without a word, such as a routine's. It can't fail.
+    pub fn finish_short<level l>(&self) -> Code
+    where
+        l >= 1,
+        logic l
+        requires complete { IsComplete self.now }
+        requires sound { self.now.failed ≡ false }
+        requires far { AllFar self.now }
+        requires short { length self.now.code.bytes < 2 ^ 27 }
+        ensures meets {
+            (fragment : Fragment) → Appends empty self.now fragment → Meets result fragment
+        }
+        ensures size { length result.bytes ≡ length self.now.code.bytes }
+        ensures is_valid { IsValid self.now }
+        ensures whole { length result.bytes % 4 ≡ 0 }
+    {
+        // This brings in the invariant.
+        let _ = &self.jumps;
+        match self.finish() {
+            Ok(code) => code,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    /// Finishes this code with `rest` after it, so that a prologue can be written after its body.
+    /// Each has its own labels.
+    pub fn finish_before<level l>(&mut self, rest: &Assembler) -> Result<Code, TooLarge>
+    where
+        l >= 1,
+        logic l
+        requires { IsComplete self.old × IsComplete rest.now }
+        ensures meets {
+            IfOk result λ code. (First Rest : Fragment)
+              → Appends empty self.old First
+              → Appends empty rest.now Rest
+              → Meets code (First ▹ Separately Rest)
+        }
+    {
+        self.append(&rest.finish()?);
+        self.finish()
+    }
+
+    /// Appends finished code, with its relocations.
+    pub fn append(&mut self, code: &Code)
+        requires whole { length code.now.bytes % 4 ≡ 0 }
+        ensures appends { Appends self.old self.new (Contains code.now) }
+        ensures same_labels { self.new.labels ≡ self.old.labels }
+        ensures bytes { self.new.code.bytes ≡ self.old.code.bytes ++ code.now.bytes }
+        ensures noted {
+            length self.new.code.bytes < 2147483647
+              → self.new ≡ record self.old {
+                  code.bytes = self.old.code.bytes ++ code.now.bytes;
+                  code.relocations = self.old.code.relocations
+                    ++ map (shifted (length self.old.code.bytes)) code.now.relocations
+                }
+        }
+        ensures size {
+            length self.new.code.bytes ≡ length self.old.code.bytes + length code.now.bytes
+        }
+    {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(code.bytes());
+        if self.bytes.len() < MAX_OFFSET as usize {
+            push_shifted(&mut self.relocations, code.relocations(), start as u32);
+        }
+    }
+}
+
+fn push_shifted(out: &mut Vec<Relocation<Symbol>>, relocations: &[Relocation<Symbol>], start: u32)
+    requires { AreInside relocations.now (2 ^ 32 - start) }
+    ensures { out.new ≡ out.old ++ map (shifted start) relocations.now }
+{
+    for relocation in relocations {
+        let offset = start as usize + relocation.offset() as usize;
+        out.push(Relocation::new(offset as u32, relocation.field(), relocation.target()));
+    }
+}
+
+/// Writes the word of each jump over its placeholder, unless a label is too far from it.
+fn with_jumps(mut bytes: Vec<u8>, jumps: &[Jump], labels: &[Option<u32>]) -> Result<Vec<u8>, TooLarge>
+    requires inside { JumpsInside jumps.now (length bytes) }
+    requires bound { All (λ jump. IsBoundIn labels.now jump.target) jumps.now }
+    ensures value {
+        IfOk result
+          λ out. (out ≡ resolve (label_offset labels.now) jumps.now bytes)
+            × JumpsReach (label_offset labels.now) jumps.now
+    }
+    ensures size { IfOk result λ out. length out ≡ length bytes }
+    requires aimed { All (λ jump. (jump.offset + 4 ≤ length bytes) × (jump.offset % 4 ≡ 0)) jumps.now }
+    requires places {
+        (label : ℕ) → (offset : ℕ) → slice_get labels.now label ≡ Some (Some offset)
+          → (offset ≤ length bytes) × (offset % 4 ≡ 0)
+    }
+    ensures fits {
+        All (λ jump. is_far jump.op ≡ true) jumps.now → length bytes < 2 ^ 27 → IsOk result
+    }
+    ensures reached { JumpsReach (label_offset labels.now) jumps.now → IsOk result }
+{
+    for jump in jumps {
+        let target = match labels.get(jump.label.index) {
+            Some(&Some(target)) => target,
+            _ => return Err(TooLarge {}),
+        };
+        let distance = target.wrapping_sub(jump.offset);
+        let word = match encode(Instruction::Relative(jump.op, distance)) {
+            Some(word) => word,
+            None => return Err(TooLarge {}),
+        };
+        overwrite(&mut bytes, jump.offset as usize, word);
+    }
+    Ok(bytes)
+}
+
+fn overwrite(bytes: &mut [u8], offset: usize, word: u32)
+    requires { offset + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ overwrite offset word bytes.old }
+{
+    bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+fn copied<T: Copy>(items: &[T]) -> Vec<T>
+    ensures { result ≡ items.now }
+{
+    let mut copy = Vec::with_capacity(items.len());
+    copy.extend_from_copies(items);
+    copy
+}

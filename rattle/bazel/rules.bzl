@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
 """Rules for the crates that this compiler builds.
 
 Each step is its own action, so no crate waits for another's object or proofs. Compiling reads only the
@@ -41,6 +41,11 @@ CrateInfo = provider(
         "whole_program_object": "The File of one object at O3, for it and all the crates below it.",
         "test_list": "The File that lists its tests.",
     },
+)
+
+UnprovedInfo = provider(
+    doc = "A crate that has no proof here, since an AArch64 twin that isn't proved stands for a crate below it. Nothing above it is proved either.",
+    fields = {},
 )
 
 # This leaves the amount to the compiler.
@@ -213,13 +218,29 @@ def _publish(ctx, linked):
     )
     return executable
 
+def _stand_in(twin):
+    """The twin's providers, as the crate's own. A build that uses a twin has no use for the crate's source."""
+    providers = [twin[CrateInfo], twin[ForeignInfo], twin[OutputGroupInfo], twin[DefaultInfo]]
+    if ProofInfo in twin:
+        return providers + [twin[ProofInfo]]
+    return providers + [twin[UnprovedInfo] if UnprovedInfo in twin else UnprovedInfo()]
+
+def _unproved_below(ctx):
+    """The dependencies that stand for a crate by an unproved twin. The checks that a proved crate can't depend on an unproved one are for the rest."""
+    return [dep for dep in ctx.attr.deps if ProofInfo not in dep and UnprovedInfo in dep]
+
 def _library_impl(ctx):
+    if ctx.attr.twin:
+        return _stand_in(ctx.attr.twin)
+
     crate = _compile(ctx)
     beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
     common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
     if not ctx.attr.proved:
         return common + [DefaultInfo(files = code)]
+    if _unproved_below(ctx):
+        return common + [UnprovedInfo(), DefaultInfo(files = code)]
 
     # These can't be validations, which Bazel would run for an unproved dependent too.
     proof = _prove(ctx, is_program = False)
@@ -237,7 +258,7 @@ def _binary_impl(ctx):
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
     crate, listed, checks = _compile(ctx), [], []
-    if ctx.attr.proved:
+    if ctx.attr.proved and not _unproved_below(ctx):
         checks = ctx.attr.with_tests[ProofInfo].checks
 
         # An IO harness with no test writes no list, so only the plain harness declares one. The two would be equal.
@@ -283,8 +304,13 @@ def _check_axioms(ctx):
 
 def _conditional_binary_impl(ctx):
     _check_axioms(ctx)
+    if UnprovedInfo in ctx.attr.crate:
+        # An AArch64 twin that isn't proved is below it, so no verdict covers it. It links as a program that isn't proved.
+        crate, image = ctx.attr.crate[CrateInfo], ctx.executable.image
+        return [crate, DefaultInfo(executable = _publish(ctx, _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [image])))]
+
     crate, proof, image = ctx.attr.crate[CrateInfo], ctx.attr.crate[ProofInfo], ctx.executable.image
-    options = ["--image", image.path] + _level_options(ctx) + _runtime_options(ctx)
+    options =["--image", image.path] + _level_options(ctx) + _runtime_options(ctx)
 
     listed = ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")
     executable = prove_and_compile(ctx, proof, options, _hints(ctx, crate), [image] + _profile(ctx), [listed])
@@ -340,7 +366,11 @@ _RUNTIME_CONFIG = {
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
-_library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
+_TWIN = {
+    "twin": attr.label(doc = "On AArch64, the crate that stands for this one, which has the same name and public items. Its providers are this target's.", providers = [CrateInfo]),
+}
+
+_library = rule(implementation = _library_impl, attrs = _ATTRIBUTES | _TWIN)
 _binary = rule(
     implementation = _binary_impl,
     attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
@@ -414,7 +444,16 @@ def _add_dev(name, attributes):
 def _among(attributes, keys):
     return {key: it for key, it in attributes.items() if key in keys}
 
-def _with_tests(name, test_deps, unproved_tests, attributes):
+def _twinned(twin, suffix = ""):
+    """The `twin` attribute of a crate, or of its NAME.tests with `.tests`: its twin, if this is AArch64 and the twin is on."""
+    if not twin:
+        return {}
+    choices = {twin.setting: twin.label + suffix, "//conditions:default": None}
+    if twin.proof:
+        choices[twin.proof_setting] = twin.proof + suffix
+    return {"twin": select(choices)}
+
+def _with_tests(name, test_deps, unproved_tests, attributes, twin = None):
     """Declares NAME.tests, and returns the crate's attributes with it."""
     own = _among(attributes, _ATTRIBUTES.keys() + ["testonly", "visibility"]) | {
         "deps": attributes["deps"] + test_deps,
@@ -422,7 +461,7 @@ def _with_tests(name, test_deps, unproved_tests, attributes):
         "sliced": False,
         "tags": ["manual"],
         "unproved": attributes.get("unproved", []) + unproved_tests,
-    }
+    } | _twinned(twin, ".tests")
     _library(name = name + ".tests", **own)
     _add_dev(name + ".tests", own)
     return attributes | {"keeps_tests": False, "with_tests": name + ".tests"}
@@ -447,18 +486,22 @@ def _sizes(stack_size, table_space, foreign_stack):
         "table_space": str(table_space) if table_space else None,
     }
 
-def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], twin = None, **kwargs):
     """A crate that others can depend on, made of its package's src/, specs/, lemmas/ and proofs/.
 
     A crate with `extern` blocks gives the libraries that define their items, in `cc_deps` or `rust_deps`.
     An empty list is enough for libc, and for a `rust_path` in `std`.
 
     `test_deps` has the crates that only its tests name, and `unproved_tests` is like `unproved`, for modules that only tests have.
+
+    `twin` is `twin(NAME)` from compiler/backend/aarch64/twins.bzl, for a crate that an AArch64 build replaces. On AArch64 this
+    target and its NAME.tests then have the twin's providers, and everything that this target would build is left alone.
+    On x86-64 nothing changes. compiler/backend/aarch64/BAZEL.md has the design.
     """
     _export_files(name)
     attributes = _defaults(_root("src/lib", kwargs), deps, uses_core) | kwargs
     _add_dev(name, attributes)
-    _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
+    _library(name = name, **(_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes), twin) | _twinned(twin)))
 
 def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.

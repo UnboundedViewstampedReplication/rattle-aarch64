@@ -1,0 +1,238 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One x86-64 instruction as AArch64's. The optimizing generator selects, allocates and lays out in
+//! x86-64's instructions (`x64::Op`), with the registers that have those roles (`Rax` is `x9`, and so
+//! on, as in PORT.md), and its last step writes each one with `Lower::op`. Nothing here is proved.
+//!
+//! The flags. x86-64's tests (`jl`, `jb`, `sete`, `cmovne`, `adc`) read flags that its last
+//! instruction set, and AArch64's read different ones: after a subtraction its carry is the opposite,
+//! after a logic instruction it has none, and there is no parity. `State` says what the last
+//! instruction left, and `Lower::test` gives the test of AArch64's that holds where x86-64's does, as
+//! one test, two, or never or always. Where there is none (a test of the carry after `inc`, parity
+//! after anything but `ucomis`, a flag that nothing left), the instruction is refused, and so is the
+//! function that has it. `flags.rt` has every case.
+//!
+//! Where the caller's flags go. The caller walks the code in order and keeps one `Lower`. At a label it
+//! sets the state to the join of the states at each jump to it and at the instruction before it, if
+//! that falls through (`State::join`); a label that is only reached by a jump through a table, or by a
+//! call, has `State::unknown()`. `State::after` gives what an instruction leaves without writing it,
+//! for a pass that finds the states before the code is written. `wanted` is false for an instruction
+//! whose flags nothing reads before the next one sets them. Where it is true, the lowering sets them
+//! as the instruction does, which a product, a shift or a count of bits costs more than one
+//! instruction for. It may always be true.
+//!
+//! Registers. An instruction may overwrite `x14` to `x17`, and the flags only where x86-64's does.
+//! `x16` and `x17` are the baseline's scratch, and `x14` and `x15` are two more, which no register of
+//! x86-64's numbering maps to. Nothing writes `v8` to `v15`, or `v16` to `v19` but for counts of bits.
+//!
+//! What differs from x86-64 and can't be refused:
+//! - A division by 0, and of the most negative number by -1, stop with `brk` (`SIGTRAP`), where x86-64
+//!   faults with `SIGFPE`.
+//! - A signed 128-bit divide (`rdx` not known to be the sign of `rax`) is refused. An unsigned one is a
+//!   loop of 64 turns.
+//! - `prefetch` writes nothing.
+//! - Memory ordering is AArch64's. The plain loads and stores are plain.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+mod alu;
+mod choices;
+mod flags;
+mod floats;
+mod ints;
+mod lanes;
+mod memory;
+mod neon;
+mod operands;
+mod products;
+mod refusal;
+mod regs;
+mod shifts;
+mod state;
+mod sync;
+mod vectors;
+mod words;
+
+pub use flags::{Flags, Test, branch, inverse, meet, select, set, test_of};
+pub use refusal::{Refusal, Why};
+pub use regs::{ADDRESS, LEFT, SCRATCH, SPARE, fp, real};
+pub use state::{FlagUse, Spread, State, flag_use, flags_wanted, named_by, to_sp, written_by};
+pub use words::{add_offset, load_word, reach};
+
+use a64_assembler::{Assembler, Instruction as A, Label};
+use refusal::refuse;
+use x64::{Cond, Inst, Op};
+
+/// The lowering of one function's code, in the order it is written.
+#[derive(Clone, Copy)]
+pub struct Lower {
+    state: State,
+}
+
+impl Lower {
+    pub fn new() -> Lower {
+        Lower { state: State::unknown() }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// At a label: the state that holds there.
+    pub fn set_state(&mut self, state: State) {
+        self.state = state;
+    }
+
+    /// After a call, or anything else that leaves nothing known.
+    pub fn forget(&mut self) {
+        self.state = State::unknown();
+    }
+
+    /// Writes the instructions that do what the operation does. A refusal leaves part of it written,
+    /// so the code is dropped.
+    pub fn op(&mut self, asm: &mut Assembler, op: &Op, wanted: bool) -> Result<(), Refusal> {
+        let o = *op;
+        // Bit 63 is a register that the processor doesn't have.
+        if named_by(o) >> 16 != 0 {
+            return refuse(Why::Register);
+        }
+        let before = self.state;
+        lower_op(asm, before, o, wanted)?;
+        self.state = before.after(op, wanted);
+        Ok(())
+    }
+
+    /// The same for an instruction of any kind that is written as it is: it has no label to name.
+    pub fn inst(&mut self, asm: &mut Assembler, inst: &Inst, wanted: bool) -> Result<(), Refusal> {
+        match *inst {
+            Inst::Op { op, .. } => self.op(asm, &op, wanted),
+            Inst::Ret => {
+                asm.emit(A::Ret);
+                self.forget();
+                Ok(())
+            }
+            Inst::Ud2 => {
+                asm.emit(A::Undefined);
+                self.forget();
+                Ok(())
+            }
+            Inst::Pause => {
+                asm.emit(A::Pause);
+                Ok(())
+            }
+            Inst::Vzeroupper => Ok(()),
+            Inst::JmpTo { target } => {
+                if named_by_reg(target.n) {
+                    return refuse(Why::Register);
+                }
+                asm.emit(A::JumpIndirect(real(target)));
+                self.forget();
+                Ok(())
+            }
+            Inst::CallTo { target } => {
+                if named_by_reg(target.n) {
+                    return refuse(Why::Register);
+                }
+                asm.emit(A::CallIndirect(real(target)));
+                self.forget();
+                Ok(())
+            }
+            Inst::Sync { op, w, mem, reg } => sync::lower(asm, self.state, op, w, mem, reg),
+            // These name a distance, a label or the stack, which the caller writes.
+            Inst::Jmp { .. }
+            | Inst::Jcc { .. }
+            | Inst::Call { .. }
+            | Inst::LeaRip { .. }
+            | Inst::Push { .. }
+            | Inst::Pop { .. } => refuse(Why::Operand),
+        }
+    }
+
+    /// The test of AArch64's that holds where `cond` holds of the flags as they are.
+    pub fn test(&self, cond: Cond) -> Result<Test, Refusal> {
+        test_of(self.state.flags, cond)
+    }
+
+    /// Jumps to the label where `cond` holds.
+    pub fn branch(&self, asm: &mut Assembler, cond: Cond, to: Label) -> Result<(), Refusal> {
+        let test = test_of(self.state.flags, cond)?;
+        flags::branch(asm, test, to);
+        Ok(())
+    }
+}
+
+fn named_by_reg(n: u32) -> bool {
+    n > 15
+}
+
+fn lower_op(asm: &mut Assembler, st: State, op: Op, wanted: bool) -> Result<(), Refusal> {
+    match op {
+        Op::Mov { s, dst, src } => {
+            ints::mov(asm, s, dst, src);
+            Ok(())
+        }
+        Op::Const { dst, value } => {
+            ints::constant(asm, dst, value);
+            Ok(())
+        }
+        Op::Store { w, dst, src } => {
+            ints::store_reg(asm, w, dst, src);
+            Ok(())
+        }
+        Op::StoreImm { dst, imm } => {
+            ints::store_imm(asm, dst, imm);
+            Ok(())
+        }
+        Op::Movzx { from, dst, src } => {
+            ints::movzx(asm, from, dst, src);
+            Ok(())
+        }
+        Op::Movsx { from, to, dst, src } => {
+            ints::movsx(asm, from, to, dst, src);
+            Ok(())
+        }
+        Op::Movsxd { dst, src } => {
+            ints::movsxd(asm, dst, src);
+            Ok(())
+        }
+        Op::Lea { s, dst, src } => {
+            ints::lea(asm, s, dst, src);
+            Ok(())
+        }
+        // A hint, which AArch64's `prfm` would only repeat.
+        Op::Prefetch { .. } => Ok(()),
+        Op::Alu { op: o, w, dst, src } => alu::alu(asm, st, o, w, dst, src, wanted),
+        Op::AluTo { op: o, w, dst, src } => alu::alu_to(asm, st, o, w, dst, src, wanted),
+        Op::AluImm { op: o, dst, imm } => alu::alu_imm(asm, st, o, dst, imm, wanted),
+        Op::Test { w, a, b } => alu::test(asm, st, w, a, b, wanted),
+        Op::TestImm { a, imm } => alu::test_imm(asm, st, a, imm, wanted),
+        Op::Unary { op: o, w, dst } => alu::unary(asm, st, o, w, dst),
+        Op::Shift { op: o, s, dst, count } => shifts::shift(asm, o, s, dst, count, wanted),
+        Op::ShiftCl { op: o, s, dst } => shifts::shift_cl(asm, o, s, dst),
+        Op::Imul { s, dst, src } => products::imul(asm, s, dst, src, wanted),
+        Op::ImulImm { s, dst, src, imm } => products::imul_imm(asm, s, dst, src, imm, wanted),
+        Op::Wide { op: o, s, src } => products::wide(asm, st, o, s, src, wanted),
+        Op::Cdq { s } => {
+            products::cdq(asm, s);
+            Ok(())
+        }
+        Op::Set { cond, dst } => choices::set_byte(asm, st, cond, dst),
+        Op::Cmov { cond, s, dst, src } => choices::cmov(asm, st, cond, s, dst, src),
+        Op::Bits { op: o, s, dst, src } => shifts::bits(asm, o, s, dst, src, wanted),
+        Op::Three { op: o, s, dst, src, by } => shifts::three(asm, o, s, dst, src, by),
+        Op::Rorx { s, dst, src, count } => {
+            shifts::rorx(asm, s, dst, src, count);
+            Ok(())
+        }
+        Op::Mulx { s, high, low, src } => products::mulx(asm, s, high, low, src),
+        Op::Bit { op: o, s, dst, at } => shifts::bit(asm, o, s, dst, at),
+        Op::Vector { .. }
+        | Op::ShiftLanes { .. }
+        | Op::Pshufd { .. }
+        | Op::Signs { .. }
+        | Op::MixLanes { .. }
+        | Op::Long { .. } => vectors::lower(asm, st, op, wanted),
+        _ => floats::lower(asm, st, op, wanted),
+    }
+}

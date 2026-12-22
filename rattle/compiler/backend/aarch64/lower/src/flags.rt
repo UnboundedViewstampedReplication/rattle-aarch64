@@ -1,0 +1,272 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What AArch64's flags mean after each kind of x86-64 instruction, and the test of AArch64's that
+//! holds where x86-64's does.
+//!
+//! x86-64 has five flags, `ZF`, `SF`, `CF`, `OF` and `PF`, and a test reads some of them. AArch64 has
+//! `Z`, `N`, `C` and `V`. `Z`, `N` and `V` are `ZF`, `SF` and `OF`. A subtraction leaves `C` as the
+//! opposite of `CF` (it is the absence of a borrow), and an addition leaves it the same. A logic
+//! instruction leaves `CF` and `OF` clear, which is `C` and `V` clear. There is no `PF`.
+//!
+//! Where one test of x86-64's has no test of AArch64's, it is two (`Either` and `Both`), or it is the
+//! same as always or never.
+
+use crate::refusal::{Refusal, Why, refuse};
+use crate::regs::{LEFT, SCRATCH};
+use a64_assembler::{Assembler, Condition as C, Instruction as A, Label, Register as Phys, RelativeOp};
+use x64::Cond;
+
+/// What the last instruction that set the flags left in them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flags {
+    /// Nothing that a test may count on. Every test is refused.
+    Unknown,
+    /// `cmp`, `sub`, `sbb` or `neg`: all four, and `C` is `CF` inverted.
+    Subtracted,
+    /// `add` or `adc`: all four, and `C` is `CF`.
+    Added,
+    /// `and`, `or`, `xor`, `test` or `andn`: `Z` and `N`, with `C` and `V` clear.
+    Logical,
+    /// `inc` or `dec`: `Z`, `N` and `V`. x86-64 keeps `CF`, which is not here.
+    NoCarry,
+    /// After a shift or a count of bits: `Z` and `N` of the result.
+    Result,
+    /// `ucomis`, which is `fcmp` here.
+    Floats,
+    /// `mul` and `imul`: `Z` is clear if the product spilled, which is `CF` and `OF`.
+    Product,
+    /// `bt` and the like: `C` is `CF`, and nothing else is kept.
+    Carried,
+}
+
+/// What a test may count on where two places meet, one that left `a` in the flags and one that left
+/// `b`. After `cmp`, `add`, a logic instruction or `inc`, `Z`, `N` and `V` are `ZF`, `SF` and `OF`
+/// alike, though `C` is not the same, which is `NoCarry`. A shift leaves only `Z` and `N`.
+pub fn meet(a: Flags, b: Flags) -> Flags {
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (
+            Flags::Subtracted | Flags::Added | Flags::Logical | Flags::NoCarry,
+            Flags::Subtracted | Flags::Added | Flags::Logical | Flags::NoCarry,
+        ) => Flags::NoCarry,
+        (
+            Flags::Subtracted | Flags::Added | Flags::Logical | Flags::NoCarry | Flags::Result,
+            Flags::Subtracted | Flags::Added | Flags::Logical | Flags::NoCarry | Flags::Result,
+        ) => Flags::Result,
+        _ => Flags::Unknown,
+    }
+}
+
+/// A test of AArch64's that holds as x86-64's does.
+#[derive(Clone, Copy)]
+pub enum Test {
+    Always,
+    Never,
+    If(C),
+    /// One of the two.
+    Either(C, C),
+    /// Both.
+    Both(C, C),
+}
+
+fn no(why: Why) -> Result<Test, Refusal> {
+    refuse(why)
+}
+
+fn one(c: C) -> Result<Test, Refusal> {
+    Ok(Test::If(c))
+}
+
+/// The tests of the signed numbers, which every instruction that sets `N`, `V` and `Z` answers alike.
+fn signed(cond: Cond) -> Option<Test> {
+    match cond {
+        Cond::O => Some(Test::If(C::Unordered)),
+        Cond::No => Some(Test::If(C::Ordered)),
+        Cond::E => Some(Test::If(C::Equal)),
+        Cond::Ne => Some(Test::If(C::NotEqual)),
+        Cond::S => Some(Test::If(C::Negative)),
+        Cond::Ns => Some(Test::If(C::NotNegative)),
+        Cond::L => Some(Test::If(C::Less)),
+        Cond::Ge => Some(Test::If(C::GreaterOrEqual)),
+        Cond::Le => Some(Test::If(C::LessOrEqual)),
+        Cond::G => Some(Test::If(C::Greater)),
+        _ => None,
+    }
+}
+
+fn is_parity(cond: Cond) -> bool {
+    matches!(cond, Cond::P | Cond::Np)
+}
+
+/// The test of AArch64's that holds where `cond` holds of the flags, as the last instruction left them.
+pub fn test_of(flags: Flags, cond: Cond) -> Result<Test, Refusal> {
+    if is_parity(cond) && flags != Flags::Floats {
+        return no(Why::Parity);
+    }
+    match flags {
+        Flags::Unknown => no(Why::FlagsUnknown),
+        Flags::Subtracted => match cond {
+            Cond::B => one(C::Below),
+            Cond::Ae => one(C::AboveOrEqual),
+            Cond::Be => one(C::BelowOrEqual),
+            Cond::A => one(C::Above),
+            _ => match signed(cond) {
+                Some(test) => Ok(test),
+                None => no(Why::TestNotKept),
+            },
+        },
+        Flags::Added => match cond {
+            Cond::B => one(C::AboveOrEqual),
+            Cond::Ae => one(C::Below),
+            Cond::Be => Ok(Test::Either(C::AboveOrEqual, C::Equal)),
+            Cond::A => Ok(Test::Both(C::Below, C::NotEqual)),
+            _ => match signed(cond) {
+                Some(test) => Ok(test),
+                None => no(Why::TestNotKept),
+            },
+        },
+        Flags::Logical => match cond {
+            Cond::O | Cond::B => Ok(Test::Never),
+            Cond::No | Cond::Ae => Ok(Test::Always),
+            Cond::Be => one(C::Equal),
+            Cond::A => one(C::NotEqual),
+            Cond::L => one(C::Negative),
+            Cond::Ge => one(C::NotNegative),
+            Cond::Le => Ok(Test::Either(C::Equal, C::Negative)),
+            Cond::G => Ok(Test::Both(C::NotEqual, C::NotNegative)),
+            _ => match signed(cond) {
+                Some(test) => Ok(test),
+                None => no(Why::TestNotKept),
+            },
+        },
+        Flags::NoCarry => match cond {
+            Cond::B | Cond::Ae | Cond::Be | Cond::A => no(Why::CarryLost),
+            _ => match signed(cond) {
+                Some(test) => Ok(test),
+                None => no(Why::TestNotKept),
+            },
+        },
+        Flags::Result => match cond {
+            Cond::E | Cond::Ne | Cond::S | Cond::Ns => match signed(cond) {
+                Some(test) => Ok(test),
+                None => no(Why::TestNotKept),
+            },
+            Cond::B | Cond::Ae | Cond::Be | Cond::A => no(Why::CarryLost),
+            _ => no(Why::TestNotKept),
+        },
+        // `fcmp` leaves a NaN as `N` clear, `Z` clear, `C` and `V` set. x86-64's `ucomis` has `ZF`,
+        // `PF` and `CF` set, and `SF` and `OF` clear. Below, below or equal, and parity hold for a NaN.
+        Flags::Floats => match cond {
+            Cond::B => one(C::Less),
+            Cond::Ae => one(C::GreaterOrEqual),
+            Cond::Be => one(C::LessOrEqual),
+            Cond::A => one(C::Greater),
+            Cond::E => Ok(Test::Either(C::Equal, C::Unordered)),
+            Cond::Ne => Ok(Test::Both(C::NotEqual, C::Ordered)),
+            Cond::P => one(C::Unordered),
+            Cond::Np => one(C::Ordered),
+            Cond::O | Cond::S | Cond::L => Ok(Test::Never),
+            Cond::No | Cond::Ns | Cond::Ge => Ok(Test::Always),
+            Cond::Le => Ok(Test::Either(C::Equal, C::Unordered)),
+            Cond::G => Ok(Test::Both(C::NotEqual, C::Ordered)),
+        },
+        Flags::Product => match cond {
+            Cond::O | Cond::B => one(C::NotEqual),
+            Cond::No | Cond::Ae => one(C::Equal),
+            _ => no(Why::TestNotKept),
+        },
+        Flags::Carried => match cond {
+            Cond::B => one(C::AboveOrEqual),
+            Cond::Ae => one(C::Below),
+            _ => no(Why::TestNotKept),
+        },
+    }
+}
+
+/// The condition that holds when this one doesn't.
+pub fn inverse(c: C) -> C {
+    match c {
+        C::Equal => C::NotEqual,
+        C::NotEqual => C::Equal,
+        C::AboveOrEqual => C::Below,
+        C::Below => C::AboveOrEqual,
+        C::Negative => C::NotNegative,
+        C::NotNegative => C::Negative,
+        C::Unordered => C::Ordered,
+        C::Ordered => C::Unordered,
+        C::Above => C::BelowOrEqual,
+        C::BelowOrEqual => C::Above,
+        C::GreaterOrEqual => C::Less,
+        C::Less => C::GreaterOrEqual,
+        C::Greater => C::LessOrEqual,
+        C::LessOrEqual => C::Greater,
+    }
+}
+
+/// Jumps to the label where the test holds. `Both` goes over a jump of its own.
+pub fn branch(asm: &mut Assembler, test: Test, to: Label) {
+    match test {
+        Test::Always => asm.jump(RelativeOp::Branch, to),
+        Test::Never => {}
+        Test::If(c) => asm.jump(RelativeOp::BranchIf(c), to),
+        Test::Either(a, b) => {
+            asm.jump(RelativeOp::BranchIf(a), to);
+            asm.jump(RelativeOp::BranchIf(b), to);
+        }
+        Test::Both(a, b) => {
+            let skip = asm.new_label();
+            asm.jump(RelativeOp::BranchIf(inverse(a)), skip.label());
+            asm.jump(RelativeOp::BranchIf(b), to);
+            asm.bind(skip);
+        }
+    }
+}
+
+/// Sets the register to 1 where the test holds, and otherwise to 0. It may use `x15`.
+pub fn set(asm: &mut Assembler, d: Phys, test: Test) {
+    match test {
+        Test::Always => asm.emit(A::MovZero(d, 1, 0)),
+        Test::Never => asm.emit(A::MovZero(d, 0, 0)),
+        Test::If(c) => asm.emit(A::Set(c, d)),
+        Test::Either(a, b) => {
+            asm.emit(A::Set(a, d));
+            asm.emit(A::Set(b, LEFT));
+            asm.emit(A::Alu(a64_assembler::AluOp::Or, d, d, LEFT));
+        }
+        Test::Both(a, b) => {
+            asm.emit(A::Set(a, d));
+            asm.emit(A::Set(b, LEFT));
+            asm.emit(A::Alu(a64_assembler::AluOp::And, d, d, LEFT));
+        }
+    }
+}
+
+/// `d` is `yes` where the test holds, and otherwise `no`. `d` may be either. It may use `x16`, which
+/// none of the three may be.
+pub fn select(asm: &mut Assembler, d: Phys, yes: Phys, no: Phys, test: Test) {
+    match test {
+        Test::Always => {
+            if yes as u32 != d as u32 {
+                asm.emit(A::Mov(d, yes));
+            }
+        }
+        Test::Never => {
+            if no as u32 != d as u32 {
+                asm.emit(A::Mov(d, no));
+            }
+        }
+        Test::If(c) => asm.emit(A::Select(c, d, yes, no)),
+        // The second test decides between `yes` and what the first one gives.
+        Test::Either(a, b) => {
+            asm.emit(A::Select(a, SCRATCH, yes, no));
+            asm.emit(A::Select(b, d, yes, SCRATCH));
+        }
+        Test::Both(a, b) => {
+            asm.emit(A::Select(a, SCRATCH, yes, no));
+            asm.emit(A::Select(b, d, SCRATCH, no));
+        }
+    }
+}

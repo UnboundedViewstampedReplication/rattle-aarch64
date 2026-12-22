@@ -1,0 +1,334 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading a clock with no system call. Linux maps a small ELF library, the vDSO, into each process.
+//! The start code looks up its `clock_gettime`, and keeps the address in the settings.
+//!
+//! The lookup reads only the library's first page. If the symbol isn't there, or the library is
+//! malformed, the address is zero.
+//!
+//! On AArch64 the library is for `EM_AARCH64`, and the function is `__kernel_clock_gettime`. The
+//! library has a `DT_HASH` as on x86-64, and its addresses are its offsets.
+
+ghost { from Rattle.a64_assembler.specs.Assembler use Appends };
+ghost { from RattleIntegers.Integer use pos };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { use Rattle.runtime.specs.Vdso as spec };
+ghost { from Rattle.a64_assembler.specs.Labels use IsMade, SettlesWithin };
+
+ghost { from Rattle.a64_assembler.specs.Encoding use sp_fits, zero_fits };
+ghost { from Rattle.runtime.specs.Direct use Near };
+use crate::ops;
+use crate::thread::{self, CLOCK};
+use a64_assembler::Condition;
+use a64_assembler::Instruction::{
+    Alu, AluImm, CallIndirect, Load, LoadPair, Mov, Ret, SignExtend, Store, StorePair, ZeroExtend,
+};
+use a64_assembler::PairMode;
+use a64_assembler::Register::{
+    Sp, X0, X1, X2, X3, X4, X5, X6, X7, X9, X10, X19, X20, X21, X29, X30,
+};
+use a64_assembler::{AluOp, Assembler, Label, Register, RelativeOp, Width};
+
+/// The lookup reads at most 64 bytes of a record.
+const LAST_RECORD: i32 = 4096 - 64;
+
+const PAGE_BYTES: i32 = 4096;
+
+/// A table's offset and its size are each at most this, so that it ends within the page.
+const HALF_PAGE: i32 = 2047;
+
+const MOST_PROGRAM_HEADERS: i32 = 36;
+
+const MOST_SYMBOLS: i32 = 85;
+
+const AT_SYSINFO_EHDR: i32 = 33;
+
+const EM_AARCH64: u64 = 183;
+
+const PT_DYNAMIC: i32 = 2;
+
+const DT_HASH: u8 = 4;
+
+const DT_STRTAB: u8 = 5;
+
+const DT_SYMTAB: u8 = 6;
+
+const DT_STRSZ: u8 = 10;
+
+// Sizes of ELF's records, and offsets in them.
+const E_MACHINE: i32 = 18;
+
+const E_PHOFF: i32 = 32;
+
+const E_PHENTSIZE: i32 = 54;
+
+const E_PHNUM: i32 = 56;
+
+const PROGRAM_HEADER_BYTES: i32 = 56;
+
+const P_OFFSET: i32 = 8;
+
+const P_VADDR: i32 = 16;
+
+const P_FILESZ: i32 = 32;
+
+const NCHAIN: i32 = 4;
+
+const SYMBOL_BYTES: i32 = 24;
+
+const ST_VALUE: i32 = 8;
+
+/// The start of the routine for `clock_gettime`. It falls through if it can't use the vDSO.
+pub fn try_clock(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new (spec.TriesClock) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let slow = asm.new_label();
+    let to_slow = slow.label();
+
+    thread::load_settings(asm, X9);
+    asm.emit(Load(Width::Bits64, X9, ops::at(X9, CLOCK)));
+    asm.jump(RelativeOp::BranchIfZero(X9), to_slow);
+
+    // It is a C function, so it returns an `int`, and may change any register that a function may.
+    // Its caller's return address and frame go on the stack, which stays aligned.
+    asm.emit(ZeroExtend(X0, X0, Width::Bits32));
+    asm.emit(StorePair(PairMode::PreIndex, X29, X30, ops::at(Sp, -16)));
+    asm.emit(CallIndirect(X9));
+    asm.emit(LoadPair(PairMode::PostIndex, X29, X30, ops::at(Sp, 16)));
+    asm.emit(SignExtend(X9, X0, Width::Bits32));
+    asm.emit(Ret);
+
+    asm.bind(slow);
+}
+
+/// `x19` has the first stack pointer. This leaves the settings' address in `x10`, and keeps `x19`,
+/// `x29`, `x28` and `x27`.
+pub fn record_clock(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new (spec.RecordsClock) }
+    ensures settles { SettlesWithin asm.old asm.new (131072) }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let done = asm.new_label();
+    let missing = done.label();
+
+    ops::constant(asm, X6, 0);
+    find_library(asm, missing);
+    check_header(asm, missing);
+    find_dynamic_section(asm, missing);
+    find_symbols(asm, missing);
+    find_clock(asm, missing);
+
+    asm.bind(done);
+    thread::load_settings(asm, X10);
+    asm.emit(Store(Width::Bits64, ops::at(X10, CLOCK), X6));
+}
+
+/// Puts the library's address in `x7`. That is in the auxiliary vector, which follows the
+/// addresses of the arguments and of the environment variables.
+fn find_library(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.FindsLibrary missing) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(AluImm(AluOp::Add, X0, X19, 8, false));
+    skip_list(asm);
+    skip_list(asm);
+
+    let next = asm.label_here();
+    asm.emit(Load(Width::Bits64, X9, ops::at(X0, 0)));
+    asm.emit(Load(Width::Bits64, X7, ops::at(X0, 8)));
+    asm.emit(AluImm(AluOp::Add, X0, X0, 16, false));
+    asm.jump(RelativeOp::BranchIfZero(X9), missing);
+    ops::compare(asm, X9, AT_SYSINFO_EHDR);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), next);
+}
+
+/// Moves `x0` past the next null.
+fn skip_list(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new (spec.SkipsList) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let next = asm.label_here();
+    asm.emit(Load(Width::Bits64, X9, ops::at(X0, 0)));
+    asm.emit(AluImm(AluOp::Add, X0, X0, 8, false));
+    asm.jump(RelativeOp::BranchIfNonzero(X9), next);
+}
+
+/// The library has to be a 64-bit, little-endian ELF file for AArch64.
+fn check_header(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.ChecksHeader missing) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Mov(X9, X7));
+    expect(asm, 0, Width::Bits32, 0x464c_457f, missing);
+    expect(asm, 4, Width::Bits16, 0x0102, missing);
+    expect(asm, E_MACHINE, Width::Bits16, EM_AARCH64, missing);
+    expect(asm, E_PHENTSIZE, Width::Bits16, 56, missing);
+}
+
+/// Puts the offsets of the section's start and end in `x4` and `x5`.
+fn find_dynamic_section(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.FindsDynamicSection missing) }
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Load(Width::Bits64, X0, ops::at(X7, E_PHOFF)));
+    asm.emit(Load(Width::Bits16, X3, ops::at(X7, E_PHNUM)));
+    at_most(asm, X0, HALF_PAGE, missing);
+    at_most(asm, X3, MOST_PROGRAM_HEADERS, missing);
+
+    let next = asm.label_here();
+    next_record(asm, PROGRAM_HEADER_BYTES, missing);
+    asm.emit(Load(Width::Bits32, X2, ops::at(X9, 0)));
+    ops::compare(asm, X2, PT_DYNAMIC);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), next);
+
+    asm.emit(Load(Width::Bits64, X4, ops::at(X9, P_OFFSET)));
+    asm.emit(Load(Width::Bits64, X5, ops::at(X9, P_VADDR)));
+
+    // The library's addresses have to be its offsets.
+    ops::compare_registers(asm, X5, X4);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), missing);
+
+    asm.emit(Load(Width::Bits64, X5, ops::at(X9, P_FILESZ)));
+    // The dynamic section may lie late in the page, as it does on AArch64. Its offset and size are
+    // small, so that the end can't wrap, and its end is in the page, as every entry that is read
+    // also is.
+    at_most(asm, X4, LAST_RECORD, missing);
+    at_most(asm, X5, HALF_PAGE, missing);
+    asm.emit(Alu(AluOp::Add, X5, X5, X4));
+    at_most(asm, X5, PAGE_BYTES, missing);
+}
+
+/// Puts the number of symbols in `x3`, their offset in `x0`, and the offset and size of their
+/// names in `x20` and `x21`.
+fn find_symbols(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.FindsSymbols missing) }
+    ensures settles { SettlesWithin asm.old asm.new (32768) }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    find_table(asm, DT_HASH, missing);
+    locate(asm, missing);
+    asm.emit(Load(Width::Bits32, X3, ops::at(X9, NCHAIN)));
+    at_most(asm, X3, MOST_SYMBOLS, missing);
+    find_table(asm, DT_STRTAB, missing);
+    asm.emit(Mov(X20, X9));
+    find_table(asm, DT_STRSZ, missing);
+    asm.emit(Mov(X21, X9));
+    find_table(asm, DT_SYMTAB, missing);
+    asm.emit(Mov(X0, X9));
+}
+
+/// Puts this tag's value, which is a table's offset or size, in `x9`.
+fn find_table(asm: &mut Assembler, tag: u8, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.FindsTable tag missing) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Mov(X0, X4));
+
+    let next = asm.label_here();
+    asm.emit(Mov(X9, X0));
+    locate(asm, missing);
+    asm.emit(AluImm(AluOp::Add, X0, X0, 16, false));
+    ops::compare_registers(asm, X0, X5);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), missing);
+    asm.emit(Load(Width::Bits64, X2, ops::at(X9, 0)));
+    asm.jump(RelativeOp::BranchIfZero(X2), missing);
+    ops::compare(asm, X2, tag as i32);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), next);
+
+    asm.emit(Load(Width::Bits64, X9, ops::at(X9, 8)));
+    at_most(asm, X9, HALF_PAGE, missing);
+}
+
+/// Puts the address of `__kernel_clock_gettime` in `x6`.
+fn find_clock(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.FindsClock missing) }
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    let next = asm.label_here();
+    next_record(asm, SYMBOL_BYTES, missing);
+    asm.emit(Load(Width::Bits64, X4, ops::at(X9, ST_VALUE)));
+    asm.emit(Load(Width::Bits32, X5, ops::at(X9, 0)));
+    asm.emit(Mov(X9, X5));
+    asm.emit(Alu(AluOp::Add, X9, X9, X20));
+    locate(asm, missing);
+
+    expect(asm, 0, Width::Bits64, 0x6c65_6e72_656b_5f5f, next); // "__kernel"
+    expect(asm, 8, Width::Bits64, 0x675f_6b63_6f6c_635f, next); // "_clock_g"
+    expect(asm, 16, Width::Bits32, 0x6974_7465, next); // "etti"
+    expect(asm, 20, Width::Bits16, 0x656d, next); // "me"
+
+    // The zero that ends the name has to be in the table too.
+    ops::add(asm, X5, X5, 23);
+    ops::compare_registers(asm, X5, X21);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), missing);
+    expect(asm, 22, Width::Bits8, 0, next);
+
+    asm.emit(Mov(X6, X4));
+    asm.emit(Alu(AluOp::Add, X6, X6, X7));
+}
+
+/// Takes the first of `x3` records at the offset in `x0`, and puts its address in `x9`.
+fn next_record(asm: &mut Assembler, size: i32, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { (n : ℕ) → size ≡ pos n → Appends asm.old asm.new (spec.TakesRecord n missing) }
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.jump(RelativeOp::BranchIfZero(X3), missing);
+    asm.emit(AluImm(AluOp::Sub, X3, X3, 1, false));
+    asm.emit(Mov(X9, X0));
+    locate(asm, missing);
+    ops::add(asm, X0, X0, size);
+}
+
+/// Turns a record's offset in `x9` into its address.
+fn locate(asm: &mut Assembler, missing: Label)
+    requires { IsMade asm.old missing }
+    ensures appends { Appends asm.old asm.new (spec.Locates missing) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::compare(asm, X9, LAST_RECORD);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), missing);
+    asm.emit(Alu(AluOp::Add, X9, X9, X7));
+}
+
+fn at_most(asm: &mut Assembler, register: Register, most: i32, missing: Label)
+    requires { (sp_fits register ≡ true) × (zero_fits register ≡ true) }
+    requires { IsMade asm.old missing }
+    ensures appends { (n : ℕ) → most ≡ pos n → Appends asm.old asm.new (spec.IsAtMost register n missing) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    ops::compare(asm, register, most);
+    asm.jump(RelativeOp::BranchIf(Condition::Above), missing);
+}
+
+/// Jumps unless the record at `x9` has these bytes at this offset. This changes `x1` and `x2`.
+fn expect(asm: &mut Assembler, offset: i32, width: Width, bytes: u64, otherwise: Label)
+    requires { Near offset }
+    requires { IsMade asm.old otherwise }
+    ensures appends { (n : ℕ) → offset ≡ pos n → Appends asm.old asm.new (spec.Expects n width bytes otherwise) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+    ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
+{
+    asm.emit(Load(width, X1, ops::at(X9, offset)));
+    ops::constant(asm, X2, bytes);
+    ops::compare_registers(asm, X1, X2);
+    asm.jump(RelativeOp::BranchIf(Condition::NotEqual), otherwise);
+}

@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The steps that change where the code goes: jumps and calls to a label, to a symbol that `relocate`
+//! names later, or through a register. `x64_lower` writes the ones through a register and the return.
+//!
+//! A jump to a symbol is written with its distance at zero, in the words that `o3_emit`'s `line.rt` says
+//! it expects: a call is `bl`, a jump is `b`, a conditional jump is a branch on the opposite condition
+//! over `b`, and the address of a symbol is `adrp` and `add`.
+
+use a64_assembler::{
+    Address, AluOp, Assembler, Condition, Instruction as A, Label, Register, RelativeOp, Width,
+};
+use machine::{Reg, Width as Size};
+use x64::{Cond, Inst, Op, Rel};
+use x64_lower::{Lower, Test, add_offset, inverse, reach, real};
+
+/// One word.
+const WORD: u32 = 4;
+
+/// A conditional jump to a label: one `b.cond` if it reaches, and else a branch over a `b`.
+fn branch_if(asm: &mut Assembler, c: Condition, label: Label, is_short: bool) {
+    if is_short {
+        asm.near_jump(RelativeOp::BranchIf(c), label);
+    } else {
+        asm.jump(RelativeOp::BranchIf(c), label);
+    }
+}
+
+/// The bytes that `branch_if` writes.
+fn branch_size(is_short: bool) -> u32 {
+    if is_short { WORD } else { 2 * WORD }
+}
+
+/// A jump to the label if the x86-64 condition holds of the flags as the lowering leaves them. It gives
+/// false if the flags are not known to answer it.
+pub fn jump_if(asm: &mut Assembler, lower: &Lower, cond: Cond, label: Label, is_short: bool) -> bool {
+    let Ok(test) = lower.test(cond) else {
+        return false;
+    };
+    match test {
+        Test::Always => asm.jump(RelativeOp::Branch, label),
+        Test::Never => {}
+        Test::If(c) => branch_if(asm, c, label, is_short),
+        Test::Either(a, b) => {
+            branch_if(asm, a, label, is_short);
+            branch_if(asm, b, label, is_short);
+        }
+        Test::Both(a, b) => {
+            // Over the second, unless the first holds.
+            let over = WORD + branch_size(is_short);
+            asm.emit(A::Relative(RelativeOp::BranchIf(inverse(a)), over));
+            branch_if(asm, b, label, is_short);
+        }
+    }
+    true
+}
+
+/// The jump to a symbol that `Line::BranchTo` waits to fill in: a branch over a `b`, whose distance is 0.
+fn jump_if_to_symbol(asm: &mut Assembler, lower: &Lower, cond: Cond) -> bool {
+    let Ok(Test::If(c)) = lower.test(cond) else {
+        return false;
+    };
+    asm.emit(A::Relative(RelativeOp::BranchIf(inverse(c)), 2 * WORD));
+    asm.emit(A::Relative(RelativeOp::Branch, 0));
+    true
+}
+
+/// What the lowering does not write: a jump or a call whose distance is 0 because `relocate` fills it
+/// in, and the address of a symbol. Anything else is not here, and gives false.
+pub fn placeholder(asm: &mut Assembler, lower: &mut Lower, inst: &Inst) -> bool {
+    match *inst {
+        Inst::Jmp { to } => {
+            let Rel::Near { by: 0 } = to else {
+                return false;
+            };
+            asm.emit(A::Relative(RelativeOp::Branch, 0));
+            lower.forget();
+            true
+        }
+        Inst::Jcc { cond, to } => {
+            let Rel::Near { by: 0 } = to else {
+                return false;
+            };
+            jump_if_to_symbol(asm, lower, cond)
+        }
+        Inst::Call { by: 0 } => {
+            asm.emit(A::Relative(RelativeOp::BranchLink, 0));
+            lower.forget();
+            true
+        }
+        Inst::LeaRip { dst, disp: 0 } => {
+            if dst.n >= 16 {
+                return false;
+            }
+            let to = real(dst);
+            // `adrp` and `add`, with the page and the offset at zero, for `relocate` to list.
+            asm.emit(A::Relative(RelativeOp::LoadPage(to), 0));
+            asm.emit(A::AluImm(AluOp::Add, to, to, 0, false));
+            wrote(lower, dst);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `adr`, with its distance at zero, for `relocate` to fill in with the distance to the pool.
+pub fn address_of_pool(asm: &mut Assembler, lower: &mut Lower, to: Reg) -> bool {
+    if to.n >= 16 {
+        return false;
+    }
+    asm.emit(A::Relative(RelativeOp::LoadAddress(real(to)), 0));
+    wrote(lower, to);
+    true
+}
+
+/// `adr` of a label.
+pub fn address_of_label(asm: &mut Assembler, lower: &mut Lower, to: Reg, label: Label) -> bool {
+    if to.n >= 16 {
+        return false;
+    }
+    asm.jump(RelativeOp::LoadAddress(real(to)), label);
+    wrote(lower, to);
+    true
+}
+
+/// The state after a step that wrote the register with something that is not known to be 0.
+fn wrote(lower: &mut Lower, reg: Reg) {
+    let state = lower.state().after(&Op::Const { dst: reg, value: 1 }, true);
+    lower.set_state(state);
+}
+
+/// Whether the code after the instruction is reached only by a label.
+pub fn ends_flow(inst: &Inst) -> bool {
+    matches!(inst, Inst::Jmp { .. } | Inst::JmpTo { .. } | Inst::Ret | Inst::Ud2)
+}
+
+/// The frame's size is a multiple of 16 below 2 GiB, as layout makes it.
+fn is_frame(size: u32) -> bool {
+    size % 16 == 0 && size < (1 << 31)
+}
+
+/// Makes the frame: lowers `sp` by `size`, and keeps `x30` in the word at `size - 8` if the function calls.
+/// None of it touches the flags.
+pub fn enter(asm: &mut Assembler, size: u32, link: bool) -> bool {
+    if !is_frame(size) || (link && size == 0) {
+        return false;
+    }
+    add_offset(asm, Register::Sp, Register::Sp, 0 - (size as i64));
+    if link {
+        let at = reach(asm, Width::Bits64, Address { base: Register::Sp, offset: size as i32 - 8 });
+        asm.emit(A::Store(Width::Bits64, at, Register::X30));
+    }
+    true
+}
+
+/// Unmakes it. An `Inst::Ret` or an `Item::Tail` follows.
+pub fn leave(asm: &mut Assembler, size: u32, link: bool) -> bool {
+    if !is_frame(size) || (link && size == 0) {
+        return false;
+    }
+    if link {
+        let at = reach(asm, Width::Bits64, Address { base: Register::Sp, offset: size as i32 - 8 });
+        asm.emit(A::Load(Width::Bits64, Register::X30, at));
+    }
+    add_offset(asm, Register::Sp, Register::Sp, size as i64);
+    true
+}
+
+/// `stlr` of the low `w` bits of `value` at the address in `base`. It touches no flag and no register.
+pub fn store_release(asm: &mut Assembler, w: Size, base: Reg, value: Reg) -> bool {
+    if base.n >= 16 || value.n >= 16 {
+        return false;
+    }
+    let width = match w {
+        Size::W8 => Width::Bits8,
+        Size::W16 => Width::Bits16,
+        Size::W32 => Width::Bits32,
+        Size::W64 => Width::Bits64,
+    };
+    asm.emit(A::StoreRelease(width, Address { base: real(base), offset: 0 }, real(value)));
+    true
+}

@@ -1,0 +1,260 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bodies, and the statements that enclose them.
+
+use crate::data::{Datum, Lowerer, Type, WORD, parts};
+use crate::fold;
+use crate::from_code::{MISSING, Owner, Reader, name_callee, ops, values};
+use flat_ir::{LASTING, Label, Object, low};
+use specializer::Written;
+use specializer::code::{COND, Instruction, Op};
+use specializer::table::Span;
+use stack::Stack;
+
+/// What a statement still has to do when one of its bodies ends.
+#[derive(Clone, Copy)]
+enum Scope {
+    Storage { outer: Object },
+    Loop { top: Label },
+    OnTrue { done: Label, other: Label },
+    Arm { next: Label, rest: Arms },
+    /// The body of a block, or the last branch of a condition or a switch.
+    Last { done: Label },
+}
+
+/// The arms of a switch that have not been read.
+#[derive(Clone, Copy)]
+struct Arms {
+    tested: Datum,
+    done: Label,
+    first: u32,
+    left: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    /// The statement is finished, and reading goes on at this position.
+    Done(u32),
+    /// It has a body that begins at this position.
+    Enters(Scope, u32),
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    scope: Scope,
+    /// Where the statement around this one begins.
+    around: u32,
+}
+
+/// Reads up to the instruction that ends what begins at `start`, or an arm of it. Gives its
+/// position.
+pub fn body(r: &mut Reader, s: &mut Written<'_, '_>, from: u32, start: u32) -> u32 {
+    let mut frames = Stack::new();
+    let (mut position, mut begun) = (from, start);
+    'bodies: loop {
+        'statements: while r.l.b.is_reached && r.l.is_supported && goes_on(r, s, position) {
+            match begin(r, s, position) {
+                Step::Done(next) => position = next,
+                Step::Enters(scope, first) => {
+                    let around = begun;
+                    frames.push(Frame { scope, around });
+                    begun = position;
+                    position = first;
+                }
+            }
+        }
+        let end = finish(r, s, position, begun);
+        let Some(frame) = frames.pop() else {
+            return end;
+        };
+        match resume(r, s, frame.scope, begun, end) {
+            Step::Done(next) => {
+                begun = frame.around;
+                position = next;
+            }
+            Step::Enters(scope, first) => {
+                frames.push(Frame { scope, ..frame });
+                position = first;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn goes_on(r: &Reader, s: &Written<'_, '_>, position: u32) -> bool {
+    position < r.code.instructions.len && !ops::closes(r.at(s, position).op)
+}
+
+fn finish(r: &Reader, s: &mut Written<'_, '_>, from: u32, start: u32) -> u32 {
+    if !r.l.is_supported {
+        // Nothing more is read.
+        return 0;
+    }
+    skip(r, s, from, start)
+}
+
+/// No run gets here, but every instance that the code names has to exist.
+fn skip(r: &Reader, s: &mut Written<'_, '_>, from: u32, start: u32) -> u32 {
+    let mut position = from;
+    while position < r.code.instructions.len {
+        let it = r.at(s, position);
+        if ops::closes(it.op) && it.c == start {
+            return position;
+        } else if let Op::Call = it.op {
+            name_callee(r, s, it, position);
+        }
+        position += 1;
+    }
+    position
+}
+
+#[inline(always)]
+fn begin(r: &mut Reader, s: &mut Written<'_, '_>, position: u32) -> Step {
+    let it = r.at(s, position);
+    match it.op {
+        Op::Storage => storage(r, s, it, position),
+        Op::Block => block(r, position),
+        Op::Loop => forever(r, position),
+        Op::Switch if it.c == COND => cond(r, s, it, position),
+        Op::Switch => switch(r, s, it, position),
+        _ => Step::Done(r.leaf(s, it, position)),
+    }
+}
+
+/// Goes on with the statement at `start`, one of whose bodies ends at `end`.
+fn resume(r: &mut Reader, s: &Written<'_, '_>, scope: Scope, start: u32, end: u32) -> Step {
+    match scope {
+        Scope::Storage { outer } => {
+            r.l.b.scope = outer;
+            Step::Done(end + 1)
+        }
+        Scope::Loop { top } => {
+            r.l.b.jump(top);
+            r.l.b.end_loop(top);
+            Step::Done(end + 1)
+        }
+        Scope::OnTrue { done, other } => {
+            leave(r, start, done);
+            r.l.b.bind(other);
+            Step::Enters(Scope::Last { done }, end + 1)
+        }
+        Scope::Arm { next, rest } => {
+            leave(r, start, rest.done);
+            r.l.b.bind(next);
+            next_arm(r, s, start, end, rest)
+        }
+        Scope::Last { done } => {
+            land(r, start, done);
+            Step::Done(end + 1)
+        }
+    }
+}
+
+fn storage(r: &mut Reader, s: &mut Written<'_, '_>, it: Instruction, position: u32) -> Step {
+    let (size, align) = (values::ty(r, s, it.c).size, values::align(r, s, it.c));
+    let pointer = values::ty(r, s, it.ty);
+    let may = may_allocate(pointer, r.l.b.objects.len(), size, align);
+    r.l.is_supported &= may;
+    if !r.l.is_supported {
+        return Step::Done(position);
+    }
+    let outer = r.l.b.scope;
+    let pads = r.l.pads(size);
+    let start = fold::storage::storage(&mut r.l.b, size, low(align), pads);
+    r.own.values.put(position, WORD.at(start));
+    Step::Enters(Scope::Storage { outer }, position + 1)
+}
+
+#[inline(always)]
+fn may_allocate(pointer: Type, objects: u32, size: u32, align: u64) -> bool {
+    pointer == WORD && objects < LASTING && fold::storage::may_align(size, align)
+}
+
+fn block(r: &mut Reader, position: u32) -> Step {
+    let done = r.l.b.label();
+    r.own.values.put(position, MISSING.at(done));
+    Step::Enters(Scope::Last { done }, position + 1)
+}
+
+pub fn exit(r: &mut Reader, start: u32) {
+    let label = r.own.values.item(start).at;
+    leave(r, start, label);
+}
+
+fn leave(r: &mut Reader, start: u32, label: Label) {
+    if r.l.b.is_reached {
+        r.own.owners.put(start, Owner::Gone);
+        r.l.b.jump(label);
+    }
+}
+
+/// A label that nothing jumps to needs no place.
+fn land(r: &mut Reader, start: u32, done: Label) {
+    if let Owner::Gone = r.own.owners.item(start) {
+        r.l.b.bind(done);
+    }
+}
+
+fn forever(r: &mut Reader, position: u32) -> Step {
+    let top = r.l.b.label();
+    r.own.values.put(position, MISSING.at(top));
+    r.l.b.start_loop(top);
+    Step::Enters(Scope::Loop { top }, position + 1)
+}
+
+fn cond(r: &mut Reader, s: &mut Written<'_, '_>, it: Instruction, position: u32) -> Step {
+    let holds = tested(r, s, it.a);
+    let (done, other) = (r.l.b.label(), r.l.b.label());
+    parts::test_key(&mut r.l, holds, 0, false, other, other);
+    Step::Enters(Scope::OnTrue { done, other }, position + 2)
+}
+
+fn switch(r: &mut Reader, s: &mut Written<'_, '_>, it: Instruction, position: u32) -> Step {
+    let tested = tested(r, s, it.a);
+    let done = r.l.b.label();
+    let arms = Arms {
+        tested,
+        done,
+        first: it.c,
+        left: it.b,
+    };
+    next_arm(r, s, position, position + 1, arms)
+}
+
+fn next_arm(r: &mut Reader, s: &Written<'_, '_>, start: u32, case: u32, arms: Arms) -> Step {
+    if arms.left <= 1 || !r.l.is_supported {
+        return Step::Enters(Scope::Last { done: arms.done }, case + 1);
+    }
+    let keys = s.store().arms.item(arms.first);
+    let next = r.l.b.label();
+    test_keys(&mut r.l, s, arms.tested, keys, next);
+    let rest = Arms {
+        first: arms.first + 1,
+        left: arms.left - 1,
+        ..arms
+    };
+    Step::Enters(Scope::Arm { next, rest }, case + 1)
+}
+
+fn tested(r: &mut Reader, s: &mut Written<'_, '_>, operand: u32) -> Datum {
+    let value = values::value(r, s, operand);
+    r.l.tested(value)
+}
+
+/// Goes to `next` unless the number is one of the keys.
+fn test_keys(l: &mut Lowerer, s: &Written<'_, '_>, tested: Datum, keys: Span, next: Label) {
+    let mut left = keys.len;
+    let taken = if left > 1 { l.b.label() } else { next };
+    if left == 0 {
+        l.b.jump(next);
+    }
+    while left > 0 {
+        let key = s.store().keys.item(keys.end() - left);
+        left -= 1;
+        parts::test_key(l, tested, key, left == 0, taken, next);
+    }
+    if taken != next {
+        l.b.bind(taken);
+    }
+}

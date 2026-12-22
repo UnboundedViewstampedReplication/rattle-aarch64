@@ -1,0 +1,188 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Short ways to write what the routines do over and over. A step that has to reach farther than an
+//! instruction does goes through `x16` and `x17`, which are scratch for one step, so nothing here
+//! keeps a value in them.
+
+ghost { from Rattle.a64_assembler.specs.Labels use IsComplete, SettlesWithin };
+
+use a64_assembler::Instruction::{Alu, AluImm, Load, Mov, MovKeep, MovNot, MovZero, Store};
+use a64_assembler::Register::{Sp, Zr, X16, X17};
+use a64_assembler::{Address, AluOp, Assembler, Register, Width};
+use object::Code;
+
+/// The zero register. As the first register of a compare it is where the result goes, which is nowhere,
+/// and as what a store writes it is a zero.
+pub const ZERO: Register = Zr;
+
+pub fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}
+
+/// Whether this register is the stack pointer, which `Alu` reads as the zero register.
+fn is_stack_pointer(register: Register) -> bool {
+    register as u32 == 31
+}
+
+/// The code of a routine, which is short enough for any jump in it. An instruction that doesn't fit
+/// would be a bug here, so it ends in an undefined instruction instead of a half-made routine.
+pub fn finished(asm: &Assembler) -> Code
+    requires { IsComplete asm.now }
+{
+    match asm.finish() {
+        Ok(code) => code,
+        Err(_) => {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+            Code::new(bytes, Vec::new())
+        }
+    }
+}
+
+/// The part of 16 bits at this index, from the lowest.
+fn part(value: u64, index: u32) -> u64
+    requires { index < 4 }
+    ensures { result < 65536 }
+{
+    (value >> (16 * index)) & 0xFFFF
+}
+
+/// Puts a number in a register with a `movz` or a `movn`, and a `movk` for each more part that it needs.
+pub fn constant(asm: &mut Assembler, to: Register, value: u64)
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    let (mut zeros, mut ones, mut index) = (0u32, 0u32, 0u32);
+    while index < 4 {
+        if part(value, index) == 0 {
+            zeros += 1;
+        }
+        if part(value, index) == 0xFFFF {
+            ones += 1;
+        }
+        index += 1;
+    }
+
+    // The parts that the first instruction leaves as they are, which are ones for a `movn`.
+    let background = if ones > zeros { 0xFFFF } else { 0 };
+    let mut first = 0u32;
+    index = 4;
+    while index > 0 {
+        index -= 1;
+        if part(value, index) != background {
+            first = index;
+        }
+    }
+    if background == 0 {
+        asm.emit(MovZero(to, part(value, first) as u16, first as u8));
+    } else {
+        asm.emit(MovNot(to, (part(value, first) ^ 0xFFFF) as u16, first as u8));
+    }
+    index = first + 1;
+    while index < 4 {
+        if part(value, index) != background {
+            asm.emit(MovKeep(to, part(value, index) as u16, index as u8));
+        }
+        index += 1;
+    }
+}
+
+/// `to = from + number` or `to - number`, whichever `op` is, for a number that is not negative.
+fn add_or_subtract(asm: &mut Assembler, op: AluOp, to: Register, from: Register, number: u64)
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    if number < 4096 {
+        asm.emit(AluImm(op, to, from, number as u16, false));
+    } else if number < 4096 * 4096 {
+        asm.emit(AluImm(op, to, from, (number / 4096) as u16, true));
+        if number % 4096 != 0 {
+            asm.emit(AluImm(op, to, to, (number % 4096) as u16, false));
+        }
+    } else {
+        let source = if is_stack_pointer(from) {
+            asm.emit(Mov(X16, from));
+            X16
+        } else {
+            from
+        };
+        constant(asm, X17, number);
+        asm.emit(Alu(op, X16, source, X17));
+        asm.emit(Mov(to, X16));
+    }
+}
+
+/// `to = from + number`. Either register may be the stack pointer.
+pub fn add(asm: &mut Assembler, to: Register, from: Register, number: i32)
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    let wide = number as i64;
+    if wide >= 0 {
+        add_or_subtract(asm, AluOp::Add, to, from, wide as u64);
+    } else {
+        add_or_subtract(asm, AluOp::Sub, to, from, (0 - wide) as u64);
+    }
+}
+
+/// Sets the flags as `register - number` would.
+pub fn compare(asm: &mut Assembler, register: Register, number: i32)
+    ensures settles { SettlesWithin asm.old asm.new 48 }
+{
+    let wide = number as i64;
+    if wide >= 0 && wide < 4096 {
+        asm.emit(AluImm(AluOp::SubFlags, ZERO, register, wide as u16, false));
+    } else if wide < 0 && wide > -4096 {
+        asm.emit(AluImm(AluOp::AddFlags, ZERO, register, (0 - wide) as u16, false));
+    } else {
+        let bits = if wide >= 0 {
+            wide as u64
+        } else {
+            u64::MAX - (-1 - wide) as u64
+        };
+        constant(asm, X17, bits);
+        asm.emit(Alu(AluOp::SubFlags, ZERO, register, X17));
+    }
+}
+
+/// Sets the flags as `first - second` would.
+pub fn compare_registers(asm: &mut Assembler, first: Register, second: Register)
+    ensures settles { SettlesWithin asm.old asm.new 8 }
+{
+    asm.emit(Alu(AluOp::SubFlags, ZERO, first, second));
+}
+
+/// Sets the flags as `register - sp` would.
+pub fn compare_stack_pointer(asm: &mut Assembler, register: Register)
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+{
+    asm.emit(Mov(X17, Sp));
+    asm.emit(Alu(AluOp::SubFlags, ZERO, register, X17));
+}
+
+/// Whether one instruction loads or stores a word at this offset, scaled or not.
+fn is_direct(offset: i32) -> bool {
+    (offset >= 0 && offset % 8 == 0 && offset / 8 < 4096) || (offset >= -256 && offset < 256)
+}
+
+/// Loads a word from any offset.
+pub fn load(asm: &mut Assembler, to: Register, base: Register, offset: i32)
+    ensures settles { SettlesWithin asm.old asm.new 96 }
+{
+    if is_direct(offset) {
+        asm.emit(Load(Width::Bits64, to, at(base, offset)));
+    } else {
+        add(asm, X17, base, offset);
+        asm.emit(Load(Width::Bits64, to, at(X17, 0)));
+    }
+}
+
+/// Stores a word at any offset. The register may be the zero register, but may not be `x16` or `x17`.
+pub fn store(asm: &mut Assembler, base: Register, offset: i32, from: Register)
+    ensures settles { SettlesWithin asm.old asm.new 96 }
+{
+    if is_direct(offset) {
+        asm.emit(Store(Width::Bits64, at(base, offset), from));
+    } else {
+        add(asm, X17, base, offset);
+        asm.emit(Store(Width::Bits64, at(X17, 0), from));
+    }
+}

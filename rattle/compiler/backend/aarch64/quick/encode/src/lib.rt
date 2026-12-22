@@ -1,0 +1,482 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes AArch64 code for the quick generator, in the shape of its x86-64 encoder. The generator names
+//! x86-64's registers, operators and conditions, and each function here writes the AArch64
+//! instructions that do what the x86-64 instruction does. Nothing here is proved.
+//!
+//! Jumps are left out until the end, when each gets its size, as in the x86-64 encoder. Every word has
+//! four bytes, so a jump has none if it goes to the next word, one, or two if it is a conditional jump
+//! that a megabyte doesn't reach. A condition is x86-64's number for it. The encoder remembers which
+//! instruction set the flags last and gives the condition of AArch64's that holds in the same cases
+//! after that instruction. Where there is none, it declines: `finish` gives `None`, and the generator
+//! leaves the function to the baseline one.
+//!
+//! `words`, `floats` and `control` are the instructions, with x86-64's operands: a register is
+//! x86-64's number for it, and an operand is an `Rm`. A float register is 16 plus its number. A step may
+//! overwrite `x16` and `x17`, as in `compiler/backend/aarch64/baseline`, and the flags only if x86-64's
+//! instruction does.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod control;
+mod finish;
+pub mod floats;
+mod outline;
+mod routes;
+mod shapes;
+mod table;
+pub mod vectors;
+pub mod words;
+
+use a64_assembler::{
+    AluOp, Assembler as Words, Condition, Instruction as Native, Register as Phys,
+    RelativeOp,
+};
+use machine::Reg;
+use object::{Code, Field, Symbol};
+use table::Table;
+use x64::{Cond, Inst, Op};
+use x64_lower::{Flags, Lower, Spread, State, Test as Holds, inverse, real};
+
+pub type Label = u32;
+
+/// No place, and no label.
+pub const NONE: u32 = u32::MAX;
+
+/// A jump that always goes.
+pub const ALWAYS: u8 = 16;
+
+/// The same in a table, where each jump has one word.
+pub const ENTRY: u8 = 17;
+
+/// Bytes in one entry of a table.
+pub const ENTRY_BYTES: u32 = 4;
+
+// x86-64's numbers for the registers.
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RBX: u8 = 3;
+pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
+pub const RSI: u8 = 6;
+pub const RDI: u8 = 7;
+pub const R8: u8 = 8;
+pub const R9: u8 = 9;
+pub const R10: u8 = 10;
+pub const R11: u8 = 11;
+pub const R12: u8 = 12;
+pub const R13: u8 = 13;
+pub const R14: u8 = 14;
+pub const R15: u8 = 15;
+
+// x86-64's numbers for the operators of `alu` and `immediate`, and for those of `shift`.
+pub const ADD: u8 = 0;
+pub const OR: u8 = 1;
+pub const ADD_WITH_CARRY: u8 = 2;
+pub const SUB_WITH_BORROW: u8 = 3;
+pub const AND: u8 = 4;
+pub const SUB: u8 = 5;
+pub const XOR: u8 = 6;
+pub const CMP: u8 = 7;
+pub const SHL: u8 = 4;
+pub const SHR: u8 = 5;
+pub const SAR: u8 = 7;
+
+/// The link register, `x30`, where a register is named.
+pub const LINK: u8 = 16;
+
+/// A register that reads as zero, where a pair of registers has one that is not wanted.
+pub const ZERO: u8 = 17;
+
+// x86-64's numbers for the tests, as the generator names them.
+pub const OVERFLOW: u8 = 0;
+pub const BELOW: u8 = 2;
+pub const ABOVE_OR_EQUAL: u8 = 3;
+pub const EQUAL: u8 = 4;
+pub const NOT_EQUAL: u8 = 5;
+pub const BELOW_OR_EQUAL: u8 = 6;
+pub const ABOVE: u8 = 7;
+pub const NEGATIVE: u8 = 8;
+pub const NOT_NEGATIVE: u8 = 9;
+pub const PARITY: u8 = 10;
+pub const NO_PARITY: u8 = 11;
+pub const LESS: u8 = 12;
+pub const GREATER_OR_EQUAL: u8 = 13;
+pub const LESS_OR_EQUAL: u8 = 14;
+pub const GREATER: u8 = 15;
+
+pub const NO_INDEX: u8 = RSP;
+
+/// As a scale, it means the base register itself.
+pub const DIRECT: u8 = 4;
+
+#[derive(Clone, Copy)]
+pub struct Rm {
+    pub base: u8,
+    pub index: u8,
+    pub scale: u8,
+    pub offset: u32,
+}
+
+#[inline(always)]
+pub fn direct(register: u8) -> Rm {
+    Rm {
+        base: register % 16,
+        index: NO_INDEX,
+        scale: DIRECT,
+        offset: 0,
+    }
+}
+
+#[inline(always)]
+pub fn memory(base: u8, offset: u32) -> Rm {
+    Rm {
+        base,
+        index: NO_INDEX,
+        scale: 0,
+        offset,
+    }
+}
+
+/// A place in the code: so many bytes, and so many jumps.
+#[derive(Clone, Copy)]
+struct Point {
+    bytes: usize,
+    jumps: u32,
+}
+
+const UNUSED: Point = Point {
+    bytes: NONE as usize,
+    jumps: 0,
+};
+
+#[derive(Clone, Copy)]
+struct Jump {
+    bytes: usize,
+    label: Label,
+    /// The code of AArch64's condition, or `ALWAYS` or `ENTRY`.
+    condition: u8,
+    /// The size of the jumps before it.
+    before: u32,
+}
+
+/// A relocation, before the jumps have their sizes.
+#[derive(Clone, Copy)]
+struct Reference {
+    start: Point,
+    field: Field,
+    target: Symbol,
+}
+
+#[derive(Drop)]
+pub struct Encoder {
+    /// The instructions, with no jumps.
+    words: Words,
+    jumps: Table<Jump>,
+    labels: Table<Point>,
+    references: Table<Reference>,
+    /// The code with its jumps.
+    whole: Vec<u8>,
+    routes: routes::Routes,
+    /// The jumps that end code that is seldom run.
+    rare: Table<u32>,
+    outline: outline::Outline,
+    /// What is known of the flags and of the registers, as the code is written.
+    lower: Lower,
+    /// Something was written that AArch64 has no instruction for.
+    declined: bool,
+}
+
+impl Encoder {
+    pub fn new() -> Encoder {
+        Encoder {
+            words: Words::new(),
+            jumps: Table::new(),
+            labels: Table::new(),
+            references: Table::new(),
+            whole: Vec::new(),
+            routes: routes::Routes::new(),
+            rare: Table::new(),
+            outline: outline::Outline::new(),
+            lower: Lower::new(),
+            declined: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.offset() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.jumps.clear();
+        self.references.clear();
+        self.labels.clear();
+        self.rare.clear();
+        self.lower = Lower::new();
+        self.declined = false;
+    }
+
+    /// Gives up on the function: `finish` will give `None`.
+    pub fn decline(&mut self) {
+        self.declined = true;
+    }
+
+    /// Writes one of AArch64's instructions, with no change to what is known of the flags.
+    #[inline(always)]
+    fn emit(&mut self, instruction: Native) {
+        self.words.emit(instruction);
+    }
+
+    /// Writes an x86-64 operation as AArch64's. If there is no way to do it as x86-64 does, the
+    /// function is declined.
+    fn op(&mut self, op: Op) {
+        if self.lower.op(&mut self.words, &op, true).is_err() {
+            self.declined = true;
+        }
+    }
+
+    /// The same for an instruction that names no label or symbol: an indirect call, or `Sync`.
+    fn inst(&mut self, inst: Inst) {
+        if self.lower.inst(&mut self.words, &inst, true).is_err() {
+            self.declined = true;
+        }
+    }
+
+    /// A call was made, and nothing is known of the flags or of any register.
+    fn called(&mut self) {
+        self.lower.forget();
+    }
+
+    /// Some register was written by an instruction that `x64_lower` didn't write: nothing is known of
+    /// the registers, and the flags are as they were.
+    fn clobbered(&mut self) {
+        let flags = self.lower.state().flags;
+        self.lower.set_state(State {
+            flags,
+            zero: 0,
+            spread: Spread::No,
+        });
+    }
+
+    /// Writes the word of an instruction that the linker fills in, and what it has to do.
+    fn refer(&mut self, instruction: Native, field: Field, target: Symbol) {
+        let start = self.here();
+        self.words.emit(instruction);
+        self.references.push(Reference {
+            start,
+            field,
+            target,
+        });
+    }
+
+    #[inline(always)]
+    fn here(&self) -> Point {
+        Point {
+            bytes: self.words.offset(),
+            jumps: self.jumps.len(),
+        }
+    }
+
+    /// Writes an instruction of AArch64's as it is. If it sets the flags, the next test is taken as
+    /// after it: an `Add` is as `Add` is, and a subtraction, a comparison, is as `Sub` is. Nothing
+    /// is known of the registers after it.
+    pub fn native(&mut self, instruction: Native) {
+        let flags = flags_after(self.lower.state().flags, instruction);
+        self.lower.set_state(State {
+            flags,
+            zero: 0,
+            spread: Spread::No,
+        });
+        self.emit(instruction);
+    }
+
+    /// A jump, in the way that the quick generator writes one: the condition is x86-64's number for
+    /// it, or `ALWAYS`, or `ENTRY` for a jump in a table. A test that takes two jumps is two.
+    pub fn jump(&mut self, condition: u8, label: Label) {
+        if condition >= ALWAYS {
+            return self.add_jump(condition, label);
+        }
+        let test = match self.lower.test(shapes::cond(condition)) {
+            Ok(test) => test,
+            Err(_) => {
+                self.declined = true;
+                return self.add_jump(ALWAYS, label);
+            }
+        };
+        match test {
+            Holds::Always => self.add_jump(ALWAYS, label),
+            Holds::Never => self.use_label(label),
+            Holds::If(c) => self.add_jump(c as u8, label),
+            Holds::Either(a, b) => {
+                self.add_jump(a as u8, label);
+                self.add_jump(b as u8, label);
+            }
+            Holds::Both(a, b) => {
+                // Not equal and ordered is below or above, and not equal and not negative is above.
+                if a as u8 == Condition::NotEqual as u8 && b as u8 == Condition::Ordered as u8 {
+                    self.add_jump(Condition::Negative as u8, label);
+                    self.add_jump(Condition::Greater as u8, label);
+                } else if a as u8 == Condition::NotEqual as u8 && b as u8 == Condition::NotNegative as u8 {
+                    self.add_jump(Condition::Greater as u8, label);
+                } else {
+                    // It would take a label of its own.
+                    self.declined = true;
+                    self.add_jump(ALWAYS, label);
+                }
+            }
+        }
+    }
+
+    /// The jump, with the code of AArch64's condition, or `ALWAYS` or `ENTRY`.
+    fn add_jump(&mut self, code: u8, label: Label) {
+        let is_used = self.is_used(label);
+        self.jumps.push(Jump {
+            bytes: self.words.offset(),
+            label,
+            condition: code,
+            before: 0,
+        });
+        if !is_used {
+            aim(&mut self.labels, label, Point { bytes: 0, jumps: 0 });
+        }
+    }
+
+    /// The label is one that a jump goes to, though the jump is never.
+    fn use_label(&mut self, label: Label) {
+        if !self.is_used(label) {
+            aim(&mut self.labels, label, Point { bytes: 0, jumps: 0 });
+        }
+    }
+
+    /// The same, at the end of code that is seldom run.
+    pub fn jump_from_rare(&mut self, label: Label) {
+        self.rare.push(self.jumps.len());
+        self.jump(ALWAYS, label);
+    }
+
+    #[inline(always)]
+    pub fn is_used(&self, label: Label) -> bool {
+        label < self.labels.len() && self.labels.item(label).bytes != UNUSED.bytes
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        let here = self.here();
+        aim(&mut self.labels, label, here);
+        // Code that comes by a jump has other flags, and other values in its registers.
+        self.lower.forget();
+    }
+
+    /// `None` is for a function that AArch64 has no instruction for, or that is too long for a `b` to
+    /// reach. It uses up the jumps and references.
+    pub fn finish(&mut self) -> Option<Code> {
+        if self.declined {
+            return None;
+        }
+        let count = self.jumps.len();
+        if self.words.offset() + 8 * count as usize > MOST_CODE {
+            return None;
+        }
+        let stream = match self.words.finish() {
+            Ok(code) => code,
+            Err(_) => return None,
+        };
+        self.outline.lay(
+            stream.bytes(),
+            &self.jumps,
+            &self.labels,
+            &self.references,
+            &self.rare,
+        );
+        let laid = &self.outline;
+        self.routes
+            .find(&laid.jumps, &laid.targets, laid.bytes.len());
+        finish::size_jumps(&mut self.routes.jumps, &self.routes.targets, count);
+        finish::weave(
+            &mut self.whole,
+            &laid.bytes,
+            &self.routes.jumps,
+            &self.routes.targets,
+            count,
+        );
+        let relocations = finish::relocations(&laid.references, &self.routes.jumps);
+        self.jumps.clear();
+        self.labels.clear();
+        self.references.clear();
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.whole);
+        Some(Code::new(bytes, relocations))
+    }
+
+    /// A conditional jump to a symbol: a branch on the opposite condition over a `b` that the linker
+    /// fills in. Only a test that is one condition of AArch64's is written.
+    fn jump_to(&mut self, condition: Cond, symbol: Symbol) {
+        let test = match self.lower.test(condition) {
+            Ok(test) => test,
+            Err(_) => {
+                self.declined = true;
+                return;
+            }
+        };
+        match test {
+            Holds::Always => self.refer(Native::Relative(RelativeOp::Branch, 0), Field::Branch26, symbol),
+            Holds::Never => {}
+            Holds::If(c) => {
+                self.emit(Native::Relative(RelativeOp::BranchIf(inverse(c)), 8));
+                self.refer(Native::Relative(RelativeOp::Branch, 0), Field::Branch26, symbol);
+            }
+            _ => self.declined = true,
+        }
+    }
+}
+
+/// The register of AArch64's that has the role of x86-64's register with this number: `Rax` is `x9`,
+/// `Rcx` `x3`, `Rdx` `x2`, `Rsi` `x1`, `Rdi` `x0`, `R8` `x4`, `R9` `x5`, `R10` `x6`, `R11` `x7`, `Rbx`
+/// `x19`, `Rbp` `x29`, `R12` `x20`, `R13` `x21`, `R14` `x28`, `R15` `x27` and `Rsp` `sp`. `LINK` is
+/// `x30`, and `ZERO` is register 31, which a pair reads as zero.
+pub fn phys(register: u8) -> Phys {
+    if register < 16 {
+        real(Reg { n: register as u32 })
+    } else if register == LINK {
+        Phys::X30
+    } else {
+        Phys::Zr
+    }
+}
+
+/// The flags after an instruction of AArch64's, which only some set.
+fn flags_after(before: Flags, instruction: Native) -> Flags {
+    match instruction {
+        Native::Alu(op, ..)
+        | Native::AluImm(op, ..)
+        | Native::Alu32(op, ..)
+        | Native::AluImm32(op, ..)
+        | Native::AluShifted(op, ..) => match op {
+            AluOp::AddFlags => Flags::Added,
+            AluOp::SubFlags => Flags::Subtracted,
+            AluOp::AndFlags => Flags::Logical,
+            AluOp::AddCarryFlags | AluOp::SubBorrowFlags => Flags::Unknown,
+            _ => before,
+        },
+        Native::FloatCompare(..) => Flags::Floats,
+        Native::CallIndirect(_) | Native::Relative(RelativeOp::BranchLink, _) => Flags::Unknown,
+        _ => before,
+    }
+}
+
+/// The most that the code may have, so that a `b` reaches from any word to any other.
+const MOST_CODE: usize = 1 << 26;
+
+/// The table grows to hold the label.
+#[inline(always)]
+fn aim(labels: &mut Table<Point>, label: Label, point: Point) {
+    if label < labels.len() {
+        labels.put(label, point);
+    } else {
+        labels.grow(label, UNUSED);
+        labels.push(point);
+    }
+}
