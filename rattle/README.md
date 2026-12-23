@@ -39,7 +39,14 @@ bazel test //tests/runner/stack:stack_test    # run a crate's #[test] functions
 
 The first build checks the logic and standard library, which takes about 5 minutes on 12 cores. See [`tests/outside`](tests/outside) for how to use Rattle from your own Bazel module.
 
-## Building without proofs
+## C ABI Example
+
+An example of a sans-IO Rattle library exported over the C ABI can be found in [examples/fib-cdylib](examples/fib-cdylib). It implements a Fibonacci function that can be called from Python or C. To build it on AArch64 Linux, run  and verify it with .
+## C ABI Example
+
+An example of a sans-IO Rattle library exported over the C ABI can be found in [examples/fib-cdylib](examples/fib-cdylib). It implements a Fibonacci function that can be called from Python or C. To build it on AArch64 Linux, run `examples/fib-cdylib/build-lib.sh` and verify it with `python3 examples/fib-cdylib/test_fib.py`.
+
+
 
 `rattle build --unproved` skips all proofs, which is the fastest way to iterate. Rattle makes no guarantees for these builds, and even safe code can corrupt memory.
 
