@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+# Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
 # claim.sh PROGRAM FOLDER: lays out the claim, and the crates that it cites under the names that the prover uses.
 
 set -euo pipefail

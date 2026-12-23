@@ -16,7 +16,7 @@ It rests on the virtual crate, on the proofs of its lowerings (`virtual/theory`)
 
 ## The address space
 
-The statements under this theorem use arm64 Linux's user space of 2 ^ 48 (`aarch64/proofs`), where x86-64 has 2 ^ 47. With x86-64's bound the theorem would hold of no real arm64 process.
+The statements under this theorem use aarch64 Linux's user space of 2 ^ 48 (`aarch64/proofs`), where x86-64 has 2 ^ 47. With x86-64's bound the theorem would hold of no real aarch64 process.
 
 ## Every hypothesis of `program_implements`
 
@@ -24,7 +24,7 @@ The statements under this theorem use arm64 Linux's user space of 2 ^ 48 (`aarch
 
 Two scripts test on a real program the hypotheses that reading decides: `tests/unproved.py` on the compiler's object files, and `tests/linked.py` on the linked file and the running process. Their first run found two hypotheses that recipes made false (they are definitions of code but not instructions); both are restated. `tests/runtime.sh COMPILER FILE` writes the definitions of the runtime's objects, and `unproved.py` checks them too when it is given that file. They don't see `codegen`'s byte routines, `target`, or what needs the source program.
 
-Not tested on any program: `holds.tables` (that the recipes, globals and descriptors the compiler wrote are those of the program's types; it takes reading the recipes against the interface files). `holds.needs_fit`, `holds.statics_name` and `holds.thunks_have_code` are not tested either (they speak of the build's choices, which no file has), but they are premises only for now: x86-64 proves them (`codegen/lemmas/Parts/Holding.antt`, from `function_at`), and they go away with the arm64 codegen theorem.
+Not tested on any program: `holds.tables` (that the recipes, globals and descriptors the compiler wrote are those of the program's types; it takes reading the recipes against the interface files). `holds.needs_fit`, `holds.statics_name` and `holds.thunks_have_code` are not tested either (they speak of the build's choices, which no file has), but they are premises only for now: x86-64 proves them (`codegen/lemmas/Parts/Holding.antt`, from `function_at`), and they go away with the aarch64 codegen theorem.
 
 Much of what the compiler has to make true follows from `link` having accepted its input (`Unproved.can_link`): that each definition is well formed, that no code is at a thread local's or refers to Linux's stack, that a descriptor has its thunk, and that the list of pointers is the definitions' own (`baseline/linking/lemmas/Facts.antt`).
 
@@ -53,7 +53,7 @@ Here the compiler is the code generator and the linker.
 | `has_room` | Each relocation is inside its code. |
 | `branches_go_to_code` | A branch's target is code among the definitions. |
 | `branches_are_at_words` | Each branch starts at a word. |
-| `target` | The program's data layout is x86-64's (`x86_64`), which the arm64 build uses too. |
+| `target` | The program's data layout is x86-64's (`x86_64`), which the aarch64 build uses too. |
 | `depth_fits` | The limit on a type's depth fits in 32 bits, as the type of the compiler's setting does. |
 | `TableRuntime.defines` | The definitions have the table runtime's routines as they are listed (`DefinesRuntime`). |
 | `TableRuntime.settings_fit` | The runtime's settings lie in the image. |

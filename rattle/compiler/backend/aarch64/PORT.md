@@ -41,7 +41,7 @@ Every register keeps the role that its x86-64 counterpart has in `codegen/baseli
 - A call to a symbol is `bl`, which the linker fills in (`Field::Branch26`). An address of a symbol is `adrp` and `add` (`Field::Page21`, `Field::Low12`), from `Assembler::refer(RelativeOp::LoadAddress(r), symbol)`.
 - Code that isn't compiled, and a stack that overflows, stop with `brk #0` (SIGTRAP, exit 133). A panic is `udf #0` (SIGILL, exit 132).
 - **A gap to x86-64:** an executable of 4 GiB or more is refused (`ADDRESS_REACH`), which is as far as an `adrp` reaches from the code to the end of `.bss`. x86-64 links it, through stubs: its manual tests `//tests/config:large_code` (about 7.2 GB of code here, at about 900 bytes a call) and `:large_data` (6.6 GB of statics) link there and not here. Stubs that hold a 64-bit offset would close the gap.
-- **A function too large for veneers** (its code and three words for each branch to a symbol pass 128 MiB) is refused on arm64. x86-64 takes it.
+- **A function too large for veneers** (its code and three words for each branch to a symbol pass 128 MiB) is refused on aarch64. x86-64 takes it.
 - Code of 128 MiB or more has veneers (`DIRECT_REACH` is one byte under 128 MiB): a `bl` reaches 4 bytes less ahead than back.
 - Atomics are single LSE instructions (`ldaddal`, `swpal`, `casal`, `ldar`); ARMv8.1 is required. A MIR fence is `dmb ish` and then a locked add of 0 to a byte of the frame's own (`ldaddalb`): the barrier orders the thread's other accesses, and the add is the atomic update by which the proof's model performs a fence. It costs one atomic more than `dmb ish`.
 - After `cmp`, AArch64's carry is set when there is no borrow, the opposite of x86-64. `Below` is `lo`, `AboveOrEqual` is `hs`. After `fcmp` a NaN is unordered: `eq`, `mi`, `ls`, `gt`, `ge` are false and `ne` true.
@@ -65,14 +65,14 @@ System calls are named by their x86-64 numbers in the call table, which the lang
 
 ## Page size: 4 KiB kernels only
 
-An executable that Rattle links runs correctly only where the kernel's pages are 4 KiB. arm64 kernels also come with 16 KiB pages (Asahi) and 64 KiB pages (some server distributions). This is read from Linux v6.12 (`fs/binfmt_elf.c`, and `ELF_EXEC_PAGESIZE = PAGE_SIZE` in arm64's `asm/elf.h`), and was not run: we have no such kernel.
+An executable that Rattle links runs correctly only where the kernel's pages are 4 KiB. aarch64 kernels also come with 16 KiB pages (Asahi) and 64 KiB pages (some server distributions). This is read from Linux v6.12 (`fs/binfmt_elf.c`, and `ELF_EXEC_PAGESIZE = PAGE_SIZE` in aarch64's `asm/elf.h`), and was not run: we have no such kernel.
 
 `execve` accepts our `p_align` of 4096 at any page size. It maps each `PT_LOAD` rounded out to whole kernel pages with `MAP_FIXED`, so a page that two segments share gets the rights of the later one, and nothing complains. Our read-only, text and writable segments start on multiples of 4096 only.
 
 - 64 KiB: in a small executable all three start in page 0, which ends up `rw-`, so the first instruction faults.
 - 16 KiB: the last page of text that is shared with the data is `rw-`, so a call to code in it faults. The page that read-only data shares with text is `r-x`.
 
-**Fix, its own unit.** The text and the data have to start on multiples of 65,536, which is a multiple of every arm64 page size, and the two `PT_LOAD`s have to say so in `p_align`. The boundary belongs in a page constant of the target's: `link` already takes `PAGE_BYTES` from `machine_constants`, and AArch64's is `machine/src/lib.rt`. Raising that constant pads every section to 64 KiB, so an executable is at least about 320 KiB. Rounding only the sections before text and before data costs at most about 120 KiB more than today (a small executable is 63 KiB). Raising `Sizes::align` does nothing: it is the `p_align` of the first segment only, and the thread locals' `4096 ≤ align ≤ room + 4096` hangs on it. x86-64's `link` and its proofs don't change.
+**Fix, its own unit.** The text and the data have to start on multiples of 65,536, which is a multiple of every aarch64 page size, and the two `PT_LOAD`s have to say so in `p_align`. The boundary belongs in a page constant of the target's: `link` already takes `PAGE_BYTES` from `machine_constants`, and AArch64's is `machine/src/lib.rt`. Raising that constant pads every section to 64 KiB, so an executable is at least about 320 KiB. Rounding only the sections before text and before data costs at most about 120 KiB more than today (a small executable is 63 KiB). Raising `Sizes::align` does nothing: it is the `p_align` of the first segment only, and the thread locals' `4096 ≤ align ≤ room + 4096` hangs on it. x86-64's `link` and its proofs don't change.
 
 The places in `link` that hold 4096 (line numbers as of this writing):
 
@@ -96,13 +96,13 @@ The places in `link` that hold 4096 (line numbers as of this writing):
 
 ## Checking the port
 
-See the [source preview guide](../../../../ARM64.md) for the build, check commands and results for this revision. The [bootstrap backend](../../../bootstrap/backend-aarch64/) produces the first compiler.
+See the [source preview guide](../../../../AARCH64.md) for the build, check commands and results for this revision. The [bootstrap backend](../../../bootstrap/backend-aarch64/) produces the first compiler.
 
 ## What is proved
 
 The [proof suite](BUILD.bazel) includes targets for the assembler, virtual instruction lowering, tables, code generator, linker, runtime, processor and Linux model. The runtime crate and its theory have separate checks. The proof of the baseline does not cover the dev generator.
 
-The [final theorem](theory/final/README.md) relates the linked program to MIR under hypotheses. Showing that the compiler's output satisfies those hypotheses is still open. No theorem covers an ARM64 executable built with this preview.
+The [final theorem](theory/final/README.md) relates the linked program to MIR under hypotheses. Showing that the compiler's output satisfies those hypotheses is still open. No theorem covers an AArch64 executable built with this preview.
 
 ## What the theorem assumes of the processor
 
@@ -110,8 +110,8 @@ The [final theorem](theory/final/README.md) relates the linked program to MIR un
 
 ## System calls outside the theorem
 
-The arm64 theorem covers the 261 calls of 301 that the routine passes to Linux with only the number and the width of the arguments changed (forms 0 and 1 of `runtime/specs/Calls.antt`). These 40 are built and tested, but not covered: `open`, `openat`, `openat2`, `dup2`, `stat`, `lstat`, `fstat`, `newfstatat`, `access`, `readlink`, `getdents`, `rename`, `unlink`, `mkdir`, `rmdir`, `link`, `symlink`, `mknod`, `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`, `pipe`, `pipe2`, `eventfd`, `epoll_create`, `inotify_init`, `epoll_wait`, `epoll_ctl_add`, `epoll_ctl_mod`, `time`, `getpgrp`, `semctl_stat`, `fcntl_getfl`, `poll`, `select`, `epoll_pwait`, `epoll_pwait2`. A program that may make one of them is outside the theorem.
+The aarch64 theorem covers the 261 calls of 301 that the routine passes to Linux with only the number and the width of the arguments changed (forms 0 and 1 of `runtime/specs/Calls.antt`). These 40 are built and tested, but not covered: `open`, `openat`, `openat2`, `dup2`, `stat`, `lstat`, `fstat`, `newfstatat`, `access`, `readlink`, `getdents`, `rename`, `unlink`, `mkdir`, `rmdir`, `link`, `symlink`, `mknod`, `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`, `pipe`, `pipe2`, `eventfd`, `epoll_create`, `inotify_init`, `epoll_wait`, `epoll_ctl_add`, `epoll_ctl_mod`, `time`, `getpgrp`, `semctl_stat`, `fcntl_getfl`, `poll`, `select`, `epoll_pwait`, `epoll_pwait2`. A program that may make one of them is outside the theorem.
 
-The trace and the theorem name a call as the language does, by its row in the language's table, whose numbers are x86-64's. Linux on AArch64 numbers its calls differently, so the arm64 statement reads the row back from the AArch64 number with the inverse of `numbers` in `runtime/specs/Calls.antt`.
+The trace and the theorem name a call as the language does, by its row in the language's table, whose numbers are x86-64's. Linux on AArch64 numbers its calls differently, so the aarch64 statement reads the row back from the AArch64 number with the inverse of `numbers` in `runtime/specs/Calls.antt`.
 
 The reason the 40 are left out is the trace. It names the call that the program made, and Linux sees only the registers. Two calls of the language can become one request: `pipe(fds)` and `pipe2(fds, 0)` are both `pipe2(fds, 0)` to Linux, so the model can't say which of the two the program's trace should show. `dup2` and `dup3`, `open` and `openat`, `time` and `clock_gettime` are the same. Covering them needs the theorem's trace to be stated up to "this request stands for that call".

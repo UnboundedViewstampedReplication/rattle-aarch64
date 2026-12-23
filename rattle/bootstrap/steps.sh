@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+# Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
 # The steps of ../bootstrap.sh. A crate is named by its Bazel label, without the leading slashes.
 #
 # Each compiler runs under $RUN_UNDER, if that is set. That has to let it write only to its stage's folder,
@@ -17,7 +17,7 @@ unset ANTT TIME MAX_TYPE_DEPTH SEARCH_DEPTH MAX_MACRO_DEPTH
 # is the backend of compiler/backend/aarch64 (see overlay), the AArch64 stage-0 backend for stage 1, and
 # AArch64 images. RATTLE_MUSL, which for-musl.sh also reads, is the triple of the host's musl.
 case $(uname -m) in
-  aarch64 | arm64) host=aarch64 ;;
+  aarch64) host=aarch64 ;;
   *) host=x86_64 ;;
 esac
 export RATTLE_BACKEND=${RATTLE_BACKEND:-$host}

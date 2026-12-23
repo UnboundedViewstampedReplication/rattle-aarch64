@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # runtime.sh COMPILER OUTPUT: writes to OUTPUT the definitions of the runtime's objects (runtime.rt), of
-# this tree's crates, compiled by COMPILER, an arm64 `rattle`. Not among them: `codegen`'s byte routines,
+# this tree's crates, compiled by COMPILER, an aarch64 `rattle`. Not among them: `codegen`'s byte routines,
 # which are private to it.
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

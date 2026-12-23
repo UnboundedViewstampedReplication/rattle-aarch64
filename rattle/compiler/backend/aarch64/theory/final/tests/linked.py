@@ -2,7 +2,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 """Tests on a linked program and its running process what `Unproved` (../src/Program.antt) says of
-the linker, the kernel and the start code. Linux on arm64.
+the linker, the kernel and the start code. Linux on aarch64.
 
 Usage: linked.py PROGRAM MAIN OBJECT..., with MAIN and the objects as for unproved.py. It stops the
 program with ptrace at its first write to standard output, which has to come from `main`.

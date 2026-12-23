@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests on a running program what aarch64's `Mapped` assumes about a loaded Rattle program.
 
-Usage, on arm64 Linux: mapped.py RATTLE CORE [RUNS], where CORE is library/core/src/lib.rt.
+Usage, on aarch64 Linux: mapped.py RATTLE CORE [RUNS], where CORE is library/core/src/lib.rt.
 
 It builds mapped.rt with RATTLE, then RUNS times (default 20, a new load address each time) starts
 it, stops it with ptrace inside `main`, and compares its memory and /proc/PID/maps with the file.

@@ -1,6 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-// Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+// Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
 // Calls back on several kinds of thread and stack.
 
 #include <pthread.h>

@@ -1,14 +1,14 @@
-# Rattle for ARM64 Linux
+# Rattle for AArch64 Linux
 
-This independent fork adds a native compiler, assembler, linker and runtime for ARM64 Linux. The source preview includes AnTT proofs for individual components. The proof connecting a program's contract to the final executable remains open.
+This independent fork adds a native compiler, assembler, linker and runtime for AArch64 Linux. The source preview includes AnTT proofs for individual components. The proof connecting a program's contract to the final executable remains open.
 
-**[Build instructions, results and proof limits](ARM64.md)** · [ARM64 backend](rattle/compiler/backend/aarch64/) · [Final theorem and its assumptions](rattle/compiler/backend/aarch64/theory/final/README.md)
+**[Build instructions, results and proof limits](AARCH64.md)** · [AArch64 backend](rattle/compiler/backend/aarch64/) · [Final theorem and its assumptions](rattle/compiler/backend/aarch64/theory/final/README.md)
 
-Run `python3 check-arm64.py` from this directory to check generated proof sources, system call entries and runtime instruction sequences. No compiler build is needed.
+Run `python3 check-aarch64.py` from this directory to check generated proof sources, system call entries and runtime instruction sequences. No compiler build is needed.
 
 ## Original Rattle documentation
 
-Modified by parasxos for the independent ARM64 port. The text below describes the [upstream x86-64 release](https://github.com/anthropics/rattle). Its performance and verification claims apply to that release.
+Modified by parasxos for the independent AArch64 port. The text below describes the [upstream x86-64 release](https://github.com/anthropics/rattle). Its performance and verification claims apply to that release.
 
 Research preview. Not maintained and not accepting contributions.
 

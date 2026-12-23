@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified for the independent Linux ARM64 port by parasxos, 2026-12-22.
+# Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
 """Rules for the crates that this compiler builds.
 
 Each step is its own action, so no crate waits for another's object or proofs. Compiling reads only the

@@ -19,7 +19,7 @@ This assumes less than a sequentially consistent memory would.
 ## What a reader has to trust, and how to read it
 
 The model that the theorem speaks of is not a folder of files: `generate.py` writes it from x86-64's generated model
-(`build/x86-model`), so what has to be trusted is that model as x86-64 trusts it, and what arm64 changes in it. The
+(`build/x86-model`), so what has to be trusted is that model as x86-64 trusts it, and what aarch64 changes in it. The
 changes are of two kinds. A file under `chip/` replaces x86-64's module of the same path whole, and is read as
 ordinary text; `chip/Isa.antt` takes what one instruction does from `model/a64`, which has to be trusted with it.
 A file under `user/` is a unified diff, `X.antt.patch`, of x86-64's `x86-user` module `X.antt`: a `-` line is x86-64's

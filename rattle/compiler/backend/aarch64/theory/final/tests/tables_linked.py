@@ -5,7 +5,7 @@
 (../../../baseline/linking/lemmas/Recipes.antt) and of the runtime theory's `Mapped`
 (../../../runtime/theory/lemmas/Memory/Items.antt, and what `IsStaticPie` and `FitsIn` say of the segments) that
 reading decides, and that linked.py doesn't
-test. Linux on arm64.
+test. Linux on aarch64.
 
 Usage: tables_linked.py PROGRAM MAIN OBJECT..., as for linked.py, where one of the objects is the
 `.defs` file that runtime.sh writes: the settings, the bounds and the built-in table are the runtime's.

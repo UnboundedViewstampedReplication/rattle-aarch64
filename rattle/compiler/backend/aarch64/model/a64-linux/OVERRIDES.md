@@ -1,6 +1,6 @@
 # What differs from x86-64's model
 
-`generate.py` writes the arm64 model from x86-64's generated text. One line for each file here. This is work
+`generate.py` writes the aarch64 model from x86-64's generated text. One line for each file here. This is work
 in progress: the kernel's model does not check yet.
 
 ## chip/ (library `X86`)
@@ -27,7 +27,7 @@ The modules of x86-64 that rest on its registers, exceptions or modes are left o
 - `Abi/Elf`, `Abi/ElfNumbers`: the machine of a file is `EM_AARCH64`; no selectors and no `RFLAGS`.
 - `Abi/Flags`: `LEGACY_MAP_MASK`.
 - `Abi/Limits`: where programs and mappings go, the bits of randomness, the entries of the auxiliary vector.
-- `Abi/Sigframe`: the offsets of arm64's `rt_sigframe`.
+- `Abi/Sigframe`: the offsets of aarch64's `rt_sigframe`.
 - `Abi/Signal`: `MINSIGSTKSZ`, the magic numbers of the records, `TRAP_BRKPT`.
 - `Abi/Sysno`: AArch64's call numbers. The calls it lacks have numbers above 2^32, which no call carries.
 - `Abi/Vdso`: the names are `__kernel_*`, and one of them returns from a handler.
@@ -38,16 +38,16 @@ The modules of x86-64 that rest on its registers, exceptions or modes are left o
 - `Linux/Settings`: `valid` also asks `0 < vdsoStack`. The vDSO's stack is exactly `vdsoStack` bytes here, and with none the model can still find the stack pointer refused and fault. x86-64 needs no such line: its buffer also has the 8 bytes of the pushed return address. It costs nothing, as `vdsoStack` is only an upper bound (`CLAIM.md` L11).
 - `Linux/Seccomp`: the registers, and the architecture value.
 - `Linux/Signal/Fault`: the four exceptions, with the fault address and `ESR_EL1` in the frame.
-- `Linux/Signal/Frame`: arm64's frame; the vector registers are its only extra state. `savedXsave` holds them.
+- `Linux/Signal/Frame`: aarch64's frame; the vector registers are its only extra state. `savedXsave` holds them.
 - `Linux/Vdso`: arguments in registers, the return address in `x30`, AAPCS64's scratch registers.
 - `Machine/Entry`: `svc` keeps the registers; there are no descriptor tables.
-- `Linux/Mm/{Pages,Mmap}`: no page is left out at the top of user space: an address is user's if its page is below `userPages`, a range may end at 2^48 (`theory/tests/linux_facts.c`); the space has `userPages` pages whatever `la57`, which arm64 has not.
-- `Abi/Limits`: 48 bits of address, and arm64's stack shift.
+- `Linux/Mm/{Pages,Mmap}`: no page is left out at the top of user space: an address is user's if its page is below `userPages`, a range may end at 2^48 (`theory/tests/linux_facts.c`); the space has `userPages` pages whatever `la57`, which aarch64 has not.
+- `Abi/Limits`: 48 bits of address, and aarch64's stack shift.
 - `Linux/Execve/Call`: the arguments of `execve` are in `x0` to `x4`.
-- `Linux/Execve/Loaded`: the registers at the start; the stack `AT_MINSIGSTKSZ` asks for; the auxiliary vector as given; the vDSO and its data are below the stack, where `mmap` finds room (arm64's `get_unmapped_area`).
+- `Linux/Execve/Loaded`: the registers at the start; the stack `AT_MINSIGSTKSZ` asks for; the auxiliary vector as given; the vDSO and its data are below the stack, where `mmap` finds room (aarch64's `get_unmapped_area`).
 - `Linux/Fork`: `sp`, `x0` and `tpidr` of the child.
 - `Linux/Host`: a host is its settings and its vDSO; `Vdso-valid` also says that each function is at a multiple of 4 (`runtime/theory/tests/linux_facts.c`).
-- `Linux/Kernel`: the four exceptions, arm64's ranges of unassigned numbers, no `iret`, and the return from a handler through the vDSO. `svc #n`, n not 0, enters as `svc #0` does and appends n to the list of each request that it makes of the world (`relabel`).
+- `Linux/Kernel`: the four exceptions, aarch64's ranges of unassigned numbers, no `iret`, and the return from a handler through the vDSO. `svc #n`, n not 0, enters as `svc #0` does and appends n to the list of each request that it makes of the world (`relabel`).
 - `Linux/Interface`: `Arg.label`, that n.
 - `Machine/Kernel`: `KernelEntry.named`.
 - `Linux/Prctl`: no `arch_prctl`.
@@ -69,4 +69,4 @@ Left out of `user/`: `Proofs/Plain`, `Proofs/Subset`, `Proofs/Tidy`, `Proofs/Pro
 - `Proofs/ValidHost`: a host whose processor reports nothing, with every choice of the memory model, the usual
   settings and no vDSO, as x86-64's host has none.
 - `Proofs/Interp`, `Proofs/Fair`: no MSR read, no XFD, no emulated access; `UserMode` is EL0 alone.
-- `Proofs/Load`: `sp`, 48 bits, arm64's layout numbers, a platform name of 8 bytes, a vDSO below the stack.
+- `Proofs/Load`: `sp`, 48 bits, aarch64's layout numbers, a platform name of 8 bytes, a vDSO below the stack.

@@ -1,14 +1,14 @@
 #!/bin/sh
-# Runs arm64 programs under kernels with 4, 16 and 64 KiB pages, in QEMU, and compares what they print.
+# Runs aarch64 programs under kernels with 4, 16 and 64 KiB pages, in QEMU, and compares what they print.
 #
 # Usage: page_sizes.sh WORKDIR PROGRAM...
-# Each PROGRAM is a static arm64 Linux executable that reads no input, or one followed by its arguments
+# Each PROGRAM is a static aarch64 Linux executable that reads no input, or one followed by its arguments
 # in the same word, as in "./deep /tmp 1000". Each runs with a stack limit of
 # 8192 KiB, again with one of 1001 KiB, which is no multiple of 16 or 64 KiB, and with one of 512.
 #
 # Programs to give it, built by rattle: hello, `tests/programs/mutex` (threads), `tests/deep` as
 # "deep /tmp 1000", and `stacks.rt` and `remap.rt` beside this script, which touch what depends on the
-# page size. With these five it takes about 15 minutes on an arm64 machine.
+# page size. With these five it takes about 15 minutes on an aarch64 machine.
 #
 # Needs qemu-system-aarch64, curl, xz, cpio, gzip and dpkg-deb. It downloads Ubuntu's 4 and 64 KiB
 # kernels, Debian's 16 KiB one and a static busybox into WORKDIR (about 70 MB), once. It needs no KVM.
