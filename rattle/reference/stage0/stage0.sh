@@ -86,7 +86,7 @@ texts() { for word; do printf 'text "%s" ∷ ' "$word"; done; echo '[]'; }
 pieces() {
   local root file count=0
   root=$(cd "$(dirname "$manifest")" && realpath -e --no-symlinks "$2")
-  find "${root%/*}" -name '*.rt' -printf '%P\n' | sort | while read -r file; do
+  find -L "${root%/*}" -name '*.rt' -printf '%P\n' | sort | while read -r file; do
     [ "$file" = "${root##*/}" ] && module= || module=${file%.rt}
     awk -v stem="pieces/$1.$((count += 1))." -v module="${module//\// }" '
       function start() { close(out); out = stem (++n); printf "" > out; print out, module }
