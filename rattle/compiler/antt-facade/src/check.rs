@@ -243,6 +243,7 @@ fn run(
     }
 
     let (leaves, homes) = (attempt.leaves, project.exported_homes());
+    let export_proof_modules = project.export_proof_modules;
     let (modules, names, mut held) = (attempt.modules, attempt.names, attempt.checked);
     drop(attempt.libraries);
     let roots = Vec::from_iter(modules.keys().chain(&project.whole));
@@ -303,7 +304,7 @@ fn run(
         Verdict::AcceptedWithAxioms => are_accepted && !axioms.is_empty(),
         _ => false,
     };
-    for root in roots {
+    for root in &roots {
         if !checked.module(root).is_some_and(|it| passes(it.verdict())) {
             return Err(fail(format!("antt didn't accept {root}")));
         }
@@ -327,6 +328,7 @@ fn run(
 
     // What the interface doesn't need goes first, to leave room for it.
     let parts = std::mem::take(&mut checked.handed_back.parts);
+    let mut proof_modules = Vec::new();
     let (table, rest) = held.0.take().map(|it| (it.table, (it.globals, it.modules))).unzip();
     drop(FreedAside(rest));
     let table = FreedAside(table);
@@ -336,6 +338,33 @@ fn run(
     let interface = match leaves {
         Leaves::Interface(name) => {
             let (all, read) = (with_passed_on(parts, &interfaces).map_err(fail)?, read()?);
+            if export_proof_modules {
+                let native_parts = all
+                    .iter()
+                    .map(|(module, part)| (module.clone(), part.bytes()))
+                    .collect::<Vec<_>>();
+                proof_modules = native_parts
+                    .iter()
+                    .map(|(root, bytes)| {
+                        let path = root.replace(JOINER, ".");
+                        // The part's own header names its module and library by the cache name; the archive
+                        // reader holds the part to the name it is listed under, so the header is rewritten
+                        // and the part resealed.
+                        let dotted = format!("--@ module {path}\n");
+                        let library = format!("--@ library {path}\n");
+                        let mut text = bytes.clone();
+                        for (from, to) in [("--@ module ", dotted.as_str()), ("--@ library ", library.as_str())] {
+                            let at = text.windows(from.len()).position(|w| w == from.as_bytes());
+                            if let Some(at) = at {
+                                let end = at + text[at..].iter().position(|b| *b == b'\n').unwrap_or(text.len()) + 1;
+                                text.splice(at..end, to.bytes());
+                            }
+                        }
+                        let sealed = antt_elab::artifact::resealed(&text).unwrap_or(text);
+                        (path.clone(), antt_elab::interface::written(&path, std::slice::from_ref(&(path.clone(), sealed))))
+                    })
+                    .collect();
+            }
             encode_interface(all, (&floors, &homes), |hash| with_own(&name, hash, read))
         }
         Leaves::Cache => {
@@ -353,6 +382,7 @@ fn run(
     intact()?;
     Ok(Accepted {
         interface,
+        proof_modules,
         computed,
         ..Accepted::default()
     })
@@ -431,7 +461,16 @@ fn options(
 
     let carry = match leaves {
         Leaves::Interface(_) => Some(Own {
-            shows: project.exports.clone(),
+            shows: if project.export_proof_modules {
+                project
+                    .libraries
+                    .iter()
+                    .map(|library| library.name.clone())
+                    .chain(project.exports.clone())
+                    .collect()
+            } else {
+                project.exports.clone()
+            },
             everywhere: folders().chain(&project.shared).cloned().collect(),
             interface: true,
             hands_back: true,

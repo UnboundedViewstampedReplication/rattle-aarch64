@@ -22,7 +22,16 @@ flock 9
 # A step with an axiom refuses its own file of a module that the logic has now.
 cmp -s {hashes} "$state/logic" || {{ rm -rf "$state/theorem.cache"; cat {hashes} > "$state/logic"; }}
 
-./{rattle} theorem --threads "$(nproc)" "$@" --untracked --output "$state/theorem" {common} {specs} {proofs} {root}
+# An export is a full theorem check: a trial deliberately discards its interface.
+trial=--trial
+for argument in "$@"; do
+    [ "$argument" != --proof-interface ] || trial=
+done
+records=({records})
+[ -n "$trial" ] || records=()
+[ -n "$trial" ] || rm -rf "$state/theorem.cache" "$state/theorem"
+
+./{rattle} theorem --threads "$(nproc)" "$@" --untracked --output "$state/theorem" $trial "${{records[@]}}" {common} {specs} {proofs} {root}
 
 # A trial writes nothing, unless it ends before it begins.
 [ ! -e "$state/theorem" ] || exec echo "{name} has no tests to prove."
@@ -45,12 +54,12 @@ def dev_script(ctx, interfaces, codegen_interfaces):
     records = depset(transitive = [dep[ProofInfo].all_records for dep in ctx.attr.deps]).to_list()
     logic = logic_for(ctx, "theorem")
 
-    common = ["--trial"] + crate_words(ctx) + limits_for(ctx, "theorem") + axiom_words(ctx)
+    common = crate_words(ctx) + limits_for(ctx, "theorem") + axiom_words(ctx)
     common += _each("--logic-hashes", [logic.hashes]) + _each("--checked-logic", [logic.checked])
     for name, root in logic.roots.items():
         common += ["--logic", "%s=%s" % (name, root.short_path.rpartition("/")[0])]
     common += _each("--interface", interfaces) + _each("--codegen-interface", codegen_interfaces)
-    common += _each("--contracts", contracts.keys()) + _each("--records", records)
+    common += _each("--contracts", contracts.keys())
 
     script = ctx.actions.declare_file(ctx.label.name)
     text = _SCRIPT.format(
@@ -58,6 +67,7 @@ def dev_script(ctx, interfaces, codegen_interfaces):
         hashes = _quoted([logic.hashes.short_path]),
         name = crate_name(ctx),
         proofs = _quoted(selection(ctx)) + " " + _antt_files(ctx, "--antt", "proofs", ctx.files.proofs),
+        records = _each("--records", records),
         rattle = ctx.executable._rattle.short_path,
         root = _quoted([ctx.file.root.short_path]),
         specs = _antt_files(ctx, "--spec", "specs", read_by_contracts(ctx)),

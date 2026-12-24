@@ -68,6 +68,15 @@ pub(crate) enum Part<'a> {
 }
 
 impl Part<'_> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut out = vec![0; self.len()];
+        match self {
+            Part::Written(bytes) => out.copy_from_slice(bytes),
+            Part::PassedOn(from, place) => _ = from.reader(place.clone()).read_exact(&mut out),
+        }
+        out
+    }
+
     fn len(&self) -> usize {
         match self {
             Part::Written(bytes) => bytes.len(),

@@ -109,11 +109,19 @@ pub struct Project {
     /// Whether a library may name only what it imports. antt's tables of the rest grow with the square of
     /// their count, and only messages read them.
     pub(crate) has_few_mounts: bool,
+    /// Whether this check writes standalone interfaces of its generated proof modules.
+    pub(crate) export_proof_modules: bool,
     /// What was wrong with the inputs, for the check to report.
     pub(crate) problems: Vec<String>,
 }
 
 impl Project {
+    pub fn export_proof_modules(&mut self) {
+        self.export_proof_modules = true;
+        self.exports.insert("Rattle".to_string());
+        self.add_module(&Path::new(vec!["Rattle".to_string()]), Module::default());
+    }
+
     /// Adds a library that is read from disk, and checked only as far as it is imported.
     pub fn add_folder(&mut self, name: &str, folder: &str) {
         self.folders.push((name.to_string(), folder.into()));

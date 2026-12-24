@@ -434,10 +434,18 @@ const SOURCE_STAMP_CRATES: &str = antt_source_stamp::SOURCE_STAMP_CRATES;
 fn build_stamp() -> &'static (String, Option<String>) {
     static STAMP: std::sync::OnceLock<(String, Option<String>)> = std::sync::OnceLock::new();
     STAMP.get_or_init(|| {
-        let sources = SOURCE_STAMP;
+        let sources = std::env::var("ANTT_SOURCE_STAMP").unwrap_or_else(|_| SOURCE_STAMP.to_string());
         match linker_build_id() {
             Ok(id) => (format!("src-{sources}.bid-{id}"), None),
             Err(why) => {
+                // A native checker may be a different link of the same sources as the compiler
+                // that wrote its interfaces. Naming that compiler's link explicitly preserves
+                // the interface identity check on hosts without an ELF build id.
+                if let Ok(id) = std::env::var("ANTT_BUILD_ID") {
+                    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        return (format!("src-{sources}.bid-{id}"), None);
+                    }
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());

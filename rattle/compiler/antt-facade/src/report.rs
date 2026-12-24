@@ -38,6 +38,8 @@ pub struct Report(pub(crate) Result<Accepted, Vec<Error>>);
 #[derive(Default)]
 pub(crate) struct Accepted {
     pub(crate) interface: Vec<u8>,
+    /// Standalone antt interfaces of the generated proof modules, by module name.
+    pub(crate) proof_modules: Vec<(String, Vec<u8>)>,
     pub(crate) computed: Vec<Vec<u8>>,
     pub(crate) axioms: Vec<String>,
 }
@@ -54,6 +56,18 @@ impl Report {
 
     pub fn computed_count(&self) -> usize {
         self.0.as_ref().map_or(0, |it| it.computed.len())
+    }
+
+    pub fn proof_module_count(&self) -> usize {
+        self.0.as_ref().map_or(0, |it| it.proof_modules.len())
+    }
+
+    pub fn proof_module_name(&self, index: usize) -> &str {
+        self.0.as_ref().map_or("", |it| &it.proof_modules[index].0)
+    }
+
+    pub fn proof_module(&self, index: usize) -> &[u8] {
+        self.0.as_ref().map_or(&[], |it| &it.proof_modules[index].1)
     }
 
     /// It is empty if the definition doesn't compute to some bytes.
