@@ -165,6 +165,7 @@ In the table, a label stands for `bazel test --define=a64_logic=on //compiler/ba
 | the O3 builder, the same with the O3 generator. O3 declines what has no proof yet, and the baseline generator writes that function | proved, as a whole program | `o3_driver/verified:verified` |
 | the code that the dev (`quick`) generator writes | proved | `proofs/flat:flat_test`, over `quick/encode:a64_encode_test`, `proofs/flat_join:flat_join_test`, `proofs/codegen/quick/rules:flat_rules_test`, `proofs/codegen/quick/emission:flat_emission_test` |
 | `build`, which the CLI calls: the bytes that it returns are built from the crates that it was given | proved | `proofs/build:backend_test` |
+| the order of memory for one thread: each stretch of an Arm run is a run of the model machine. Not used by the theorem of a program (below) | proved, under the premises in "What the theorem assumes of the processor" | `proofs/served:served_test`, `proofs/inorder:inorder_test` |
 
 `baseline_driver/verified` and `o3_driver/verified` build a program as it is if it has no uncovered call. If it has one, they build only what `main` and the statics reach, and refuse the program only if that has one. The file of MIR has the program's own crates whole and `std` cut to what they name, so this is about a call that some function of the program names and nothing reaches. `baseline_driver/tests/pruned:pruned_test` has one program of each kind.
 
@@ -205,10 +206,28 @@ The specializer compiles a version directly only if `plain`'s `covers` holds of 
 
 **The order of memory.** The model of the machine is x86-64's with this processor's instructions put in: a thread's stores reach memory in their order, and only a load may pass an earlier store of its own thread (total store order). AArch64 allows more: two loads, two stores, or a load and a later store may change places.
 
-- **One thread** needs no assumption: a thread sees its own accesses in program order. "One thread" means that the program spawns none and shares no memory with anything that runs beside it: no shared mapping with another process, and none that the kernel writes behind the program, as with `io_uring`.
+- **One thread.** "One thread" means that the program spawns none and shares no memory with anything that runs beside it: no shared mapping with another process, and none that the kernel writes behind the program, as with `io_uring`. A thread sees its own accesses in program order, and for one thread there is a theorem (below).
 - **Several threads** are covered only for a processor that reorders no more than the model does, which is not true of AArch64 in general. **That includes threads that share only through locks.** They are expected to run right, since a verified program has no data race and locks are built on `casal`, `swpal` and `stlr`, but that is an argument about the machine code, the runtime's included, and no proof here makes it. The theorem doesn't check that an ordered access is an ordered instruction: the model treats `ldar` and `stlr` as `ldr` and `str`, and only tests check the choice. It also takes Linux to order memory where a thread starts, wakes another or ends.
 
 The baseline and O3 generators emit `ldr` and `str` for plain accesses, and Quick orders each one (`LOWERING.md`, Quick scalar ordering). Atomics and fences are emitted for the real, weaker order (`ldar`, `stlr`, the acquire and release forms of LSE, `dmb ish`), and the start code has a `dmb ish` before `main`, but no proof here speaks of that order.
+
+**The theorem for one thread** (`proofs/inorder`, over `proofs/served`). It is a separate theorem: the theorem of a program is about the model machine and doesn't use it, so it removes none of that theorem's assumptions.
+
+It says (`EveryArmStretchIsModel`, in `specs/Chain.antt`): take an Arm run of one thread, and cut it at the kernel's turns and at the instructions that raise an exit. For each stretch of whole instructions between these, from a state of the model machine that stands where the stretch starts, the model machine has steps that report no event to a state where the instructions are done, memory has the stretch's stores, the store buffer and early copies of code are empty, and the kernel and other threads are unchanged. `ArmStepIsModel` (`specs/Stated.antt`) is the same for one instruction, from the premise that its loads and fetches see memory in program order.
+
+"An Arm run" is our own definition (`HardwareRun`, in `proofs/served/specs/Arm.antt`), and the theorem means what it says only to a reader who agrees with it:
+
+- What the thread touched is a run of the instruction trees of the processor's model, with turns of the kernel between instructions. A turn is left open: the run does not say what it does, and nothing is proved of it.
+- Its loads, stores and barriers, byte by byte, are an execution that Arm's rules allow, as `proofs/apart` writes those rules (`IsAllowed`, in `specs/Suffices.antt`). Every access is taken as weak, with no dependency, so the rules are given fewer edges than Arm has. An atomic on several bytes is byte loads, then byte stores.
+- A fetch of a byte that no earlier store of the run touched reads what memory had at first. This is assumed: the rules as written here say nothing of fetches.
+- Memory is Normal cacheable, with one attribute for each byte. Page table walks aren't among the accesses. The kernel's accesses count as this thread's, in program order, also when the thread moves to another core.
+
+The theorem also has these premises:
+
+- A byte that was stored to and is fetched after that is fetched as stored (`FilledCodeSeen`). Linux owes this when it fills a page of code, and a program that rewrites its own code owes it too. `ArmKeptCodeIsModel` drops it for a run in which nothing stores to a byte that is fetched.
+- At the start of each stretch, which is what each turn of the kernel owes (`Stands`, in `specs/Chain.antt`): the thread is ready with the stretch's registers, its store buffer and early copies are empty, it holds no exclusive mark, the model's translation table for it is the run's, and memory is as after all the stores before the stretch.
+
+An instruction that raises an exit, such as a page fault, is in no stretch, and nothing is said of it. Nothing is said of several threads. The theorem lists no axiom. A witness of three instructions meets the premises (`specs/Witness.antt`), and `proofs/served/specs/ArmFalse.antt` disproves three other forms of the order statement, among them the one for several threads.
 
 **The litmus tests** (`model/tests/litmus`) run the lowerings of atomics and fences on the processor. All passed (the command is in [`model/tests`](model/tests/README.md)), with the three tests of atomicity, on an Apple processor in a Linux virtual machine. That is weak evidence for message passing, load buffering and independent reads: their controls, which have a barrier missing, never showed the reordering either, so the test could not have seen it. Only store buffering's controls did. They say nothing of plain accesses in a compiled program.
 

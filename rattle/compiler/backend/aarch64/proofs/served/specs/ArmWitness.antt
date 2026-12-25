@@ -1,0 +1,288 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `HardwareRun` is met by real instructions of `a64Isa`'s own tree: `str x1, [x0]`,
+-- `ldr x2, [x0]`, `svc #0`, then a turn of the kernel.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌, ◌*◌
+from Rattle.a64_linux_chip.specs.Base.Address use Bytes, Loc, Loc-Value
+from Rattle.a64_linux_chip.specs.Base.Bits use Bits, Byte, ofBytes, ofNat, toNat
+from Rattle.a64_linux_chip.specs.Base.Table use ofFn
+from Rattle.a64_linux_chip.specs.Isa use instruction
+from Rattle.a64_linux_chip.specs.Machine.Prog use Exit, Prog
+from Rattle.a64_linux_chip.specs.State.Regs use
+    Gpr-number, HiddenRegs-initial, Regs
+from Rattle.a64_linux_chip.specs.State.Translation use Access, Translation
+from Rattle.served.specs.Arm use
+    Among, ArmRun, Covered, Ending, HardwareRun, InOrderMemory, Kernel, NoStoreToCode, Tables, Touch,
+    Walks, bytes_at, fenced, fetched, fetched_bytes, level, loaded, loaded_bytes, next, stopped,
+    stored, stored_bytes
+from Rattle.served.specs.ArmCovered use
+    covered_bind, covered_execute, covered_fetched, covered_finish, covered_if, covered_locate,
+    covered_mapM, covered_perform, covered_store, covered_translated, tree_is_covered
+from Rattle.a64_linux_chip.specs.Isa use
+    UserRegs-ofState, UserRegs-toState, bytesAt, bytesOf, execute, fault, fetched as fetched_word,
+    finish, locate, perform, store, translated, unknown, updated, userAccess, written
+from Rattle.a64_linux_chip.specs.Machine.Prog use bind, mapM, request
+from Rattle.a64_linux_chip.specs.Std.BitVec use toNat as bitvec_toNat, ofNat as bitvec_ofNat
+from Rattle.a64_linux_chip.specs.Base.Bits use ofList
+from Rattle.served.specs.ArmInOrder use in_order_run_is_hardware
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Running a tree against a memory
+
+abbrev pub write_all : List (ℕ × Byte) → (ℕ → Byte) → ℕ → Byte
+write_all [] m = m
+write_all (w ∷ rest) m = write_all rest (λ a. cond (eqb a w.0) w.1 (m a))
+
+pub record Ran (tr : Tables) (p : Prog Regs) : Type 0 where
+  pub ts : List Touch
+  pub e : Ending
+  pub mem : ℕ → Byte
+  pub walk : Walks tr p ts e
+
+abbrev pub length_map : (f : ℕ → Byte) (l : List ℕ) → length (map f l) ≡ length l
+length_map _ [] = refl
+length_map f (_ ∷ rest) = ap suc (length_map f rest)
+
+abbrev pub read : (m : ℕ → Byte) (loc : Loc) → Loc-Value loc
+read m loc = ofBytes (8 * length loc) (map m loc)
+
+abbrev pub run_tree : (tr : Tables) (m : ℕ → Byte) (p : Prog Regs) → Covered p → Ran tr p
+run_tree tr m _ (Covered.done r) = record {
+  ts = []; e = next r; mem = m; walk = Walks.ends r;
+}
+run_tree tr m _ (Covered.out x) = record {
+  ts = []; e = stopped x; mem = m; walk = Walks.stops x;
+}
+run_tree tr m _ (Covered.translate la acc k each) =
+    let after = run_tree tr m (k (tr la acc)) (each (tr la acc)) in
+    record {
+      ts = after.ts; e = after.e; mem = after.mem;
+      walk = Walks.translates la acc k after.ts after.e after.walk;
+    }
+run_tree tr m _ (Covered.fetch loc k each) =
+    let code = map m loc in
+    let after = run_tree tr m (k (some code)) (each (some code)) in
+    record {
+      ts = fetched_bytes loc code ++ after.ts; e = after.e; mem = after.mem;
+      walk = Walks.fetches loc code k after.ts after.e (length_map m loc) after.walk;
+    }
+run_tree tr m _ (Covered.load loc k each) =
+    let v = read m loc in
+    let after = run_tree tr m (k v) (each v) in
+    record {
+      ts = loaded_bytes loc v ++ after.ts; e = after.e; mem = after.mem;
+      walk = Walks.loads loc v k after.ts after.e after.walk;
+    }
+run_tree tr m _ (Covered.store kind b k rest) =
+    let after = run_tree tr (write_all b m) (k tt) rest in
+    record {
+      ts = map (λ x. stored x.0 x.1) b ++ after.ts; e = after.e; mem = after.mem;
+      walk = Walks.stores kind b k after.ts after.e after.walk;
+    }
+run_tree tr m _ (Covered.rmw who loc f k each) =
+    let old = read m loc in
+    let after = run_tree tr m (k old) (each old) in
+    record {
+      ts = loaded_bytes loc old ++ (stored_bytes loc (f old) ++ after.ts);
+      e = after.e; mem = after.mem;
+      walk = Walks.updates who loc f k old after.ts after.e after.walk;
+    }
+run_tree tr m _ (Covered.fence f k rest) =
+    let after = run_tree tr m (k tt) rest in
+    record {
+      ts = fenced ∷ after.ts; e = after.e; mem = after.mem;
+      walk = Walks.fences f k after.ts after.e after.walk;
+    }
+
+-- ## The three instructions
+
+-- `str x1, [x0]`, `ldr x2, [x0]` and `svc #0` at 4096, low byte first.
+abbrev pub code : List ℕ
+code = 1 ∷ 0 ∷ 0 ∷ 249 ∷ 2 ∷ 0 ∷ 64 ∷ 249 ∷ 1 ∷ 0 ∷ 0 ∷ 212 ∷ []
+
+abbrev pub nth : List ℕ → ℕ → ℕ
+nth [] _ = 0
+nth (v ∷ _) zero = v
+nth (_ ∷ rest) (suc n) = nth rest n
+
+abbrev pub start : ℕ → Byte
+start a = ofNat 8 (cond (eqb a 4096) 1 (
+    cond (eqb a 4099) 249 (cond (eqb a 4100) 2 (cond (eqb a 4102) 64 (cond (eqb a 4103) 249 (
+    cond (eqb a 4104) 1 (cond (eqb a 4107) 212 0)))))))
+
+abbrev pub tables : Tables
+tables la _ = Translation.ok (toNat la)
+
+abbrev pub kernel : Kernel
+kernel _ _ _ _ _ _ = Unit
+
+-- x0 holds the address 8192 and x1 the value 7.
+abbrev pub first : Regs
+first = record {
+  user = record {
+    gpr = ofFn (λ g. ofNat 64 (cond (eqb (Gpr-number g) 0) 8192
+        (cond (eqb (Gpr-number g) 1) 7 0)));
+    sp = ofNat 64 0;
+    pc = ofNat 64 4096;
+    nzcv = ofNat 4 0;
+    vec = ofFn (λ _. ofNat 128 0);
+    tpidr = ofNat 64 0;
+    fpcr = ofNat 64 0;
+    fpsr = ofNat 64 0;
+  };
+  system = record { el = ofNat 2 0; svc = ofNat 16 0 };
+  hidden = HiddenRegs-initial;
+}
+
+abbrev pub regs_of : Ending → Regs
+regs_of (next r) = r
+regs_of (stopped _) = first
+
+abbrev pub one : (m : ℕ → Byte) (r : Regs) → Ran tables (instruction r)
+one m r = run_tree tables m (instruction r) (tree_is_covered r)
+
+abbrev pub store_ran : Ran tables (instruction first)
+store_ran = one start first
+
+abbrev pub second : Regs
+second = regs_of store_ran.e
+
+abbrev pub load_ran : Ran tables (instruction second)
+load_ran = one store_ran.mem second
+
+abbrev pub third : Regs
+third = regs_of load_ran.e
+
+abbrev pub call_ran : Ran tables (instruction third)
+call_ran = one load_ran.mem third
+
+abbrev pub fourth : Regs
+fourth = regs_of call_ran.e
+
+abbrev pub touches : List Touch
+touches = store_ran.ts ++ (load_ran.ts ++ (call_ran.ts ++ ([] ++ [])))
+
+-- ## What it touched
+
+abbrev pub stored_seven : Touch → Bool
+stored_seven (stored at v) = eqb at 8192 && eqb (toNat v) 7
+stored_seven (loaded _ _) = false
+stored_seven (fetched _ _) = false
+stored_seven fenced = false
+
+abbrev pub loaded_seven : Touch → Bool
+loaded_seven (loaded at v) = eqb at 8192 && eqb (toNat v) 7
+loaded_seven (stored _ _) = false
+loaded_seven (fetched _ _) = false
+loaded_seven fenced = false
+
+abbrev pub any_of : (Touch → Bool) → List Touch → Bool
+any_of _ [] = false
+any_of p (t ∷ rest) = cond (p t) true (any_of p rest)
+
+-- ## The witness
+
+abbrev pub ArmWitness : Type 0
+ArmWitness =
+    (ts : List Touch) × HardwareRun kernel start tables first ts
+    × (any_of stored_seven ts ≡ true) × (any_of loaded_seven ts ≡ true)
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false h = absurd (cc only h)
+both_true false _ h = absurd (cc only h)
+
+abbrev order_ok : (ℕ → ℕ) → List Touch → Bool
+order_ok _ [] = true
+order_ok m (fetched at v ∷ ts) = eqb (toNat v) (m at) && order_ok m ts
+order_ok m (loaded at v ∷ ts) = eqb (toNat v) (m at) && order_ok m ts
+order_ok m (stored at v ∷ ts) = order_ok (λ a. cond (eqb a at) (toNat v) (m a)) ts
+order_ok m (fenced ∷ ts) = order_ok m ts
+
+in_order : (m : ℕ → ℕ) (ts : List Touch) → order_ok m ts ≡ true → InOrderMemory m ts
+in_order _ [] _ = tt
+in_order m (fetched at v ∷ ts) h =
+    let h2 = both_true (eqb (toNat v) (m at)) (order_ok m ts) h in
+    ((eqb-eq-true_iff (toNat v) (m at)).0 h2.0, in_order m ts h2.1)
+in_order m (loaded at v ∷ ts) h =
+    let h2 = both_true (eqb (toNat v) (m at)) (order_ok m ts) h in
+    ((eqb-eq-true_iff (toNat v) (m at)).0 h2.0, in_order m ts h2.1)
+in_order m (stored at v ∷ ts) h = in_order (λ a. cond (eqb a at) (toNat v) (m a)) ts h
+in_order m (fenced ∷ ts) h = in_order m ts h
+
+member : ℕ → List ℕ → Bool
+member _ [] = false
+member a (b ∷ rest) = cond (eqb a b) true (member a rest)
+
+code_places : List ℕ
+code_places =
+    4096 ∷ 4097 ∷ 4098 ∷ 4099 ∷ 4100 ∷ 4101 ∷ 4102 ∷ 4103 ∷ 4104 ∷ 4105 ∷ 4106 ∷ 4107 ∷ []
+
+-- Fetches are of the code and stores are not.
+abbrev keeps : Touch → Bool
+keeps (fetched at _) = member at code_places
+keeps (stored at _) = cond (member at code_places) false true
+keeps (loaded _ _) = true
+keeps fenced = true
+
+abbrev all_of : (Touch → Bool) → List Touch → Bool
+all_of _ [] = true
+all_of p (t ∷ rest) = p t && all_of p rest
+
+among_all : (p : Touch → Bool) (ts : List Touch) (t : Touch) → all_of p ts ≡ true → Among t ts
+    → p t ≡ true
+among_all _ [] _ _ i = elim i [ ]
+among_all p (_ ∷ rest) t h Among.here = (both_true (p t) (all_of p rest) h).0
+among_all p (u ∷ rest) t h (Among.there i) =
+    among_all p rest t (both_true (p u) (all_of p rest) h).1 i
+
+code_kept : (ts : List Touch) → all_of keeps ts ≡ true → NoStoreToCode ts
+code_kept ts h at v w fetched_it stored_it =
+    let inside : member at code_places ≡ true = among_all keeps ts (fetched at v) h fetched_it in
+    let outside : cond (member at code_places) false true ≡ true =
+        among_all keeps ts (stored at w) h stored_it in
+    absurd (cc only (sym (ap (λ b. cond b false true) inside) ∙ outside))
+
+run : ArmRun kernel tables first touches
+unfolding tree_is_covered covered_bind covered_mapM covered_translated covered_locate covered_finish covered_store covered_perform covered_execute covered_fetched covered_if instruction bind mapM request translated fetched_word execute perform finish store written locate fault unknown userAccess bytesAt bytesOf updated UserRegs-toState UserRegs-ofState toNat ofNat bitvec_toNat bitvec_ofNat ofBytes ofList ofFn member code_places Rattle.a64_linux_chip.specs.Base.Table.get Gpr-number Rattle.a64_linux_chip.specs.State.Regs.Gpr-ofNumber Rattle.a64_linux_chip.specs.Base.Address.Loc-place Rattle.a64_model.specs.Insn.Atomic.first Rattle.a64_linux_chip.specs.Base.Bits.lane Rattle.a64_linux_chip.specs.Base.Bits.slice Rattle.a64_linux_chip.specs.Base.Bits.zext Rattle.a64_linux_chip.specs.Std.BitVec.setWidth Rattle.a64_linux_chip.specs.Std.BitVec.◌>>>◌ Rattle.a64_model.specs.Base.stored
+run =
+    ArmRun.user tables first second store_ran.ts _ refl
+      (subst (Walks tables (instruction first) store_ran.ts) store_ends store_ran.walk)
+      (ArmRun.user tables second third load_ran.ts _ refl
+        (subst (Walks tables (instruction second) load_ran.ts) load_ends load_ran.walk)
+        (ArmRun.user tables third fourth call_ran.ts _ refl
+          (subst (Walks tables (instruction third) call_ran.ts) call_ends call_ran.walk)
+          (ArmRun.turn tables tables fourth fourth [] [] tt (ArmRun.nothing tables fourth))))
+  where
+  store_ends : store_ran.e ≡ next second
+  store_ends = refl
+  load_ends : load_ran.e ≡ next third
+  load_ends = refl
+  call_ends : call_ran.e ≡ next fourth
+  call_ends = refl
+
+-- The last instruction is `svc`: it leaves user mode, so the turn after it is the kernel's.
+pub in_kernel : level fourth ≡ 1
+unfolding tree_is_covered covered_bind covered_mapM covered_translated covered_locate covered_finish covered_store covered_perform covered_execute covered_fetched covered_if instruction bind mapM request translated fetched_word execute perform finish store written locate fault unknown userAccess bytesAt bytesOf updated UserRegs-toState UserRegs-ofState toNat ofNat bitvec_toNat bitvec_ofNat ofBytes ofList ofFn member code_places Rattle.a64_linux_chip.specs.Base.Table.get Gpr-number Rattle.a64_linux_chip.specs.State.Regs.Gpr-ofNumber Rattle.a64_linux_chip.specs.Base.Address.Loc-place Rattle.a64_model.specs.Insn.Atomic.first Rattle.a64_linux_chip.specs.Base.Bits.lane Rattle.a64_linux_chip.specs.Base.Bits.slice Rattle.a64_linux_chip.specs.Base.Bits.zext Rattle.a64_linux_chip.specs.Std.BitVec.setWidth Rattle.a64_linux_chip.specs.Std.BitVec.◌>>>◌ Rattle.a64_model.specs.Base.stored
+in_kernel = refl
+
+pub arm_witness : ArmWitness
+unfolding tree_is_covered covered_bind covered_mapM covered_translated covered_locate covered_finish covered_store covered_perform covered_execute covered_fetched covered_if instruction bind mapM request translated fetched_word execute perform finish store written locate fault unknown userAccess bytesAt bytesOf updated UserRegs-toState UserRegs-ofState toNat ofNat bitvec_toNat bitvec_ofNat ofBytes ofList ofFn member code_places Rattle.a64_linux_chip.specs.Base.Table.get Gpr-number Rattle.a64_linux_chip.specs.State.Regs.Gpr-ofNumber Rattle.a64_linux_chip.specs.Base.Address.Loc-place Rattle.a64_model.specs.Insn.Atomic.first Rattle.a64_linux_chip.specs.Base.Bits.lane Rattle.a64_linux_chip.specs.Base.Bits.slice Rattle.a64_linux_chip.specs.Base.Bits.zext Rattle.a64_linux_chip.specs.Std.BitVec.setWidth Rattle.a64_linux_chip.specs.Std.BitVec.◌>>>◌ Rattle.a64_model.specs.Base.stored
+arm_witness =
+    let ordered : order_ok (bytes_at start) touches ≡ true = refl in
+    (touches,
+      in_order_run_is_hardware kernel start tables first touches run
+        (in_order (bytes_at start) touches ordered),
+      refl, refl)
+
+-- No store of the witness goes to its code.
+pub witness_keeps_code : NoStoreToCode touches
+unfolding tree_is_covered covered_bind covered_mapM covered_translated covered_locate covered_finish covered_store covered_perform covered_execute covered_fetched covered_if instruction bind mapM request translated fetched_word execute perform finish store written locate fault unknown userAccess bytesAt bytesOf updated UserRegs-toState UserRegs-ofState toNat ofNat bitvec_toNat bitvec_ofNat ofBytes ofList ofFn member code_places Rattle.a64_linux_chip.specs.Base.Table.get Gpr-number Rattle.a64_linux_chip.specs.State.Regs.Gpr-ofNumber Rattle.a64_linux_chip.specs.Base.Address.Loc-place Rattle.a64_model.specs.Insn.Atomic.first Rattle.a64_linux_chip.specs.Base.Bits.lane Rattle.a64_linux_chip.specs.Base.Bits.slice Rattle.a64_linux_chip.specs.Base.Bits.zext Rattle.a64_linux_chip.specs.Std.BitVec.setWidth Rattle.a64_linux_chip.specs.Std.BitVec.◌>>>◌ Rattle.a64_model.specs.Base.stored
+witness_keeps_code = code_kept touches refl

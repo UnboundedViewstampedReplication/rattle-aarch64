@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of the registers that the tree of an instruction ends in, under every answer: the
+-- instruction leaves `hidden`, where the mark of the exclusive monitor would be, as it was.
+
+from Prim.Native.Nat use ℕ
+from Rattle.a64_linux_chip.specs.Base.Address use Loc
+use Rattle.a64_linux_chip.specs.Base.Bits
+use Rattle.a64_linux_chip.specs.Base.Bits.{Bits, Byte}
+use Rattle.a64_linux_chip.specs.Init.{if◌then◌else◌, Option}
+use Rattle.a64_linux_chip.specs.Isa.{
+  UserRegs-toState, execute, fault, fetched, finish, instruction, locate, perform, store, unknown,
+}
+use Rattle.a64_linux_chip.specs.Machine.Prog.{Exit, Prog, Unmodelled, bind, request}
+use Rattle.a64_linux_chip.specs.Machine.Request.{Req, Req-Ans}
+use Rattle.a64_linux_chip.specs.State.Interrupt.{Exception}
+use Rattle.a64_linux_chip.specs.State.Regs.{Regs}
+use Rattle.a64_linux_chip.specs.State.Translation.{Access, AccessKind, Translation}
+use Rattle.a64_model.specs.State.{Access as Touched, Outcome, Trap}
+use Rattle.a64_model.specs.Step.{access_of, decode}
+use Rattle.served.specs.Arm.{Ending, Touch, Walks}
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+pub data Leaves {α : Type 0} (Q : α → Type 0) : Prog α → Type 0 where
+  done : (a : α) → Q a → Leaves Q (Prog.ret a)
+  out : (x : Exit) → Leaves Q (Prog.exit x)
+  asks : (q : Req) (k : Req-Ans q → Prog α) → ((a : Req-Ans q) → Leaves Q (k a))
+      → Leaves Q (Prog.ask q k)
+
+unfoldable pub any_leaves : {α : Type 0} (p : Prog α) → Leaves (λ _. Unit) p
+any_leaves (Prog.ret a) = Leaves.done a tt
+any_leaves (Prog.exit x) = Leaves.out x
+any_leaves (Prog.ask q k) = Leaves.asks q k (λ a. any_leaves (k a))
+
+unfoldable pub leaves_bind : {α β : Type 0} {P : α → Type 0} {Q : β → Type 0} {p : Prog α}
+    (f : α → Prog β) → Leaves P p → ((a : α) → P a → Leaves Q (f a)) → Leaves Q (bind p f)
+unfolding bind
+leaves_bind f (Leaves.done a h) g = g a h
+leaves_bind f (Leaves.out x) _ = Leaves.out x
+leaves_bind f (Leaves.asks q k c) g = Leaves.asks q _ (λ a. leaves_bind f (c a) g)
+
+abbrev pub Same : (r r' : Regs) → Type 0
+Same r r' = r'.hidden ≡ r.hidden
+
+unfoldable pub finish_keeps : (r : Regs) (o : Outcome) → Leaves (Same r) (finish r o)
+unfolding finish fault unknown
+finish_keeps _ (Outcome.stepped _) = Leaves.done _ refl
+finish_keeps _ (Outcome.trapped Trap.syscall _) = Leaves.done _ refl
+finish_keeps _ (Outcome.trapped (Trap.named _) _) = Leaves.done _ refl
+finish_keeps _ (Outcome.trapped Trap.breakpoint _) = Leaves.out _
+finish_keeps _ (Outcome.trapped Trap.undefined _) = Leaves.out _
+finish_keeps _ (Outcome.faulted _) = Leaves.out _
+
+unfoldable pub store_keeps : (r : Regs) (loc : Loc) (address : ℕ) (o : Outcome)
+    → Leaves (Same r) (store r loc address o)
+unfolding store
+store_keeps r _ _ (Outcome.stepped s) =
+    leaves_bind _ (any_leaves _) (λ _ _. finish_keeps r _)
+store_keeps r _ _ (Outcome.trapped t s) = finish_keeps r _
+store_keeps r _ _ (Outcome.faulted f) = finish_keeps r _
+
+unfoldable pub perform_keeps : (r : Regs) (word : ℕ) (a : Option Touched)
+    → Leaves (Same r) (perform r word a)
+unfolding perform
+perform_keeps r _ none = finish_keeps r _
+perform_keeps r _ (some Touched.fence) =
+    leaves_bind _ (any_leaves _) (λ _ _. finish_keeps r _)
+perform_keeps r _ (some (Touched.reads _ _ _)) =
+    leaves_bind _ (any_leaves _)
+      (λ _ _. leaves_bind _ (any_leaves _) (λ _ _. finish_keeps r _))
+perform_keeps r _ (some (Touched.writes _ _ _)) =
+    leaves_bind _ (any_leaves _) (λ _ _. store_keeps r _ _ _)
+perform_keeps r _ (some (Touched.updates _ _ _)) =
+    leaves_bind _ (any_leaves _) (λ _ _. leaves_bind _ (any_leaves _)
+      (λ _ _. leaves_bind _ (any_leaves _) (λ _ _. finish_keeps r _)))
+
+unfoldable pub execute_keeps : (r : Regs) (word : ℕ) → Leaves (Same r) (execute r word)
+unfolding execute unknown
+execute_keeps r word =
+    elim (decode word) as (λ d. Leaves (Same r) (elim d [
+      | some i ↦ perform r word (access_of i (UserRegs-toState r.user (λ _. 0)))
+      | none ↦ unknown Unmodelled.instruction
+    ])) [
+      | some _ ↦ perform_keeps r word _
+      | none ↦ Leaves.out _
+    ]
+
+unfoldable pub fetched_keeps : (r : Regs) (code : Option (List Byte)) → Leaves (Same r) (fetched r code)
+unfolding fetched unknown
+fetched_keeps r (some code) = execute_keeps r _
+fetched_keeps _ none = Leaves.out _
+
+unfoldable pub if_keeps : (b : Bool) (e : Exception) {Q : Regs → Type 0} {x : Prog Regs} → Leaves Q x
+    → Leaves Q (if b then fault e else x)
+unfolding fault
+if_keeps true _ _ = Leaves.out _
+if_keeps false _ y = y
+
+unfoldable pub instruction_keeps : (r : Regs) → Leaves (Same r) (instruction r)
+unfolding instruction
+instruction_keeps r =
+    if_keeps _ _ (leaves_bind _ (any_leaves _)
+      (λ _ _. leaves_bind _ (any_leaves _) (λ code _. fetched_keeps r code)))
+
+pub walk_leaves : {tr : Bits 64 → Access → Translation} {Q : Regs → Type 0} {p : Prog Regs}
+    {ts : List Touch} {r' : Regs} → Walks tr p ts (Ending.next r') → Leaves Q p → Q r'
+walk_leaves (Walks.ends _) (Leaves.done _ h) = h
+walk_leaves (Walks.translates _ _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.fetches _ _ _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.loads _ _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.stores _ _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.stale _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.updates _ _ _ _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)
+walk_leaves (Walks.fences _ _ _ _ w) (Leaves.asks _ _ c) = walk_leaves w (c _)

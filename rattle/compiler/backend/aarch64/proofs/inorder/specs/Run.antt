@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Proof of `ArmStepIsModel`: one step of the model machine or two for each request of the tree.
+
+from Prim.Native.Nat use ℕ
+from Rattle.a64_linux_chip.specs.Base.Address use
+    Bytes, Contents, Contents-holds, Contents-write, Loc, Loc-change, Loc-place
+use Rattle.a64_linux_chip.specs.Base.Bits
+use Rattle.a64_linux_chip.specs.Base.Bits.{Bits, Byte}
+use Rattle.a64_linux_chip.specs.Base.Table
+use Rattle.a64_linux_chip.specs.Base.Table.{Table}
+use Rattle.a64_linux_chip.specs.Init.{
+  Nat, eqNat, eqBits, if◌then◌else◌, !◌, ◌&&◌, ◌==◌,
+}
+use Rattle.a64_linux_chip.specs.Isa.{a64Isa, fault, instruction}
+use Rattle.a64_linux_chip.specs.Machine.Memory
+use Rattle.a64_linux_chip.specs.Machine.Memory.{
+  Agent, Fence, MemEvent, Memory, RmwKind, StoreKind, eqAgent,
+}
+use Rattle.a64_linux_chip.specs.Machine.Prog.{Exit, Prog}
+use Rattle.a64_linux_chip.specs.Machine.Request.{Req, Req-Ans}
+use Rattle.a64_linux_chip.specs.Proofs.Basics.{and_left, and_right, beq_self}
+use Rattle.a64_linux_chip.specs.Proofs.Bytes.{Loc-newBytes_change, Loc-oldBytes_change}
+use Rattle.a64_linux_chip.specs.State.Mode.{Regs-inUserMode}
+use Rattle.a64_linux_chip.specs.State.Regs.{Regs}
+use Rattle.a64_linux_chip.specs.State.Translation.{Access, Translation}
+use Rattle.a64_linux_chip.specs.Std.List
+use Rattle.a64_linux_chip.specs.Std.Fin
+use Rattle.a64_linux_chip.specs.Std.BitVec
+from Rattle.a64_linux_chip.specs.Std.List use ◌∈◌
+use Rattle.a64_linux_user.specs.Machine.AddressSpace
+use Rattle.a64_linux_user.specs.Machine.Entry.{syscallContext}
+use Rattle.a64_linux_user.specs.Machine.Interface.{Interface}
+use Rattle.a64_linux_user.specs.Machine.Kernel.{Kernel}
+use Rattle.a64_linux_user.specs.Machine.Pins.{dropLoc}
+use Rattle.a64_linux_user.specs.Machine.Step.{
+  Activity, Step, UserAnswer, UserStep, entryOf,
+}
+use Rattle.a64_linux_user.specs.Machine.UserConfig.{UserConfig}
+use Rattle.a64_linux_user.specs.Machine.UserMachine
+use Rattle.a64_linux_user.specs.Machine.UserMachine.{
+  Thread, Thread-entering, Threads-get, Threads-set, UserMachine,
+}
+use Rattle.a64_linux_user.specs.Proofs.Threads.{Threads-get_set_other, Threads-get_set_same}
+use Rattle.served.specs.Arm.{
+  Ending, InOrderMemory, Touch, Walks, fetched_bytes, loaded_bytes, stored_bytes, updated,
+}
+use Rattle.inorder.specs.Model.{
+  Clean, Others, fence_allowed, fetch_allowed, load_allowed, others_same, rmw_allowed,
+  store_allowed,
+}
+use Rattle.inorder.specs.Plain.{Plain, instruction_is_plain}
+use Rattle.inorder.specs.Stated.{
+  ArmStepIsModel, Drained, Kept, Reaches, after_stores, bytes_of, ended,
+}
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a walk says of memory
+
+same_function : (f g : ℕ → ℕ) → ((a : ℕ) → f a ≡ g a) → f ≡ g
+same_function f g h = λ i a. h a i
+
+-- The bytes that a load's part of a walk answers are memory's.
+loads_read : (c : Contents) (b : Bytes) (ts : List Touch)
+    → InOrderMemory (bytes_of c) (map (λ x. Touch.loaded x.0 x.1) b ++ ts)
+    → (Contents-holds c b ≡ true) × (InOrderMemory (bytes_of c) ts)
+      × (after_stores (bytes_of c) (map (λ x. Touch.loaded x.0 x.1) b ++ ts)
+        ≡ after_stores (bytes_of c) ts)
+unfolding Contents-holds List.all
+loads_read c [] ts h = (refl, h, refl)
+loads_read c (x ∷ b) ts h =
+    let rest = loads_read c b ts h.1 in
+    let here : Table.get c x.0 ≡ x.1 = BitVec.ext (Table.get c x.0) x.1 (sym h.0) in
+    (ap (λ v. v == x.1 && List.all b (λ y. Table.get c y.0 == y.1)) here
+        ∙ ap (λ t. t && List.all b (λ y. Table.get c y.0 == y.1)) (beq_self x.1) ∙ rest.0,
+      rest.1, rest.2)
+
+fetches_read : (c : Contents) (loc : Loc) (code : List Byte) (ts : List Touch)
+    → List.length code ≡ List.length loc
+    → InOrderMemory (bytes_of c) (fetched_bytes loc code ++ ts)
+    → (code ≡ List.map (Table.get c) loc) × (InOrderMemory (bytes_of c) ts)
+      × (after_stores (bytes_of c) (fetched_bytes loc code ++ ts) ≡ after_stores (bytes_of c) ts)
+unfolding List.length
+fetches_read c [] [] ts _ h = (refl, h, refl)
+fetches_read c [] (_ ∷ _) ts len h = absurd omega
+fetches_read c (_ ∷ _) [] ts len h = absurd omega
+fetches_read c (at ∷ loc) (b ∷ code) ts len h =
+    let rest = fetches_read c loc code ts omega h.1 in
+    let here : b ≡ Table.get c at = BitVec.ext b (Table.get c at) h.0 in
+    (λ i. here i ∷ rest.0 i, rest.1, rest.2)
+
+set_bytes : (c : Contents) (at : ℕ) (v : Byte)
+    → bytes_of (Table.set c at v) ≡ updated (bytes_of c) at (Bits.toNat v)
+set_bytes c at v = same_function _ _ (λ a.
+    ap (λ t. Bits.toNat t) (Table.get_set c at a v)
+    ∙ elim (a == at) as
+      (λ b. Bits.toNat (if b then v else Table.get c a)
+        ≡ cond b (Bits.toNat v) (Bits.toNat (Table.get c a))) [
+        | true ↦ refl
+        | false ↦ refl
+      ])
+
+stores_write : (c : Contents) (b : Bytes) (ts : List Touch)
+    → InOrderMemory (bytes_of c) (map (λ x. Touch.stored x.0 x.1) b ++ ts)
+    → (InOrderMemory (bytes_of (Contents-write c b)) ts)
+      × (after_stores (bytes_of c) (map (λ x. Touch.stored x.0 x.1) b ++ ts)
+        ≡ after_stores (bytes_of (Contents-write c b)) ts)
+unfolding Contents-write List.foldl
+stores_write c [] ts h = (h, refl)
+stores_write c (x ∷ b) ts h =
+    let one = set_bytes c x.0 x.1 in
+    let rest = stores_write (Table.set c x.0 x.1) b ts
+          (subst (λ m. InOrderMemory m (map (λ y. Touch.stored y.0 y.1) b ++ ts)) (sym one) h) in
+    (rest.0, ap (λ m. after_stores m (map (λ y. Touch.stored y.0 y.1) b ++ ts)) (sym one) ∙ rest.1)
+
+filtered_all : {α : Type 0} (f g : α → Bool) (xs : List α) → List.all xs f ≡ true
+    → List.all (List.filter g xs) f ≡ true
+unfolding List.all List.filter
+filtered_all f g [] h = refl
+filtered_all f g (x ∷ xs) h =
+    let first = and_left (f x) _ h in
+    let rest = filtered_all f g xs (and_right (f x) _ h) in
+    elim (g x) as
+      (λ b. List.all (elim b [ true ↦ x ∷ List.filter g xs | false ↦ List.filter g xs ]) f ≡ true) [
+        | true ↦ ap (λ t. t && List.all (List.filter g xs) f) first ∙ rest
+        | false ↦ rest
+      ]
+
+holds_dropped : (c : Contents) (l : Loc) (b : Bytes) → Contents-holds c b ≡ true
+    → Contents-holds c (dropLoc l b) ≡ true
+unfolding Contents-holds dropLoc
+holds_dropped c l b h = filtered_all _ _ b h
+
+drop_nothing : (b : Bytes) → dropLoc [] b ≡ b
+unfolding dropLoc List.filter List.contains
+drop_nothing [] = refl
+drop_nothing (x ∷ b) = ap (x ∷◌) (drop_nothing b)
+
+never : {α : Type 0} {a : ℕ} → a ∈ [] → α
+never inside = elim inside [ ]
+
+-- ## The request's own step
+
+-- Thread `i` becomes `new`, and memory `m`.
+abbrev after : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (new : Thread I κ)
+    (m : Memory ℕ) → UserMachine I κ
+after s i new m = record (UserMachine.setThread s i new) { mem = m }
+
+no_exit : {tr : Bits 64 → Access → Translation} {r' : Regs} (x : Exit) (ts : List Touch)
+    → Walks tr (Prog.exit x) ts (Ending.next r') → ⊥
+no_exit _ _ walk = elim walk [ ]
+
+-- ## The walk
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (i : ℕ) (saved r' : Regs)
+    (tr : Bits 64 → Access → Translation) where
+
+  abbrev Ran : (s : UserMachine I κ) (ts : List Touch) → Type 0
+  Ran s ts =
+      (t : UserMachine I κ) × Reaches h K s t
+      × (Threads-get t.threads i ≡ Thread.running saved false (Prog.ret r'))
+      × Drained t i × Kept s t i
+      × (bytes_of t.mem.contents ≡ after_stores (bytes_of s.mem.contents) ts)
+
+  abbrev Space : (s : UserMachine I κ) → Type 0
+  Space s =
+      (la : Bits 64) (acc : Access)
+      → tr la acc
+        ≡ AddressSpace.translate (UserMachine.space K (UserMachine.seenBy K s i)) la acc
+
+  ran_on : (s s1 : UserMachine I κ) (reach : (u : UserMachine I κ) → Reaches h K s1 u → Reaches h K s u)
+      (kept : Kept s s1 i) (ts ts1 : List Touch)
+      → after_stores (bytes_of s1.mem.contents) ts1 ≡ after_stores (bytes_of s.mem.contents) ts
+      → Ran s1 ts1 → Ran s ts
+  ran_on s s1 reach kept ts ts1 same (t, path, now, drained, on, bytes) =
+      (t, reach t path, now, drained,
+        record {
+          kernel = on.kernel ∙ kept.kernel;
+          status = on.status ∙ kept.status;
+          threads = λ j other. on.threads j other ∙ kept.threads j other;
+          buffers = λ a other. on.buffers a other ∙ kept.buffers a other;
+          copies = λ a other. on.copies a other ∙ kept.copies a other;
+        },
+        bytes ∙ same)
+
+  space_on : (s s1 : UserMachine I κ) → Kept s s1 i → Space s → Space s1
+  unfolding UserMachine.space UserMachine.seenBy
+  space_on s s1 kept space la acc =
+      space la acc ∙ ap (λ k. AddressSpace.translate (K.space (K.viewOf i k)) la acc) (sym kept.kernel)
+
+  now_after : (s : UserMachine I κ) (new : Thread I κ) (m : Memory ℕ)
+      → Threads-get (after s i new m).threads i ≡ new
+  unfolding UserMachine.setThread
+  now_after s new m = Threads-get_set_same s.threads i new
+
+  keeps : (s : UserMachine I κ) (new : Thread I κ) (m : Memory ℕ) → Others s.mem m i
+      → Kept s (after s i new m) i
+  unfolding UserMachine.setThread
+  keeps s new m others = record {
+    kernel = refl;
+    status = refl;
+    threads = λ j other. Threads-get_set_other s.threads i j new other;
+    buffers = others.buffer;
+    copies = others.prefetched;
+  }
+
+  -- The thread's own step for a request.
+  asks : (s : UserMachine I κ) (q : Req) (k : Req-Ans q → Prog Regs) (a : Req-Ans q) (m : Memory ℕ)
+      → Threads-get s.threads i ≡ Thread.running saved false (Prog.ask q k)
+      → UserAnswer h K (UserMachine.seenBy K s i) i saved q a saved m
+      → (u : UserMachine I κ)
+      → Reaches h K (after s i (Thread.running saved false (k a)) m) u → Reaches h K s u
+  asks s q k a m now answer u rest =
+      Reaches.onward s _ u (Activity.progress i)
+        (Step.user now (UserStep.answer answer)) rest
+
+  go : (s : UserMachine I κ) (p : Prog Regs) → Plain p → (ts : List Touch)
+      → Walks tr p ts (Ending.next r')
+      → Threads-get s.threads i ≡ Thread.running saved false p
+      → Drained s i → Space s → InOrderMemory (bytes_of s.mem.contents) ts
+      → Ran s ts
+  unfolding UserMachine.seenBy
+  go s _ (Plain.done _) _ (Walks.ends _) now drained space order =
+      (s, Reaches.here s, now, drained,
+        record {
+          kernel = refl;
+          status = refl;
+          threads = λ _ _. refl;
+          buffers = λ _ _. refl;
+          copies = λ _ _. refl;
+        },
+        refl)
+  go s _ (Plain.out x) ts w now drained space order = absurd (no_exit x ts w)
+  go s _ (Plain.translate la acc k c) _ (Walks.translates _ _ _ ts _ w) now drained space order =
+      let answer
+            : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.translate la acc) (tr la acc)
+              saved s.mem =
+            subst
+              (λ t. UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.translate la acc) t saved
+                  s.mem)
+              (sym (space la acc)) UserAnswer.translate
+      in
+      let s1 = after s i (Thread.running saved false (k (tr la acc))) s.mem in
+      let kept = keeps s (Thread.running saved false (k (tr la acc))) s.mem (others_same s.mem i) in
+      ran_on s s1 (asks s _ k (tr la acc) s.mem now answer) kept ts ts refl
+        (go s1 (k (tr la acc)) (c (tr la acc)) ts w (now_after s _ s.mem)
+          record { buffer = drained.buffer; prefetched = drained.prefetched; }
+          (space_on s s1 kept space) order)
+  go s _ (Plain.fetch loc k c x stopped) _ (Walks.fetches _ code _ ts _ len w) now drained space
+      order =
+      let read = fetches_read s.mem.contents loc code ts len order in
+      let clean : Clean s.mem i =
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+      in
+      let (m, served, after_it, others, same) =
+            fetch_allowed h.cfg.profile s.mem i clean loc
+      in
+      let answer : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.fetch loc) (some code) saved m =
+            UserAnswer.fetch
+              (subst (λ b. UserMachine.Serves h (UserMachine.seenBy K s i) i
+                    (MemEvent.fetch loc (some b)) m) (sym read.0) served)
+      in
+      let s1 = after s i (Thread.running saved false (k (some code))) m in
+      let kept = keeps s (Thread.running saved false (k (some code))) m others in
+      ran_on s s1 (asks s _ k (some code) m now answer) kept (fetched_bytes loc code ++ ts) ts
+        (ap (λ t. after_stores (bytes_of t) ts) same ∙ sym read.2)
+        (go s1 (k (some code)) (c code) ts w (now_after s _ m)
+          record { buffer = after_it.buffer; prefetched = after_it.prefetched; }
+          (space_on s s1 kept space)
+          (subst (λ t. InOrderMemory (bytes_of t) ts) (sym same) read.1))
+  go s _ (Plain.fetch loc k c x stopped) ts (Walks.stale _ _ _ _ w) now drained space order =
+      absurd (no_exit x ts (subst (λ p. Walks tr p ts (Ending.next r')) stopped w))
+  go s _ (Plain.load loc k c) _ (Walks.loads _ v _ ts _ w) now drained space order =
+      let bytes = Loc-place loc v in
+      let read = loads_read s.mem.contents bytes ts order in
+      let clean : Clean s.mem i =
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+      in
+      let served = load_allowed h.cfg.profile s.mem i clean bytes read.0 in
+      let answer : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.load loc) v saved s.mem =
+            UserAnswer.load [] (λ _ inside. never inside)
+              (subst (λ b. UserMachine.Serves h (UserMachine.seenBy K s i) i (MemEvent.load b) s.mem)
+                (sym (drop_nothing bytes)) served)
+      in
+      let s1 = after s i (Thread.running saved false (k v)) s.mem in
+      let kept = keeps s (Thread.running saved false (k v)) s.mem (others_same s.mem i) in
+      ran_on s s1 (asks s _ k v s.mem now answer) kept (loaded_bytes loc v ++ ts) ts (sym read.2)
+        (go s1 (k v) (c v) ts w (now_after s _ s.mem)
+          record { buffer = drained.buffer; prefetched = drained.prefetched; }
+          (space_on s s1 kept space) read.1)
+  go s _ (Plain.store b k c) _ (Walks.stores _ _ _ ts _ w) now drained space order =
+      let written = stores_write s.mem.contents b ts order in
+      let clean : Clean s.mem i =
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+      in
+      let (m1, m2, served, lands, after_it, others, same) =
+            store_allowed h.cfg.profile s.mem i clean b
+      in
+      let answer
+            : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.store StoreKind.plain b) tt
+              saved m1 =
+            UserAnswer.store served
+      in
+      let new = Thread.running saved false (k tt) in
+      let s1 = after s i new m1 in
+      let s2 = after s i new m2 in
+      let kept = keeps s new m2 others in
+      let reach : (u : UserMachine I κ) → Reaches h K s2 u → Reaches h K s u =
+            λ u rest. asks s _ k tt m1 now answer u
+              (Reaches.onward s1 s2 u Activity.background (Step.memory lands) rest)
+      in
+      ran_on s s2 reach kept (map (λ x. Touch.stored x.0 x.1) b ++ ts) ts
+        (ap (λ t. after_stores (bytes_of t) ts) same ∙ sym written.1)
+        (go s2 (k tt) c ts w (now_after s new m2)
+          record { buffer = after_it.buffer; prefetched = after_it.prefetched; }
+          (space_on s s2 kept space)
+          (subst (λ t. InOrderMemory (bytes_of t) ts) (sym same) written.0))
+  go s _ (Plain.rmw loc f k c) _ (Walks.updates _ _ _ _ old ts _ w) now drained space order =
+      let tail = stored_bytes loc (f old) ++ ts in
+      let read = loads_read s.mem.contents (Loc-place loc old) tail order in
+      let written = stores_write s.mem.contents (Loc-place loc (f old)) ts read.1 in
+      let clean : Clean s.mem i =
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+      in
+      let changes = Loc-change loc old (f old) in
+      let (m, served, after_it, others, same) =
+            rmw_allowed h.cfg.profile s.mem i clean changes
+              (subst (λ b. Contents-holds s.mem.contents b ≡ true)
+                (sym (Loc-oldBytes_change loc old (f old))) read.0)
+      in
+      let wrote : m.contents ≡ Contents-write s.mem.contents (Loc-place loc (f old)) =
+            same ∙ ap (Contents-write s.mem.contents) (Loc-newBytes_change loc old (f old))
+      in
+      let answer
+            : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.rmw RmwKind.lock loc f) old
+              saved m =
+            UserAnswer.rmw old served (holds_dropped s.mem.contents _ _ read.0)
+      in
+      let s1 = after s i (Thread.running saved false (k old)) m in
+      let kept = keeps s (Thread.running saved false (k old)) m others in
+      ran_on s s1 (asks s _ k old m now answer) kept (loaded_bytes loc old ++ tail) ts
+        (ap (λ t. after_stores (bytes_of t) ts) wrote ∙ sym (read.2 ∙ written.1))
+        (go s1 (k old) (c old) ts w (now_after s _ m)
+          record { buffer = after_it.buffer; prefetched = after_it.prefetched; }
+          (space_on s s1 kept space)
+          (subst (λ t. InOrderMemory (bytes_of t) ts) (sym wrote) written.0))
+  go s _ (Plain.fence k c) _ (Walks.fences _ _ ts _ w) now drained space order =
+      let clean : Clean s.mem i =
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+      in
+      let answer
+            : UserAnswer h K (UserMachine.seenBy K s i) i saved (Req.fence Fence.drain) tt
+              saved s.mem =
+            UserAnswer.fence (fence_allowed h.cfg.profile s.mem i clean)
+      in
+      let s1 = after s i (Thread.running saved false (k tt)) s.mem in
+      let kept = keeps s (Thread.running saved false (k tt)) s.mem (others_same s.mem i) in
+      ran_on s s1 (asks s _ k tt s.mem now answer) kept ts ts refl
+        (go s1 (k tt) c ts w (now_after s _ s.mem)
+          record { buffer = drained.buffer; prefetched = drained.prefetched; }
+          (space_on s s1 kept space) order)
+
+-- ## The instruction
+
+reaches_then : {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
+    (s t u : UserMachine I κ) (a : Activity) → Reaches h K s t → Step a64Isa h K t (a, none) u
+    → Reaches h K s u
+reaches_then h K _ _ u a (Reaches.here s) step = Reaches.onward s u u a step (Reaches.here u)
+reaches_then h K _ _ u a (Reaches.onward s v t b first rest) step =
+    Reaches.onward s v u b first (reaches_then h K v t u a rest step)
+
+finish : {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (i : ℕ) (r r' : Regs)
+    (s t : UserMachine I κ) {m : ℕ → ℕ} → Reaches h K s t
+    → Threads-get t.threads i ≡ Thread.running r false (Prog.ret r')
+    → Drained t i → Kept s t i → bytes_of t.mem.contents ≡ m
+    → (u : UserMachine I κ) × Reaches h K s u × (Threads-get u.threads i ≡ ended K i r r')
+      × Drained u i × Kept s u i × (bytes_of u.mem.contents ≡ m)
+
+unfolding UserMachine.setThread ended UserMachine.seenBy
+finish h K i r r' s t {m} reach now drained kept bytes =
+    elim (Regs-inUserMode r') as
+      (λ b. Regs-inUserMode r' ≡ b
+        → (u : UserMachine _ _) × Reaches h K s u
+          × (Threads-get u.threads i
+            ≡ (if b then Thread.ready r'.user
+               else Thread-entering K i (syscallContext r r') (entryOf r'.system.svc)))
+          × Drained u i × Kept s u i × (bytes_of u.mem.contents ≡ m)) [
+        | true ↦ λ user. close (Thread.ready r'.user) (Step.user now (UserStep.commit user))
+        | false ↦ λ entered.
+            close (Thread-entering K i (syscallContext r r') (entryOf r'.system.svc))
+              (Step.user now (UserStep.syscall entered))
+      ] refl
+  where
+  close : (new : Thread _ _) → Step a64Isa h K t (Activity.commit i, none) (after t i new t.mem)
+      → (u : UserMachine _ _) × Reaches h K s u × (Threads-get u.threads i ≡ new) × Drained u i
+        × Kept s u i × (bytes_of u.mem.contents ≡ m)
+  close new step =
+      (after t i new t.mem, reaches_then h K s t _ (Activity.commit i) reach step,
+        Threads-get_set_same t.threads i new,
+        record { buffer = drained.buffer; prefetched = drained.prefetched; },
+        record {
+          kernel = kept.kernel;
+          status = kept.status;
+          threads = λ j other. Threads-get_set_other t.threads i j new other ∙ kept.threads j other;
+          buffers = kept.buffers;
+          copies = kept.copies;
+        },
+        bytes)
+
+pub arm_step_is_model : ArmStepIsModel
+unfolding UserMachine.setThread a64Isa UserMachine.seenBy
+arm_step_is_model I κ h K s i r r' tr ts ready mode settled drained space order walk =
+    let j = Fin.first h.lastCore in
+    let new = Thread.running r false (instruction r) in
+    let s1 = after s i new s.mem in
+    let kept = keeps h K i r r' tr s new s.mem (others_same s.mem i) in
+    let first : Step a64Isa h K s (Activity.progress i, none) s1 =
+          Step.user ready (UserStep.start j mode settled)
+    in
+    let (t, path, now, done, on, bytes) =
+          go h K i r r' tr s1 (instruction r) (instruction_is_plain r) ts walk
+            (now_after h K i r r' tr s new s.mem)
+            record { buffer = drained.buffer; prefetched = drained.prefetched; }
+            (space_on h K i r r' tr s s1 kept space) order
+    in
+    let reach : Reaches h K s t = Reaches.onward s s1 t (Activity.progress i) first path in
+    let on2 : Kept s t i = record {
+          kernel = on.kernel ∙ kept.kernel;
+          status = on.status ∙ kept.status;
+          threads = λ j other. on.threads j other ∙ kept.threads j other;
+          buffers = λ a other. on.buffers a other ∙ kept.buffers a other;
+          copies = λ a other. on.copies a other ∙ kept.copies a other;
+        }
+    in
+    finish h K i r r' s t reach now done on2 bytes

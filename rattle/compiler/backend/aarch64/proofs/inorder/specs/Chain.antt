@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One thread, a stretch of user instructions, AArch64: the statements. `ChainProof` proves them.
+--
+-- A stretch is whole instructions one after another, with no turn of the kernel between them. The
+-- last may be `svc`; so a stretch may be all that runs from one system call to the next, if nothing
+-- else (an interrupt, a page to fill) brought the kernel in. An instruction that raises an exit is
+-- in no stretch.
+--
+-- WHAT EACH LATER INSTRUCTION OF A STRETCH OWES, and where it comes from:
+-- * `ThreadMode`: level 0. `Stretch` asks it of every instruction, as `ArmRun.user` does.
+-- * `NothingPending`: owed by the kernel's turn at the start; proved for each later instruction, as
+--   no instruction's tree changes the mark (`Leaves.instruction_keeps`).
+-- * `Drained`, memory, the thread ready: the conclusion for the instruction before.
+-- * `space`: owed at the start; no step of the thread changes the kernel's state (`Kept`).
+--
+-- THE STRETCHES ARE THE RUN'S: `pieces` cuts the `ArmRun` inside a `HardwareRun` into its stretches,
+-- with the run's own tables, registers and touches, each as long as it can be, between its turns of
+-- the kernel and the instructions that raised an exit. `EveryArmStretchIsModel` speaks of every stretch of that cutting.
+--
+-- WHAT A READER ACCEPTS to go from Arm's axioms to a run of the model machine:
+--
+-- * `HardwareRun`: what the thread touched is an Arm run of its trees, and an execution that Arm's
+--   axioms at each byte allow. Memory is Normal cacheable, with one attribute for each byte. Page
+--   table walks are not among its events. The kernel's accesses count as this thread's, in order.
+-- * `code_first`, which is in `HardwareRun`: a fetch of a byte that no earlier store touched reads
+--   what memory had at first. Arm's axioms as used here say NOTHING about fetches.
+-- * `FilledCodeSeen`, the kernel's part and the program's: a byte that was stored to and is fetched
+--   after that is fetched as stored. It ranges over the whole run, what follows the stretch too.
+--   `ArmKeptCodeIsModel` has no such premise, for a run in which nothing, the kernel included,
+--   stores to a byte that is fetched at any time.
+-- * Translation: at the start of the stretch the table that the thread sees in the model is the
+--   table of the stretch in the Arm run. Within a stretch neither changes.
+-- * The kernel's turns: nothing is proved of them. Before each stretch they owe the premises on the
+--   model's state: the thread ready with the stretch's registers, its store buffer and early copies
+--   empty, no mark of the exclusive monitor, and memory as after all the stores before the stretch,
+--   the kernel's own among them.
+-- * One thread. Nothing is said of several.
+--
+-- An instruction that raised an exit is in no stretch, and nothing is said of it.
+--
+-- NO PREMISE OF `cat`'s THEOREM IS REMOVED by any of this: that theorem is about the model machine.
+
+from Prim.Native.Nat use ℕ
+use Rattle.a64_linux_chip.specs.Base.Bits
+use Rattle.a64_linux_chip.specs.Base.Bits.{Bits, Byte}
+use Rattle.a64_linux_chip.specs.Isa.{instruction}
+use Rattle.a64_linux_chip.specs.State.Regs.{Regs}
+use Rattle.a64_linux_chip.specs.State.Translation.{Access, Translation}
+use Rattle.a64_linux_user.specs.Machine.AddressSpace
+use Rattle.a64_linux_user.specs.Machine.Entry.{NothingPending}
+use Rattle.a64_linux_user.specs.Machine.Interface.{Interface}
+use Rattle.a64_linux_user.specs.Machine.Kernel.{Kernel}
+use Rattle.a64_linux_user.specs.Machine.UserConfig.{UserConfig}
+use Rattle.a64_linux_user.specs.Machine.UserMachine
+use Rattle.a64_linux_user.specs.Machine.UserMachine.{Thread, Threads-get, UserMachine}
+use Rattle.inorder.specs.Stated.{Drained, Kept, Reaches, after_stores, bytes_of, ended}
+use Rattle.served.specs.Arm
+use Rattle.served.specs.Arm.{
+  ArmRun, Ending, FilledCodeSeen, HardwareRun, InOrderMemory, NoStoreToCode, Tables, Touch, Walks, bytes_at,
+  level,
+}
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+use Rattle.a64_linux_chip.specs.Machine.Prog.{Exit}
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Stretch (tr : Tables) : Regs → List Touch → Regs → Type 0 where
+  last : (r r' : Regs) (ts : List Touch) → level r ≡ 0
+      → Walks tr (instruction r) ts (Ending.next r') → Stretch tr r ts r'
+  more : (r r1 r' : Regs) (ts us : List Touch) → level r ≡ 0
+      → Walks tr (instruction r) ts (Ending.next r1) → Stretch tr r1 us r'
+      → Stretch tr r (ts ++ us) r'
+
+-- From a model state that stands where the stretch starts to one that stands where it ends.
+abbrev pub Run : {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : ℕ) (r r' : Regs) (after : ℕ → ℕ) → Type 0
+Run h K s i r r' after =
+    (t : UserMachine _ _)
+    × Reaches h K s t
+    × (Threads-get t.threads i ≡ ended K i r r')
+    × Drained t i
+    × Kept s t i
+    × (bytes_of t.mem.contents ≡ after)
+
+-- What the model state owes at the start.
+pub record Stands {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+    (r : Regs) (tr : Tables) : Type 0 where
+  pub ready : Threads-get s.threads i ≡ Thread.ready r.user
+  pub settled : NothingPending r.hidden
+  pub drained : Drained s i
+  pub space : (la : Bits 64) (acc : Access)
+      → tr la acc
+        ≡ AddressSpace.translate (UserMachine.space K (UserMachine.seenBy K s i)) la acc
+
+abbrev pub ArmStretchIsModel : Type 1
+ArmStretchIsModel =
+    (kernel : Arm.Kernel) (start : ℕ → Byte) (tr0 : Tables) (r0 : Regs)
+    (all before ts later : List Touch) → HardwareRun kernel start tr0 r0 all
+    → FilledCodeSeen (bytes_at start) (λ _. false) all → all ≡ before ++ (ts ++ later)
+    → (I : Interface) (κ : Type 0) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+      (r r' : Regs) (tr : Tables) → Stands K s i r tr
+    → bytes_of s.mem.contents ≡ after_stores (bytes_at start) before
+    → Stretch tr r ts r'
+    → Run h K s i r r' (after_stores (after_stores (bytes_at start) before) ts)
+
+-- For a run in which nothing, the kernel included, stores to a byte that is fetched: then nothing
+-- is assumed of cache maintenance. A file-backed page of code that the kernel fills during the run
+-- is not covered by this form; `ArmStretchIsModel` covers it, through `FilledCodeSeen`.
+abbrev pub ArmKeptCodeIsModel : Type 1
+ArmKeptCodeIsModel =
+    (kernel : Arm.Kernel) (start : ℕ → Byte) (tr0 : Tables) (r0 : Regs)
+    (all before ts later : List Touch) → HardwareRun kernel start tr0 r0 all
+    → NoStoreToCode all → all ≡ before ++ (ts ++ later)
+    → (I : Interface) (κ : Type 0) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+      (r r' : Regs) (tr : Tables) → Stands K s i r tr
+    → bytes_of s.mem.contents ≡ after_stores (bytes_at start) before
+    → Stretch tr r ts r'
+    → Run h K s i r r' (after_stores (after_stores (bytes_at start) before) ts)
+
+-- One instruction: `ArmStepIsModel`'s conclusion, from Arm's axioms in place of its premise on
+-- order. `code_first` (in `HardwareRun`) and `FilledCodeSeen` stand for the fetches.
+abbrev pub ArmStepFromAxioms : Type 1
+ArmStepFromAxioms =
+    (kernel : Arm.Kernel) (start : ℕ → Byte) (tr0 : Tables) (r0 : Regs)
+    (all before ts later : List Touch) → HardwareRun kernel start tr0 r0 all
+    → FilledCodeSeen (bytes_at start) (λ _. false) all → all ≡ before ++ (ts ++ later)
+    → (I : Interface) (κ : Type 0) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+      (r r' : Regs) (tr : Tables) → Stands K s i r tr → level r ≡ 0
+    → bytes_of s.mem.contents ≡ after_stores (bytes_at start) before
+    → Walks tr (instruction r) ts (Ending.next r')
+    → Run h K s i r r' (after_stores (bytes_of s.mem.contents) ts)
+
+-- ## The run's own stretches
+
+-- A run cut into pieces, in order. The indices are the run's: the table and registers that the
+-- piece starts from, and what is touched from there on.
+pub data Pieces (kernel : Arm.Kernel) : Tables → Regs → List Touch → Type 0 where
+  done : (tr : Tables) (r : Regs) → Pieces kernel tr r []
+  -- `both` is `ts` and then `us`: said as an equation so that a cutting computes.
+  stretch : (tr : Tables) (r r' : Regs) (ts us both : List Touch) → both ≡ ts ++ us
+      → Stretch tr r ts r' → Pieces kernel tr r' us → Pieces kernel tr r both
+  turn : (tr tr' : Tables) (r r' : Regs) (ts us : List Touch) → kernel tr r none ts tr' r'
+      → Pieces kernel tr' r' us → Pieces kernel tr r (ts ++ us)
+  trapped : (tr tr' : Tables) (r r' : Regs) (x : Exit) (ts torn ks us : List Touch) → level r ≡ 0
+      → Walks tr (instruction r) ts (Ending.stopped x) → Arm.Torn tr r ts torn
+      → kernel tr r (some x) ks tr' r' → Pieces kernel tr' r' us
+      → Pieces kernel tr r (ts ++ (torn ++ (ks ++ us)))
+  faults : (tr : Tables) (r : Regs) (ts torn : List Touch) (x : Exit) → level r ≡ 0
+      → Walks tr (instruction r) ts (Ending.stopped x) → Arm.Torn tr r ts torn
+      → Pieces kernel tr r (ts ++ torn)
+
+pub append_assoc : (a b c : List Touch) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ a) b c = ap (x ∷◌) (append_assoc a b c)
+
+-- One more instruction in front: of the stretch that comes next, if one does.
+abbrev join : {kernel : Arm.Kernel} (tr : Tables) (r r' : Regs) (ts us : List Touch) → level r ≡ 0
+    → Walks tr (instruction r) ts (Ending.next r') → Pieces kernel tr r' us
+    → Pieces kernel tr r (ts ++ us)
+join tr r r' ts us user walk (Pieces.stretch _ _ r2 vs ws _ at later rest) =
+    Pieces.stretch tr r r2 (ts ++ vs) ws (ts ++ us) (ap (λ l. ts ++ l) at ∙ sym (append_assoc ts vs ws))
+      (Stretch.more r r' r2 ts vs user walk later) rest
+join tr r r' ts us user walk other =
+    Pieces.stretch tr r r' ts us (ts ++ us) refl (Stretch.last r r' ts user walk) other
+
+-- The cutting of an Arm run: every instruction that ran whole is in a stretch.
+abbrev pub pieces : {kernel : Arm.Kernel} {tr : Tables} {r : Regs} {ts : List Touch}
+    → ArmRun kernel tr r ts → Pieces kernel tr r ts
+pieces (ArmRun.nothing tr r) = Pieces.done tr r
+pieces (ArmRun.user tr r r' ts us user walk rest) = join tr r r' ts us user walk (pieces rest)
+pieces (ArmRun.turn tr tr' r r' ts us did rest) =
+    Pieces.turn tr tr' r r' ts us did (pieces rest)
+pieces (ArmRun.trapped tr tr' r r' x ts torn ks us user walk tear did rest) =
+    Pieces.trapped tr tr' r r' x ts torn ks us user walk tear did (pieces rest)
+pieces (ArmRun.faults tr r ts torn x user walk tear) =
+    Pieces.faults tr r ts torn x user walk tear
+
+-- Each stretch of a cutting runs in the model, from a state that stands at its start. `before` is
+-- what was touched before the cutting begins.
+abbrev pub EveryStretchRuns : (start : ℕ → Byte) {kernel : Arm.Kernel} (before : List Touch)
+    {tr : Tables} {r : Regs} {all : List Touch} → Pieces kernel tr r all → Type 1
+EveryStretchRuns _ _ (Pieces.done _ _) = Unit
+EveryStretchRuns start before (Pieces.stretch tr r r' ts _ _ _ _ rest) =
+    ((I : Interface) (κ : Type 0) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+        → Stands K s i r tr → bytes_of s.mem.contents ≡ after_stores (bytes_at start) before
+        → Run h K s i r r' (after_stores (after_stores (bytes_at start) before) ts))
+    × EveryStretchRuns start (before ++ ts) rest
+EveryStretchRuns start before (Pieces.turn _ _ _ _ ts _ _ rest) =
+    EveryStretchRuns start (before ++ ts) rest
+EveryStretchRuns start before (Pieces.trapped _ _ _ _ _ ts torn ks _ _ _ _ _ rest) =
+    EveryStretchRuns start (before ++ (ts ++ (torn ++ ks))) rest
+EveryStretchRuns _ _ (Pieces.faults _ _ _ _ _ _ _ _) = Unit
+
+abbrev pub EveryArmStretchIsModel : Type 1
+EveryArmStretchIsModel =
+    (kernel : Arm.Kernel) (start : ℕ → Byte) (tr : Tables) (r : Regs) (all : List Touch)
+    (hw : HardwareRun kernel start tr r all) → FilledCodeSeen (bytes_at start) (λ _. false) all
+    → EveryStretchRuns start [] (pieces hw.run)
