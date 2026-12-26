@@ -1,6 +1,6 @@
 # ARM64 Linux preview 2 results
 
-25 December 2026 · [Build instructions](ARM64.md) · [Proof assumptions](ARM64.md#trusted) · [Backend status](rattle/compiler/backend/aarch64/PORT.md)
+Updated 26 December 2026 · [Build instructions](ARM64.md) · [Proof assumptions](ARM64.md#trusted) · [Backend status](rattle/compiler/backend/aarch64/PORT.md)
 
 ## A proof tied to the bytes of cat
 
@@ -35,9 +35,33 @@ sha256sum out-cat/cat out-ended/cat
 
 Look for matching hashes for the statement and file, followed by refusals for `piece`, `main` and `dropped`. The [separate baseline theorem](rattle/compiler/backend/aarch64/proofs/cat/) assumes that a file meets `IsBuiltFrom`. Establishing that premise for a particular baseline file remains open.
 
-## Compiler and test results
+## Compiler bootstrap
 
-The seeded compiler build produced identical stage 4 and stage 5 executables, each 111,767,536 bytes. Stage 5 SHA-256 was `9235077e64f4aab5c26feed4b6d6d041c9ae7355758e862cfd0eacd89db075ce`. This run started with an existing compiler. A clean bootstrap from AnTT remains unconfirmed on the release tree.
+On 26 December 2026, a clean ARM64 Linux build from AnTT produced **the same compiler, byte for byte**, as the build seeded with an existing Rattle compiler on 25 December. Both builds used the [tested source tree](#which-revision-was-checked). The clean build ran [`./bootstrap.sh`](rattle/bootstrap.sh) without a compiler argument. The script compared the entire stage 4 and stage 5 directories and exited successfully. A separate `cmp` check matched the installed compiler against the seeded stage 5 executable.
+
+| Compiler | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Clean and seeded builds | 111,767,536 | `9235077e64f4aab5c26feed4b6d6d041c9ae7355758e862cfd0eacd89db075ce` |
+
+[Build output and file differences](arm64-evidence/bootstrap.txt) · [Build instructions](ARM64.md#build-the-compiler-and-run-hello)
+
+This check establishes reproducibility for these two runs. It gives no proof of compiler correctness or of the executables the compiler generates.
+
+## Shared compiler tests
+
+On 25 December, **271 of 271 selected Bazel tests passed** on ARM64 Linux using the seeded compiler. The selection covered changed shared code outside `compiler/backend/aarch64` with `--define=a64_twins=none`. It included 264 theorem tests and 7 program verdict tests. Two batches stopped at a disk space limit and passed on retry. Bazel reused 15 test results from the first attempt and some cached build actions.
+
+For the `rattle` command line program, the checker verified that its intermediate representation (MIR) for `aarch64-linux` satisfies the contract of `main`, conditional on 141 axioms about the `antt::facade` interface.
+
+The [test record](arm64-evidence/shared.txt) lists the 271 results and 20 additional binary targets without a theorem test. To repeat the selection in batches from `rattle/` after building the compiler, run
+
+```sh
+awk '/^\/\// {print $1}' ../arm64-evidence/shared.txt | xargs -n 16 bazel test --define=a64_twins=none
+```
+
+The [stage 1 backend check on `hello`](rattle/bootstrap/backend-aarch64/tests/run.sh) stopped before giving a verdict. The ARM64 build theorem test (`//compiler/backend/aarch64/proofs/build:backend_test`) and [page size tests](rattle/compiler/backend/aarch64/link/tests/page_sizes.sh) did not run on this tree. Whole-program code generation proofs for the optimizer and development generator remain open.
+
+## Other test results
 
 | Selected Bazel suites | Passed | Detail |
 | --- | ---: | --- |
@@ -47,13 +71,13 @@ The seeded compiler build produced identical stage 4 and stage 5 executables, ea
 | Instruction encoding tests | 7/7 | All executed |
 | Command line tests | 3/3 | All executed |
 
-[Target names and Bazel summaries](arm64-evidence/bazel.txt) are excerpts from these five runs. These are selected suites. Some test targets overlap. The full shared suite and the build theorem remain open. The optimizer and development generator still lack whole-program code generation proofs.
+[Target names and Bazel summaries](arm64-evidence/bazel.txt) are excerpts from these five runs. Some targets overlap across suites, so the counts cannot be added.
 
 A separate randomized memory test compared 80,000 results across 100 seeds with no disagreements. The optimizer handed three functions to the baseline generator. Testing can reveal disagreements even when no proof is available.
 
 ## Which revision was checked?
 
-The Linux runs above used Git tree `10ebbad580077c1caa326eeae384da92e3aa31d9`. The published tree updates documentation and helper scripts and includes selected output. The Rattle and AnTT sources match the tested tree. To compare their Git modes, blob IDs and paths from a checkout at the repository root, run
+The Linux runs above used sources from Git tree `10ebbad580077c1caa326eeae384da92e3aa31d9`. The clean build omitted `antt/mathlib`. All 48,928 regular files compared in the build directory matched the tested revision. The [Preview 2 tag](https://github.com/parasxos/rattle-arm64/tree/v0.1.0-arm64-preview.2) differs in 15 documentation, evidence and helper files. All 51,431 Rattle and AnTT source entries match, as does `rattle/bootstrap.sh`. The clean build and shared tests have not been repeated on a checkout of the tag. To compare their Git modes, blob IDs and paths from a checkout at the repository root, run
 
 ```sh
 git ls-tree -r HEAD | LC_ALL=C grep -E '\.(antt|rt)$' | sha256sum

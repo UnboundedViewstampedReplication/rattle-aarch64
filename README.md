@@ -2,6 +2,8 @@
 
 This independent fork adds a native compiler, assembler, linker and runtime for ARM64 Linux. It includes AnTT proofs for parts of the backend and a proof about the bytes of one ARM64 executable, a copy of `cat`. No theorem covers what `rattle build` writes.
 
+A clean build from AnTT reproduced the tested ARM64 compiler byte for byte. The [bootstrap results](RESULTS.md#compiler-bootstrap) include the checksum and the differences between the tested source tree and Preview 2.
+
 **[Preview 2 results and checker output](RESULTS.md)** · [Build and repeat the proof](ARM64.md) · [ARM64 backend](rattle/compiler/backend/aarch64/) · [Final theorem and its assumptions](rattle/compiler/backend/aarch64/theory/final/README.md)
 
 Run `python3 check-arm64.py` from this directory to check generated proof sources, system call entries and runtime instruction sequences. No compiler build is needed.
