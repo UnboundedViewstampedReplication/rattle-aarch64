@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 /* std::signal subscribes before spawning threads, with a new close-on-exec
@@ -63,6 +64,11 @@ static int64_t rat_read(int fd, void *p, size_t n) {
     /* Linux reads at most this much at once. Darwin refuses a count above INT_MAX. */
     if ((ssize_t)n < 0) return -14;
     if (n > 0x7ffff000) n = 0x7ffff000;
+    /* Linux answers a read of nothing from a socket at once and takes nothing. Darwin would take
+       the waiting datagram. */
+    int type;
+    socklen_t size = sizeof type;
+    if (!n && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return 0;
     ssize_t r = read(fd, p, n);
     if (r >= 0) return r;
     int64_t error = fail();

@@ -258,6 +258,14 @@ static int64_t rat_ppoll(uint64_t *x) {
     return r;
 }
 
+/* Linux answers a read of nothing from a socket at once and takes nothing. Darwin would take the
+   waiting datagram. */
+static int rat_is_socket(int fd) {
+    int type;
+    socklen_t len = sizeof type;
+    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len);
+}
+
 static int64_t rat_vector_io(uint64_t *x) {
     _Static_assert(sizeof(struct iovec) == 16, "Linux AArch64 iovec");
     int fd = (int)x[0], write_op = x[8] == 66 || x[8] == 70 || x[8] == 287;
@@ -275,6 +283,11 @@ static int64_t rat_vector_io(uint64_t *x) {
         return (f & O_ACCMODE) == (write_op ? O_RDONLY : O_WRONLY) ? -9 : 0;
     }
     if (!v) return -14;
+    if (!write_op && !positioned) {
+        int i = 0;
+        while (i < n && !v[i].iov_len) i++;
+        if (i == n && rat_is_socket(fd)) return 0;
+    }
     if (positioned)
         return rat_io_result(write_op ? pwritev(fd, v, n, off) : preadv(fd, v, n, off));
     return rat_io_result(write_op ? writev(fd, v, n) : readv(fd, v, n));

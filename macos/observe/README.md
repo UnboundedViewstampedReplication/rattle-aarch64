@@ -62,3 +62,20 @@ A symbolic link that loops has no kind that a program can name, so the library s
 
 Limits: these calls only, on the baseline compiler. Sockets and pipes go through `std::os::linux`,
 and the kind is what `io::Error` gives the number.
+
+## empty
+
+A read or receive with no room must take nothing that Linux would keep. This check runs
+[empty.rt](empty.rt) with 24 such calls: receives, peeks, reads and vectored reads of UDP and TCP
+sockets with and without data waiting, each followed by a read of what is there, and reads of an
+owned and a shared file, a directory and a write-only file. A socket read of nothing takes
+nothing, and a receive of nothing takes its datagram, as on Linux. It links the program with the
+Mac runtime of this checkout, so it tests the current `shim.c` with an installed compiler. Without
+the runtime's case for sockets, `libSystem`'s `read` and `readv` take the waiting datagram in three
+of the calls, and the check refuses that.
+
+One difference stays: on an idle UDP socket, a receive or a peek of nothing answers 0 at once,
+where Linux waits for a datagram.
+
+Limits: these calls on the loopback, baseline build. The expected answers are Linux's as its
+source gives them. They were not run on Linux here.
