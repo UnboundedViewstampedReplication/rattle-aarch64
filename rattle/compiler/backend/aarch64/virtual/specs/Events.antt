@@ -1,0 +1,177 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words of an instruction that orders memory make one memory event, the one of its kind and
+-- width, and no other: what comes before and after it only computes in registers and branches.
+
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.specs.Instructions use
+    Address, Fence, Instruction, LoadAcquire, Locked, LockedOp, Rax, Register, StoreRelease, Width
+from Rattle.assembler.specs.Lowering use
+    ADDRESS, SCRATCH, add_by, add_offset, after_sp, base_code, base_only, chunk, keep, load_word,
+    lower_spec, ordered_compare_swap, real, width_of, first_chunk, is_positive, is_sp, magnitude,
+    same, usual, via
+from Rattle.assembler.specs.Ordered use
+    add_is_ldaddal, compare_swap_is_casal, fence_is_dmb, load_acquire_is_ldar,
+    ordered_compare_swap_is_casal, store_release_is_stlr, swap_is_swpal
+from RattleIntegers.Integer use pos
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- An instruction that neither reads nor writes memory and is no barrier. Any that isn't listed is
+-- counted as an event.
+abbrev pub is_quiet : A.Instruction → Bool
+is_quiet (A.Mov _ _) = true
+is_quiet (A.MovZero _ _ _) = true
+is_quiet (A.MovNot _ _ _) = true
+is_quiet (A.MovKeep _ _ _) = true
+is_quiet (A.Alu _ _ _ _) = true
+is_quiet (A.AluImm _ _ _ _ _) = true
+is_quiet (A.ZeroExtend _ _ _) = true
+is_quiet (A.Relative (A.BranchIfZero _) _) = true
+is_quiet _ = false
+
+abbrev pub events : List A.Instruction → List A.Instruction
+events [] = []
+events (i ∷ rest) = cond (is_quiet i) (events rest) (i ∷ events rest)
+
+-- ## Arithmetic has no event
+
+append_step : (b : Bool) → (i : A.Instruction) → (l r t : List A.Instruction) → l ≡ r ++ t
+    → cond b l (i ∷ l) ≡ cond b r (i ∷ r) ++ t
+append_step true _ _ _ _ same = same
+append_step false i _ _ _ same = ap (λ rest. i ∷ rest) same
+
+events_append : (xs ys : List A.Instruction) → events (xs ++ ys) ≡ events xs ++ events ys
+events_append [] _ = refl
+events_append (i ∷ rest) ys =
+    append_step (is_quiet i) i (events (rest ++ ys)) (events rest) (events ys)
+      (events_append rest ys)
+
+quiet_cond : (b : Bool) → (x y : List A.Instruction) → events x ≡ [] → events y ≡ []
+    → events (cond b x y) ≡ []
+quiet_cond true _ _ x _ = x
+quiet_cond false _ _ _ y = y
+
+quiet_append : (xs ys : List A.Instruction) → events xs ≡ [] → events ys ≡ []
+    → events (xs ++ ys) ≡ []
+quiet_append xs ys x y = events_append xs ys ∙ ap (λ l. l ++ events ys) x ∙ y
+
+quiet_head : (b : Bool) → (x y : A.Instruction) → is_quiet x ≡ true → is_quiet y ≡ true
+    → is_quiet (cond b x y) ≡ true
+quiet_head true _ _ x _ = x
+quiet_head false _ _ _ y = y
+
+skip : (i : A.Instruction) → (rest : List A.Instruction) → is_quiet i ≡ true → events rest ≡ []
+    → events (i ∷ rest) ≡ []
+skip i rest q r = ap (λ b. cond b (events rest) (i ∷ events rest)) q ∙ r
+
+keep_quiet : (to : A.Register) → (word index : ℕ) → events (keep to word index) ≡ []
+keep_quiet to word index =
+    quiet_cond (not (eqb index (first_chunk word)) && not (eqb (chunk word index) (usual word)))
+      [ A.MovKeep to (chunk word index) index ] [] refl refl
+
+load_word_quiet : (to : A.Register) → (word : ℕ) → events (load_word to word) ≡ []
+load_word_quiet to word =
+    skip
+      (cond (eqb (usual word) 0)
+        (A.MovZero to (chunk word (first_chunk word)) (first_chunk word))
+        (A.MovNot to (65535 - chunk word (first_chunk word)) (first_chunk word)))
+      (keep to word 0 ++ keep to word 1 ++ keep to word 2 ++ keep to word 3)
+      (quiet_head (eqb (usual word) 0)
+        (A.MovZero to (chunk word (first_chunk word)) (first_chunk word))
+        (A.MovNot to (65535 - chunk word (first_chunk word)) (first_chunk word)) refl refl)
+      (quiet_append (keep to word 0 ++ keep to word 1 ++ keep to word 2) (keep to word 3)
+        (quiet_append (keep to word 0 ++ keep to word 1) (keep to word 2)
+          (quiet_append (keep to word 0) (keep to word 1) (keep_quiet to word 0)
+            (keep_quiet to word 1))
+          (keep_quiet to word 2))
+        (keep_quiet to word 3))
+
+after_sp_quiet : (to : A.Register) → events (after_sp to) ≡ []
+after_sp_quiet to = quiet_cond (is_sp to) [ A.Mov A.Sp SCRATCH ] [] refl refl
+
+add_by_quiet : (op : A.AluOp) → (to base : A.Register) → (m : ℕ) → events (add_by op to base m) ≡ []
+add_by_quiet op to base m =
+    let short : List A.Instruction = [ A.AluImm op to base m false ] in
+    let page : List A.Instruction = [ A.AluImm op to base (m / 4096) true ] in
+    let two : List A.Instruction =
+      [ A.AluImm op (via to) base (m / 4096) true, A.AluImm op (via to) (via to) (m % 4096) false ]
+        ++ after_sp to in
+    let from_sp : List A.Instruction =
+      [ A.Mov ADDRESS A.Sp, A.Alu op (via to) ADDRESS SCRATCH ] ++ after_sp to in
+    let direct : List A.Instruction = [ A.Alu op (via to) base SCRATCH ] ++ after_sp to in
+    let long : List A.Instruction = load_word SCRATCH m ++ cond (is_sp base) from_sp direct in
+    let paged : List A.Instruction = cond (eqb (m % 4096) 0) page two in
+    quiet_cond (ltb m 4096) short (cond (ltb m (2 ^ 24)) paged long) refl
+      (quiet_cond (ltb m (2 ^ 24)) paged long
+        (quiet_cond (eqb (m % 4096) 0) page two refl (after_sp_quiet to))
+        (quiet_append (load_word SCRATCH m) (cond (is_sp base) from_sp direct)
+          (load_word_quiet SCRATCH m)
+          (quiet_cond (is_sp base) from_sp direct (after_sp_quiet to) (after_sp_quiet to))))
+
+base_code_quiet : (a : Address) → events (base_code a) ≡ []
+base_code_quiet a =
+    let delta : List A.Instruction =
+      cond (eqb (magnitude a.offset) 0)
+        (cond (same ADDRESS (real a.base)) [] [ A.Mov ADDRESS (real a.base) ])
+        (add_by (cond (is_positive a.offset) A.Add A.Sub) ADDRESS (real a.base)
+          (magnitude a.offset)) in
+    quiet_cond (eqb (magnitude a.offset) 0) [] delta refl
+      (quiet_cond (eqb (magnitude a.offset) 0)
+        (cond (same ADDRESS (real a.base)) [] [ A.Mov ADDRESS (real a.base) ])
+        (add_by (cond (is_positive a.offset) A.Add A.Sub) ADDRESS (real a.base)
+          (magnitude a.offset))
+        (quiet_cond (same ADDRESS (real a.base)) [] [ A.Mov ADDRESS (real a.base) ] refl refl)
+        (add_by_quiet (cond (is_positive a.offset) A.Add A.Sub) ADDRESS (real a.base)
+          (magnitude a.offset)))
+
+after_address : (a : Address) → (rest : List A.Instruction)
+    → events (base_code a ++ rest) ≡ events rest
+after_address a rest =
+    events_append (base_code a) rest ∙ ap (λ l. l ++ events rest) (base_code_quiet a)
+
+-- ## One event for each instruction
+
+pub load_makes_one_event : (w : Width) (to : Register) (a : Address)
+    → events (lower_spec (LoadAcquire w to a))
+      ≡ [ A.LoadAcquire (width_of w) (real to) (record { base = base_only a; offset = pos 0 }) ]
+load_makes_one_event w to a =
+    ap events (load_acquire_is_ldar w to a) ∙ after_address a _
+
+pub store_makes_one_event : (w : Width) (a : Address) (from : Register)
+    → events (lower_spec (StoreRelease w a from))
+      ≡ [ A.StoreRelease (width_of w) (record { base = base_only a; offset = pos 0 }) (real from) ]
+store_makes_one_event w a from =
+    ap events (store_release_is_stlr w a from) ∙ after_address a _
+
+pub swap_makes_one_event : (w : Width) (a : Address) (r : Register)
+    → events (lower_spec (Locked LockedOp.Swap w a r))
+      ≡ [ A.Atomic A.Swap (width_of w) (real r) (real r)
+            (record { base = base_only a; offset = pos 0 }) ]
+swap_makes_one_event w a r = ap events (swap_is_swpal w a r) ∙ after_address a _
+
+pub add_makes_one_event : (w : Width) (a : Address) (r : Register)
+    → events (lower_spec (Locked LockedOp.Add w a r))
+      ≡ [ A.Atomic A.FetchAdd (width_of w) (real r) (real r)
+            (record { base = base_only a; offset = pos 0 }) ]
+add_makes_one_event w a r = ap events (add_is_ldaddal w a r) ∙ after_address a _
+
+pub compare_swap_makes_one_event : (w : Width) (a : Address) (r : Register)
+    → events (lower_spec (Locked LockedOp.CompareSwap w a r))
+      ≡ [ A.Atomic A.CompareSwap (width_of w) SCRATCH (real r)
+            (record { base = base_only a; offset = pos 0 }) ]
+compare_swap_makes_one_event w a r = ap events (compare_swap_is_casal w a r) ∙ after_address a _
+
+pub ordered_compare_swap_makes_one_event : (w : Width) (a : Address) (r : Register)
+    → events (ordered_compare_swap w a r)
+      ≡ [ A.Atomic A.CompareSwap (width_of w) SCRATCH (real r)
+            (record { base = base_only a; offset = pos 0 }) ]
+ordered_compare_swap_makes_one_event w a r =
+    ap events (ordered_compare_swap_is_casal w a r) ∙ after_address a _
+
+pub fence_makes_one_event : events (lower_spec Fence) ≡ [ A.Barrier ]
+fence_makes_one_event = ap events fence_is_dmb
