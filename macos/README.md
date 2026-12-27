@@ -247,3 +247,25 @@ general compiler bootstrap.
   cannot establish a working optimizer or verifier.
 * [Measure a shared workload](bench/README.md) with Rust and optionally Blood.
   Results are comparable only within one run using the same machine.
+
+## Apple Silicon CI
+
+The [runtime matrix](https://github.com/parasxos/rattle-arm64/actions/runs/52104023711)
+passed on [macOS 15.8.3](https://github.com/parasxos/rattle-arm64/actions/runs/52104023711/job/161117123044)
+and [macOS 26.7.3](https://github.com/parasxos/rattle-arm64/actions/runs/52104023711/job/161111397245)
+using Apple M1 Virtual at revision `6be34ef5672ee29b6a8791091c2ee90c191ee3c5`.
+Run the same checks from a checkout on each system with Xcode tools,
+Python 3, stable Rust via rustup and a working macOS sandbox.
+
+```sh
+sh macos/ci.sh runtime "$(sw_vers -productVersion | cut -d. -f1)"
+python3 -B macos/trials/test_trials.py --require-sandbox -v
+sh macos/ci.sh
+```
+
+The jobs ran the full runtime suite including loopback network tests, the
+strict sandbox denial test and 27 scripts for the compiler and Mac tools.
+Optional cases requiring installed compilers, the AnTT checker or Homebrew
+can skip in that last group. See [the evidence ledger](evidence.tsv) for
+their separate checks. The [archive workflow](../.github/workflows/mac-prebuilt.yml)
+tests the published compiler and invokes the Homebrew CLI.
