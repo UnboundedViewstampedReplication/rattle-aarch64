@@ -3164,6 +3164,116 @@ fn vector_logic(asm: &mut Inner, op: Logic, to: Xmm, first: Xmm, second: Xmm)
     }
 }
 
+// Quick does not carry frame ownership certificates. Order every scalar
+// transfer, including those based on SP. X16 tests alignment without
+// changing NZCV. X17 holds a computed address. The slow path orders an
+// unaligned access without promising that it is atomic.
+fn ordered_scalar(asm: &mut Inner, width: Width, base: Phys, data: Phys, store: bool) {
+    let at = Place { base, offset: 0 };
+    let strong = if store {
+        A::StoreRelease(width, at, data)
+    } else {
+        A::LoadAcquire(width, data, at)
+    };
+    // A bare SP is aligned by the ABI. A nonzero offset from it has
+    // already been materialized in X17 and goes through the normal guard.
+    if is_sp(base) || matches!(width, Width::Bits8) {
+        asm.emit(strong);
+        return;
+    }
+    let shift = match width {
+        Width::Bits8 => return,
+        Width::Bits16 => 63,
+        Width::Bits32 => 62,
+        Width::Bits64 => 61,
+    };
+    asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, base, shift));
+    asm.emit(A::Relative(Branch::BranchIfNonzero(SCRATCH), 12));
+    asm.emit(strong);
+    asm.emit(A::Relative(Branch::Branch, 16));
+    asm.emit(A::Barrier);
+    if store {
+        asm.emit(A::Store(width, at, data));
+    } else {
+        asm.emit(A::Load(width, data, at));
+    }
+    asm.emit(A::Barrier);
+}
+
+fn ordered_register(asm: &mut Inner, width: Width, base: Phys, reg: Register, store: bool) {
+    let data = real(reg);
+    if is_sp(data) {
+        // Register 31 in the data field denotes zero. Quick reserves X15.
+        if store {
+            asm.emit(A::Mov(LEFT, data));
+        }
+        ordered_scalar(asm, width, base, LEFT, store);
+        if !store {
+            asm.emit(A::Mov(data, LEFT));
+        }
+    } else {
+        ordered_scalar(asm, width, base, data, store);
+    }
+}
+
+fn ordered_constant(asm: &mut Inner, width: Width, base: Phys, n: i32) {
+    if n == 0 {
+        ordered_scalar(asm, width, base, Phys::Zr, true);
+    } else {
+        load_word(asm, LEFT, (n as i64).cast_unsigned());
+        ordered_scalar(asm, width, base, LEFT, true);
+    }
+}
+
+/// Quick has already checked the virtual instruction. Baseline uses
+/// lower_checked directly to retain its exact lower_spec sequence.
+pub fn lower_ordered_checked(asm: &mut Inner, instruction: Instruction) {
+    match instruction {
+        Instruction::Load(to, w, a) => {
+            let base = base_only(asm, a);
+            ordered_register(asm, w, base, to, false);
+        }
+        Instruction::Store(w, a, from) => {
+            let base = base_only(asm, a);
+            ordered_register(asm, w, base, from, true);
+        }
+        Instruction::LoadIndexed(to, w, ix) => {
+            let at = sum_of(asm, ix);
+            ordered_register(asm, w, at.base, to, false);
+        }
+        Instruction::StoreIndexed(w, ix, from) => {
+            let at = sum_of(asm, ix);
+            ordered_register(asm, w, at.base, from, true);
+        }
+        Instruction::StoreImm(w, a, n) => {
+            let base = base_only(asm, a);
+            ordered_constant(asm, w, base, n);
+        }
+        Instruction::StoreImmIndexed(w, ix, n) => {
+            let at = sum_of(asm, ix);
+            ordered_constant(asm, w, at.base, n);
+        }
+        Instruction::Mov(to, input) | Instruction::Mov32(to, input)
+        | Instruction::Extend(to, _, input, _) => {
+            let base = match input {
+                Source::Mem(a) => base_only(asm, a),
+                Source::Indexed(ix) => sum_of(asm, ix).base,
+                _ => return lower_checked(asm, instruction),
+            };
+            let width = match instruction {
+                Instruction::Mov32(..) => Width::Bits32,
+                Instruction::Extend(_, w, _, _) => w,
+                _ => Width::Bits64,
+            };
+            ordered_register(asm, width, base, to, false);
+            if matches!(instruction, Instruction::Extend(_, _, _, true)) {
+                asm.emit(A::SignExtend(real(to), real(to), width));
+            }
+        }
+        _ => lower_checked(asm, instruction),
+    }
+}
+
 /// What `lower_instruction` does when `check` is satisfied.
 fn lower_checked(asm: &mut Inner, instruction: Instruction)
     ensures writes { Writes asm.old asm.new (L.lower_spec instruction) }

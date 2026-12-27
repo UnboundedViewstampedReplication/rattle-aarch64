@@ -97,6 +97,21 @@ def separation():
     require(files == sources | {"theory/bridge/Transfer.antt"}, "OW17 source inventory")
 
 
+def scalar_ordering():
+    path = HERE / "ordering"
+    for file, module, count in (("fallback/check.txt", "Lib", 15),
+                                ("fallback/guard.txt", "Guard", 23),
+                                ("lowering/check.txt", "Lib", 17)):
+        log = (path / file).read_text()
+        require(f"src/{module}.antt: {count} declaration(s) admitted, 0 rejected, 0 with holes" in log, file)
+    emission = path / "emission"
+    expected = (emission / "expected").read_text().splitlines()
+    result = (emission / "result.txt").read_text().splitlines()
+    require(len(expected) == 8 and sum(len(r.split()) - 1 for r in expected) == 44,
+            "Quick word count")
+    require(result[1:-1] == expected and result[-1].startswith("PASS OW28"), "Quick emission")
+
+
 def ledger():
     with (HERE / "coverage.tsv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
@@ -130,6 +145,7 @@ def main():
     theory("checked.txt", dict(Construct=25, Graph=2, Finite=4, Events=5))
     theory("samples.txt", dict(Pins=6, Samples=6))
     separation()
+    scalar_ordering()
     variant()
     cat = (HERE / "program/result.txt").read_text()
     require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and

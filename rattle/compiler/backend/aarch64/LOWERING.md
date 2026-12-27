@@ -40,3 +40,14 @@ What `a64_encode` writes natively today for an instruction that `x64_lower` lowe
 ## A possible later gain
 
 A call that passes `u128` values copies them a word at a time. `ldp`/`stp` in the baseline's `copy_unrolled` would save about 280 bytes per such call (estimated), and needs a pair instruction in `virtual` (its type, `lower.rt`, specs and theory, with a second scratch register) or a native fragment, a twin of `CopyFrom`, and a 16-byte case in `run_unrolled` and `CopyRest`.
+
+## Quick scalar ordering
+
+Quick's writer uses `Assembler::try_emit_ordered` for individual virtual
+instructions. Direct integer loads and stores, including memory moves,
+extensions, constant stores and indexed variants, use acquire or release
+when aligned and a DMB ISH on each side when misaligned. X16 tests the
+address without altering flags, X17 holds computed addresses and X15
+can hold immediate data or a copy of SP. The branch targets are local to
+the emitted sequence. A bare SP relies on ABI alignment. The fence path
+does not promise atomicity. See [the scope and checks](../../../../arm64-evidence/ow/ordering/ordered.md).

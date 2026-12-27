@@ -1,6 +1,6 @@
 # AArch64 Linux verification and experiments
 
-**31 of 37 criteria have evidence at their stated scope.** Three more
+**32 of 37 criteria have evidence at their stated scope.** Two more
 have results for an isolated compiler variant. Three have partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
@@ -12,6 +12,10 @@ and wait protection at every live prefix of the verified thread process.
 Its additional ARM transfer result needs actual release/acquire observations.
 [The combined theorem](ordering/apart/README.md) uses the normal AnTT
 cache. It does not certify every weak execution of the emitted ELF.
+
+[OW28](ordering/ordered.md) covers the ownership rule and Quick's direct
+scalar integer loads and stores. Eight emitted cases match the expected
+44 words. Unaligned accesses remain non-atomic.
 
 ## What remains open
 
@@ -27,7 +31,7 @@ cache. It does not certify every weak execution of the emitted ELF.
   covered 114,387,410 input bytes per kernel. The machines were an
   Apple M2 Max hosting LinuxKit and QEMU TCG running a 64 KiB Linux kernel.
   M5 and DGX Spark measurements are outstanding.
-* **OW28, OW29 and OW35.** A [typed fragment](ordering/fragment/README.md)
+* **OW29 and OW35.** A [typed fragment](ordering/fragment/README.md)
   proves byte separation, ordered instruction shapes and a graph replay.
   The [selector](ordering/owners/README.md) derives private bytes from the sharing invariant. The
   [service proof](services/proof/handoff/README.md) derives transfer
@@ -105,7 +109,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW25 | test | [Compare Linux service requests against C](services/README.md) | 502 requests per mode per kernel, all service labels exercised. |
 | OW26 | partial | [Stress dynamic stack and register setup](cases/README.md) | 15,000 matched launches per page size on M2 Max and QEMU TCG. Missing M5 and DGX Spark. |
 | OW27 | test | [Exercise float and unaligned memory semantics](cases/results/edges.txt) | Float, unaligned and fourteen-argument program on hardware and emulation. |
-| OW28 | fragment | [Prove ordered accesses for shared state](ordering/owners/README.md) | Ownership derived at a shared state and connected to zero-offset lowering. Emitted instruction selection remains open. |
+| OW28 | antt | [Prove ordered accesses for shared state](ordering/ordered.md) | Frame ownership and scalar ordering. Quick emits guarded integer transfers. Baseline and O3 unchanged. |
 | OW29 | fragment | [Prove kernel handoff and compare exchange ordering](services/proof/runtime/README.md) | Checked guarded CAS behavior. Production syscall wrappers lack both barriers. Fenced generation is isolated. |
 | OW30 | test | [Compare weak-memory litmus outcomes](ordering/herd.txt) | herd7 7.59, 15 allowed and 17 forbidden outcomes. |
 | OW31 | test | [Exercise oversubscribed wait and wake paths](ordering/THREADS.md) | Forty workers with bounded timeouts and deliberate missing wakes. |
