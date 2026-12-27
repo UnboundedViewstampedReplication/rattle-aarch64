@@ -27,6 +27,7 @@ for script in \
     macos/locking/test_check.py \
     macos/workload/test_check.py \
     macos/replies/test_replies.py \
+    macos/declarations/test_audit.py \
     macos/raytracer/test_check.py \
     macos/live/test_mcp.py \
     macos/live/test_step.py \

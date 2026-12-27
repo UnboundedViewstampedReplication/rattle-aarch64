@@ -43,6 +43,8 @@ compares six IDs with the host and checks register and flag preservation. The ne
 tests need local socket binding. Use `--offline` to skip that suite explicitly.
 Changing the deployment target tests the executable header. It does not emulate
 a different operating system.
+[The declarations](../../../../../macos/declarations/README.md) that this layer relies on are compared with the
+installed SDK while compiling. Add a row there for a new Darwin function, field or constant.
 
 ## Limits
 
