@@ -23,6 +23,7 @@ def checks(offline):
     yield "N05 N06 N15", "macos/test_macho.py"
     yield "P13", "macos/test_validate.py"
     yield "O01", "macos/test_compare.py"
+    yield "L01 L02 L03 L04 L05 L06 L07 L10 L11 L13 L15 L18 L20", "macos/live/test_step.py"
     yield "L14", "macos/live/test_mcp.py"
     yield "L09 L12 L16", "macos/trace/test_trace.py"
     yield "I10 I13", ("macos/python/test_python.py SignatureTests.test_offline_pip_source_installation "

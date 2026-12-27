@@ -240,10 +240,12 @@ def editor_request(database, session, editor, operation, *, executable=None,
     return operate(args)
 
 
-def fingerprint(source):
+def fingerprint(source, llvm=False):
     digest = hashlib.sha256()
     files = [source]
-    if source.suffix in (".rt", ".crates"):
+    if llvm:
+        files.append(source.with_suffix(".state.json"))
+    elif source.suffix in (".rt", ".crates"):
         files.extend(sorted(p for p in source.parent.rglob("*")
                             if p.suffix in (".rt", ".rs", ".crates") and p != source and p.is_file()))
     for path in files:
@@ -258,7 +260,9 @@ def build(args, digest):
     with tempfile.TemporaryDirectory(prefix="rattle-build-") as tmp:
         binary = Path(tmp) / "app"
         cmd = [sys.executable, "-B"]
-        if args.native:
+        if args.llvm:
+            cmd.append(str(HERE / "live/step.py"))
+        elif args.native:
             cmd.extend([str(HERE / "bootstrap/build.py"), args.native])
         else:
             cmd.append(str(HERE / "cross.py"))
@@ -271,7 +275,7 @@ def build(args, digest):
         if result.status:
             detail = result.stderr[-2048:].decode("utf-8", "replace")
             raise ValueError(f"build failed with status {result.status} {detail}".rstrip())
-        if digest != fingerprint(source):
+        if digest != fingerprint(source, args.llvm):
             raise ValueError("source changed during build")
         return install(args, binary, digest)
 
@@ -291,7 +295,7 @@ def watch(args):
     seen, attempted = None, None
     while True:
         try:
-            digest = fingerprint(args.source)
+            digest = fingerprint(args.source, args.llvm)
             if digest == seen and digest != attempted:
                 attempted = digest
                 print(encode(build(args, digest)), flush=True)
@@ -319,12 +323,15 @@ def main():
     parser.add_argument("--session", default="main", type=identifier, help="independent state and version history")
     parser.add_argument("--editor", type=identifier, help="stage builds and restrict operations to this editor")
     sub = parser.add_subparsers(dest="mode", required=True)
-    sub.add_parser("new", help="create a score keeper in a new directory").add_argument("directory", type=Path)
+    new = sub.add_parser("new", help="create a score keeper in a new directory")
+    new.add_argument("directory", type=Path)
+    new.add_argument("--llvm", action="store_true", help="use the pure u32 step template")
     sub.add_parser("load", help="activate a trusted native executable").add_argument("binary", type=Path)
     for mode in ("build", "watch"):
         cmd = sub.add_parser(mode, help="build once" if mode == "build" else "rebuild on source changes")
         cmd.add_argument("source", type=Path, help=".rt or .crates with --image or --native, or prepared .s")
         target = cmd.add_mutually_exclusive_group()
+        target.add_argument("--llvm", action="store_true", help="compile a pure .rt step via LLVM O3")
         target.add_argument("--image", help="local Linux ARM64 image")
         target.add_argument("--native", metavar="PREFIX", help="native bootstrap installation")
         cmd.add_argument("--cache", help="native compilation cache outside the project")
@@ -352,6 +359,8 @@ def main():
     sub.add_parser("undo", help="reactivate the previous program with the current state")
     args = parser.parse_args()
     if args.mode in ("build", "watch"):
+        if args.llvm and (args.library or args.compiler or args.source.suffix != ".rt"):
+            parser.error("--llvm requires a .rt step and its .state.json file")
         if args.native and (args.library or args.compiler):
             parser.error("--native includes a matching library and compiler")
         if args.cache and not args.native:
@@ -359,13 +368,16 @@ def main():
     try:
         if args.mode == "new":
             args.directory.mkdir(mode=0o700)
-            shutil.copyfile(HERE / "live/main.rt", args.directory / "main.rt")
+            template = "step.rt" if args.llvm else "main.rt"
+            shutil.copyfile(HERE / "live" / template, args.directory / "main.rt")
+            if args.llvm:
+                (args.directory / "main.state.json").write_text(encode({"schema": "u32"}) + "\n")
             (args.directory / ".gitignore").write_text(".rattle-live.sqlite*\n")
             event("created", path=str(args.directory / "main.rt"))
         elif args.mode == "load":
             print(encode(install(args, args.binary)), flush=True)
         elif args.mode == "build":
-            print(encode(build(args, fingerprint(args.source))), flush=True)
+            print(encode(build(args, fingerprint(args.source, args.llvm))), flush=True)
         elif args.mode == "watch":
             # A background shell may have passed us an ignored SIGINT.
             signal.signal(signal.SIGINT, signal.default_int_handler)
