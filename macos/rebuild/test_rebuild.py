@@ -123,11 +123,19 @@ dependencies() {
         contents = IMAGE if args[1] == "link" else output.name
         output.write_text(contents + ("x" if dirty else ""))
 
-    def exercise(self):
+    def exercise(self, keep=False):
         with patch.object(build, "require_mac"), patch.object(build, "run", self.step), \
                 patch.object(build, "link", shutil.copyfile), patch.object(handoff, "check_hello"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            native.rebuild(self.prefix, self.folder, self.out)
+            native.rebuild(self.prefix, self.folder, self.out, keep)
+
+    def test_kept_stage(self):
+        self.exercise(keep=True)
+        first = self.out / "first"
+        for name in ("comparison.json", "handoff.sha256", "objects/std.object", native.COMPILER):
+            a, b = first / name, self.out / name
+            self.assertFalse(a.samefile(b))
+            self.assertEqual(a.read_bytes(), b.read_bytes())
 
     def test_native_cycle(self):
         self.exercise()

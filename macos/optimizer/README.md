@@ -92,3 +92,24 @@ an overlay checkout. Set both `RATTLE_REBUILT_PREFIX` and
 `RATTLE_OPT_HANDOFF` for the native integration test. Add
 `RATTLE_FULL_OBJECTS=1` to include all 214 object sets. The integration
 test skips when its real inputs are unavailable.
+
+## Compare independent native builds
+
+Keep both Mac builds of the baseline compiler. For each stage the next command
+uses that compiler and its own 80 shared crate outputs to compile the other
+134 crates. It also builds the optimizer and runs the Quick and O3 controls
+from each stage. The destination must be new.
+
+```sh
+python3 -B macos/rebuild/native.py "$NATIVE_PREFIX" "$HANDOFF" "$REBUILT_PREFIX" --keep-first
+python3 -B macos/optimizer/stages.py "$REBUILT_PREFIX" "$HANDOFF" "$OPT_PREFIX"
+python3 -B macos/optimizer/test_stages.py
+```
+
+The comparison recomputes 644 hashes per stage for the full crate graph
+(214 sets of three files, plus imports and shims). It checks the signed
+baseline and optimizer executables with codesign and compares their hashes,
+the optimized libraries and two compiled hello programs. Any mismatch stops
+publication. The second build and the two inventories in `stages.json` are
+retained. A matching inventory does not imply a theorem or a linked hosted
+CLI with AnTT. The native optimizer executable uses 195 of the 214 crates.

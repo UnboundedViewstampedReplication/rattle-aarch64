@@ -58,7 +58,7 @@ def compare(actual, previous):
                          f"{previous.get(first)} -> {actual.get(first)}")
 
 
-def rebuild(prefix, folder, dest):
+def rebuild(prefix, folder, dest, keep_first=False):
     build.require_mac()
     if dest.exists() or dest.is_symlink():
         raise ValueError(f"choose a new destination: {dest}")
@@ -100,6 +100,10 @@ def rebuild(prefix, folder, dest):
                   "inputs_sha256": inputs_sha, "handoff_sha256": handoff_sha,
                   "native_1": a, "native_2": b}
         (second / "comparison.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        if keep_first:
+            for name in ("handoff.sha256", "comparison.json"):
+                shutil.copyfile(second / name, first / name)
+            first.rename(second / "first")
         second.rename(dest)
     print(f"PASS N03 baseline bootstrap only: {len(units)} crates, "
           f"{len(b) - 2} matching intermediate files, assembly and signed compiler. "
@@ -111,6 +115,8 @@ if __name__ == "__main__":
     parser.add_argument("prefix", type=Path, help="output of bootstrap/mac.py")
     parser.add_argument("handoff", type=Path, help="matching handoff including rebuild/manifest.json")
     parser.add_argument("destination", type=Path, help="new directory for the second build")
+    parser.add_argument("--keep-first", action="store_true",
+                        help="also save the separately compiled first stage under first/")
     args = parser.parse_args()
     rebuild(args.prefix.resolve(strict=True), args.handoff.resolve(strict=True),
-            args.destination.absolute())
+            args.destination.absolute(), args.keep_first)
