@@ -123,3 +123,21 @@ negative cases using the same generated terms and diagnostic checks.
 It writes no receipts and gives no evidence about macOS execution.
 
     python3 -B macos/contracts/linux_control.py antt/target/release/antt-core
+
+## Compile the checked function directly
+
+On a Mac with the native AnTT checker and Xcode command line tools, the
+following command checks the contract and the negative control before
+lowering the parsed function to LLVM IR. It runs the signed program on
+every possible input and only then publishes the executable.
+
+```sh
+python3 -B macos/contracts/build_llvm.py macos/contracts/relay.rt \
+  --checker "$work/antt-core" -o "$work/relay-llvm"
+"$work/relay-llvm" 1 0
+```
+
+Pass one 0 or 1 for each parameter. This example returns 1. This path
+supports only the Boolean grammar above. The proof covers the translated
+function. The parser, LLVM lowering, C argument handling and machine code
+remain outside that theorem.

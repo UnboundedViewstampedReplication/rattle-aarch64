@@ -47,7 +47,9 @@ def probe():
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unavailable("sandbox probe could not start") from exc
     if result.returncode:
-        raise Unavailable(f"sandbox probe failed with status {result.returncode}")
+        # Only the constant /usr/bin/true probe can expose its startup diagnostic.
+        detail = result.stderr[:1024].decode("utf-8", "replace")
+        raise Unavailable(f"sandbox probe failed with status {result.returncode}: {detail}")
 
 
 def public_input(encoded, keys, scalar):
