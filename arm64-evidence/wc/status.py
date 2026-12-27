@@ -46,6 +46,27 @@ def hashed(log, paths):
                     for line in log.splitlines()), path)
 
 
+def mach_o():
+    sys.path.insert(0, str(ROOT / 'macho'))
+    from broken import CONTROLS
+    from image import RATTLE_EMIT, changes, linked, listed
+
+    count = receipt('macho.txt', 'MachO MachORead MachOFetch SmallImage Answer AnswerChanges RattleHeader')
+    log = (ROOT / 'records/macho.txt').read_text().splitlines()
+    for name, _, _, refused, *_ in CONTROLS:
+        line, = [line for line in log if line.startswith(f'PASS {name}: ')]
+        told = line.split(': ', 1)[1]
+        require(refused <= set(told.removeprefix('refused ').split(', ')) if refused else told == 'accepted', name)
+    require(sum(line.startswith('PASS ') for line in log) == len(CONTROLS), 'altered loaders')
+    record = (ROOT / 'records/linked.txt').read_text().splitlines()
+    image, header = linked(), listed('RattleHeader.antt', 'header')
+    require(f'PASS linked {len(image)} bytes {hashlib.sha256(image).hexdigest()}' in record, 'linked file')
+    require(f'PASS rattle 16620136 bytes, {len(header)} of them the header {RATTLE_EMIT}' in record, 'Rattle program')
+    altered = sum(bool(refused) for _, _, _, refused, *_ in CONTROLS)
+    print(f'WC04   {count} declarations, two real files, {len(changes())} changed files, '
+          f'{altered} altered versions rejected')
+
+
 def oracle():
     sys.path.insert(0, str(ROOT / 'oracle'))
     from compare import compare
@@ -145,6 +166,7 @@ if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
     print(f'WC03   {abi} declarations and two Mach-O prologues')
+    mach_o()
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
     two_words()

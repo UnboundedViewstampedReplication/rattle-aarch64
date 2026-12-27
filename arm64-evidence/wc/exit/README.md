@@ -61,11 +61,11 @@ M2 Max with macOS 27.3.
 
 ## What stays conditional
 
-- **Loading, which is WC04.** `Exit42.Entered` asks that the image has the
-  two words at `main`, that they end within the first 2^64 bytes, that SP is
-  a multiple of 16, and that the caller's address in X30 is not one of the
-  two words. No proof here says that macOS loads a file so. `Constant.Code`
-  is the place where a proof of the fetches fits.
+- **Loading.** `Exit42.Entered` asks that the image has the two words at
+  `main`, that they end within the first 2^64 bytes, that SP is a multiple
+  of 16, and that the caller's address in X30 is not one of the two words.
+  [WC04](../macho/README.md) proves the first two for a linked Mach-O file
+  with a model of the loader. No proof says that macOS loads it so.
 - **The caller of `main`.** The process ends with the low byte of X0 when
   `main` is back at X30. That is a rule of the model. The table above
   agrees with it, and it is not proved of dyld, `exit` or the kernel.

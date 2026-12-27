@@ -37,16 +37,16 @@ CONTROLS = [("nothing", "Maximum", [], set()), *conditions(),
              [("0x43, 0x00, 0x00, 0x54", "0x42, 0x00, 0x00, 0x54"), ("0x43 0x00 0x00 0x54", "0x42 0x00 0x00 0x54")], {"code"})]
 
 
-def control(antt, project, name, module, edits, expected):
+def control(antt, project, name, module, edits, expected, edited=None):
     with tempfile.TemporaryDirectory(prefix="max-control-", dir=project.parent) as folder:
         folder = Path(folder)
         shutil.copytree(project / "src", folder / "src")
         shutil.copy(project / "antt-project.json", folder)
-        path = folder / f"src/{module}.antt"
+        path = folder / f"src/{edited or module}.antt"
         text = path.read_text()
         for old, new in edits:
             if text.count(old) != 1:
-                raise SystemExit(f"{name}: {old!r} is {text.count(old)} times in {module}.antt")
+                raise SystemExit(f"{name}: {old!r} is {text.count(old)} times in {path.name}")
             text = text.replace(old, new)
         path.write_text(text)
         run = subprocess.run([antt, "check", f"src/{module}.antt"], cwd=folder, capture_output=True, text=True,

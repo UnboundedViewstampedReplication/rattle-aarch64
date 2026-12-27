@@ -1,0 +1,104 @@
+# WC04. Mach-O emission and fetch
+
+**Proved: for any list of words, a loader takes the Mach-O file that the
+writer makes, and the processor fetches word `i` at the entry plus `4 * i`.**
+The file can be loaded at any slide that is a multiple of 16 KiB. The writer
+gives a signed file from LLD byte for byte. The loader is a model, and no
+proof says that macOS does the same.
+
+## What is proved
+
+| Theorem | Statement |
+| --- | --- |
+| [SmallImage.loads](../src/SmallImage.antt) | The loader takes the file of `Small` and finds its three segments and its entry. |
+| [SmallImage.fetches](../src/SmallImage.antt) | At each index, `Fetches` of [WC05's processor](../README.md#wc05-darwin-processor) gives the word of the list. By `no_other` it gives no other word. |
+| [SmallImage.placement](../src/SmallImage.antt) | The entry is the first word and a multiple of 4. All words are in the one segment that can be executed. The section names the same address as the segment. |
+| [SmallImage.all_bytes](../src/SmallImage.antt) | Every number in the file is a byte. |
+| [MachORead.plan_read](../src/MachORead.antt) | The loader reads back any list of load commands that the writer writes, if the fields fit their widths. |
+| [MachOFetch.fetched](../src/MachOFetch.antt) | For **any** file that the loader takes: a fetch from an executable segment gives the four bytes that the file has there, low byte first. |
+
+`Small` has the words, the offset of the first, other load commands, the
+stack size, the flags and what follows the code. `Fine` asks that the words
+are below 2^32, that there is at least one, that the offset is a multiple of
+4 behind the load commands, and that sizes fit their fields.
+
+## What the loader checks
+
+| | Rule in [MachO.antt](../src/MachO.antt) |
+| --- | --- |
+| Header | Magic number `feedfacf`, ARM64, an executable. The load commands fill the size that the header gives. |
+| Byte order | All numbers and words are read low byte first. |
+| Entry | One `LC_MAIN`, a multiple of 4, behind the load commands, in the segment that has the header and can be executed. |
+| Alignment | Each segment starts on a 16 KiB boundary in memory and in the file. |
+| Segments | They are in order, do not overlap, lie within the file, and none can be both written and executed. |
+
+It refuses 32-bit segments, initial thread states and encrypted pages, which
+it does not model, and ignores other commands.
+
+## Two real files
+
+**A small program.** [link.sh](link.sh) links `mov x0, #42; ret` with LLD
+18.1.3, which signs it: 16,832 bytes. [Answer.exact](../src/Answer.antt)
+proves that the writer gives these bytes. With
+[WC06](../exit/README.md), `Answer.exits` proves that every run of the
+loaded file in that model exits with 42, and `is_allowed` that MIR allows it.
+
+**A program that Rattle compiled.** `rattle-emit`, from the package
+rattle-driver 0.3.2, has 16,620,136 bytes. [RattleHeader](../src/RattleHeader.antt)
+has its first 2,096, the header and the load commands. The loader takes
+every file of that length with this beginning, and `fetches` gives all
+3,833,856 words of the compiled code segment as the file has them.
+
+[image.py](image.py) compares both modules with the files.
+
+## Changed files
+
+[AnswerChanges](../src/AnswerChanges.antt) changes a few bytes of the small
+program.
+
+| Change | Loader |
+| --- | --- |
+| Magic number high byte first, x86-64, or load commands 8 bytes shorter | refuses |
+| `__TEXT` at half a page, `__LINKEDIT` off a page in the file, over `__TEXT`, or past the end of the file | refuses |
+| Code not executable, or also writable | refuses |
+| Entry in the middle of a word, or none | refuses |
+| Words high byte first | fetches `400580d2`, which the model does not decode |
+| `#43` for `#42` | fetches `d2800560` |
+| Entry one word later | fetches `ret` first |
+
+[broken.py](broken.py) also changes the writer, the loader and the
+modules in nine ways. The checker rejects each.
+
+## What stays open
+
+- **macOS.** The rules are this model's. They were not taken from Apple's
+  source or proved of it.
+- **On Apple Silicon.** `image.py run` runs the small file and the 14
+  changed ones, with new signatures, and compares them with the table. The
+  [workflow](../../../.github/workflows/mac-image.yml) does that on a GitHub
+  machine. No result is recorded yet. WC06 ran the same two words on an M2
+  Max, in a file that Apple's tools made.
+- **The dynamic linker** and the signature are not modelled. The loader
+  passes over their commands.
+- **The Rattle compiler's own writer.** Its Mac files are assembled and
+  linked by Clang and a linker. The theorem about `rattle-emit` is about the
+  finished file, not about how it was made or what its code does.
+
+## Reproduce
+
+From the view used for [WC03](../README.md#wc03-reserved-register-and-stack),
+with `ANTT` set to an absolute checker path. It starts from an empty cache
+and takes under a minute.
+
+```sh
+bash ../arm64-evidence/wc/macho/check.sh
+```
+
+The [record](../records/macho.txt) has 199 declarations, with no holes and
+none rejected, and the ten controls. The [file record](../records/linked.txt)
+has the hashes of the two real files. From the repository root:
+
+```sh
+bash arm64-evidence/wc/macho/link.sh /tmp/answer
+python3 -IB arm64-evidence/wc/macho/image.py linked /tmp/answer
+```

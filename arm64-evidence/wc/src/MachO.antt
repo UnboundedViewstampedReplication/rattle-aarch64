@@ -1,0 +1,321 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- 64-bit Mach-O executables for ARM64: a writer, and a loader that reads
+-- the header and the load commands and maps the segments. All numbers in
+-- the file are little-endian.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Numbers
+
+-- The lowest bytes of a number, least significant first.
+unfoldable pub digits : (width n : ℕ) → List ℕ
+digits zero n = []
+digits (suc width) n = n % 256 ∷ digits width (n / 256)
+
+-- The number in the first bytes, and the bytes after it.
+unfoldable pub number : (width : ℕ) → List ℕ → Option (ℕ × List ℕ)
+number zero bytes = some (0, bytes)
+number (suc width) [] = none
+number (suc width) (b ∷ bytes) = do high ← number width bytes; some (b + 256 * high.0, high.1)
+
+-- A field is its width in bytes and its value.
+unfoldable pub fields : List (ℕ × ℕ) → List ℕ
+fields [] = []
+fields (field ∷ rest) = digits field.0 field.1 ++ fields rest
+
+unfoldable pub values : (widths : List ℕ) → List ℕ → Option (List ℕ × List ℕ)
+values [] bytes = some ([], bytes)
+values (width ∷ widths) bytes = do
+  first ← number width bytes
+  others ← values widths first.1
+  some (first.0 ∷ others.0, others.1)
+
+-- ## What a file says
+
+-- Page size of the kernel on Apple Silicon.
+abbrev pub page : ℕ
+page = 16384
+
+pub record Segment : Type 0 where
+  pub address : ℕ
+  pub size : ℕ
+  pub offset : ℕ  -- in the file
+  pub file_size : ℕ
+  pub most_rights : ℕ
+  pub rights : ℕ  -- 1 to read, 2 to write, 4 to execute
+  pub flags : ℕ
+
+pub record Section : Type 0 where
+  pub name : ℕ
+  pub segment_name : ℕ
+  pub address : ℕ
+  pub size : ℕ
+  pub offset : ℕ
+  pub align : ℕ  -- a power of two
+  pub flags : ℕ
+
+pub data Command : Type 0 where
+  segment : (name : ℕ) → Segment → List Section → Command
+  main : (entry_offset stack_size : ℕ) → Command
+  other : (kind : ℕ) (body : List ℕ) → Command
+
+-- ## The writer
+
+unfoldable pub section_fields : Section → List (ℕ × ℕ)
+section_fields s = [
+  (16, s.name),
+  (16, s.segment_name),
+  (8, s.address),
+  (8, s.size),
+  (4, s.offset),
+  (4, s.align),
+  (4, 0),
+  (4, 0),
+  (4, s.flags),
+  (4, 0),
+  (4, 0),
+  (4, 0),
+]
+
+unfoldable pub all_sections : List Section → List ℕ
+all_sections [] = []
+all_sections (s ∷ rest) = fields (section_fields s) ++ all_sections rest
+
+unfoldable pub segment_fields : (name : ℕ) → Segment → (sections : ℕ) → List (ℕ × ℕ)
+segment_fields name s sections = [
+  (16, name),
+  (8, s.address),
+  (8, s.size),
+  (8, s.offset),
+  (8, s.file_size),
+  (4, s.most_rights),
+  (4, s.rights),
+  (4, sections),
+  (4, s.flags),
+]
+
+abbrev pub is_segment : ℕ
+is_segment = 0x19
+
+abbrev pub is_main : ℕ
+is_main = 0x80000028
+
+unfoldable pub kind : Command → ℕ
+kind (segment _ _ _) = is_segment
+kind (main _ _) = is_main
+kind (other k _) = k
+
+unfoldable pub body : Command → List ℕ
+body (segment name s sections) =
+    fields (segment_fields name s (length sections)) ++ all_sections sections
+body (main entry_offset stack_size) = fields [ (8, entry_offset), (8, stack_size) ]
+body (other _ bytes) = bytes
+
+unfoldable pub command_size : Command → ℕ
+command_size c = 8 + length (body c)
+
+unfoldable pub command_bytes : Command → List ℕ
+command_bytes c = fields [ (4, kind c), (4, command_size c) ] ++ body c
+
+unfoldable pub commands_size : List Command → ℕ
+commands_size [] = 0
+commands_size (c ∷ rest) = command_size c + commands_size rest
+
+unfoldable pub commands_bytes : List Command → List ℕ
+commands_bytes [] = []
+commands_bytes (c ∷ rest) = command_bytes c ++ commands_bytes rest
+
+abbrev pub magic : ℕ
+magic = 0xFEEDFACF
+
+abbrev pub arm64 : ℕ
+arm64 = 0x0100000C
+
+abbrev pub executable : ℕ
+executable = 2
+
+-- The magic number, the processor and its variant, the file's type, the
+-- number of load commands, their size, the flags, and a reserved word.
+unfoldable pub header_fields : (count size flags : ℕ) → List (ℕ × ℕ)
+header_fields count size flags =
+    [ (4, magic), (4, arm64), (4, 0), (4, executable), (4, count), (4, size), (4, flags), (4, 0) ]
+
+unfoldable pub header_bytes : List Command → (flags : ℕ) → List ℕ
+header_bytes commands flags =
+    fields (header_fields (length commands) (commands_size commands) flags)
+    ++ commands_bytes commands
+
+-- ## The loader
+
+pub data Item : Type 0 where
+  maps : Segment → Item
+  starts : (entry_offset : ℕ) → Item
+  ignored : Item
+
+-- These would give the entry or the code in a way that this loader does
+-- not model: a 32-bit segment, an initial thread state, encrypted pages.
+abbrev pub unmodelled : (kind : ℕ) → Bool
+unmodelled k = eqb k 0x1 || eqb k 0x4 || eqb k 0x5 || eqb k 0x21 || eqb k 0x2C
+
+unfoldable pub segment_of : (size : ℕ) → List ℕ → Option Item
+segment_of size [ _, address, span, offset, file_size, most_rights, rights, sections, flags ] =
+    cond (eqb size (72 + 80 * sections))
+      (some (
+        maps record {
+          address = address;
+          size = span;
+          offset = offset;
+          file_size = file_size;
+          most_rights = most_rights;
+          rights = rights;
+          flags = flags;
+        }))
+      none
+segment_of _ _ = none
+
+unfoldable pub main_of : (size : ℕ) → List ℕ → Option Item
+main_of size [ entry_offset, _ ] = cond (eqb size 24) (some (starts entry_offset)) none
+main_of _ _ = none
+
+-- What a command of this kind and size says, from the bytes after both.
+unfoldable pub item : (kind size : ℕ) → List ℕ → Option Item
+item k size bytes =
+    cond (eqb k is_segment)
+      (do read ← values [ 16, 8, 8, 8, 8, 4, 4, 4, 4 ] bytes; segment_of size read.0)
+      (cond (eqb k is_main) (do read ← values [ 8, 8 ] bytes; main_of size read.0)
+        (cond (unmodelled k) none (some ignored)))
+
+-- The commands have to fill the size that the header gives, exactly.
+unfoldable pub items : (count room : ℕ) → List ℕ → Option (List Item)
+items zero room bytes = cond (eqb room 0) (some []) none
+items (suc count) room bytes = do
+  k ← number 4 bytes
+  size ← number 4 k.1
+  cond (leb 8 size.0 && eqb (size.0 % 8) 0 && leb size.0 room)
+      (do
+        first ← item k.0 size.0 size.1
+        others ← items count (room - size.0) (drop (size.0 - 8) size.1)
+        some (first ∷ others))
+      none
+
+unfoldable pub segments : List Item → List Segment
+segments [] = []
+segments (maps s ∷ rest) = s ∷ segments rest
+segments (starts _ ∷ rest) = segments rest
+segments (ignored ∷ rest) = segments rest
+
+unfoldable pub entries : List Item → List ℕ
+entries [] = []
+entries (maps _ ∷ rest) = entries rest
+entries (starts n ∷ rest) = n ∷ entries rest
+entries (ignored ∷ rest) = entries rest
+
+unfoldable pub can_read : Segment → Bool
+can_read s = eqb (s.rights % 2) 1
+
+unfoldable pub can_write : Segment → Bool
+can_write s = eqb (s.rights / 2 % 2) 1
+
+unfoldable pub can_execute : Segment → Bool
+can_execute s = eqb (s.rights / 4 % 2) 1
+
+-- Pages start on page boundaries in the file and in memory, the file has
+-- all bytes that are mapped, no page can be both written and executed,
+-- and none is encrypted (flag 8).
+unfoldable pub mappable : (file_size : ℕ) → Segment → Bool
+mappable file_size s =
+    eqb (s.address % page) 0
+    && eqb (s.offset % page) 0
+    && leb s.file_size s.size
+    && leb (s.offset + s.file_size) file_size
+    && not (can_write s && can_execute s)
+    && eqb (s.flags / 8 % 2) 0
+
+-- Segments are in the order of their addresses and do not overlap.
+unfoldable pub all_mappable : (file_size low : ℕ) → List Segment → Bool
+all_mappable file_size low [] = true
+all_mappable file_size low (s ∷ rest) =
+    mappable file_size s && leb low s.address && all_mappable file_size (s.address + s.size) rest
+
+-- The segment that has the header, whose address the entry is relative to.
+unfoldable pub with_header : (header_size : ℕ) → List Segment → Option Segment
+with_header header_size [] = none
+with_header header_size (s ∷ rest) =
+    cond (eqb s.offset 0 && leb header_size s.file_size) (some s) (with_header header_size rest)
+
+pub record Loaded : Type 0 where
+  pub segments : List Segment
+  pub text : Segment  -- has the header and the entry
+  pub entry_offset : ℕ
+
+unfoldable pub start : (file_size header_size : ℕ) → List Segment → List ℕ → Option Loaded
+start file_size header_size all [ entry ] = do
+  text ← with_header header_size all
+  cond
+      (all_mappable file_size 0 all
+        && can_read text
+        && can_execute text
+        && eqb (entry % 4) 0
+        && leb header_size entry
+        && leb (entry + 4) text.file_size)
+      (some record { segments = all; text = text; entry_offset = entry }) none
+start _ _ _ _ = none
+
+unfoldable pub planned : (file_size : ℕ) (header after : List ℕ) → Option Loaded
+planned file_size [ m, cpu, subtype, type, count, size, _, _ ] after =
+    cond
+      (eqb m magic
+        && eqb cpu arm64
+        && eqb subtype 0
+        && eqb type executable
+        && leb (32 + size) file_size)
+      (do
+        found ← items count size after
+        start file_size (32 + size) (segments found) (entries found))
+      none
+planned _ _ _ = none
+
+-- Reads no more of the file than the header and the load commands.
+unfoldable pub plan : (file_size : ℕ) → List ℕ → Option Loaded
+plan file_size bytes = do
+  read ← values [ 4, 4, 4, 4, 4, 4, 4, 4 ] bytes
+  planned file_size read.0 read.1
+
+unfoldable pub load : (file : List ℕ) → Option Loaded
+load file = plan (length file) file
+
+-- ## Memory
+
+-- The byte at an offset in a segment. Zeros follow what the file has.
+unfoldable pub byte_of : (file : List ℕ) → Segment → ℕ → Option ℕ
+byte_of file s n = cond (ltb n s.file_size) (get_elem? file (s.offset + n)) (some 0)
+
+abbrev pub placed : (slide : ℕ) → Segment → Range
+placed slide s = range (s.address + slide) s.size
+
+-- The memory that can be read and never changes. The system moves the
+-- whole file by a random slide.
+unfoldable pub contents : (file : List ℕ) (slide : ℕ) → List Segment → ℕ → Option ℕ
+contents file slide [] address = none
+contents file slide (s ∷ rest) address =
+    cond (in_range (placed slide s) address)
+      (cond (can_read s && not (can_write s)) (byte_of file s (address - (s.address + slide))) none)
+      (contents file slide rest address)
+
+-- What the processor fetches from, with one of the segments as the code.
+-- The other fields are the linker's, and stay as they are.
+abbrev pub image_of : (file : List ℕ) (slide : ℕ) → Loaded → (code : Segment) → Image → Image
+image_of file slide loaded code rest = record rest {
+  bytes = contents file slide loaded.segments;
+  code = placed slide code;
+}
+
+unfoldable pub entry_of : (slide : ℕ) → Loaded → ℕ
+entry_of slide loaded = loaded.text.address + slide + loaded.entry_offset
