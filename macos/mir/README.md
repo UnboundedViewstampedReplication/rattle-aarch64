@@ -11,6 +11,8 @@ share that typed program.
 | [layout.mjs](layout.mjs) | concrete types and their layouts |
 | [program.mjs](program.mjs) | the specialized, typed program |
 | [wasm.mjs](wasm.mjs), [host.mjs](host.mjs) | a WebAssembly module, and what it runs on |
+| [cfg.mjs](cfg.mjs) | a function's body as basic blocks |
+| [llvm.mjs](llvm.mjs), [runtime.c](runtime.c), [native.mjs](native.mjs) | LLVM IR, what it links with on a Mac, and the build |
 | [build.mjs](build.mjs) | gets the MIR of a program and of the standard library |
 
 This is plain Node 20 with no packages, and everything but `build.mjs` also
@@ -80,3 +82,24 @@ SHA-256 operations and system calls that the host doesn't have. A `dev`
 overflow or index check is part of the program's MIR, so it panics as natively;
 undefined behavior has no defined result here either. Addresses stay 64-bit
 values and are cut to 32 bits on access. The host keeps files in memory.
+
+## The LLVM back end
+
+It needs an LLVM with `clang` and `opt` (set `LLVM_BIN`; the default is
+Homebrew's). It writes textual IR for an AArch64 Mac, and it covers no proof:
+LLVM is outside every theorem here.
+
+```sh
+node macos/mir/rattle-llvm.mjs program.rt -o program
+```
+
+### A typed function, read back
+
+```sh
+node macos/mir/test-llvm-read.mjs
+```
+
+It lowers `mix` of [fixtures/arithmetic.rt](fixtures/arithmetic.rt), lets LLVM
+parse, check and print the IR again, and compares the result type, the
+parameters and each block's successors with the MIR's. A type that is missing
+from the MIR files is refused.
