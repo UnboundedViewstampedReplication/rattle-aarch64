@@ -14,7 +14,7 @@ import cross  # noqa: E402
 GENERATORS = {"baseline": "--baseline", "quick": None, "O3": "-O3"}
 
 
-def build(prefix, source, output, generator, target, notes=False):
+def build(prefix, source, output, generator, target, notes=False, extra=()):
     """Build `source` for `target`, linux (an ELF file with symbols) or macos (assembly).
 
     Returns what the compiler said on standard error."""
@@ -26,6 +26,8 @@ def build(prefix, source, output, generator, target, notes=False):
     command[command.index("--target") + 1] = f"aarch64-{target}"
     if notes:
         command.insert(command.index("--unproved"), "--notes")
+    for flag in extra:
+        command.insert(command.index("--unproved"), flag)
     done = subprocess.run(command, capture_output=True, text=True, timeout=3600,
                           stdin=subprocess.DEVNULL)
     common.need(done.returncode == 0, f"{generator} build failed: {done.stderr[-2000:]}")
