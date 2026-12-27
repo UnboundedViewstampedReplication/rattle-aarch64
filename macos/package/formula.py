@@ -40,6 +40,9 @@ class RattleArm64 < Formula
     system "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"
     system "/usr/bin/codesign", "--verify", "--strict", "bin/rattle-bootstrap"
     libexec.install Dir["*"]
+    # Give Homebrew its top-level metadata without moving the files that
+    # are covered by the preview's internal checksum manifest.
+    %w[LICENSE NOTICE].each { |name| FileUtils.cp(libexec/name, prefix/name) }
     bin.install_symlink libexec/"bin/rattle-mac", libexec/"bin/rattle-bootstrap"
   end
 

@@ -283,7 +283,17 @@ raise unless f.test_defined? && f.prefix == Pathname(ARGV.fetch(2))
 raise unless f.stable.checksum.to_s == ARGV.fetch(3)
 f.prefix.mkpath
 Dir.chdir(ARGV.fetch(1)) { f.install }
+require "metafiles"
+f.prefix.install_metafiles Pathname(ARGV.fetch(1))
+if f.prefix.children.none? { |p| p.file? && Metafiles.copy?(p.basename.to_s) }
+  f.prefix.install_metafiles f.libexec
+end
 """, target, staging, prefix, self.sha)
+            payload = prefix / "libexec"
+            for name in ("LICENSE", "NOTICE"):
+                self.assertEqual((prefix / name).read_bytes(), (payload / name).read_bytes())
+            names = {p.relative_to(payload).as_posix() for p in payload.rglob("*") if p.is_file()}
+            install.check_files(payload, names)
             for ext in ("rt", "crates"):
                 app = work / ("fixture-" + ext)
                 source = prefix / f"libexec/examples/hello.{ext}"
