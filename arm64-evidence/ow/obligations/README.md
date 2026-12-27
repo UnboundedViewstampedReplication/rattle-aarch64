@@ -48,3 +48,25 @@ byte, hence so does any sequence of such writes before main. The runtime
 rounds in 4096-byte units even on the 64 KiB guest. The arithmetic result
 does not imply that a kernel grants the requested range. Hosted libc
 rewriting of arguments is outside the model.
+
+## OW08. Private anonymous pages
+
+Run `python3 -B pages.py`. The [page routine](../../../rattle/compiler/backend/aarch64/runtime/src/pages.rt)
+asks for at least one byte, rejects requests over 2^47 minus 8192 and
+advises discard at 256 KiB. See [does_map](../../../rattle/compiler/backend/aarch64/runtime/theory/lemmas/Routines/Regions.antt)
+and [runs_unmap, runs_discard and runs_empty_unmap](../../../rattle/compiler/backend/aarch64/runtime/theory/lemmas/Simple.antt)
+for the existing AnTT instruction and request results.
+
+The independent Linux transition model reasons at every arbitrary byte
+of a page. An integer names the exclusive owner, with distinct states
+for free and mapped but inaccessible. Starting with valid owners, a
+fresh aligned map gives exactly the rounded pages to a new owner,
+zeroes them and preserves all other bytes. Failed allocation leaves
+existing ownership intact. The proof assumes exclusive release of the
+original mapping with no kernel borrow. Discard can zero only the owned
+range. Failed advice leaves the bytes alone. A failed or zero length
+release may leak but cannot make that memory available for reuse. Every
+step preserves the invariant, so induction gives it for finite sequences.
+The check allows both 4 KiB and 64 KiB kernel rounding. Shared files,
+remapping, Linux's choice of a free address and the allocator's progress
+are outside this transition model.
