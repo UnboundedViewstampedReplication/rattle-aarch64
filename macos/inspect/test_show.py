@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Only RATTLE_REBUILT_PREFIX enables a real compiler and MIR reader run."""
+"""Use a two-stage rebuild or explicit single-stage inputs to test the real MIR reader."""
 import json
 import os
 from pathlib import Path
@@ -39,6 +39,65 @@ class Inspection(unittest.TestCase):
         (objects / "core.interface").write_text("changed")
         with self.assertRaisesRegex(ValueError, "artifact"):
             show.inputs(prefix)
+
+    def test_single_stage_integrity(self):
+        import single
+        stage = self.work / "one"
+        files = stage / "objects"
+        files.mkdir(parents=True)
+        (stage / "bin").mkdir()
+        (stage / "lib").mkdir()
+        version = b"0123456789abcdef"
+        units = [{"name": name} for name in (*show.build.LIBS.split(","), "bootstrap")]
+        hashes = {}
+        original = {}
+        for unit in units:
+            for kind in show.build.KINDS:
+                name = unit["name"] + "." + kind
+                path = files / name
+                path.write_bytes(b"rattle " + version + b" " + kind.encode() + b"\nfixture")
+                hashes[name] = show.handoff.digest(path)
+                if name in show.build.LIB_FILES:
+                    original[name] = hashes[name]
+                    (stage / "lib" / name).write_bytes(path.read_bytes())
+        for name in ("bootstrap.s", single.COMPILER):
+            (stage / name).write_text(name)
+            hashes[name] = show.handoff.digest(stage / name)
+        provenance = dict(scope="compiler/cli/bootstrap", stages=1,
+                          handoff_sha256="a" * 64, inputs_sha256="b" * 64)
+        report = stage / "report.json"
+        report.write_text(json.dumps(dict(provenance, outputs=hashes)))
+        expected = show.handoff.digest(report)
+
+        def verify(revision=version, source=provenance, digest=expected):
+            return single.check_stage(stage, units, original, revision, source, digest)
+
+        self.assertEqual(verify(), (files, sorted(files / (u["name"] + ".object")
+                                                 for u in units[:-1])))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            verify(digest="0" * 64)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            verify(revision=b"1111111111111111")
+        with self.assertRaisesRegex(ValueError, "sources"):
+            verify(source=dict(provenance, inputs_sha256="c" * 64))
+        extra = files / "extra.object"
+        extra.write_text("extra")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            verify()
+        extra.unlink()
+        for name in (single.COMPILER, "bootstrap.s", "objects/core.interface",
+                     "objects/std.codegen-interface", "objects/bootstrap.object", "lib/std.object"):
+            path = stage / name
+            original_data = path.read_bytes()
+            path.write_bytes(b"modified")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "differs"):
+                verify()
+            path.write_bytes(original_data)
+        alias = files / "std.object"
+        alias.unlink()
+        alias.symlink_to(stage / "lib/std.object")
+        with self.assertRaisesRegex(ValueError, "non-regular"):
+            verify()
 
     def test_span(self):
         spans = show.sources.functions(EXAMPLE)
@@ -87,11 +146,19 @@ class Inspection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing function"):
             show.disassembly(PairedLinks.elf, PairedLinks.exe, "no_such_function")
 
-    @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX"),
-                         "set RATTLE_REBUILT_PREFIX to the complete native rebuild")
+    @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX") or os.environ.get("RATTLE_SINGLE_STAGE"),
+                         "requires a native rebuild or an explicit single stage")
     def test_compiler(self):
-        prefix = Path(os.environ["RATTLE_REBUILT_PREFIX"]).resolve(strict=True)
-        text = show.prepare(prefix, EXAMPLE, "weighted_score", self.work)
+        stage = None
+        if os.environ.get("RATTLE_SINGLE_STAGE"):
+            self.assertFalse(os.environ.get("RATTLE_REBUILT_PREFIX"))
+            prefix = Path(os.environ["RATTLE_NATIVE_PREFIX"]).resolve(strict=True)
+            stage = (Path(os.environ["RATTLE_HANDOFF"]).resolve(strict=True),
+                     Path(os.environ["RATTLE_SINGLE_STAGE"]).resolve(strict=True),
+                     os.environ["RATTLE_STAGE_SHA256"])
+        else:
+            prefix = Path(os.environ["RATTLE_REBUILT_PREFIX"]).resolve(strict=True)
+        text = show.prepare(prefix, EXAMPLE, "weighted_score", self.work, single_stage=stage)
         self.assertIn("fn weighted_score(", text)
         self.assertIn("MIR guest::weighted_score\n", text)
         self.assertIn("Return(", text)

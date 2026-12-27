@@ -135,29 +135,16 @@ def bootstrap(seed, bundle, output, cli_hash, manifest_hash, *, legacy=False, re
         native.stage(seed, source, small, first, legacy_writer=writer)
         result = work / "result"
         prefix, dest = result / "prefix", result / "handoff"
-        (prefix / "bin").mkdir(parents=True)
-        compiler = prefix / native.COMPILER
-        shutil.copy2(first / native.COMPILER, compiler)
-        records["rebuilt-macos-bootstrap"] = handoff.digest(compiler)
-        # Rebuild all the library files with the new compiler ID. An older
-        # seed's headers are incompatible even if the source is unchanged.
-        library = [u for u in small if u["name"] in build.LIBS.split(",")]
-        if len(library) != 7:
-            raise ValueError("missing standard library dependencies")
-        lib = prefix / "lib"
-        lib.mkdir()
-        for u in library:
-            deps = [arg for dep in u["deps"] for arg in
-                    ("--interface", lib / (dep + ".interface"),
-                     "--codegen-interface", lib / (dep + ".codegen-interface"))]
-            for kind in build.KINDS:
-                name = u["name"]
-                flags = ["--baseline"] if kind == "object" else []
-                build.run(compiler, kind, "--library-crates", build.LIBS, "--crate-name", name,
-                          "--output", lib / f"{name}.{kind}", *deps, *flags, u["source"], cwd=source)
+        # Rebuild the compiler itself as well as the library. Older code
+        # generators may emit different instructions even for unchanged
+        # sources. The resulting handoff can be compared byte for byte with
+        # the next generation by native.py.
+        records["first-macos-bootstrap"] = handoff.digest(first / native.COMPILER)
+        native.stage(first / native.COMPILER, source, small, prefix)
+        records["rebuilt-macos-bootstrap"] = handoff.digest(prefix / native.COMPILER)
         build.build(prefix, handoff.HELLO, prefix / "hello.s", emit_asm=True)
         build.link(prefix / "hello.s", prefix / "hello")
-        transfer(prefix, first / "bootstrap.s", dest, revision, records)
+        transfer(prefix, prefix / "bootstrap.s", dest, revision, records)
         sha = handoff.digest(dest / "SHA256SUMS")
         inputs.capture(source, dest / "rebuild", sha, graph=(small, labels))
         capture.capture(dest, source)

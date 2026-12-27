@@ -35,23 +35,27 @@ def check_gate(runtime):
             raise ValueError(f"Mac shim and Darwin linker must both support {name} ({operation})")
 
 
-def capable(prefix, folder):
+def capable(prefix, folder, single_stage=None):
     stage = folder / "rebuild"
     report = prefix / "comparison.json"
     manifest = stage / "manifest.json"
     if not manifest.is_file():
         raise ValueError("handoff lacks rebuild/manifest.json, run macos/rebuild/inputs.py on Linux")
-    if not report.is_file():
+    if single_stage is None and not report.is_file():
         raise ValueError("prefix lacks comparison.json, use the output of macos/rebuild/native.py")
     check_gate(build.cross.LINK.parent)
-    handoff.verify(folder)
-    details = json.loads(report.read_text())
-    sha = handoff.digest(folder / "SHA256SUMS")
-    if (details["handoff_sha256"] != sha or handoff.digest(prefix / "handoff.sha256") != sha
-            or details["inputs_sha256"] != handoff.digest(manifest)):
-        raise ValueError("rebuild prefix and Linux handoff disagree")
-    units = inputs.verify(stage, sha)
-    compiler, objects, libraries = show.inputs(prefix)
+    if single_stage is not None:
+        import single
+        compiler, objects, libraries, units = single.checked(prefix, folder, *single_stage)
+    else:
+        handoff.verify(folder)
+        details = json.loads(report.read_text())
+        sha = handoff.digest(folder / "SHA256SUMS")
+        if (details["handoff_sha256"] != sha or handoff.digest(prefix / "handoff.sha256") != sha
+                or details["inputs_sha256"] != handoff.digest(manifest)):
+            raise ValueError("rebuild prefix and Linux handoff disagree")
+        units = inputs.verify(stage, sha)
+        compiler, objects, libraries = show.inputs(prefix)
     graph = {unit["name"]: unit for unit in units}
     absent = set(DEPS) - graph.keys()
     if absent or graph.keys() != {path.stem for path in libraries} | {"bootstrap"}:
@@ -110,12 +114,13 @@ def stage_sources(std, work):
     (library / "lib.rt").write_text("pub use std::os::darwin::{" + names + ", run, Status};\n")
 
 
-def install_profile(prefix, folder, dest):
+def install_profile(prefix, folder, dest, single_stage=None):
     if os.path.lexists(dest):
         raise ValueError(f"choose a new profile directory: {dest}")
-    if any(p == dest.resolve() or p in dest.resolve().parents for p in (prefix, folder)):
+    protected = (prefix, folder) if single_stage is None else (prefix, folder, single_stage[0])
+    if any(p == dest.resolve() or p in dest.resolve().parents for p in protected):
         raise ValueError("install outside the rebuild prefix and handoff")
-    compiler, objects, libraries, std, deps = capable(prefix, folder)
+    compiler, objects, libraries, std, deps = capable(prefix, folder, single_stage)
     inputs_sha = handoff.digest(folder / "rebuild/manifest.json")
     handoff_sha = handoff.digest(folder / "SHA256SUMS")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -150,10 +155,12 @@ def install_profile(prefix, folder, dest):
                 handoff.digest(folder / "SHA256SUMS") != handoff_sha or
                 handoff.digest(root / driver.COMPILER) != handoff.digest(compiler)):
             raise ValueError("Darwin installation inputs changed")
-        capable(prefix, folder)
+        capable(prefix, folder, single_stage)
         report = {"scope": driver.SCOPE, "format": 1, "proved": False,
                   "inputs_sha256": inputs_sha, "handoff_sha256": handoff_sha,
                   "files_sha256": driver.inventory(root)}
+        if single_stage is not None:
+            report["single_stage_sha256"] = single_stage[1]
         (root / driver.MANIFEST).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         driver.verify(root)
         build.run(root / driver.LAUNCHER, "--check", cwd=work, stdout=subprocess.PIPE)
@@ -161,42 +168,47 @@ def install_profile(prefix, folder, dest):
     print(f"Installed {dest / driver.LAUNCHER}", flush=True)
 
 
-def compile_program(prefix, folder, source, dest):
+def compile_program(prefix, folder, source, dest, single_stage=None):
     if source.suffix != ".rt" or not source.is_file():
         raise ValueError("expected a standalone Rattle .rt application")
     if os.path.lexists(dest):
         raise ValueError(f"choose a new output file: {dest}")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         profile = Path(tmp).resolve() / "profile"
-        install_profile(prefix, folder, profile)
+        install_profile(prefix, folder, profile, single_stage)
         driver.compile_program(profile, source, dest, legacy=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prefix", type=Path, help="complete native rebuild prefix")
-    parser.add_argument("handoff", type=Path, help="matching Linux handoff including rebuild/")
+    parser.add_argument("prefix", type=Path, help="matched native rebuild or, with --single-stage, the initial bootstrap")
+    parser.add_argument("handoff", type=Path, help="matching source handoff including rebuild/")
     parser.add_argument("source", type=Path, nargs="?")
     parser.add_argument("-o", "--output", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify prerequisites only")
     mode.add_argument("--install", type=Path, help="install a reusable Darwin profile")
+    parser.add_argument("--single-stage", type=Path)
+    parser.add_argument("--stage-sha256", help="trusted digest of the single-stage report")
     args = parser.parse_args()
+    if bool(args.single_stage) != bool(args.stage_sha256):
+        parser.error("supply both --single-stage and --stage-sha256")
+    single_stage = (args.single_stage.resolve(), args.stage_sha256) if args.single_stage else None
     try:
         prefix, folder = args.prefix.resolve(strict=True), args.handoff.resolve(strict=True)
         if args.install:
             if args.source or args.output:
                 parser.error("--install takes only the prefix, handoff and a new directory")
-            install_profile(prefix, folder, args.install.absolute())
+            install_profile(prefix, folder, args.install.absolute(), single_stage)
         elif args.check:
             if args.source or args.output:
                 parser.error("--check takes only the prefix and handoff")
-            capable(prefix, folder)
+            capable(prefix, folder, single_stage)
             print("Matched the compiler, rebuilt objects and standard library sources")
         else:
             if not args.source or not args.output:
                 parser.error("supply SOURCE and -o OUTPUT or use --check")
-            compile_program(prefix, folder, args.source.resolve(strict=True), args.output.absolute())
+            compile_program(prefix, folder, args.source.resolve(strict=True), args.output.absolute(), single_stage)
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"bind: {error}\n")
 

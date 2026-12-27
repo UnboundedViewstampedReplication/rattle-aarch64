@@ -10,6 +10,13 @@ Run `python3 check-arm64.py` from this directory to check generated proof source
 
 ## Apple Silicon
 
+[Install the standalone compiler preview](macos/package/PREVIEW.md) on an
+Apple Silicon Mac. The native compiler ships with the seven standard library
+crates. You can build a single file or a project offline using Python and
+the Xcode command line tools. On macOS 15 the launcher also needs Darwin LLD.
+The compiler uses the baseline backend and builds unproved programs.
+See [build inputs](macos/rebuild/SEED.md) and [measured performance](macos/bench/README.md#baseline-measurement-on-apple-m2-max).
+
 On Apple Silicon, [run a live score keeper](macos/live/README.md#start-locally-without-a-compiler-bootstrap),
 [import a Rattle module in Python](macos/python/README.md) or
 [call a Rust crate and C callbacks](macos/ffi/llvm/README.md).

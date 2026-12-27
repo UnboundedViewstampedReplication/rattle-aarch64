@@ -49,6 +49,29 @@ detect changes against the recorded hashes and cannot authenticate the
 source. This local development profile omits distribution notices and is
 intended for private builds only.
 
+## Install from one Mac pass
+
+The default installer requires two matching rebuilds. For development, the
+[one-pass instructions](../inspect/README.md#one-native-pass) also produce
+a usable compiler and its internal objects. Follow those instructions first,
+including recording the report digest and setting all four environment
+variables. Then use a new profile directory outside the three inputs.
+
+```sh
+work=$(mktemp -d)
+profile="$work/profile"
+python3 -B macos/darwin/bind.py "$RATTLE_NATIVE_PREFIX" "$RATTLE_HANDOFF" \
+  --single-stage "$RATTLE_SINGLE_STAGE" --stage-sha256 "$RATTLE_STAGE_SHA256" \
+  --install "$profile"
+"$profile/bin/rattle-darwin" --check
+python3 -B macos/darwin/test_bind.py -v
+```
+
+The installer checks the compiler and library against the trusted report
+before and after building the profile. It records `single_stage_sha256` in
+`darwin.json`. This path tests the same applications and process calls.
+It establishes no agreement between separate compiler builds.
+
 ## Run a child process
 
 [The process module](process.rt) provides this interface.

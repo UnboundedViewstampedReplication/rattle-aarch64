@@ -43,9 +43,12 @@ def brew_environment(work, root):
     if linker not in ("apple", "lld"):
         raise ValueError("RATTLE_LINKER must be auto, lld or apple")
     env = {k: os.environ[k] for k in ("USER", "LOGNAME") if k in os.environ}
+    # Use Homebrew's local metadata mode for the disposable tap. Setting only
+    # NO_INSTALL_FROM_API makes upgrade try to clone the entire homebrew/core.
     env.update(PATH=f"{root}/bin:/usr/bin:/bin:/usr/sbin:/sbin", GIT_ALLOW_PROTOCOL="file",
                HOMEBREW_NO_ANALYTICS="1", HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_DEVELOPER="1",
                HOMEBREW_NO_BOOTSNAP="1", HOMEBREW_NO_INSTALL_FROM_API="1",
+               HOMEBREW_AUTOMATICALLY_SET_NO_INSTALL_FROM_API="1",
                HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
                HOMEBREW_NO_ENV_HINTS="1")
     env["RATTLE_LINKER"] = linker

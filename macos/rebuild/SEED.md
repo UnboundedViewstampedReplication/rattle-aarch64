@@ -30,8 +30,8 @@ Add both of the following options only when applicable.
   any listing, logic hash or generation input changed. The new ID is
   computed from the actual compiler graph. The original bundle is untouched.
 
-The first pass builds 81 crates. Its compiler then rebuilds all 21 library
-files with the new ID. The transfer directory includes source manifests,
+The first pass builds 81 crates. Its compiler then rebuilds all 81 crates,
+including the 21 library files, with the new code generator and ID. The transfer directory includes source manifests,
 license notices, the exact assembly and a native hello control. The original
 Linux bootstrap workflow is independent. Use [the native comparison](README.md)
 with this pair of directories to check that subsequent passes agree.
@@ -53,3 +53,22 @@ compiler or private build tree is included.
 The archive digest identifies a local test build. Users need their own
 trusted seed or the from-source Linux build. The installer's integrity
 checks do not imply Apple notarization or a public release.
+
+## Native reproduction on macOS 27.3
+
+The [consecutive stage report](generations.json) records the verified
+digests. The stage 1 compiler built stage 2, which built stage 3 from the
+same sources. The first generation changed after rebuilding with the new
+ARM64 backend. Stages 2 and 3 matched byte for byte across 81 interfaces,
+81 code generation interfaces, 81 objects, the assembly and both entire
+signed compiler files. Both built and ran hello, and the two signed hello
+executables also matched. These tests used the Apple linker at the host
+deployment target. The separately linked macOS 15 archive uses LLD.
+
+Run the commands below to repeat the stage comparison with your own trusted
+bootstrap. Use the same linker, SDK and deployment target throughout. The
+test compares the first rebuild to the prefix before comparing the second.
+
+```sh
+python3 -B macos/rebuild/native.py "$OUT/prefix" "$OUT/handoff" "$OUT/verified" --keep-first
+```

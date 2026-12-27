@@ -97,7 +97,7 @@ def read_mir(reader, path, symbol):
     return text.rstrip()
 
 
-def prepare(prefix, source, function, work):
+def prepare(prefix, source, function, work, *, single_stage=None):
     build.require_mac()
     if source.suffix not in (".rt", ".rs") or not re.fullmatch(r"[a-zA-Z_]\w*", function):
         raise ValueError("expected a standalone .rt or .rs file and a function identifier")
@@ -105,7 +105,11 @@ def prepare(prefix, source, function, work):
     shutil.copyfile(source, src)
     first, text = sources.excerpt(src, function)
     listing = "\n".join(f"{n:4}  {line}" for n, line in enumerate(text.splitlines(), first))
-    compiler, folder, objects = inputs(prefix)
+    if single_stage is None:
+        compiler, folder, objects = inputs(prefix)
+    else:
+        import single
+        compiler, folder, objects, _ = single.checked(prefix, *single_stage)
     build.run("/usr/bin/codesign", "--verify", "--strict", compiler)
     deps = ("core", "std", "base", "encoding", "limits", "mir", "mir_library",
             "codegen", "link_versions", "cli")
@@ -118,19 +122,29 @@ def prepare(prefix, source, function, work):
     symbol = "guest::" + function
     mir = read_mir(reader, work / "guest.mir", symbol)
     assembly = disassembly(elf, program, symbol)
+    if single_stage is not None:
+        single.checked(prefix, *single_stage)
     return f"Source {source.name}\n{listing}\n\n{mir}\n\nARM64 {symbol}\n{assembly}\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prefix", type=Path, help="complete output of macos/rebuild/native.py")
+    parser.add_argument("prefix", type=Path, help="matched native rebuild or, with --single-stage, the initial bootstrap")
     parser.add_argument("source", type=Path)
     parser.add_argument("function")
+    parser.add_argument("--single-stage", type=Path)
+    parser.add_argument("--handoff", type=Path)
+    parser.add_argument("--stage-sha256", help="trusted digest of the single-stage report")
     args = parser.parse_args()
+    single_stage = None
+    if args.single_stage or args.handoff or args.stage_sha256:
+        if not (args.single_stage and args.handoff and args.stage_sha256):
+            parser.error("single-stage inspection requires --single-stage, --handoff and --stage-sha256")
+        single_stage = (args.handoff.resolve(), args.single_stage.resolve(), args.stage_sha256)
     try:
         with tempfile.TemporaryDirectory(prefix="rattle-inspect-") as tmp:
             text = prepare(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
-                           args.function, Path(tmp).resolve())
+                           args.function, Path(tmp).resolve(), single_stage=single_stage)
         print(text, end="")
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"show: {error}\n")

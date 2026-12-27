@@ -207,29 +207,42 @@ class Bindings(unittest.TestCase):
             work = Path(temp.name).resolve()
             original = work / "original"
             target = work / "relocated"
-            subprocess.run([sys.executable, "-B", HERE / "bind.py",
-                            os.environ["RATTLE_REBUILT_PREFIX"], os.environ["RATTLE_HANDOFF"],
-                            "--install", original], cwd=work, check=True, timeout=3600)
+            options = []
+            if os.environ.get("RATTLE_SINGLE_STAGE"):
+                if os.environ.get("RATTLE_REBUILT_PREFIX"):
+                    raise ValueError("choose a single stage or a two-pass rebuild")
+                prefix = os.environ["RATTLE_NATIVE_PREFIX"]
+                options = ["--single-stage", os.environ["RATTLE_SINGLE_STAGE"],
+                           "--stage-sha256", os.environ["RATTLE_STAGE_SHA256"]]
+            else:
+                prefix = os.environ["RATTLE_REBUILT_PREFIX"]
+            subprocess.run([sys.executable, "-B", HERE / "bind.py", prefix,
+                            os.environ["RATTLE_HANDOFF"], *options, "--install", original],
+                           cwd=work, check=True, timeout=3600)
             original.rename(target)
             cls._installed = target
         return cls._installed
 
-    @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX") and os.environ.get("RATTLE_HANDOFF"),
-                         "requires native two-pass rebuild and matching Linux source handoff")
+    @unittest.skipUnless((os.environ.get("RATTLE_REBUILT_PREFIX") or os.environ.get("RATTLE_SINGLE_STAGE"))
+                         and os.environ.get("RATTLE_HANDOFF"), "requires a stage and matching handoff")
     def test_rattle_children(self):
         program = self.work / "children"
         driver.compile_program(self.profile(), HERE / "examples/children.rt", program, legacy=True)
         self.exercise(program)
         print("PASS Rattle Darwin child status, arguments, signal and negative controls")
 
-    @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX") and os.environ.get("RATTLE_HANDOFF"),
-                         "requires native two-pass rebuild and matching Linux source handoff")
+    @unittest.skipUnless((os.environ.get("RATTLE_REBUILT_PREFIX") or os.environ.get("RATTLE_SINGLE_STAGE"))
+                         and os.environ.get("RATTLE_HANDOFF"), "requires a stage and matching handoff")
     def test_installed_profile(self):
         root = self.profile()
         launcher = root / driver.LAUNCHER
         info = json.loads(subprocess.check_output([launcher, "--check"], cwd=self.work, timeout=60))
         self.assertEqual(info["scope"], "std::os::darwin")
         self.assertFalse(info["proved"])
+        if os.environ.get("RATTLE_SINGLE_STAGE"):
+            self.assertEqual(info["single_stage_sha256"], os.environ["RATTLE_STAGE_SHA256"])
+        else:
+            self.assertNotIn("single_stage_sha256", info)
         before = {path: path.stat().st_mtime_ns for path in (root / "lib").iterdir()}
         # No compatibility crate is imported by either installed build.
         for name in ("who", "profile"):

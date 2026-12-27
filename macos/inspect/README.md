@@ -1,9 +1,10 @@
 # Inspect a function on Apple Silicon
 
-This experimental tool needs the complete output of a successful
-[native two-pass rebuild](../rebuild/README.md), Apple's command line tools
-including `llvm-objdump`, and trusted inputs. Keep the matching checkout.
-The smaller bootstrap package alone lacks the compiler's internal objects.
+Use Apple's command line tools including `llvm-objdump`, a matching checkout
+and trusted inputs. By default this experimental tool requires the complete
+output of a [native two-pass rebuild](../rebuild/README.md). The smaller
+bootstrap package alone lacks the compiler's internal objects. A separate
+[one-pass option](#one-native-pass) works with the native Mac seed.
 
 ```sh
 python3 -B macos/inspect/show.py "$REBUILT_PREFIX" macos/checks/score.rs weighted_score
@@ -37,6 +38,44 @@ no line-to-instruction mapping or proof of compilation. The command executes
 the newly built MIR reader. It does not execute the supplied program.
 Artifacts live in a temporary directory for the duration of the command.
 
+## One native pass
+
+To inspect a function or build a [Darwin profile](../darwin/BINDINGS.md)
+before a second pass completes, use the `prefix` and `handoff` directories
+from [the Mac seed build](../rebuild/SEED.md). Set `OUT` to the seed build
+directory and choose a new stage directory outside both inputs.
+
+```sh
+export RATTLE_NATIVE_PREFIX="$OUT/prefix"
+export RATTLE_HANDOFF="$OUT/handoff"
+export RATTLE_SINGLE_STAGE="$OUT/inspection"
+python3 -B macos/inspect/single.py "$RATTLE_NATIVE_PREFIX" "$RATTLE_HANDOFF" \
+  "$RATTLE_SINGLE_STAGE"
+```
+
+Record the printed SHA-256 digest of `report.json` in a trusted location.
+Set `RATTLE_STAGE_SHA256` to that value before reusing this build. Never
+take the expected digest from an untrusted copy of the report.
+
+```sh
+unset RATTLE_REBUILT_PREFIX
+export RATTLE_STAGE_SHA256
+python3 -B macos/inspect/show.py "$RATTLE_NATIVE_PREFIX" macos/checks/score.rs \
+  weighted_score --handoff "$RATTLE_HANDOFF" --single-stage "$RATTLE_SINGLE_STAGE" \
+  --stage-sha256 "$RATTLE_STAGE_SHA256"
+python3 -B macos/inspect/test_show.py -v
+```
+
+The builder uses the same native stage function as the two-pass command.
+Its report records the handoff and source manifests, compiler, assembly and
+all three outputs per crate. The reader checks the recorded hashes, compiler
+signatures and revision headers, and requires all 21 library files to match
+the Mac seed and handoff. The compiler and its assembly can change from
+the seed. This route verifies one build's integrity and exercises it locally.
+It makes no claim of reproducibility across passes, authorship, or proof.
+It never creates or accepts a substitute for `comparison.json` in the
+default mode.
+
 ## Tests
 
 ```sh
@@ -44,9 +83,9 @@ python3 -B macos/inspect/test_show.py -v
 RATTLE_REBUILT_PREFIX="$REBUILT_PREFIX" python3 -B macos/inspect/test_show.py -v
 ```
 
-The first run checks source bounds, input consistency and disassembly of an
-independent paired ELF and Mac fixture. The fixture also needs the LLVM linker
-described in the [Mac instructions](../README.md). Only the second command
-enables the compiler test. It builds and runs the supplied score example, checks
+With the single-stage variables unset, the first run checks source bounds,
+input consistency and disassembly of an independent paired ELF and Mac fixture.
+The fixture also needs the LLVM linker described in the [Mac instructions](../README.md).
+The second command enables the compiler test. It builds and runs the supplied score example, checks
 for the named function and a MIR return statement, and requires rejection of a
 missing name and truncated MIR file. Without a real rebuild this test is skipped.

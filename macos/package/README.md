@@ -1,7 +1,8 @@
 # Packaging the native bootstrap
 
 This directory contains packaging tools for the [experimental bootstrap](../bootstrap/README.md).
-No binary is distributed here. The package uses the baseline compiler and the
+[Install the standalone preview](PREVIEW.md) from its pinned archive.
+The package uses the baseline compiler and the
 Darwin syscall shim. Neither has a correctness theorem. Compile trusted inputs only.
 
 ## Make a package on Apple Silicon
@@ -113,8 +114,25 @@ tap backed by the local archive, installs version 0.1.0, runs `brew test`,
 upgrades to 0.1.1 using the same bytes, reruns the tests and removes both
 versions. This tests version selection and the linked commands without
 requiring two different compiler builds. The host Homebrew installation is
-left alone. The runner must allow Homebrew to create a local Unix socket.
+left alone. The runner must allow Homebrew to create a local Unix socket
+and run its normal build sandbox. Homebrew may download the optional
+`formula_test` Ruby dependencies for `brew test`.
 Omit `--brew` to check offline installation and formula generation only.
+
+For diagnostics on a machine that blocks Homebrew's local socket, use
+
+```sh
+python3 -B macos/package/formula_methods.py "$PREFIX" "$HANDOFF"
+```
+
+This requires a Homebrew installation with the formula test dependencies
+already available. It runs the generated formula's install and test methods
+with Homebrew's Ruby interpreter, links each version in turn with Homebrew's
+`Keg` API and calls `brew uninstall --force` inside the disposable copy.
+Before switching versions, `brew upgrade --dry-run` must select the expected
+change without cloning `homebrew/core`. Both versions use the same compiler
+bytes. These checks cannot certify the CLI install, upgrade, sandbox or bottle. CI must
+still pass the separate `lifecycle.py --brew` and `bottle.py` checks.
 
 On macOS 15, building a program also needs LLVM's Darwin LLD, available in
 the stable Rust toolchain installed by rustup. See [linker selection](../README.md).

@@ -33,7 +33,10 @@ An ad hoc signature and checksums alone do not authenticate the publisher.
 
 Run from the checkout after the [normal package validation](README.md).
 The runner must have Homebrew with portable Ruby already installed and
-permission to open a temporary local Unix socket. The following commands
+permission to open a temporary local Unix socket and run the Homebrew
+sandbox. Homebrew needs the `formula_test` and `bottle` groups of Ruby gems
+for these commands and can download missing gems from RubyGems.
+The following commands
 use the original compiler prefix and matching handoff. Choose new output
 paths and a numeric version appropriate to this build.
 

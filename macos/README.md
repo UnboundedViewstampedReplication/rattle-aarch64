@@ -1,5 +1,10 @@
 # Rattle ARM64 on Apple Silicon
 
+[Install the native preview](package/PREVIEW.md) for standalone builds.
+For the source and build procedure, see [the Mac bootstrap](rebuild/SEED.md).
+The [Darwin library](darwin/BINDINGS.md) and [function viewer](inspect/README.md)
+use separate developer builds.
+
 Start locally with the [live score keeper](live/README.md#start-locally-without-a-compiler-bootstrap),
 [Python module](python/README.md) or [C and Rust example](ffi/llvm/README.md).
 Their direct LLVM compiler supports a small unsigned integer subset of the
