@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check published records without running the proof kernel."""
+import hashlib
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parent
+
+
+def require(ok, label):
+    if not ok:
+        raise ValueError(label)
+
+
+def receipt(file, modules):
+    log = (ROOT / 'records' / file).read_text()
+    require(not re.search(r'[1-9]\d* (rejected|with holes)', log), file)
+    counts = re.findall(r'^src/(\w+)\.antt: (\d+) declaration\(s\) admitted, '
+                        r'0 rejected, 0 with holes', log, re.M)
+    require([name for name, _ in counts] == modules.split(), file)
+    for name, _ in counts:
+        path = f'src/{name}.antt'
+        digest = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+        require(f'{digest}  {path}' in log.splitlines(), path)
+    return sum(int(count) for _, count in counts)
+
+
+def frames():
+    log = (ROOT / 'records/frames.txt').read_text().splitlines()
+    for name, row in [('Frame', 3), ('NativeFrame', 1)]:
+        source = (ROOT / f'src/{name}.antt').read_text()
+        body = source.split('words = [', 1)[1].split(']', 1)[0]
+        words = [f'{int(x, 16):08x}' for x in body.split(',')]
+        require(log[row].startswith(f'PASS {name} __RTEXT,__text ') and
+                log[row].split()[4:] == words, name)
+
+
+if __name__ == '__main__':
+    frames()
+    abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
+    print(f'WC03   {abi} declarations and two Mach-O prologues')
+    processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
+    print(f'WC05   {processor} declarations including a fetched RET')

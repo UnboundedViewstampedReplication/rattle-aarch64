@@ -45,3 +45,28 @@ The native case was built on macOS 27.3 using the local kit at source
 saved PU04 hello image. Use `frames.py hosted PATH` on that image or
 an equivalent build. The check compares the actual section words
 at the stated offsets. Other compiler versions can produce other code.
+
+## WC05. Darwin processor
+
+[The instance](src/Processor.antt) has the repository's
+[`RattleFunction.Processor` type](../../rattle/compiler/backend/aarch64/proofs/refinement/function/src/Processor.antt).
+It models a native fixed-signature function boundary. Rattle's
+[internal convention](../../rattle/compiler/backend/aarch64/PORT.md#registers)
+remains separate.
+
+| Check | Evidence |
+| --- | --- |
+| 1. Register roles | [Roles](src/Roles.antt) assigns X0 through X7 to arguments, X0 to the scalar result, X8 to indirect results, X9 through X15 to temporaries and X16 and X17 to linker scratch. X18 is reserved. X19 through X28 are preserved, X29 is the frame pointer and X30 holds the return address. |
+| 2. Passing arguments | [Calling.Entry](src/Calling.antt) requires a declared direct target with matching signature, entry in the image and a 16-byte aligned stack pointer within the stack bounds. The index proof identifies the actual argument register. |
+| 3. Returning | [Calling.Exit](src/Calling.antt) checks X0, the saved link address, restored SP, X18 through X29 and the low 64 bits of V8 through V15. |
+| 4. Executing | [DarwinStep](src/DarwinStep.antt) requires fetch from the image, decoding, a supported step and suitable memory rights. WC03 gives the reserved register and alignment conclusions. |
+| 5. Composition | [Processor.identity](src/Processor.antt) runs a fetched RET on an arbitrary one-word input at a valid entry and derives the interface's return relation with unchanged memory. |
+
+This instance admits zero through eight register arguments and one
+result, all `u64`. It has no stack arguments, lent result area, dynamic
+witness tables, variadic calls, pointers or aggregate results. The
+identity example requires the RET to be present in the image. No
+compiler-wide calling convention or function simulation is claimed.
+
+[Scoped record](records/processor.txt). From the view used for WC03 run
+`bash ../arm64-evidence/wc/check.sh Roles Calling DarwinStep Processor`.
