@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Darwin binding checks. Real Rattle tests require matching native build products."""
+import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import bind
-from bind import HERE, build
+from bind import HERE, build, driver
 
 ARM = (platform.system(), platform.machine()) == ("Darwin", "arm64")
 RUNTIME = build.cross.LINK.parent
@@ -65,12 +67,65 @@ class Bindings(unittest.TestCase):
         original = self.work / "pristine"
         original.mkdir()
         shutil.copyfile(HERE / "library/lib.rt", original / "lib.rt")
-        before = (original / "lib.rt").read_bytes()
+        (original / "os.rt").write_text("pub mod linux;\n")
+        before = {p.name: p.read_bytes() for p in original.iterdir()}
         bind.stage_sources(original, self.work)
-        self.assertEqual((original / "lib.rt").read_bytes(), before)
-        self.assertEqual(len(list(original.iterdir())), 1)
-        self.assertIn("pub mod darwin_process;", (self.work / "std/lib.rt").read_text())
-        self.assertIn("pub use std::darwin_process", (self.work / "darwin/lib.rt").read_text())
+        self.assertEqual({p.name: p.read_bytes() for p in original.iterdir()}, before)
+        self.assertEqual((self.work / "std/lib.rt").read_bytes(), before["lib.rt"])
+        self.assertIn("pub mod darwin;", (self.work / "std/os.rt").read_text())
+        module = (self.work / "std/os/darwin.rt").read_text()
+        self.assertIn("pub fn run(", module)
+        self.assertIn("pub use identity::{getpid,", module)
+        identities = (self.work / "std/os/darwin/identity.rt").read_text()
+        self.assertIn("use crate::os::linux;", identities)
+        self.assertEqual(identities.count("#[partial]"), 6)
+        self.assertIn("pub use std::os::darwin", (self.work / "darwin/lib.rt").read_text())
+        with self.assertRaisesRegex(ValueError, "already declares"):
+            bind.check_namespace(self.work / "std")
+
+    def test_profile_inventory(self):
+        # Exercise only file selection and invalidation. The native integration
+        # test below must obtain real code and signatures from the rebuild.
+        root = self.work / "profile"
+        for name in driver.FILES:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"fixture")
+        info = {"format": 1, "scope": driver.SCOPE, "proved": False,
+                "files_sha256": driver.inventory(root)}
+        (root / driver.MANIFEST).write_text(json.dumps(info))
+        for name in (driver.COMPILER, driver.LINKER, "lib/std.object", "lib/std.interface"):
+            target = root / name
+            target.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                driver.verify(root)
+            target.write_bytes(b"fixture")
+        (root / "extra").symlink_to(root / driver.LINKER)
+        with self.assertRaisesRegex(ValueError, "unexpected link"):
+            driver.inventory(root)
+        (root / "extra").unlink()
+        (root / driver.LINKER).unlink()
+        with self.assertRaisesRegex(ValueError, "missing profile file"):
+            driver.inventory(root)
+
+    def test_standalone_launcher(self):
+        root = self.work / "relocated profile"
+        (root / "bin").mkdir(parents=True)
+        for name in driver.SUPPORT:
+            target = root / "libexec" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE.parents[1] / name, target)
+        launcher = root / driver.LAUNCHER
+        shutil.copyfile(HERE / "rattle-darwin", launcher)
+        launcher.chmod(0o755)
+        env = dict(os.environ, PYTHONPATH="")
+        help_text = subprocess.check_output([launcher, "--help"], cwd=self.work, env=env, timeout=30)
+        self.assertIn(b"--check", help_text)
+        refusal = subprocess.run([launcher, "--check"], cwd=self.work, env=env,
+                                 capture_output=True, timeout=30)
+        self.assertEqual(refusal.returncode, 1)
+        self.assertIn(b"darwin.json", refusal.stderr)
+        self.assertFalse(list(root.rglob("__pycache__")))
 
     def test_capability_rejection(self):
         with self.assertRaisesRegex(ValueError, "inputs.py"):
@@ -83,6 +138,8 @@ class Bindings(unittest.TestCase):
         dest.write_text("unchanged")
         with self.assertRaisesRegex(ValueError, "new output"):
             bind.compile_program(self.work, self.work, HERE / "examples/children.rt", dest)
+        with self.assertRaisesRegex(ValueError, "new profile"):
+            bind.install_profile(self.work, self.work, dest)
         self.assertEqual(dest.read_text(), "unchanged")
 
     def exercise(self, program):
@@ -122,27 +179,69 @@ class Bindings(unittest.TestCase):
         prefix = Path(os.environ["RATTLE_NATIVE_PREFIX"]).resolve(strict=True)
         program = self.work / "identity"
         build.build(prefix, HERE / "identity.crates", program)
-        with subprocess.Popen([program], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                out, err = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise
-            self.assertEqual((process.returncode, err), (0, b""))
-            expected = (process.pid, os.getpid(), os.getuid(), os.geteuid(), os.getgid(), os.getegid())
-            self.assertEqual(tuple(map(int, out.split())), expected)
+        self.check_identity(program)
         print("PASS Rattle Darwin library, six identity calls through the Mac gate")
+
+    def check_identity(self, program, *, child=False):
+        with subprocess.Popen([program], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as app:
+            try:
+                out, err = app.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                app.kill()
+                app.wait()
+                raise
+            self.assertEqual((app.returncode, err), (0, b""))
+            fields = tuple(map(int, out.split()))
+            self.assertEqual(len(fields), 7 if child else 6)
+            expected = (app.pid, os.getpid(), os.getuid(), os.geteuid(), os.getgid(), os.getegid())
+            self.assertEqual(fields[:6], expected)
+            if child:
+                self.assertGreater(fields[-1], 0)
+                self.assertNotEqual(fields[-1], app.pid)
+
+    @classmethod
+    def profile(cls):
+        if not hasattr(cls, "_installed"):
+            temp = tempfile.TemporaryDirectory(prefix="Darwin profile ")
+            cls.addClassCleanup(temp.cleanup)
+            work = Path(temp.name).resolve()
+            original = work / "original"
+            target = work / "relocated"
+            subprocess.run([sys.executable, "-B", HERE / "bind.py",
+                            os.environ["RATTLE_REBUILT_PREFIX"], os.environ["RATTLE_HANDOFF"],
+                            "--install", original], cwd=work, check=True, timeout=3600)
+            original.rename(target)
+            cls._installed = target
+        return cls._installed
 
     @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX") and os.environ.get("RATTLE_HANDOFF"),
                          "requires native two-pass rebuild and matching Linux source handoff")
     def test_rattle_children(self):
-        prefix = Path(os.environ["RATTLE_REBUILT_PREFIX"]).resolve(strict=True)
-        folder = Path(os.environ["RATTLE_HANDOFF"]).resolve(strict=True)
         program = self.work / "children"
-        bind.compile_program(prefix, folder, HERE / "examples/children.rt", program)
+        driver.compile_program(self.profile(), HERE / "examples/children.rt", program, legacy=True)
         self.exercise(program)
         print("PASS Rattle Darwin child status, arguments, signal and negative controls")
+
+    @unittest.skipUnless(os.environ.get("RATTLE_REBUILT_PREFIX") and os.environ.get("RATTLE_HANDOFF"),
+                         "requires native two-pass rebuild and matching Linux source handoff")
+    def test_installed_profile(self):
+        root = self.profile()
+        launcher = root / driver.LAUNCHER
+        info = json.loads(subprocess.check_output([launcher, "--check"], cwd=self.work, timeout=60))
+        self.assertEqual(info["scope"], "std::os::darwin")
+        self.assertFalse(info["proved"])
+        before = {path: path.stat().st_mtime_ns for path in (root / "lib").iterdir()}
+        # No compatibility crate is imported by either installed build.
+        for name in ("who", "profile"):
+            program = self.work / name
+            source = self.work / (name + ".rt")
+            shutil.copyfile(HERE / "examples" / source.name, source)
+            subprocess.run([launcher, source, "-o", program], check=True,
+                           cwd=self.work, timeout=1800)
+            self.check_identity(program, child=name == "profile")
+        self.assertEqual(before, {path: path.stat().st_mtime_ns for path in (root / "lib").iterdir()})
+        self.assertEqual(driver.verify(root), info)
+        print("PASS N07 relocated std::os::darwin reused with two native applications")
 
 
 if __name__ == "__main__":

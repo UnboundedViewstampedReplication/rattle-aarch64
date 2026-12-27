@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build a standalone .rt app with two experimental Darwin process operations."""
+"""Install a private std::os::darwin profile or build a compatibility application."""
 import argparse
 import json
 import os
@@ -17,6 +17,7 @@ sys.path[:0] = [str(MAC / "rebuild"), str(MAC / "inspect")]
 import inputs
 import show
 from inputs import build, handoff
+import driver
 
 DEPS = ("core", "std", "base", "encoding", "limits", "object", "pool", "a64_assembler",
         "runtime", "link_versions", "link_prune", "codegen", "cli")
@@ -63,8 +64,7 @@ def capable(prefix, folder):
         if graph[name]["source"] != f"compiler/backend/aarch64/{module}/src/lib.rt":
             raise ValueError(f"expected AArch64 {name} in the Linux handoff")
     std = stage / "sources/library/std/src"
-    if (std / "darwin_process.rt").exists() or "mod darwin_process" in (std / "lib.rt").read_text():
-        raise ValueError("std already declares darwin_process")
+    check_namespace(std)
     for path in (std / "ffi/c_string.rt", std / "os/linux.rt"):
         if not path.is_file():
             raise ValueError(f"missing std module {path.name}")
@@ -73,32 +73,92 @@ def capable(prefix, folder):
     return compiler, objects, libraries, std, graph["std"]["deps"]
 
 
+def check_namespace(std):
+    os_module = (std / "os.rt").read_text()
+    if not re.search(r"^pub mod linux;$", os_module, re.M):
+        raise ValueError("expected std::os::linux in the handoff")
+    if (re.search(r"\bmod\s+darwin\b", os_module)
+            or any(os.path.lexists(std / name) for name in ("os/darwin.rt", "os/darwin"))):
+        raise ValueError("std already declares darwin")
+
+
 def stage_sources(std, work):
-    # A new crate cannot declare system calls. Build a private copy of std,
-    # leaving its existing modules, the checkout and all input artifacts alone.
+    # Only the private std copy may declare these named operations. The
+    # compatibility crate reexports the same functions, with no second body.
+    check_namespace(std)
     dest = work / "std"
     shutil.copytree(std, dest)
-    with (dest / "lib.rt").open("a") as out:
-        out.write("\npub mod darwin_process;\n")
-    shutil.copyfile(HERE / "process.rt", dest / "darwin_process.rt")
+    with (dest / "os.rt").open("a") as out:
+        out.write("\n// Modified for the private Apple Silicon profile.\npub mod darwin;\n")
+    module = dest / "os/darwin.rt"
+    module.parent.mkdir(exist_ok=True)
+    identity = (HERE / "library/lib.rt").read_text()
+    if identity.count("use std::os::linux;") != 1 or identity.count("#[unconfined]") != 6:
+        raise ValueError("unexpected identity module")
+    # std has #![total]. The underlying identity functions are partial.
+    identity = identity.replace("use std::os::linux;", "use crate::os::linux;")
+    identity = identity.replace("#[unconfined]", "#[partial]\n#[unconfined]")
+    identity_dir = module.with_suffix("")
+    identity_dir.mkdir()
+    (identity_dir / "identity.rt").write_text(identity)
+    names = "getpid, getppid, getuid, geteuid, getgid, getegid"
+    with module.open("x") as out:
+        out.write((HERE / "process.rt").read_text())
+        out.write("\nmod identity;\npub use identity::{" + names + "};\n")
     library = work / "darwin"
     library.mkdir()
-    with (library / "lib.rt").open("x") as out:
-        out.write((HERE / "library/lib.rt").read_text())
-        out.write("\npub use std::darwin_process::{run, Status};\n")
+    (library / "lib.rt").write_text("pub use std::os::darwin::{" + names + ", run, Status};\n")
 
 
-def compile_crate(compiler, workspace, name, source, deps):
-    flags = []
-    for dep in deps:
-        flags.extend(["--interface", workspace / f"{dep}.interface",
-                      "--codegen-interface", workspace / f"{dep}.codegen-interface"])
-    for kind in build.KINDS:
-        mode = ["--baseline"] if kind == "object" else []
-        out = workspace / f"{name}.{kind}"
-        build.run(compiler, kind, "--library-crates", build.LIBS, "--crate-name", name,
-                  "--output", out, *flags, *mode, source.name, cwd=source.parent)
-        handoff.digest(out)
+def install_profile(prefix, folder, dest):
+    if os.path.lexists(dest):
+        raise ValueError(f"choose a new profile directory: {dest}")
+    if any(p == dest.resolve() or p in dest.resolve().parents for p in (prefix, folder)):
+        raise ValueError("install outside the rebuild prefix and handoff")
+    compiler, objects, libraries, std, deps = capable(prefix, folder)
+    inputs_sha = handoff.digest(folder / "rebuild/manifest.json")
+    handoff_sha = handoff.digest(folder / "SHA256SUMS")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        work = Path(tmp).resolve()
+        root = work / "profile"
+        workspace = root / "lib"
+        workspace.mkdir(parents=True)
+        (root / "bin").mkdir()
+        print("Building the separate Darwin linker", flush=True)
+        helper = show.compile_one(compiler, objects, "darwin_link", HERE / "link.rt", DEPS, work)
+        linker = show.link(compiler, [*libraries, helper], "darwin_link", work)
+        shutil.copy(compiler, root / driver.COMPILER)
+        shutil.copy(linker, root / driver.LINKER)
+        shutil.copy(HERE / "rattle-darwin", root / driver.LAUNCHER)
+        for name in (driver.COMPILER, driver.LINKER, driver.LAUNCHER):
+            (root / name).chmod(0o755)
+        for name in driver.SUPPORT:
+            target = root / "libexec" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(MAC.parent / name, target)
+        stage_sources(std, work)
+        for name in build.LIB_FILES:
+            if not name.startswith("std."):
+                shutil.copyfile(objects / name, workspace / name)
+        print("Compiling private std::os::darwin and compatibility crate", flush=True)
+        driver.compile_crate(compiler, workspace, "std", work / "std/lib.rt",
+                             [workspace / dep for dep in deps])
+        driver.compile_crate(compiler, workspace, "darwin", work / "darwin/lib.rt",
+                             [workspace / "core", workspace / "std"])
+        if (handoff.digest(folder / "rebuild/manifest.json") != inputs_sha or
+                handoff.digest(folder / "SHA256SUMS") != handoff_sha or
+                handoff.digest(root / driver.COMPILER) != handoff.digest(compiler)):
+            raise ValueError("Darwin installation inputs changed")
+        capable(prefix, folder)
+        report = {"scope": driver.SCOPE, "format": 1, "proved": False,
+                  "inputs_sha256": inputs_sha, "handoff_sha256": handoff_sha,
+                  "files_sha256": driver.inventory(root)}
+        (root / driver.MANIFEST).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        driver.verify(root)
+        build.run(root / driver.LAUNCHER, "--check", cwd=work, stdout=subprocess.PIPE)
+        driver.package.publish(root, dest)
+    print(f"Installed {dest / driver.LAUNCHER}", flush=True)
 
 
 def compile_program(prefix, folder, source, dest):
@@ -106,30 +166,10 @@ def compile_program(prefix, folder, source, dest):
         raise ValueError("expected a standalone Rattle .rt application")
     if os.path.lexists(dest):
         raise ValueError(f"choose a new output file: {dest}")
-    compiler, objects, libraries, std, deps = capable(prefix, folder)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        work = Path(tmp).resolve()
-        print("Building the separate Darwin linker", flush=True)
-        helper = show.compile_one(compiler, objects, "darwin_link", HERE / "link.rt", DEPS, work)
-        linker = show.link(compiler, [*libraries, helper], "darwin_link", work)
-        stage_sources(std, work)
-        workspace = work / "library"
-        workspace.mkdir()
-        for name in build.LIB_FILES:
-            if not name.startswith("std."):
-                shutil.copyfile(objects / name, workspace / name)
-        print("Compiling private std and Darwin APIs", flush=True)
-        compile_crate(compiler, workspace, "std", work / "std/lib.rt", deps)
-        compile_crate(compiler, workspace, "darwin", work / "darwin/lib.rt", ("core", "std"))
-        app = work / "app"
-        app.mkdir()
-        shutil.copyfile(source, app / "main.rt")
-        compile_crate(compiler, workspace, "app", app / "main.rt", ("core", "std", "darwin"))
-        image = work / "app.s"
-        objects = [workspace / f"{name}.object" for name in [*build.LIBS.split(","), "darwin", "app"]]
-        build.run(linker, image, *objects, cwd=work)
-        build.link(image, work / "program")
-        os.link(work / "program", dest)
+        profile = Path(tmp).resolve() / "profile"
+        install_profile(prefix, folder, profile)
+        driver.compile_program(profile, source, dest, legacy=True)
 
 
 def main():
@@ -138,11 +178,17 @@ def main():
     parser.add_argument("handoff", type=Path, help="matching Linux handoff including rebuild/")
     parser.add_argument("source", type=Path, nargs="?")
     parser.add_argument("-o", "--output", type=Path)
-    parser.add_argument("--check", action="store_true", help="verify prerequisites only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify prerequisites only")
+    mode.add_argument("--install", type=Path, help="install a reusable Darwin profile")
     args = parser.parse_args()
     try:
         prefix, folder = args.prefix.resolve(strict=True), args.handoff.resolve(strict=True)
-        if args.check:
+        if args.install:
+            if args.source or args.output:
+                parser.error("--install takes only the prefix, handoff and a new directory")
+            install_profile(prefix, folder, args.install.absolute())
+        elif args.check:
             if args.source or args.output:
                 parser.error("--check takes only the prefix and handoff")
             capable(prefix, folder)
