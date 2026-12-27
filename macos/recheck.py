@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Replay recorded Mac checks without treating missing jobs as successful."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import time
+
+import status
+
+ROOT = Path(__file__).resolve().parents[1]
+GATE = "rattle/compiler/backend/aarch64/macos"
+
+
+def checks(offline):
+    ids = "D10 N08 N09 N10 N12 N13 N14"
+    yield ids if offline else ids+" N11", f"{GATE}/test-runtime.py" + (" --offline" if offline else "")
+    yield "N05 N06 N15", "macos/test_macho.py"
+    yield "P13", "macos/test_validate.py"
+    yield "O01", "macos/test_compare.py"
+    yield "L14", "macos/live/test_mcp.py"
+    yield "L09 L12 L16", "macos/trace/test_trace.py"
+    yield "I10 I13", ("macos/python/test_python.py SignatureTests.test_offline_pip_source_installation "
+                      "FixtureTests.test_crash_timeout_panic_and_recovery")
+    yield "I04 I06 I07 I08 I09", "macos/ffi/test.py"
+
+
+def run(offline):
+    rows = {r["id"]: r for r in status.read("evidence.tsv")}
+    ids = {r["id"] for r in status.read("coverage.tsv")}
+    passed, failed, runs = set(), set(), []
+    for group, script in checks(offline):
+        keys = set(group.split())
+        if not keys.issubset(rows) or keys.intersection(passed | failed):
+            raise ValueError(f"review ledger mapping for {group}")
+        command = [sys.executable, "-B", *script.split()]
+        print(f"Running {group} with {script}", flush=True)
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(command, cwd=ROOT, timeout=360,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            output, code = proc.stdout, proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            output, code = exc.stdout or b"", 124
+        skipped = bool(re.search(rb"skipped=[1-9]", output))
+        if script.startswith(GATE):
+            # The offline option deliberately excludes N11 from the selection.
+            skipped |= any(f"PASS {key}".encode() not in output
+                           for key in keys if key != "N14") or b"PASS N09 N14" not in output
+        elif script == "macos/ffi/test.py":
+            skipped |= (output.count(b"PASS Rust callback panic containment") != 2 or
+                        b"PASS static ABI" not in output or b"PASS dlopen ABI" not in output)
+        else:
+            skipped |= not re.search(rb"Ran [1-9]\d* tests? in ", output) or b"\nOK\n" not in output
+        ok = code == 0 and not skipped
+        (passed if ok else failed).update(keys)
+        print(output.decode(errors="replace").strip(), flush=True)
+        runs.append({"ids": sorted(keys), "script": script, "passed": ok, "exit": code,
+                     "output_sha256": hashlib.sha256(output).hexdigest(),
+                     "elapsed_seconds": round(time.monotonic()-started, 3)})
+    return {"machine": platform.machine(), "macos": platform.mac_ver()[0],
+            "passed": sorted(passed), "failed_or_skipped": sorted(failed),
+            "recorded_elsewhere": sorted(set(rows) - passed - failed),
+            "open": sorted(ids - set(rows)), "runs": runs}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", action="store_true", help="omit loopback networking")
+    parser.add_argument("--json", type=Path, help="write a new evidence summary outside the checkout")
+    args = parser.parse_args()
+    if args.json and (args.json.exists() or args.json.is_symlink()):
+        parser.error("choose a new JSON path")
+    report = run(args.offline)
+    print(f'{len(report["passed"])}/80 passed here, '
+          f'{len(report["failed_or_skipped"])} selected checks failed or skipped')
+    print("Other recorded checks", *report["recorded_elsewhere"])
+    if args.json:
+        with args.json.open("x") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+    return int(bool(report["failed_or_skipped"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

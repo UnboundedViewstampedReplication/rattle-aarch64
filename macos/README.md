@@ -11,6 +11,9 @@ standalone baseline path. Its Linux stage builds a small compiler and a matching
 library. The Mac stage must pass a native compilation test before installation.
 That compiler does not include the prover or optimizers.
 
+[Follow the installation and contract lesson](tutorial/README.md) to start with
+a two-input program. Its proof steps require the full Linux toolchain.
+
 ## First program
 
 From the checkout root on Apple Silicon with macOS 15 or newer, Python 3 and
@@ -165,3 +168,16 @@ that requires a separate linker and a rebuilt compiler. The [native AnTT
 checker](proofs/README.md) has its own build and negative controls. Replaying a
 Linux ARM64 theorem still requires matching proof inputs from Linux. It does
 not certify a Mac program.
+
+## Recheck the recorded results
+
+```sh
+python3 -B macos/recheck.py --json /tmp/rattle-checks.json
+```
+
+Choose a new report path. Use `--offline` if local socket binding is unavailable.
+The script runs the local Mac tests, prints the output and records test groups,
+return codes, timings and digests. A missing test or detected skip fails its
+group. Browser and publication checks are separate. See the [WebAssembly
+workflow](../.github/workflows/wasm.yml) and the [published
+walkthrough](walkthrough/README.md). The ledger is never updated automatically.
