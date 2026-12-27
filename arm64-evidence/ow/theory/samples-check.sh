@@ -6,6 +6,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 antt=$(realpath "${ANTT:?set ANTT to a built Linux antt executable}")
 out=${1:?pass a fresh output directory}
+case ${2:-samples} in
+    samples) parts=(finite graph samples); modules=(Pins Samples); prefix=OW ;;
+    allowed) parts=(allowed); modules=(Allowed ARMDerived); prefix=ARM ;;
+    *) echo 'expected samples or allowed' >&2; exit 2 ;;
+esac
 mkdir "$out"
 out=$(realpath "$out")
 work=$(mktemp -d)
@@ -23,11 +28,16 @@ mkdir "$ANTT_CACHE_DIR"
 bash bootstrap/mounts/generate.sh >"$out/generate.log" 2>&1
 python3 compiler/backend/aarch64/model/a64-linux/generate.py ../model >>"$out/generate.log" 2>&1
 bash "$here/view.sh" >"$out/view.log" 2>&1
-for part in finite graph samples; do bash "$here/$part.sh"; done
+for part in "${parts[@]}"; do bash "$here/$part.sh"; done
 python3 -I bootstrap/aarch64/mini/onelib.py >>"$out/view.log" 2>&1
 "$antt" --version | tee "$out/check.log"
-sha256sum "$antt" bootstrap/proof/src/{Pins,Samples,OW*}.antt | tee -a "$out/check.log"
-for file in Pins Samples; do
+sha256sum "$antt" bootstrap/proof/src/"${modules[0]}".antt bootstrap/proof/src/"$prefix"*.antt | tee -a "$out/check.log"
+if [[ $prefix == OW ]]; then
+    sha256sum bootstrap/proof/src/Samples.antt | tee -a "$out/check.log"
+else
+    (cd "$here"; sha256sum Written.inc allowed.sh) | tee -a "$out/check.log"
+fi
+for file in "${modules[@]}"; do
     "$antt" check --step-limit 400000000000 --memory-limit 11GiB -j "${JOBS:-7}" --no-cache \
         "bootstrap/proof/src/$file.antt" 2>&1 | tee -a "$out/check.log"
     grep -Eq "$file.antt: [1-9][0-9]* declaration.* 0 rejected, 0 with holes" "$out/check.log"
