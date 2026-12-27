@@ -6,7 +6,9 @@
 
 The program follows macos/live.py's protocol (action in argv, JSON state on
 stdin, next state on stdout). Its "view" action prints the page as JSON:
-{"elements":[{"kind":"text","text":..},{"kind":"button","label":..,"action":..}]}.
+{"elements":[{"kind":"text"|"button","text":..,"action":..}]}. An element may also
+say where it was made, as demo/page/lib.rt does: "at" (file, line, column) and
+"chain". The server keeps the source of every version it built and shows that.
 The printed URL carries this run's owner token. Trusted programs only.
 """
 import argparse
@@ -49,12 +51,45 @@ class App:
                 digest = live.fingerprint(self.source)
                 if digest == seen and digest != attempted:
                     attempted = digest
+                    texts = self.sources()
                     live.build(self.arguments("build"), digest)
+                    self.record(digest, texts)
                     self.problem = None
                 seen = digest
             except live.ERRORS as error:
                 self.problem = str(error)
             self.stop.wait(0.3)
+
+    def sources(self):
+        """The text of every file that goes into a build, by its path in the project."""
+        root = self.source.parent
+        return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+                for p in sorted(root.rglob("*"))
+                if p.suffix in (".rt", ".rs", ".crates") and p.is_file()}
+
+    def database_rows(self, query, values=()):
+        with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS sources "
+                       "(digest TEXT, path TEXT, text TEXT, PRIMARY KEY(digest,path))")
+            return db.execute(query, values).fetchall()
+
+    def record(self, digest, texts):
+        for path, text in texts.items():
+            self.database_rows("INSERT OR REPLACE INTO sources VALUES (?,?,?)", (digest, path, text))
+
+    def source_at(self, version, path, line):
+        """The line of the source that the given version was built from."""
+        rows = self.database_rows(
+            "SELECT s.text FROM sources s JOIN versions v ON v.digest=s.digest "
+            "WHERE v.id=? AND s.path=?", (version, path))
+        if not rows:
+            raise ValueError("no source recorded for that file and version")
+        lines = rows[0][0].splitlines()
+        if not isinstance(line, int) or not 1 <= line <= len(lines):
+            raise ValueError("no such line in the recorded source")
+        current = self.source.parent / path  # The path is one that was recorded.
+        edited = not current.is_file() or current.read_text(encoding="utf-8") != rows[0][0]
+        return {"file": path, "line": line, "text": lines[line - 1], "edited": edited}
 
     def snapshot(self):
         """The active version, its state and the view it draws of that state."""
@@ -65,11 +100,10 @@ class App:
                 "state": status["state"], "view": view, "problem": self.problem}
 
     def program(self, version):
-        with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db:
-            row = db.execute("SELECT program FROM versions WHERE id=?", (version,)).fetchone()
-        if row is None:
+        rows = self.database_rows("SELECT program FROM versions WHERE id=?", (version,))
+        if not rows:
             raise ValueError("that version is gone, reload")
-        return row[0]
+        return rows[0][0]
 
     def action(self, name):
         if not isinstance(name, str) or not name.isidentifier() or name in ("view", "migrate"):
@@ -153,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.command, self.path) == ("POST", "/api/action"):
             app.action(body["action"])
             return self.reply(200, app.snapshot())
+        if (self.command, self.path) == ("POST", "/api/source"):
+            return self.reply(200, app.source_at(body["version"], body["file"], body["line"]))
         self.reply(404, {"error": "no such page"})
 
 

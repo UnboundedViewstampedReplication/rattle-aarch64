@@ -114,7 +114,8 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
                 raise ValueError("manifest changed during snapshot")
         # The kit's own linker takes the compiler's executable, so no Apple tool runs.
         linker = prefix / "bin/rattle-native"
-        native = not (emit_asm or apple_link) and linker.is_file()
+        # Kits up to 0.3.2 have a linker that only takes source.
+        native = not (emit_asm or apple_link) and linker.is_file() and b"--image" in linker.read_bytes()
         if native:
             image = work / "image.elf"
         compile_project(compiler, library, source, work, image, linux=native, cache=cache)

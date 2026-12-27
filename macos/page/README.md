@@ -18,6 +18,20 @@ the token.
 sample, clicks and reloads in headless Chrome with a fresh profile, edits the
 source, and checks that another origin, host or token is refused.
 
+## Where an element came from
+
+[demo/](demo) is a program in three crates. `page` builds the elements, `widgets`
+is a component library and `main.rt` uses both. `text!` and `button!` record
+file, line and column, `within!` the chain of calls, and `unmarked` nothing,
+which the page reports as such. The "source" button shows those lines from the
+source that the running version was built from. `release.crates` takes
+`page/release.rt` instead: the same program with no marks in its output or binary.
+
+`python3 -B macos/page/test_marks.py` checks locations and chains of elements
+from two crates, the release build, and the page.
+
+Marks are made by these macros only. Code that builds elements another way has none.
+
 Limits: one owner and trusted programs only. The token is in the URL, so anyone
 who can read this user's screen or browser history during the run has it. Other
 processes of the same user can read the database. The build is unproved.
