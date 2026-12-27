@@ -50,6 +50,36 @@ installed SDK while compiling. Add a row there for a new Darwin function, field 
 [What each call does to registers and stacks](../../../../../macos/frames/README.md) is measured
 separately. All are kept, except that a new thread doesn't get its parent's vector registers.
 
+## Calls on lists of buffers
+
+`readv`, `writev`, `preadv`, `pwritev`, `sendmsg` and `recvmsg`. What MIR
+may pass them, and which bytes they may read and fill, is the Linux host
+model: [Vectored.antt](../../../../logic/linux/calls/src/Vectored.antt) and
+[Messages.antt](../../../../logic/linux/calls/src/Messages.antt). A list has
+at most 1024 entries of 16 bytes, no filled buffer overlaps the list or the
+message's header, and the header is 56 bytes without control data. On a Mac
+the shim answers as follows. [test-io.c](test-io.c) and
+[test-net.c](test-net.c) check each line.
+
+| Condition | `readv`, `writev`, `preadv`, `pwritev` | `sendmsg`, `recvmsg` |
+| --- | --- | --- |
+| Success | the bytes moved, short at the end of a file | the bytes moved |
+| Descriptor not open, or not for this direction | -9, also for an empty list | -9 |
+| Position on a pipe | -29 | |
+| More than 1024 entries | -22 | -90 |
+| Negative offset | -22 | |
+| No list or header, or a buffer that can't be accessed | -14 | -14 |
+| Control data | | -95 |
+
+`recvmsg` writes what Linux writes of the header: the name's size where the
+header has a name, the control data's size and the message's flags. It reads
+the header once, at the start. So the other bytes, those of the first 48 too,
+keep what they have, and a header whose first 8 bytes can't be written is
+accepted. A change that another thread makes to the header during the call
+doesn't reach the call. This is checked by tests, not proved: what the Mac's
+kernel does with the buffers, how much it moves and which bytes arrive are
+trusted. `pread` isn't covered.
+
 ## Limits
 
 Only use trusted programs. The shim trusts guest pointers. Unknown system calls stop

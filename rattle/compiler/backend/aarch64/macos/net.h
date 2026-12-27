@@ -243,11 +243,14 @@ static int64_t rat_net_message(const uint64_t *x) {
     ssize_t r = recvmsg((int)x[0], &msg, flags);
     if (r < 0) return fail();
     if (h[0]) rat_net_name((void *)h[0], &h[1], &addr, msg.msg_namelen);
-    else h[1] = 0;
     int f = msg.msg_flags;
     h[6] = ((f & MSG_OOB) ? 1 : 0) | ((f & MSG_CTRUNC) ? 8 : 0) |
            ((f & MSG_TRUNC) ? 32 : 0) | ((f & MSG_EOR) ? 128 : 0);
-    memcpy((void *)x[1], h, sizeof h);
+    /* Only what Linux writes: the name's size where there's a name, the control data's size and the
+       message's flags. The rest of the header is never written. */
+    if (h[0]) memcpy((char *)x[1] + 8, &h[1], 4);
+    memcpy((char *)x[1] + 40, &h[5], 8);
+    memcpy((char *)x[1] + 48, &h[6], 4);
     return r;
 }
 

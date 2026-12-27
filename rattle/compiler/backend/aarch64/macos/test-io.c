@@ -103,7 +103,47 @@ static void test_file(void) {
     CHECK(close(fd) == 0);
 }
 
+/* writev, readv, pwritev and preadv: what each accepts, what it refuses and what that leaves. */
+static void test_lists(void) {
+    char name[] = "/private/tmp/rat-lists.XXXXXX";
+    int fd = mkstemp(name);
+    CHECK(fd >= 0);
+    int read_only = open(name, O_RDONLY), write_only = open(name, O_WRONLY), p[2];
+    CHECK(unlink(name) == 0 && read_only >= 0 && write_only >= 0 && pipe(p) == 0);
+    char a[] = "ab", b[] = "cde", into[8] = {0};
+    struct iovec src[] = { {a, 2}, {b, 3} }, dst[] = { {into, 1}, {into + 1, 7} };
+    struct iovec nowhere[] = { {(void *)1, 4} };
+    /* Success: the whole list in its order, a short count at the end, nothing from an empty list. */
+    CHECK(CALL(66, fd, PTR(src), 2) == 5 && lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(CALL(65, fd, PTR(dst), 2) == 5 && !memcmp(into, "abcde", 6));
+    CHECK(CALL(65, fd, PTR(dst), 2) == 0);
+    CHECK(CALL(70, fd, PTR(src), 2, 5) == 5 && lseek(fd, 0, SEEK_CUR) == 5);
+    CHECK(CALL(69, fd, PTR(dst), 2, 8) == 2 && CALL(69, fd, PTR(dst), 2, 10) == 0);
+    CHECK(CALL(65, fd, 0, 0) == 0 && CALL(66, fd, 0, 0) == 0);
+    /* The descriptor: not open, or not open this way, also for an empty list. */
+    CHECK(CALL(65, -1, PTR(dst), 2) == -9 && CALL(66, -1, PTR(src), 2) == -9);
+    CHECK(CALL(69, -1, PTR(dst), 2, 0) == -9 && CALL(70, -1, PTR(src), 2, 0) == -9);
+    CHECK(CALL(65, write_only, PTR(dst), 2) == -9 && CALL(66, read_only, PTR(src), 2) == -9);
+    CHECK(CALL(65, write_only, 0, 0) == -9 && CALL(66, read_only, 0, 0) == -9);
+    /* A pipe has no positions. */
+    CHECK(CALL(69, p[0], PTR(dst), 2, 0) == -29 && CALL(70, p[1], PTR(src), 2, 0) == -29);
+    /* The length: at most 1024 entries, and an offset that isn't negative. */
+    CHECK(CALL(65, fd, PTR(dst), 1025) == -22 && CALL(66, fd, PTR(src), 1025) == -22);
+    CHECK(CALL(69, fd, PTR(dst), 2, -1) == -22 && CALL(70, fd, PTR(src), 2, -1) == -22);
+    /* Access: a missing list, and a buffer that can't be read or written. */
+    CHECK(CALL(65, fd, 0, 1) == -14 && CALL(66, fd, 0, 1) == -14);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(CALL(65, fd, PTR(nowhere), 1) == -14 && CALL(66, fd, PTR(nowhere), 1) == -14);
+    CHECK(CALL(69, fd, PTR(nowhere), 1, 0) == -14 && CALL(70, fd, PTR(nowhere), 1, 0) == -14);
+    close(p[0]);
+    close(p[1]);
+    close(read_only);
+    close(write_only);
+    close(fd);
+}
+
 int main(void) {
+    test_lists();
     test_pipe();
     test_file();
     struct timespec t = {0, 1000000}, bad = {0, 1000000000};
