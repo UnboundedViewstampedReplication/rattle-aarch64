@@ -143,3 +143,14 @@ assembly fixtures and checks rejection of a single changed instruction.
 * [Rebuild the bootstrap on a Mac](rebuild/README.md) with additional generated
   source inputs from Linux. This tests the smaller baseline compiler. It does
   not build the full CLI or its proof engine.
+
+* [Try the WebAssembly example](web/README.md) using a small pure integer
+  subset of Rust-dialect source.
+* [Check native builds](checks/README.md) against clean, cached and watched
+  results and Rust. [Inspect MIR and instructions](inspect/README.md) after
+  a complete bootstrap rebuild.
+* [Look up a native address or compare two traces](trace/README.md).
+  The sample records explicit C markers and uses Apple debug information.
+  Rattle function associations need a source name supplied by the user.
+* [Run restricted trials and queue proof checks](trials/README.md). Live
+  update commands outside this separate tool still require trusted programs.

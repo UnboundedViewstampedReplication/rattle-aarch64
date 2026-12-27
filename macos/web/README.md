@@ -1,0 +1,25 @@
+# Bit loom
+
+Open `index.html` in a browser with WebAssembly enabled. No server, npm
+dependencies or network connection are required. Edit the expression in
+`pattern`, compile, and choose a row. The slider picks the input and every
+square shows one bit of the result. The first example gives 4128831 for 42.
+The download link saves the actual WebAssembly binary.
+
+The independent JavaScript compiler accepts one pure Rust-dialect function
+called `pattern` taking and returning a `u32`. It emits a module with one
+export and no imports. It handles integer bit operations, fixed shifts,
+wrapping addition, subtraction and multiplication, and rotations. It rejects
+ordinary addition, loops, memory, imports and contracts. This is a separate
+experiment with a small subset of source syntax. It does not use the ARM64
+compiler, implement its full diagnostics or establish any proof.
+
+Test with Node.js 20 or later and Rust with the 2024 edition.
+
+```sh
+node macos/web/test.js
+```
+
+The check compares 469 results with separately compiled Rust functions,
+including the three examples, and checks ten unsupported inputs. The
+[workflow](../../.github/workflows/wasm.yml) also runs the page in Chrome.
