@@ -115,3 +115,6 @@ versions. This tests version selection and the linked commands without
 requiring two different compiler builds. The host Homebrew installation is
 left alone. The runner must allow Homebrew to create a local Unix socket.
 Omit `--brew` to check offline installation and formula generation only.
+
+On macOS 15, building a program also needs LLVM's Darwin LLD, available in
+the stable Rust toolchain installed by rustup. See [linker selection](../README.md).

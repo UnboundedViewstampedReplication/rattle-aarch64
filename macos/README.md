@@ -108,3 +108,9 @@ assembly guests.
 [Package or reinstall a native bootstrap](package/README.md) using an already
 verified compiler and its matching handoff. This checkout includes the tools
 for preparing a formula. It does not ship a compiler archive or a tap.
+
+On macOS 15 the image driver defaults to LLD after the Apple-linked test
+program was killed at launch on a 15.8.3 runner. Other versions default to
+Apple's linker. Set `RATTLE_LINKER=lld` or `RATTLE_LINKER=apple` to select
+one explicitly. This applies to programs built from source or from emitted
+assembly and to the offline package.

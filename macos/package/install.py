@@ -19,7 +19,7 @@ ROOT = "rattle-bootstrap"
 COMPILER = "bin/rattle-bootstrap"
 LAUNCHER = "bin/rattle-mac"
 RUNTIME = "rattle/compiler/backend/aarch64/macos"
-SUPPORT = ("macos/bootstrap/build.py", "macos/bootstrap/cache.py", "macos/cross.py", *(
+SUPPORT = ("macos/bootstrap/build.py", "macos/bootstrap/cache.py", "macos/cross.py", "macos/macho.py", *(
     f"{RUNTIME}/{name}" for name in ("gate.s", "link.sh", "shim.c", "linux-error.h",
                                     "fs.h", "io.h", "signals.h", "net.h", "process.h")))
 LIBRARY = tuple(f"lib/{name}.{kind}"

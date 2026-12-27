@@ -17,7 +17,9 @@ nothing at any `svc`.
 
 ## What runs
 
-The shim translates calls from the Linux ARM64 runtime. Supported operations include
+The gate calls six libSystem functions directly on the host stack. They
+return process, parent process, real and effective user and group IDs. The
+shim handles the other supported operations, including
 
 - File and directory access, metadata, links, offsets, locks and timestamps
 - Pipes, descriptor flags, vectored I/O, poll and select
@@ -32,8 +34,9 @@ newer, Python 3 and Xcode command line tools.
 python3 test-runtime.py
 ```
 
-The tests call the translation functions with Linux register values. A separate
-assembly program exercises the actual thread and synchronization gate. The network
+The tests call the translation functions with Linux register values. Assembly guests
+exercise thread creation, synchronization, process launch and status. Another
+compares six IDs with the host and checks register and flag preservation. The network
 tests need local socket binding. Use `--offline` to skip that suite explicitly.
 Changing the deployment target tests the executable header. It does not emulate
 a different operating system.

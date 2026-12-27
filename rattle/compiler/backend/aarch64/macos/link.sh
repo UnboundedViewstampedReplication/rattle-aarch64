@@ -2,11 +2,29 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 #
+# Modified to select the LLVM linker on macOS 15.
 # link.sh IMAGE.s OUTPUT: on a Mac, makes the executable of what `--target aarch64-macos` wrote.
 # No theorem covers this file.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 flags=$(sed -n 's|^// link:||p' "$1")
+# On macOS 15 a signed image with explicit segment addresses can be
+# killed on launch. Use relative segment placement there. Keep assembly
+# controls without a guest image and the planted failure on the old path.
+if [ -n "$flags" ] && [ -z "${PLANT:-}" ]; then
+    linker=${RATTLE_LINKER:-auto}
+    if [ "$linker" = auto ]; then
+        case $(sw_vers -productVersion) in
+            15.*) linker=lld ;;
+            *) linker=apple ;;
+        esac
+    fi
+    case $linker in
+        lld) exec python3 -B "$here/../../../../../macos/macho.py" "$1" -o "$2" ;;
+        apple) ;;
+        *) echo "RATTLE_LINKER must be auto, lld or apple" >&2; exit 1 ;;
+    esac
+fi
 # PLANT=1 makes the shim lose the last byte of each write, for compare.sh.
 # The new linker crashes as it writes the compact unwind table of this image.
 xcrun clang -arch arm64 -O1 -Wall ${PLANT:+-DPLANT_WRITE} "$here/shim.c" "$here/gate.s" \

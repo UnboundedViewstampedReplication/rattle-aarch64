@@ -1,6 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
+// Modified for the ARM64 port to call libSystem identity functions directly.
+
 // A system call's stub has put the thread's frame in x16, saved x0 there, and put where to go on in
 // the frame. x16 and x17 are scratch at every call site (PORT.md, Registers). Linux keeps every other
 // register but x0, and the flags and vector registers, so this keeps all of them around the C call.
@@ -50,8 +52,45 @@ _rat_gate:
     ldr x17, [x16, #672]
     mov sp, x17
     mov x19, x16
+    // Identity queries have matching semantics and no errno path.
+    // Use the host stack and preserve every guest register and the flags.
+    cmp x8, #172
+    b.eq L_pid
+    cmp x8, #173
+    b.eq L_ppid
+    cmp x8, #174
+    b.eq L_uid
+    cmp x8, #175
+    b.eq L_euid
+    cmp x8, #176
+    b.eq L_gid
+    cmp x8, #177
+    b.eq L_egid
     mov x0, x16
     bl _rat_linux_call
+    b L_restore
+L_pid:
+    bl _getpid
+    b L_identity
+L_ppid:
+    bl _getppid
+    b L_identity
+L_uid:
+    bl _getuid
+    b L_identity
+L_euid:
+    bl _geteuid
+    b L_identity
+L_gid:
+    bl _getgid
+    b L_identity
+L_egid:
+    bl _getegid
+L_identity:
+    // Only the low 32 bits of Apple's return value are defined here.
+    mov w0, w0
+    str x0, [x19]
+L_restore:
     mov x16, x19
     ldr x19, [x16, #688]
     add x17, x16, #160

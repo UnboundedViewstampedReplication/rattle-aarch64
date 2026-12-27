@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -41,6 +42,17 @@ def main():
         run("sh", "link.sh", "test-process.s", exe)
         run(exe)
         print("PASS N10 spawn and wait through the Darwin gate")
+        run("sh", "link.sh", "test-system.s", exe)
+        with subprocess.Popen([exe], stdout=subprocess.PIPE) as guest:
+            try:
+                payload, _ = guest.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                guest.kill()
+                raise
+            expected = (guest.pid, os.getpid(), os.getuid(), os.geteuid(), os.getgid(), os.getegid())
+            if guest.returncode or payload != struct.pack("<6Q", *expected):
+                raise SystemExit("libSystem identity results differ from the host")
+        print("PASS N08 direct libSystem identity calls and preserved guest registers")
         # This tests the minos field. Execution is on this host's actual OS.
         host = int(platform.mac_ver()[0].split(".")[0])
         if host < 15:

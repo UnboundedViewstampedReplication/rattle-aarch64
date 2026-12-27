@@ -159,12 +159,6 @@ void rat_linux_call(struct frame *f) {
     case 63: r = rat_read((int)x[0], (void *)x[1], x[2]); break;
     case 74: r = rat_signal_call(x); break;
     case 101: r = result(nanosleep((void *)x[0], (void *)x[1])); break;
-    case 172: r = getpid(); break;
-    case 173: r = getppid(); break;
-    case 174: r = getuid(); break;
-    case 175: r = geteuid(); break;
-    case 176: r = getgid(); break;
-    case 177: r = getegid(); break;
     case 278: { /* getrandom, including std's hash seeds */
         if (x[2] & ~3ull) { r = -22; break; }
         size_t n = x[1] < 256 ? x[1] : 256;
