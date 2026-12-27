@@ -90,3 +90,27 @@ character and string computations are trusted. Imported warnings remain
 visible in the summary. Negative controls require the named type errors
 and may reuse proof dependencies. This source replay checks a general
 implication. It does not recompile the historical cat verdict.
+
+## OW19. From source to a checked file
+
+After the [Linux bootstrap](../../../ARM64.md#build-the-compiler-and-run-hello),
+use one fresh output directory per invocation, outside the checkout.
+
+```sh
+python3 -B arm64-evidence/ow/theory/program.py cat /tmp/small-cat --kernel proved
+python3 -B arm64-evidence/ow/theory/program.py ended /tmp/small-ended
+```
+
+[program.py](program.py) invokes the existing [MIR and image builder](../../../rattle/bootstrap/aarch64/mini/run.sh)
+and [final proof](../../../rattle/bootstrap/aarch64/mini/final.sh) for the
+same source target. It links the named result into the output directory
+only after the kernel accepts the term, the verdict and term report no
+axioms, both hashes agree with the file and all three changes are refused.
+Treat intermediate files as unchecked. A resource failure, missing tool,
+unsupported target or failed control leaves logs where available and
+publishes no checked file. There is no Quick or baseline fallback.
+
+The receipt parser accepted the two archived cat kernel reports and the
+ended report and rejected a different digest for each. The missing
+compiler path stopped before publication. These tests did not bootstrap
+a new compiler or rerun those historical program proofs.
