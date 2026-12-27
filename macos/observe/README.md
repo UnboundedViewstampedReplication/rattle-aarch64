@@ -22,3 +22,15 @@ all at distinct addresses. It refuses `_memmove` added to the list, which has th
 Limits: the names are those of the built file, since no model in this repository names symbols.
 `dyld_stub_binder` belongs to the loader and is not resolved. Addresses hold for one run of one
 build of macOS.
+
+## syscalls
+
+The programs are meant to reach the kernel only through `libSystem`. This check builds four of
+them (`hello` and [threaded.rt](threaded.rt), each by the baseline and the quick compiler), reads
+every aligned word of their executable segments and fails on an `SVC` instruction. A word is read
+as a constant only in a section that doesn't hold instructions, such as `__TEXT,__const`. All four
+had no `SVC` word at all. The check flags a fixture with one real `svc` and the same word as a
+constant, and tells the two apart.
+
+Limits: the four files examined, not other programs or `libSystem` itself. A constant inside a code
+section, where Rattle keeps some of its data, would be reported as an instruction.

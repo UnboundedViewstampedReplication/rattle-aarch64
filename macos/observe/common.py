@@ -82,3 +82,17 @@ def sections(path):
 def imports(path):
     """The names the file takes from other libraries."""
     return sorted(set(run("nm", "-u", "-j", path).split()))
+
+
+def executable_segments(data):
+    """(name, file offset, size) of each segment of the file that is mapped executable."""
+    found, at = [], 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, at)
+        if command == 0x19 and struct.unpack_from("<I", data, at + 60)[0] & 4:
+            name = struct.unpack_from("<16s", data, at + 8)[0].rstrip(b"\0").decode()
+            offset, length = struct.unpack_from("<QQ", data, at + 40)
+            found.append((name, offset, length))
+        at += size
+    return found
+
