@@ -7,7 +7,9 @@ rattle/tests/first_programs that links no C or Rust library. A program matches w
 output are the ones that its BUILD file declares. It is refused when it can't be
 built, with the reason. Anything else is a wrong answer.
 
-usage: programs.py [--json FILE] [NAME-PART]...
+With --llvm the programs go through LLVM to a Mac executable instead.
+
+usage: programs.py [--llvm] [--json FILE] [NAME-PART]...
 
 With no NAME-PART it fails under 109 matches, and it checks first that a
 program with a changed expectation counts as wrong.
@@ -151,7 +153,7 @@ def made_by_rule(package, names, folder):
     return {name: paths.get(name, package / name) for name in names}
 
 
-def run(package, kwargs):
+def run(package, kwargs, backend="wasm"):
     title = f"{package.relative_to(RATTLE / 'tests')}:{kwargs['name']}"
     folder = pathlib.Path(tempfile.mkdtemp(prefix="rattle-program-"))
     try:
@@ -161,7 +163,7 @@ def run(package, kwargs):
         given, expected = (kwargs.get(k, "").lstrip(":") for k in ("input", "output"))
         paths = made_by_rule(package, [n for n in (given, expected) if n], folder)
         given = str(paths[given]) if given else None
-        job.write_text(json.dumps({"name": kwargs["name"].replace(".", "_"), "files": build.files, "input": given, "arguments": kwargs.get("arguments", [str(folder)]), "variables": kwargs.get("variables", {}), "output": str(folder / "stdout")}))
+        job.write_text(json.dumps({"backend": backend, "name": kwargs["name"].replace(".", "_"), "files": build.files, "input": given, "arguments": kwargs.get("arguments", [str(folder)]), "variables": kwargs.get("variables", {}), "output": str(folder / "stdout")}))
         ran = subprocess.run(["node", str(HERE / "run-program.mjs"), str(job)], capture_output=True, text=True, timeout=300, cwd=folder)
         if ran.returncode != 0 or not ran.stdout:
             return title, "wrong", f"the runner stopped: {ran.stderr.strip()[-300:]}"
@@ -189,19 +191,21 @@ def run(package, kwargs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", type=pathlib.Path)
+    parser.add_argument("--llvm", action="store_true")
     parser.add_argument("only", nargs="*")
     args = parser.parse_args()
+    backend = "llvm" if args.llvm else "wasm"
     chosen = [(p, k) for p, k in programs() if not args.only or any(o in f"{p}:{k['name']}" for o in args.only)]
     # The library's MIR is made once, before the programs share it.
     subprocess.run(["node", "-e", f"import({json.dumps(str(HERE / 'build.mjs'))}).then((m) => m.libraryFiles())"], check=True)
     if not args.only:
         package, kwargs = next((p, k) for p, k in chosen if p.name == "hello")
-        _, kind, why = run(package, kwargs | {"status": kwargs.get("status", 0) + 1})
+        _, kind, why = run(package, kwargs | {"status": kwargs.get("status", 0) + 1}, backend)
         print(f"control: `hello` with another declared status counts as {kind}: {why}")
         if kind != "wrong":
             return 1
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool:
-        results = list(pool.map(lambda pair: run(*pair), chosen))
+        results = list(pool.map(lambda pair: run(*pair, backend), chosen))
     count = collections.Counter(kind for _, kind, _ in results)
     for title, kind, why in results:
         if kind != "match":

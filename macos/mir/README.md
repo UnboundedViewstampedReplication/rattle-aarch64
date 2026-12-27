@@ -127,3 +127,17 @@ structs through a mutable slice and returns a struct. The sizes, alignments and
 field offsets that the native build prints are the ones this back end computes,
 and the whole output is the same. A wider slice changes two lines of it. This is
 a test of one program, not a proof.
+
+### A whole program with the standard library
+
+```sh
+node macos/mir/test-llvm-program.mjs
+python3 macos/mir/programs.py --llvm
+```
+
+The first builds [fixtures/generics.rt](fixtures/generics.rt), with a generic
+function at two types, trait calls, `Vec`, `BTreeMap`, `String` and formatting,
+and compares it with the native build. The second runs the compiler's 144 test
+programs through LLVM: 109 match, none is wrong, and 35 are refused by name (29
+with threads, 6 with system calls that runtime.c lacks). Measured on macOS 27.3
+with compiler 0.3.2 and Homebrew LLVM 23. These are tests, not a proof.

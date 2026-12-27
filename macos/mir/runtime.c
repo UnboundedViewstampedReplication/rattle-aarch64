@@ -4,6 +4,7 @@
 // numbers and layouts.
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +14,18 @@
 #include <time.h>
 #include <unistd.h>
 
-_Noreturn void mir_abort(int32_t kind) { (void)kind; __builtin_trap(); }
+// The native statuses: 132 for a panic, 133 for the other stops.
+_Noreturn void mir_abort(int32_t kind) { _exit(kind == 0 ? 132 : 133); }
+
+static void fault(int signal) { (void)signal; _exit(133); }
+// A fault, the stack's end included, stops like the native build does.
+static void catch_faults(void) {
+    stack_t own = {malloc(1 << 16), 1 << 16, 0};
+    sigaltstack(&own, 0);
+    struct sigaction action = {.sa_handler = fault, .sa_flags = SA_ONSTACK};
+    sigaction(SIGSEGV, &action, 0);
+    sigaction(SIGBUS, &action, 0);
+}
 
 int64_t mir_map(int64_t size) {
     void *at = mmap(0, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -101,6 +113,7 @@ extern char **environ;
 
 // The arguments, then the variables, as one run of strings, and their pointers.
 void mir_start(int argc, char **argv) {
+    catch_faults();
     size_t size = 0, variables = 0;
     while (environ[variables]) variables++;
     for (int i = 0; i < argc; i++) size += strlen(argv[i]) + 1;
