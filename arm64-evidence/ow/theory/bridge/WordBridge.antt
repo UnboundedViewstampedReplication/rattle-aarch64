@@ -1,0 +1,271 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A byte-level adapter from the production decoder, access classifier and
+-- state transitions to the finite Arm graph and the ordered buffer machine.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌%◌
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Atomic, AtomicOp, Barrier, Bits8, CompareSwap, Instruction, LoadAcquire, Register,
+    StoreRelease, X0, X1, X2, X3
+from Rattle.a64_model.specs.Registers use effective, read_zr, write_zr
+from Rattle.a64_model.specs.State use
+    Access, State, acquire, acquire_release, advance, fence, load_bytes, reads, release,
+    stepped, store_bytes, updates, writes
+from Rattle.a64_model.specs.Step use access_of, decode, exec
+use Rattle.a64_model.specs.Insn.Atomic as A
+use Rattle.a64_model.specs.Insn.Mem as M
+from RattleIntegers.Integer use pos
+from RattleMiniProof.Allowed use Strong, simulate
+from RattleMiniProof.ARMApart use strong
+from RattleMiniProof.ARMSuffices use
+    Config, Execution, Fits, Follows, IsAllowed, IsBytes, Op, Program, SameAs,
+    barrier, done_before, halt, load, loads_before, store, swap
+from native.Nat use mod-lt
+from native.Bool use eqb
+from Rattle.a64_model.specs.Base use stored
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, some, none, some-injective, none-ne-some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+pub data Kind : Type 0 where
+  taking giving : Register → Kind
+  modifying : AtomicOp → Register → Register → Kind
+  ordering : Kind
+
+abbrev pub base : Register → Address
+base b = record { base = b; offset = pos 0 }
+
+abbrev pub insn : Kind → Register → Instruction
+insn (taking t) b = LoadAcquire Bits8 t (base b)
+insn (giving t) b = StoreRelease Bits8 (base b) t
+insn (modifying op s t) b = Atomic op Bits8 s t (base b)
+insn ordering _ = Barrier
+
+abbrev pub access : Kind → ℕ → Access
+access (taking _) a = reads acquire a 1
+access (giving _) a = writes release a 1
+access (modifying _ _ _) a = updates acquire_release a 1
+access ordering _ = fence
+
+-- The old byte is an input. An unsuccessful CAS contributes no store.
+abbrev pub replacement : AtomicOp → Register → Register → State → ℕ → Option ℕ
+replacement op s t st old =
+    cond (A.does_write op 8 old (read_zr s st))
+      (some (A.combined op 8 old (read_zr s st) (read_zr t st) % 256)) none
+
+abbrev pub operation : Kind → ℕ → State → Op
+operation (taking _) a _ = load a strong
+operation (giving t) a st = store a (read_zr t st % 256) strong []
+operation (modifying op s t) a st = swap a (replacement op s t st) []
+operation ordering _ _ = barrier
+
+abbrev pub finish : Kind → ℕ → State → State
+finish (taking t) a st = advance (write_zr t (load_bytes 1 a st) st)
+finish (giving t) a st = advance (store_bytes 1 a (read_zr t st) st)
+finish (modifying op s t) a st = advance (A.update op Bits8 s t a st)
+finish ordering _ st = advance st
+
+-- The access must survive the production stack and alignment checks.
+-- Exclude release-only RMWs whose result register is the zero register.
+abbrev pub Ready : Kind → Register → State → Type 0
+Ready (taking _) b st = (M.stack_ok b st ≡ true) × (M.aligned (effective (base b) st) 1 ≡ true)
+Ready (giving _) b st = (M.stack_ok b st ≡ true) × (M.aligned (effective (base b) st) 1 ≡ true)
+Ready (modifying op s t) b st =
+    (A.order_of op s t ≡ acquire_release)
+    × (A.is_31 b && A.not_multiple st.sp 16 ≡ false)
+    × (A.not_multiple (effective (base b) st) 1 ≡ false)
+Ready ordering _ _ = Unit
+
+pub runs : (k : Kind) (b : Register) (st : State) → Ready k b st
+    → (access_of (insn k b) st ≡ some (access k (effective (base b) st)))
+      × (exec (insn k b) st ≡ stepped (finish k (effective (base b) st) st))
+runs (taking _) _ _ (stack, aligned) = (refl, rw (stack, aligned) refl)
+runs (giving _) _ _ (stack, aligned) = (refl, rw (stack, aligned) refl)
+runs (modifying _ _ _) _ _ (order, stack, aligned) = (rw order refl, rw (stack, aligned) refl)
+runs ordering _ _ _ = (refl, refl)
+
+small : (flag : Bool) (v w : ℕ) → cond flag (some (v % 256)) none ≡ some w → w < 256
+small true v w eq = subst (λ u. u < 256) (some-injective (v % 256) w eq) (mod-lt v omega)
+small false v w bad = absurd (none-ne-some w bad)
+
+pub fits : (k : Kind) (a : ℕ) (st : State) → Fits (operation k a st)
+fits (taking _) _ _ = tt
+fits (giving t) _ st = mod-lt (read_zr t st) omega
+fits (modifying op s t) _ st = λ old.
+    small (A.does_write op 8 old (read_zr s st))
+      (A.combined op 8 old (read_zr s st) (read_zr t st))
+fits ordering _ _ = tt
+
+pub ordered : (k : Kind) (a : ℕ) (st : State)
+    → Strong (operation k a st) × ¬ (operation k a st ≡ halt)
+ordered (taking _) _ _ = (refl, λ h. absurd (cc only h))
+ordered (giving _) _ _ = (refl, λ h. absurd (cc only h))
+ordered (modifying _ _ _) _ _ = (tt, λ h. absurd (cc only h))
+ordered ordering _ _ = (tt, λ h. absurd (cc only h))
+
+-- A byte of the post-state follows from the graph's actual store.
+-- This also checks every byte outside the selected location.
+abbrev pub changed : Option (ℕ × ℕ) → (ℕ → ℕ) → ℕ → ℕ
+changed none mem p = mem p
+changed (some (a, v)) mem p = cond (eqb p a) v (mem p)
+
+abbrev pub effect : Op → ℕ → Option (ℕ × ℕ)
+effect op old = elim op [
+  | load _ _ ↦ none
+  | store a v _ _ ↦ some (a, v)
+  | swap a f _ ↦ elim (f old) [ none ↦ none | some v ↦ some (a, v) ]
+  | barrier ↦ none
+  | halt ↦ none
+]
+
+reg_bytes : (r : Register) (v : ℕ) (st : State) → (write_zr r v st).bytes ≡ st.bytes
+reg_bytes r v st = grind
+
+rmw_bytes : (b : Bool) (a v p : ℕ) (st : State)
+    → (cond b (store_bytes 1 a v st) st).bytes p
+      ≡ changed (elim (cond b (some (v % 256)) none) as (λ _. Option (ℕ × ℕ))
+                    [ none ↦ none | some z ↦ some (a, z) ]) st.bytes p
+unfolding stored
+rmw_bytes false _ _ _ _ = refl
+rmw_bytes true _ _ _ _ = refl
+
+pub memory : (k : Kind) (a : ℕ) (st : State) (p : ℕ)
+    → (finish k a st).bytes p
+      ≡ changed (effect (operation k a st) (load_bytes 1 a st)) st.bytes p
+unfolding stored
+memory (taking t) a st p = ap (λ f. f p) (reg_bytes t (load_bytes 1 a st) st)
+memory (giving _) _ _ _ = refl
+memory (modifying op s t) a st p =
+    let old = load_bytes 1 a st in
+    let write = A.does_write op 8 old (read_zr s st) in
+    let value = A.combined op 8 old (read_zr s st) (read_zr t st) in
+    ap (λ f. f p) (reg_bytes (A.gets_old op s t) old
+        (cond write (store_bytes 1 a value st) st))
+      ∙ rmw_bytes write a value p st
+memory ordering _ _ _ = refl
+
+-- A plan supplies a word and the non-memory state at a per-thread
+-- prefix. In particular it cannot choose the current read result.
+pub record Frame : Type 0 where
+  pub word : ℕ
+  pub kind : Kind
+  pub reg : Register
+  pub registers : State
+
+abbrev pub address : Frame → ℕ
+address f = effective (base f.reg) f.registers
+
+abbrev pub project : Frame → Op
+project f = operation f.kind (address f) f.registers
+
+abbrev pub Plan : Type 0
+Plan = ℕ → ℕ → List ℕ → Option Frame
+
+abbrev pub next : Option Frame → Op
+next none = halt
+next (some f) = project f
+
+abbrev pub program : Plan → Program
+program code t done seen = next (code t done seen)
+
+pub record Trace : Type 0 where
+  pub count : ℕ
+  pub thread : ℕ → ℕ
+  pub frame : ℕ → Frame
+  pub bytes : ℕ → ℕ → ℕ
+  pub source : ℕ → Option ℕ
+  pub place : ℕ → ℕ
+
+mod _ (tr : Trace) where
+  abbrev pub before : ℕ → State
+  before n = record (tr.frame n).registers { bytes = tr.bytes n }
+
+  abbrev pub after : ℕ → State
+  after n = finish (tr.frame n).kind (address (tr.frame n)) (before n)
+
+  abbrev pub graph : Execution
+  graph = record {
+    count = tr.count;
+    thread = tr.thread;
+    does = λ n. project (tr.frame n);
+    got = λ n. load_bytes 1 (address (tr.frame n)) (before n);
+    source = tr.source;
+    place = tr.place;
+  }
+
+  pub record Issued (code : Plan) (n : ℕ) : Type 0 where
+    pub selected : code (tr.thread n) (done_before graph (tr.thread n) n)
+        (loads_before graph (tr.thread n) n) ≡ some (tr.frame n)
+    pub decoded : decode (tr.frame n).word ≡ some (insn (tr.frame n).kind (tr.frame n).reg)
+    pub ready : Ready (tr.frame n).kind (tr.frame n).reg (before n)
+
+  pub record Accounts (n : ℕ) : Type 0 where
+    pub instruction : Instruction
+    pub decoded : decode (tr.frame n).word ≡ some instruction
+    pub accesses : access_of instruction (before n) ≡ some (access (tr.frame n).kind (address (tr.frame n)))
+    pub stepped_as : exec instruction (before n) ≡ stepped (after n)
+    pub changes : (p : ℕ) → (after n).bytes p
+        ≡ changed (RattleMiniProof.ARMSuffices.written graph n) (tr.bytes n) p
+
+  pub accounts : (code : Plan) (n : ℕ) → Issued code n → Accounts n
+  accounts code n issued =
+      let f = tr.frame n in
+      let checked = runs f.kind f.reg (before n) issued.ready in
+      record {
+        instruction = insn f.kind f.reg;
+        decoded = issued.decoded;
+        accesses = checked.0;
+        stepped_as = checked.1;
+        changes = reflects f.kind f.reg f.registers (tr.bytes n);
+      }
+    where
+      reflects : (k : Kind) (b : Register) (st : State) (mem : ℕ → ℕ) (p : ℕ)
+          → let a = effective (base b) st in
+            let s = record st { bytes = mem } in
+            (finish k a s).bytes p ≡ changed (effect (operation k a st) (load_bytes 1 a s)) mem p
+      reflects (taking t) b st mem = memory (taking t) (effective (base b) st) (record st { bytes = mem })
+      reflects (giving t) b st mem = memory (giving t) (effective (base b) st) (record st { bytes = mem })
+      reflects (modifying op s t) b st mem = memory (modifying op s t) (effective (base b) st) (record st { bytes = mem })
+      reflects ordering b st mem = memory ordering (effective (base b) st) (record st { bytes = mem })
+
+  pub replay : (code : Plan) (start : ℕ → ℕ) → ((p : ℕ) → start p < 256)
+      → ((n : ℕ) → n < tr.count → Issued code n) → IsAllowed start graph
+      → (c : Config) × SameAs (program code) start graph c
+        × ((n : ℕ) → n < tr.count → Accounts n)
+  replay code start small_start issued allowed =
+      let result = simulate (program code) start graph bytes follows allowed marks in
+      (result.0, result.1, λ n live. accounts code n (issued n live))
+    where
+      fit : (f : Option Frame) → Fits (next f)
+      fit none = tt
+      fit (some f) = fits f.kind (address f) f.registers
+
+      bytes : IsBytes (program code) start
+      bytes = record {
+        at_first = small_start;
+        stored = λ t d seen. fit (code t d seen);
+      }
+
+      follows : Follows (program code) graph
+      follows n live =
+          let f = tr.frame n in
+          (sym (ap next (issued n live).selected), (ordered f.kind (address f) f.registers).1)
+
+      marks : (n : ℕ) → n < tr.count → Strong (graph.does n)
+      marks n _ =
+          let f = tr.frame n in
+          (ordered f.kind (address f) f.registers).0
+
+-- Actual instruction words. A discarded atomic result loses acquire.
+pub ldarb : decode 0x08DFFC20 ≡ some (insn (taking X0) X1)
+ldarb = refl
+
+pub stlrb : decode 0x089FFC20 ≡ some (insn (giving X0) X1)
+stlrb = refl
+
+pub casalb : decode 0x08E1FC62 ≡ some (insn (modifying CompareSwap X1 X2) X3)
+unfolding A.first
+casalb = refl
+
+pub dmb : decode 0xD5033BBF ≡ some Barrier
+unfolding A.first
+dmb = refl

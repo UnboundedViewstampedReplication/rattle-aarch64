@@ -1,12 +1,12 @@
 # A finite, ordered AArch64 fragment
 
 This is an isolated proof variant. It imports the port's instruction
-semantics and encoder. The published runtime and its prior proofs are
-unchanged. In particular the [Linux source](../../../../rattle/compiler/backend/aarch64/runtime/src/linux.rt)
-currently emits SVC without the pair of barriers, and
-[the synchronization lowerer](../../../../rattle/compiler/backend/aarch64/lower/src/sync.rt)
-emits CASAL without this guard. **These results do not authorize a
-weak-memory claim for the published compiler.**
+semantics and encoder. The original
+experiment predates [OW28](../ordered.md) and
+[OW29](../../services/proof/ordered.md). Quick and the unproved runtime
+now select ordered operations on the paths documented there. The exact
+proof-producing sequences are unchanged. The fragment by itself makes
+no weak-memory claim for the published compiler.
 
 ## Reproduce
 

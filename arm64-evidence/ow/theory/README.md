@@ -197,6 +197,10 @@ weakly ordered execution of an arbitrary Linux ELF.
 
 ## OW35. A multithreaded case of WrittenSuffices
 
+The [instruction bridge](bridge/README.md) connects the production
+decoder and executor to the following simulation. Its inputs are
+instruction words and states for individual events.
+
 The [development result](allowed-dev.txt) admitted seven declarations
 in Allowed and 24 in the extended Derived module. It used cached
 dependencies. The optional cold replay below was stopped during setup.

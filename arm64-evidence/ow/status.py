@@ -138,6 +138,20 @@ def service_ordering():
     ], "runtime profiles")
 
 
+def bridge_receipt(name, module, count, *imports):
+    path = HERE / "theory/bridge" / name
+    checked_module(path, module, count)
+    log = path.read_text().splitlines()
+    for source in (module + ".antt", *imports):
+        src = path.parent / source
+        digest = sha256(src.read_bytes()).hexdigest()
+        require(f"{digest}  bootstrap/proof/src/{src.name}" in log, source)
+
+
+def simulation():
+    bridge_receipt("word.txt", "WordBridge", 35, "../Allowed.antt")
+
+
 def ledger():
     with (HERE / "coverage.tsv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
@@ -173,6 +187,7 @@ def main():
     separation()
     scalar_ordering()
     service_ordering()
+    simulation()
     variant()
     cat = (HERE / "program/result.txt").read_text()
     require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and
