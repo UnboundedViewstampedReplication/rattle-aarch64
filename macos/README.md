@@ -181,3 +181,19 @@ return codes, timings and digests. A missing test or detected skip fails its
 group. Browser and publication checks are separate. See the [WebAssembly
 workflow](../.github/workflows/wasm.yml) and the [published
 walkthrough](walkthrough/README.md). The ledger is never updated automatically.
+
+## Native experiments
+
+* [Start a live score keeper](live/README.md#start-locally-without-a-compiler-bootstrap)
+  on Apple Silicon using Python and the Xcode tools. The direct LLVM backend
+  supports one pure u32 function in the Rust dialect.
+* [Check a Boolean contract](contracts/README.md) using the native AnTT kernel
+  on a restricted translation. It has a failing contract control and a receipt
+  cache. It does not check the generated machine code.
+* [Build Quick and O3 and compare stages](optimizer/README.md),
+  [compare a function with LLVM O3](llvm/README.md) or
+  [experiment with the hosted CLI](hosted/README.md). These require a
+  successful native compiler rebuild. A complete source inventory alone
+  cannot establish a working optimizer or verifier.
+* [Measure a shared workload](bench/README.md) with Rust and optionally Blood.
+  Results are comparable only within one run using the same machine.

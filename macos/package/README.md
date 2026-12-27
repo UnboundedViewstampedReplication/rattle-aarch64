@@ -118,3 +118,24 @@ Omit `--brew` to check offline installation and formula generation only.
 
 On macOS 15, building a program also needs LLVM's Darwin LLD, available in
 the stable Rust toolchain installed by rustup. See [linker selection](../README.md).
+
+## Preview artifacts
+
+A passing package step of the [native workflow](../../.github/workflows/mac-native.yml)
+produces a temporary Actions artifact named `rattle-arm64-mac-COMMIT`.
+Use the commit of the native workflow. Download requires GitHub sign-in.
+The artifact contains the standalone installer, compiler archive, checksums,
+revision and machine details in `BUILD.json`, the initial Linux compiler
+digests and the Linux handoff inventory. The compiler source revision and
+the revision of the runtime and packaging scripts may differ. The job
+requires macOS 15.0 deployment metadata and exercises two offline installs
+before it uploads the archive. Check the separate consumer jobs for actual
+macOS and CPU models tested. Successful creation does not by itself
+establish compatibility with every Apple Silicon chip.
+
+In the extracted directory, check the hashes against the trusted job log
+and run `shasum -a 256 -c SHA256SUMS`. Use the offline commands above
+with `rattle-arm64.tar.gz` and an independently checked SHA-256. A separate
+[local Homebrew bottle](BOTTLE.md) is available only if its install and
+removal tests pass. Neither artifact is a permanent release. Both have a
+30-day retention request and can expire earlier.

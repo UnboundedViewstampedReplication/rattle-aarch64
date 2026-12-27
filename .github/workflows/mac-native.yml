@@ -72,13 +72,18 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/handoff
       - name: Recover compiler inputs from the original source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           bundle="$RUNNER_TEMP/generated"
-          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
-          bash macos/rebuild/regenerate.sh prepare "$PWD" "$SOURCE_SHA" "$bundle"
-          expected=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)
+          expected=a9ee8ed91a6ad64d4bfa53f94a1e9d451816ecefb46f0decf63a5c707a59e7f7
+          if ! gh run download 52089214322 --repo "$GITHUB_REPOSITORY" -n "mac-inputs-$SOURCE_SHA" -D "$bundle"; then
+            bundle="$RUNNER_TEMP/regenerated"
+            rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+            bash macos/rebuild/regenerate.sh prepare "$PWD" "$SOURCE_SHA" "$bundle"
+          fi
           bash macos/rebuild/regenerate.sh attach "$PWD" "$bundle" "$expected" "$RUNNER_TEMP/handoff" --optimizer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -93,14 +98,16 @@ jobs:
     needs: [source, recover]
     if: "!cancelled() && needs.source.result == 'success'"
     runs-on: macos-latest
-    timeout-minutes: 320
+    timeout-minutes: 340
+    outputs:
+      archive_sha: ${{ steps.package.outputs.sha }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      RATTLE_LINKER: lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            macos
-            rattle/compiler/backend/aarch64/macos
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: mac-bootstrap-${{ needs.source.outputs.sha }}
@@ -146,6 +153,46 @@ jobs:
       - name: Follow the programming lesson with an offline installation
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: python3 -B macos/tutorial/tutorial.py native "$RUNNER_TEMP/native" --handoff "$RUNNER_TEMP/handoff"
+      - name: Package native compiler, library, installer and build inputs
+        id: package
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          BOOTSTRAP_RUN: ${{ needs.source.outputs.id }}
+        run: |
+          set -eu
+          python3 -B macos/package/preview.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/preview"
+          echo "sha=$(shasum -a 256 "$RUNNER_TEMP/preview/rattle-arm64.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload the checked offline preview
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rattle-arm64-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/preview/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Install a local bottle with one command
+        id: bottle
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/package/bottle.py "$RUNNER_TEMP/preview/rattle-arm64.tar.gz" --version 0.1.0 -o "$RUNNER_TEMP/homebrew"
+      - name: Upload the tested Homebrew bottle
+        if: "!cancelled() && steps.bottle.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rattle-arm64-homebrew-${{ github.sha }}
+          path: ${{ runner.temp }}/homebrew/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Build and verify a local Boolean contract with a negative control
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -eu
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt
+          (cd antt && cargo fetch --locked)
+          export RATTLE_CORE="$RUNNER_TEMP/antt-core" RATTLE_NATIVE_PREFIX="$RUNNER_TEMP/native"
+          python3 -B macos/proofs/install.py "$RATTLE_CORE"
+          python3 -B macos/contracts/test_contracts.py -v
       - name: Install twice offline and test a private copy of Homebrew
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: python3 -B macos/package/lifecycle.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" --brew
@@ -203,3 +250,41 @@ jobs:
             ${{ runner.temp }}/llvm-compare/results.json
           if-no-files-found: error
           retention-days: 30
+      - name: Exercise the hosted CLI with the complete crate set
+        if: "!cancelled() && steps.optimizer.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/hosted/test_hosted.py -v
+          python3 -B macos/hosted/native.py "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/opt" "$RUNNER_TEMP/rattle-hosted"
+
+  consumer:
+    needs: mac
+    if: "!cancelled() && needs.mac.outputs.archive_sha != ''"
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [15, 26]
+    runs-on: macos-${{ matrix.version }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rattle-arm64-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/preview
+      - name: Compile on another Mac without checking out the repository
+        env:
+          EXPECTED_SHA256: ${{ needs.mac.outputs.archive_sha }}
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = "${{ matrix.version }}"
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          cd "$RUNNER_TEMP/preview"
+          shasum -a 256 -c SHA256SUMS
+          prefix="$RUNNER_TEMP/installed"
+          python3 -IB install.py rattle-arm64.tar.gz "$prefix" --sha256 "$EXPECTED_SHA256"
+          shasum -a 256 "$prefix/bin/rattle-bootstrap"
+          "$prefix/bin/rattle-mac" "$prefix/examples/hello.crates" -o "$RUNNER_TEMP/hello"
+          test "$("$RUNNER_TEMP/hello")" = 'Hello from ARM64'
+          echo 'PASS same prebuilt compiler and library without a checkout'
