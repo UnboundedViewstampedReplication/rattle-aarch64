@@ -58,6 +58,11 @@ Only complete 16 KiB pages are unmapped. Discard requires one tracked,
 writable private anonymous range. See the [backend replay](../../../../../macos/optimizer/README.md#backend-replay-from-mir)
 for a native compiler experiment using archived intermediate files.
 
+Each system call ends in a `b` to the gate, which comes before the program in memory. Read-only data
+and code therefore have to end within 128 MiB of the gate. Apple's linker places the program 16 MiB
+above the gate, which leaves it 112 MiB. The linkers refuse a larger program.
+[Branch reach](../../../../../macos/checks/REACH.md) has the exact limits.
+
 `compare.sh` compares a program with its Linux run on 20 inputs and checks that it catches a planted fault.
 `tool.rt` is `macos.rt` as a program of its own, for that script: copy the two files into one folder and build
 `tool.rt` for `aarch64-linux`.
