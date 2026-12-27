@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The linker's edits of an instruction and Darwin's reserved register. An edit is made only of a word
+-- with the field's opcode and of a target in range. It changes the immediate alone, so the edited word
+-- is an instruction of the same form with the same registers, and a step of it keeps X18 and the
+-- alignment of SP.
+use A64.Step as Step
+use A64.Proofs.RoundTrip.BranchGroup as BranchRt
+use A64.Proofs.RoundTrip.IntGroup as IntRt
+use Darwin.Arithmetic as Arithmetic
+use Darwin.Control as Control
+from A64.Base use word_of
+from A64.Proofs.RoundTrip.Basics use sp_fits_ok, sp_reg
+from A64.Proofs.RoundTrip.Range use not_sp, not_zr
+from Darwin.Base use Clean
+from Darwin.Sequence use Checked, arithmetic, control
+from Jumps.Relax use call_decodes, call_word, page_decodes
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use
+    encode, encode_word, fields, reg_field, registers_fit, relative, reaches, word
+from Rattle.a64_assembler.specs.Instructions use
+    Add, AluImm, Branch, BranchLink, LoadPage, Register, Relative
+from Rattle.object.specs.Code use distance, field_value, fill, little_endian, long_distance, word_at
+from Rattle.object.specs.Lemmas.Aarch64 use
+    IsInBranchRange, IsInPageRange, fill-add-immediate, fill-add-opcode, fill-add-registers,
+    fill-branch-immediate, fill-branch-opcode, fill-page-immediate, fill-page-opcode,
+    fill-page-register, fill-page-top
+from Rattle.object.types use Branch26, Low12, Page21, relocation-Field as Field
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The edit, and what it refuses
+
+-- The opcode that a field belongs to: `b` or `bl`, `adrp`, and `add` with an unshifted immediate.
+abbrev pub suits : Field → (word : ℕ) → Bool
+suits Branch26 w = eqb (w / 2 ^ 26) 0x05 || eqb (w / 2 ^ 26) 0x25
+suits Page21 w = eqb (w / 2 ^ 31) 1 && eqb (w / 2 ^ 24 % 32) 0x10
+suits Low12 w = eqb (w / 2 ^ 22) 0x244
+suits _ _ = false
+
+-- The word that `fill` leaves.
+abbrev pub edited : Field → (place target word : ℕ) → ℕ
+edited field place target w = word_at 0 (fill field 0 place target (little_endian 4 w))
+
+-- ## What the edit makes of a word
+
+read_back : (w : ℕ) → w < 2 ^ 32 → word_at 0 (little_endian 4 w) ≡ w
+unfolding little_endian
+read_back w small = omega
+
+pub edit_branch : (place target w : ℕ) → w < 2 ^ 32
+    → edited Branch26 place target w
+      ≡ w / 2 ^ 26 * 2 ^ 26 + field_value Branch26 place target
+unfolding little_endian Rattle.object.specs.Code.overwrite
+edit_branch place target w small =
+    let kept = fill-branch-opcode 0 place target (little_endian 4 w) omega in
+    let set = fill-branch-immediate 0 place target (little_endian 4 w) omega in
+    omega only (kept, set, small, read_back w small)
+
+pub edit_page : (place target w : ℕ) → w < 2 ^ 32 → suits Page21 w ≡ true
+    → edited Page21 place target w ≡ 0x90000000 + w % 32 + field_value Page21 place target
+unfolding little_endian Rattle.object.specs.Code.overwrite
+edit_page place target w small ok =
+    let bytes = little_endian 4 w in
+    let top : w / 2 ^ 31 ≡ 1 = grind_qf in
+    let opcode : w / 2 ^ 24 % 32 ≡ 16 = grind_qf in
+    omega only (fill-page-register 0 place target bytes omega,
+      fill-page-opcode 0 place target bytes omega, fill-page-top 0 place target bytes omega,
+      fill-page-immediate 0 place target bytes omega, read_back w small, small, top, opcode)
+
+pub edit_add : (place target w : ℕ) → w < 2 ^ 32 → suits Low12 w ≡ true
+    → edited Low12 place target w ≡ 0x91000000 + w % 1024 + field_value Low12 place target
+unfolding little_endian Rattle.object.specs.Code.overwrite
+edit_add place target w small ok =
+    let bytes = little_endian 4 w in
+    let opcode : w / 2 ^ 22 ≡ 0x244 = grind_qf in
+    omega only (fill-add-registers 0 place target bytes omega,
+      fill-add-opcode 0 place target bytes omega, fill-add-immediate 0 place target bytes omega,
+      read_back w small, small, opcode)
+
+-- ## The edited instruction is checked, so its step keeps X18 and SP's alignment
+
+word_value : (n : ℕ) → n < 2 ^ 32 → word_of (word n) ≡ n
+word_value n small = omega
+
+goto_decodes : (place target : ℕ)
+    → IsInBranchRange place target
+    → Step.decode (0x14000000 + field_value Branch26 place target)
+      ≡ some (Relative Branch (distance place target))
+unfolding encode encode_word relative
+goto_decodes place target (aligned, side) =
+    let d = distance place target in
+    let near : (d < 2 ^ 27) ⊎ (2 ^ 32 - 2 ^ 27 ≤ d) =
+      elim side [ | inl h ↦ inl omega | inr h ↦ inr omega ] in
+    let fits : (d % 4 ≡ 0) × ((d < 2 ^ 27) ⊎ (2 ^ 32 - 2 ^ 27 ≤ d)) × (d < 2 ^ 32) =
+      (omega, near, omega) in
+    let ok : reaches 26 d ≡ true = elim near [ | inl h ↦ grind_qf | inr h ↦ grind_qf ] in
+    let w = 0x14000000 + field_value Branch26 place target in
+    let same : encode (Relative Branch d) ≡ word w = rw ok (ap word omega) in
+    ap Step.decode (sym (word_value w omega) ∙ ap word_of (sym same))
+    ∙ BranchRt.branch_steps d fits
+
+-- `b` and `bl`, in either direction.
+abbrev pub jump_base : (link : Bool) → ℕ
+jump_base true = 0x94000000
+jump_base false = 0x14000000
+
+pub edited_jump : (link : Bool) (place target imm : ℕ) → imm < 2 ^ 26
+    → IsInBranchRange place target
+    → Checked (edited Branch26 place target (jump_base link + imm))
+edited_jump true place target imm small range =
+    let w = 0x94000000 + imm in
+    let edit : edited Branch26 place target w ≡ call_word place target =
+      edit_branch place target w omega ∙ omega in
+    let d = distance place target in
+    (Relative BranchLink d, ap Step.decode edit ∙ call_decodes place target range,
+      control (Control.bl d))
+edited_jump false place target imm small range =
+    let w = 0x14000000 + imm in
+    let edit : edited Branch26 place target w ≡ 0x14000000 + field_value Branch26 place target =
+      edit_branch place target w omega ∙ omega in
+    let d = distance place target in
+    (Relative Branch d, ap Step.decode edit ∙ goto_decodes place target range,
+      control (Control.b d))
+
+pub edited_page : (r : Register) → not_sp r ≡ true → Clean r → (place target w : ℕ)
+    → w < 2 ^ 32 → suits Page21 w ≡ true → w % 32 ≡ reg_field r
+    → IsInPageRange place target
+    → Checked (edited Page21 place target w)
+edited_page r plain clean place target w small ok same in_range =
+    let d = long_distance (place / 4096) (target / 4096) % 2 ^ 32 in
+    let edit : edited Page21 place target w
+          ≡ 0x90000000 + reg_field r + field_value Page21 place target =
+      edit_page place target w small ok
+      ∙ ap (λ n. 0x90000000 + n + field_value Page21 place target) same in
+    (Relative (LoadPage r) d, ap Step.decode edit ∙ page_decodes r plain place target in_range,
+      control (Control.adrp r d clean))
+
+pub edited_add : (d n : Register) → Clean d → eqb (reg_field d) 31 ≡ false
+    → not_zr d ≡ true → not_zr n ≡ true → (place target w : ℕ)
+    → w < 2 ^ 32 → suits Low12 w ≡ true → w % 1024 ≡ reg_field n * 32 + reg_field d
+    → Checked (edited Low12 place target w)
+unfolding encode encode_word
+edited_add d n clean general dz nz place target w small ok same =
+    let k = target % 4096 in
+    let code = 0x91000000 + k * 1024 + fields (reg_field d) (reg_field n) 0 in
+    let edit : edited Low12 place target w ≡ code =
+      edit_add place target w small ok
+      ∙ ap (λ n. 0x91000000 + n + field_value Low12 place target) same
+      ∙ omega in
+    let fits : ltb k 4096 ≡ true = grind_qf in
+    let same_word : encode (AluImm Add d n k false) ≡ word code =
+      let rf : registers_fit (AluImm Add d n k false) ≡ true =
+        grind_qf (sp_reg d dz, sp_reg n nz, sp_fits_ok n nz, sp_fits_ok d dz) in
+      rw (rf, fits) refl in
+    (AluImm Add d n k false,
+      ap Step.decode (edit ∙ sym (word_value code omega) ∙ ap word_of (sym same_word))
+      ∙ IntRt.alu_imm_add_steps d n k false (tt, omega) nz dz,
+      arithmetic (Arithmetic.add_imm d n k false clean general))
+
+-- ## Refused
+
+-- A field on another opcode: `adrp`'s on an `add`, `b`'s on a `ret`, `add`'s on an `adrp`.
+pub mismatched : (suits Page21 0x9100_0210 ≡ false) × (suits Branch26 0xD65F_03C0 ≡ false)
+    × (suits Low12 0x9000_0010 ≡ false)
+mismatched = (refl, refl, refl)
+
+-- A target 200 MiB away is out of a branch's range.
+pub out_of_range : IsInBranchRange 0x1000 0x0C80_1000 → ⊥
+out_of_range (_, inl near) = absurd omega
+out_of_range (_, inr near) = absurd omega
