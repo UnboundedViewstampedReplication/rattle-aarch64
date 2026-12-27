@@ -343,12 +343,14 @@ export function readFile(bytes, name, items) {
       table.set(id, { id, name: path, bytes: r.counted() });
     }
   }
+  // The crate's C functions have ids and no MIR; their names come last.
+  if (bytes.length - r.p > 8) for (let n = compact(); n > 0; n--) items.foreign.push(text());
   items.compiler ??= header[1];
   if (items.compiler !== header[1]) refuse(`${name} was written by another compiler`);
 }
 
 export function newItems() {
-  return { functions: new Map(), declarations: new Map(), compiler: null };
+  return { functions: new Map(), declarations: new Map(), foreign: [], compiler: null };
 }
 
 // The items of several files, decoded when they're first asked for.
@@ -358,9 +360,11 @@ export class Items {
     for (const { name, bytes } of files) readFile(bytes, name, items);
     this.functions = items.functions;
     this.declarations = items.declarations;
+    this.foreign = items.foreign.filter((name) => !name.endsWith('::adapter'));
   }
   function(id) {
     const item = this.functions.get(id);
+    if (!item && this.foreign.length) refuse(`a call of a C function (foreign code: \`${this.foreign.join('`, `')}\`) isn't supported`);
     if (!item) refuse(`no MIR for the function with id ${id.toString(16)}; give its crate's MIR file`);
     item.value ??= decodeFunction(item.bytes);
     return item;

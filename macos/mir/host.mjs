@@ -63,6 +63,25 @@ export class Host {
     return this.bytes.subarray(from, from + length);
   }
 
+  // A path, ended by a zero byte.
+  path(at) {
+    const all = this.bytes;
+    let end = Number(at);
+    while (all[end]) end++;
+    return new TextDecoder().decode(all.slice(Number(at), end));
+  }
+
+  // What the standard library reads: the 144 bytes of an x86-64 `struct stat`,
+  // for a regular file with these bytes, or else for a pipe.
+  status(at, bytes) {
+    this.slice(at, 144).fill(0);
+    const view = this.view, to = Number(at);
+    view.setBigUint64(to + 16, 1n, true);
+    view.setUint32(to + 24, bytes ? 0o100644 : 0o010600, true);
+    view.setBigUint64(to + 48, BigInt(bytes?.length ?? 0), true);
+    view.setBigUint64(to + 56, 4096n, true);
+  }
+
   syscall(name, a) {
     switch (name) {
       case 'write': case 'report': {
@@ -94,10 +113,7 @@ export class Host {
       }
       case 'openat': {
         const [, pathAt, flags] = a;
-        const all = this.bytes;
-        let end = Number(pathAt);
-        while (all[end]) end++;
-        const path = new TextDecoder().decode(all.slice(Number(pathAt), end));
+        const path = this.path(pathAt);
         const access = Number(flags & 3n), create = !!(flags & 0o100n), truncate = !!(flags & 0o1000n);
         let bytes = this.files.get(path);
         if (bytes !== undefined && create && flags & 0o200n) return -17n;
@@ -106,6 +122,19 @@ export class Host {
         const fd = this.next++;
         this.open.set(fd, { path, bytes, at: flags & 0o2000n ? bytes.length : 0, writable: access !== 0 });
         return BigInt(fd);
+      }
+      case 'fstat': {
+        const file = this.open.get(Number(a[0]));
+        if (!file) return -9n;
+        this.status(a[1], file.stream !== undefined ? null : file.bytes);
+        return 0n;
+      }
+      case 'newfstatat': {
+        const [, pathAt, at] = a;
+        const bytes = this.files.get(this.path(pathAt));
+        if (bytes === undefined) return -2n;
+        this.status(at, bytes);
+        return 0n;
       }
       case 'close': return this.open.delete(Number(a[0])) ? 0n : -9n;
       case 'lseek': {

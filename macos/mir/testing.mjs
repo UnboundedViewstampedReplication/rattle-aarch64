@@ -2,7 +2,7 @@
 // What the tests here share: a native build of a fixture, and a page in a
 // headless Chrome with a fresh profile of its own.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
@@ -17,14 +17,16 @@ export function check(name, condition, detail = '') {
   console.log(`ok   ${name}`);
 }
 
-// Builds with the installed Mac command and runs the executable.
-export function native(source, { input, args = [] } = {}) {
+// Builds with the installed Mac command and runs the executable, in a folder
+// that holds `files`. Returns the files named in `keep` too.
+export function native(source, { input, args = [], files = {}, keep = [] } = {}) {
   const dir = scratch();
   try {
     const app = join(dir, 'app');
     execFileSync(join(kit(), 'bin/rattle-mac'), [resolve(source), '-o', app], { cwd: dir, stdio: 'pipe' });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
     const ran = spawnSync(app, args, { input: input ?? '', cwd: dir, maxBuffer: 1 << 28 });
-    return { status: ran.status ?? 'trap', stdout: String(ran.stdout), stderr: String(ran.stderr) };
+    return { status: ran.status ?? 'trap', stdout: String(ran.stdout), stderr: String(ran.stderr), files: Object.fromEntries(keep.map((name) => [name, existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : null])) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

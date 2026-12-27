@@ -11,7 +11,7 @@ const CLASS = { i32: I32, i64: I64, f32: F32, f64: F64 };
 const PAGE = 65536;
 const STATICS_AT = 1024;
 export const STACK_BYTES = 8 << 20;
-export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom'];
+export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom', 'fstat', 'newfstatat'];
 // The operations on wider numbers that the host does, on values in memory.
 export const WIDE = ['add', 'sub', 'mul', 'div', 'rem', 'shl', 'shr', 'rotl', 'rotr', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'cmp', 'min', 'max', 'and', 'or', 'xor', 'neg', 'not', 'abs', 'ctlz', 'cttz', 'ctpop', 'bswap', 'bitreverse', 'cast', 'overflowing_add', 'overflowing_sub', 'overflowing_mul', 'widening_mul'];
 export const MODE = { strict: 0, wrapping: 1, saturating: 2, anynan: 1 };
