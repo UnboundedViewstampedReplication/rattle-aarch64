@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate the evidence and summarize reviewed classifications. No proof replay."""
 from collections import Counter
+from contextlib import redirect_stdout
 import csv
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 import re
 import subprocess
@@ -26,8 +28,14 @@ def theory(name, counts):
     checked = re.findall(r"^bootstrap/proof/src/(\w+)\.antt: (\d+) declaration\(s\) admitted, "
                          r"0 rejected, 0 with holes", log, re.M)
     require(Counter(checked) == Counter((key, str(n)) for key, n in counts.items()), name)
-    digests = re.findall(r"^([0-9a-f]{64})  bootstrap/proof/src/(\w+).antt$", log, re.M)
-    require(set(counts) <= {module for _, module in digests}, f"missing digests in {name}")
+    digests = re.findall(r"^([0-9a-f]{64})  bootstrap/proof/src/(\w+)\.antt$", log, re.M)
+    supporting = {
+        "checked.txt": "OWHistory OWOrder OWDAG OWReplay OWLinear",
+        "samples.txt": "OWAtoms OWBridge OWDAG OWHistory OWLinear OWLower OWOrder "
+                       "OWProject OWRegions OWReplay OWSchedule OWTyped",
+    }
+    expected = set(counts) | set(supporting[name].split())
+    require(Counter(module for _, module in digests) == Counter(expected), f"missing digests in {name}")
     for digest, module in digests:
         if module == "OWAtoms":
             path = HERE / "ordering/atomic/src/Lib.antt"
@@ -43,8 +51,13 @@ def theory(name, counts):
 
 
 def variant():
+    for path, count in (("ordering/selector/check.txt", 35),
+                        ("services/proof/handoff/checked.txt", 10)):
+        log = (HERE / path).read_text()
+        require(f"src/Lib.antt: {count} declaration(s) admitted, 0 rejected, 0 with holes" in log
+                and "ON TRUST" not in log, path)
     log = (HERE / "ordering/fragment/check.txt").read_text()
-    modules = re.findall(r"^src/\w+.antt: (\d+) declaration\(s\) admitted, 0 rejected, 0 with holes", log, re.M)
+    modules = re.findall(r"^src/\w+\.antt: (\d+) declaration\(s\) admitted, 0 rejected, 0 with holes", log, re.M)
     require(len(modules) == 15 and sum(map(int, modules)) == 214, "fragment declarations")
     program = "64ed13eda71bb3db1c3e006877152bcd6aa155133e068ce6747fd9d38e7a7f87"
     for page in [4096, 65536]:
@@ -84,6 +97,10 @@ def main():
         table(rows)
         return
     require(not sys.argv[1:], "usage: status.py [--table]")
+    rendered = StringIO()
+    with redirect_stdout(rendered):
+        table(rows)
+    require((HERE / "README.md").read_text().endswith(rendered.getvalue()), "table differs from ledger")
     theory("checked.txt", dict(Construct=25, Graph=2, Finite=4, Events=5))
     theory("samples.txt", dict(Pins=6, Samples=6))
     variant()

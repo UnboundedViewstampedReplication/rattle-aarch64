@@ -194,3 +194,42 @@ graph hypotheses from actual executions, plus a proof of `Advance` and
 the snapshot correspondence. The [private generator](../ordering/variant/README.md)
 is tested separately. The implication above cannot by itself certify a
 weakly ordered execution of an arbitrary Linux ELF.
+
+## OW35. A multithreaded case of WrittenSuffices
+
+The [development result](allowed-dev.txt) admitted seven declarations
+in Allowed and 24 in the extended Derived module. It used cached
+dependencies. The optional cold replay below was stopped during setup.
+The receipt is excluded from the cold proof counts.
+
+```sh
+bash arm64-evidence/ow/theory/samples-check.sh /tmp/rattle-allowed allowed
+```
+
+[Allowed](Allowed.antt) uses the port's own
+[IsAllowed](../../../rattle/compiler/backend/aarch64/proofs/apart/specs/Suffices.antt).
+Given an execution over strong byte operations and fences, the last
+effect of each live instruction is an acquire read, a release write
+or a fence. A successful compare exchange ends in its release write.
+A failure ends in its acquire read. For every same-thread pair, these
+cases give a direct Arm ordering edge. The port's linearization,
+scheduling and store-buffer lemmas then construct a run with the same
+per-thread loads, operation counts and final memory. All buffers drain.
+
+[Written.inc](Written.inc) specializes this result to a syntactic subset
+of [Derived](../../../rattle/compiler/backend/aarch64/proofs/apart/specs/Derived.antt).
+Every load acquires and every store releases. Register operands, computed
+addresses, forward branches, compare exchange and barriers are allowed.
+Induction on the interpreter derives the byte bounds and effect classes,
+including the load history on both paths of a branch. The `safe` theorem
+also derives `NeverClash` in the abstract machine. No supplied rank,
+schedule or initial no-clash theorem is needed.
+
+[The replay script](allowed.sh) renames module paths in a private view.
+It adds imports before Derived and appends the proof after it, to keep
+its private helpers in scope. This leaves the original definitions
+intact. The proof covers arbitrary finite executions of this restricted
+instruction language with byte-valued initial memory and any number
+of threads. It uses no fairness premise. Ordinary loads and stores,
+larger accesses, Linux services, decoding a particular ELF and the
+general `WrittenSuffices` problem are outside it.

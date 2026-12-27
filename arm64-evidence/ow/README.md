@@ -23,6 +23,10 @@ checked implication answer different questions.
   M5 and DGX Spark measurements are outstanding.
 * **OW28, OW29 and OW35.** A [typed fragment](ordering/fragment/README.md)
   proves byte separation, ordered instruction shapes and a graph replay.
+  The [selector](ordering/selector/README.md) checks every byte. The
+  [service proof](services/proof/handoff/README.md) derives transfer
+  bounds from MIR and the machine. The [store-buffer proof](theory/README.md)
+  covers multithreaded programs with strong byte operations.
   A [separate build](ordering/variant/README.md) tested guards and fences
   in generated code with the unproved linker. Transferring the proofs to
   the production selection of instructions remains open.
@@ -95,13 +99,13 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW25 | test | [Compare Linux service requests against C](services/README.md) | 502 requests per mode per kernel, all service labels exercised. |
 | OW26 | partial | [Stress dynamic stack and register setup](cases/README.md) | 15,000 matched launches per page size on M2 Max and QEMU TCG. Missing M5 and DGX Spark. |
 | OW27 | test | [Exercise float and unaligned memory semantics](cases/results/edges.txt) | Float, unaligned and fourteen-argument program on hardware and emulation. |
-| OW28 | fragment | [Prove ordered accesses for shared state](ordering/fragment/src/Schedule.antt) | Legal private and visible accesses in a fixed ownership epoch. Production selection remains open. |
-| OW29 | fragment | [Prove kernel handoff and compare exchange ordering](ordering/variant/README.md) | Guarded CAS and fenced services. The generator variant uses the unproved linker. |
+| OW28 | fragment | [Prove ordered accesses for shared state](ordering/selector/README.md) | Selection proved from byte ownership. Production still needs an ownership map. |
+| OW29 | fragment | [Prove kernel handoff and compare exchange ordering](services/proof/handoff/README.md) | Read and write bounds from MIR. Guarded CAS and fenced services use the isolated generator. |
 | OW30 | test | [Compare weak-memory litmus outcomes](ordering/herd.txt) | herd7 7.59, 15 allowed and 17 forbidden outcomes. |
 | OW31 | test | [Exercise oversubscribed wait and wake paths](ordering/THREADS.md) | Forty workers with bounded timeouts and deliberate missing wakes. |
 | OW32 | test | [Exercise refused thread creation and reclamation](ordering/THREADS.md) | Refused starts and memory reuse after reclamation at a 64 MiB limit. |
 | OW33 | test | [Compare large batches of real program inputs](cases/results/compare.txt) | Independent equivalent program, 900 vectors and 16 argument and panic cases. |
 | OW34 | antt | [Relate observations to finite ARM executions](ordering/fragment/README.md) | Finite reads-from and ordering constraints exclude stale message passing. |
-| OW35 | fragment | [Connect allowed ARM executions to the ordered model](ordering/fragment/src/Typed.antt) | Simulation for typed whole cells with acyclic local edges and kernel outcomes supplied. No fairness needed. |
+| OW35 | fragment | [Connect allowed ARM executions to the ordered model](theory/README.md) | Strong byte programs under IsAllowed. Typed whole-cell services need additional hypotheses. |
 | OW36 | antt | [Connect entry code to a running verified main](theory/README.md) | Startup and first call under the existing loader and resource assumptions. |
 | OW37 | antt | [Transfer each process observation to MIR](theory/Events.antt) | Every reachable ordered prefix. Reply from idle rejected. |
