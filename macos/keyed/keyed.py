@@ -7,8 +7,14 @@ current when its turn came, and its key takes one request at a time in the
 order of arrival. A switch or a rollback only changes the current version.
 Each key is migrated by that version's "migrate" at its next turn, so a key
 that is busy finishes on the old one first. Programs follow macos/live.py.
+
+With effects=True an action prints {"state":..,"effects":[text,..]} and the
+program itself does nothing outside. The host commits the effects with the
+state and dispatches them afterwards, each at most once without the owner.
 """
 from contextlib import closing, contextmanager
+import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -47,9 +53,9 @@ class Turns:
 class Keyed:
     """Use one of these per database: the order of requests is kept in memory."""
 
-    def __init__(self, database, timeout=5):
-        self.database, self.timeout = Path(database), timeout
-        self.keys, self.guard = {}, threading.Lock()
+    def __init__(self, database, timeout=5, effects=False):
+        self.database, self.timeout, self.effects = Path(database), timeout, effects
+        self.keys, self.guard, self.sending = {}, threading.Lock(), threading.Lock()
         self.database.touch(mode=0o600, exist_ok=True)
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS versions "
@@ -57,6 +63,11 @@ class Keyed:
             db.execute("CREATE TABLE IF NOT EXISTS active (position INTEGER PRIMARY KEY, version INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS keys "
                        "(key TEXT PRIMARY KEY, version INTEGER, state TEXT, sequence INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS effects (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "key TEXT, version INTEGER, payload TEXT, status TEXT, why TEXT)")
+            # A host that died while sending cannot know whether it arrived.
+            db.execute("UPDATE effects SET status='review', "
+                       "why='the host stopped before confirming' WHERE status='sending'")
 
     @contextmanager
     def transaction(self):
@@ -109,6 +120,7 @@ class Keyed:
             if old != version:
                 state = live.transition(program, state, ["migrate"], self.timeout)
             state = live.transition(program, state, [action, *words], self.timeout)
+            state, effects = self.split(state)
             with self.transaction() as db:
                 # Another process that wrote this key meanwhile must not be overwritten.
                 found = db.execute("SELECT sequence FROM keys WHERE key=?", (key,)).fetchone()
@@ -116,4 +128,73 @@ class Keyed:
                     raise ValueError("the key changed under this request, nothing written")
                 db.execute("INSERT OR REPLACE INTO keys VALUES (?,?,?,?)",
                            (key, version, state, sequence + 1))
+                db.executemany("INSERT INTO effects(key,version,payload,status) VALUES (?,?,?,'pending')",
+                               [(key, version, payload) for payload in effects])
             return version, state
+
+    def split(self, output):
+        """The next state and the effects that an action asked for."""
+        if not self.effects:
+            return output, []
+        value = json.loads(output)
+        if not (isinstance(value, dict) and set(value) == {"state", "effects"}
+                and isinstance(value["effects"], list)
+                and all(isinstance(item, str) for item in value["effects"])):
+            raise ValueError('expected {"state":..,"effects":[text,..]}')
+        return live.encode(value["state"]), value["effects"]
+
+    def trial(self, program, key, action, *words):
+        """What another executable would do with this key. Writes and sends nothing."""
+        _, state, _ = self.stored(key)
+        code = Path(program).read_bytes()
+        state = live.transition(code, state, ["migrate"], self.timeout)
+        return self.split(live.transition(code, state, [action, *words], self.timeout))
+
+    def journal(self):
+        with self.transaction() as db:
+            return db.execute("SELECT id,key,version,payload,status,why FROM effects ORDER BY id").fetchall()
+
+    def mark(self, number, status, why=None):
+        with self.transaction() as db:
+            db.execute("UPDATE effects SET status=?, why=? WHERE id=?", (status, why, number))
+
+    def dispatch(self, sink, checkpoint=lambda stage, number: None):
+        """Send what is pending, in order. An effect in review holds back its key."""
+        with self.sending:
+            held = set()
+            for number, key, version, payload, status, _ in self.journal():
+                if status == "done":
+                    continue
+                with self.transaction() as db:
+                    # Rolled back since it was queued, and not yet released by the owner.
+                    gone = status == "pending" and not db.execute(
+                        "SELECT 1 FROM active WHERE version=?", (version,)).fetchone()
+                if key in held or status == "review" or gone:
+                    held.add(key)
+                    if gone:
+                        self.mark(number, "review", "its version was rolled back")
+                    continue
+                checkpoint("before-send", number)
+                self.mark(number, "sending")
+                sink(number, payload)
+                checkpoint("before-confirm", number)
+                self.mark(number, "done")
+
+    def decide(self, number, decision):
+        """The owner's answer about an effect in review: "resend" or "done"."""
+        with self.transaction() as db:
+            row = db.execute("SELECT status FROM effects WHERE id=?", (number,)).fetchone()
+            if row is None or row[0] != "review" or decision not in ("resend", "done"):
+                raise ValueError('only an effect in review can be decided, as "resend" or "done"')
+            status = "approved" if decision == "resend" else "done"
+            db.execute("UPDATE effects SET status=?, why=NULL WHERE id=?", (status, number))
+
+
+def receipts(path):
+    """An inert sink: one line per effect in a local file."""
+    def send(number, payload):
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(json.dumps({"id": number, "payload": payload}) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+    return send

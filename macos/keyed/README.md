@@ -11,6 +11,20 @@ request across a switch and a rollback while another key goes on and a second
 request queues, then runs 45 requests with versions changing under them and
 checks every increment.
 
+## Effects outside the program
+
+With `effects=True` an action prints `{"state":..,"effects":[..]}`. The host
+commits both together and `dispatch` sends what is pending, in order, marking
+each before and after. A host that dies between the two leaves it in review: it
+is not sent again, and its key's later effects wait, until the owner `decide`s
+"resend" or "done". Effects of a rolled back version wait the same way. A trial
+sends nothing. `test_effects.py` kills a real host process before dispatch and
+before confirmation, with a local receipt file as the outside world.
+
+This is at-most-once without the owner, not exactly-once: no journal can learn
+whether an unconfirmed send arrived. It covers only effects a program asks the
+host for; a program that writes or calls out itself is not caught here.
+
 Limits: a test, not a proof. One host process: the order lives in its memory,
 and a second writer is refused at commit, not queued. A key whose migration
 fails keeps its state and refuses requests until the version changes. Every
