@@ -77,6 +77,7 @@ class Language(unittest.TestCase):
             RELAY.replace(b"#[total]", b""), RELAY.replace(b"bool", b"u8"),
             RELAY.replace(b"bit_relay", b"main"), RELAY.replace(b"y:", b"x:"),
             RELAY.replace(b"ensures", b"requires"), RELAY.replace(b"result", b"x"),
+            RELAY.replace(" ≡ ".encode(), "≡".encode()),
             example("x", "!x"), example("x", "z"), example("x", "x || false"),
             example("x; x"), example("bit_test(x)"), example("x = false"),
             example("x /* comment */"), example("x | x"), example("x & x"),
@@ -181,7 +182,7 @@ class Native(Files):
                 report = check.check(self.source, self.tool)
                 self.assertFalse(report["receipt_reused"])
                 self.assertEqual(report["source_sha256"], check.sha(source))
-                self.assertEqual(report["control"], "TypeMismatch")
+                self.assertEqual(report["control"], "IndexMismatch")
                 self.assertFalse(report["rattle_verdict"])
 
     def test_counterexample(self):
@@ -247,7 +248,7 @@ class Native(Files):
         self.source.write_bytes(BROKEN)
         result = subprocess.run(command, capture_output=True, timeout=130)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(b"TypeMismatch", result.stderr)
+        self.assertIn(b"IndexMismatch", result.stderr)
         self.assertFalse(output.exists())
         self.source.write_bytes(RELAY)
         result = subprocess.run(command, capture_output=True, timeout=2000)

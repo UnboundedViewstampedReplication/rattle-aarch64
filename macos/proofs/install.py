@@ -26,15 +26,20 @@ def digest(path):
 def native(path):
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("the native checker requires Apple Silicon")
-    subprocess.run(["/usr/bin/lipo", "-verify_arch", "arm64", path], check=True)
+    subprocess.run(["/usr/bin/lipo", path, "-verify_arch", "arm64"], check=True)
 
 
 def rejected(status, text, name):
     # Resource limits, unreadable inputs and kernel errors are not counterexamples.
-    diagnostic = rf'"{re.escape(name)}": (?:[0-9]+:[0-9]+: )?TypeMismatch:'
-    if status != 1 or not re.search(diagnostic, text) or "passed" in text.splitlines():
+    # The judge checks constructors of indexed types via conv_tele. It
+    # reports IndexMismatch when the proof constructs a different equality.
+    reason = "(TypeMismatch|IndexMismatch)" if name in ("Copy.post", "Contract.post") else "(TypeMismatch)"
+    diagnostic = rf'"{re.escape(name)}": (?:[0-9]+:[0-9]+: )?{reason}:'
+    match = re.search(diagnostic, text)
+    if status != 1 or not match or "passed" in text.splitlines():
         raise ValueError(f"expected a type error at {name}, got status {status}\n{text[-500:]}")
 
+    return match[1]
 
 def smoke(checker, work):
     native(checker)

@@ -28,7 +28,7 @@ to the installer. Keep it outside the checkout.
 
 The installer runs a small independent AnTT control. Copying one bit preserves
 its value. Replacing the implementation with a constant must produce
-`TypeMismatch` at `Copy.post`. Both checks must finish before publication.
+an index or type mismatch at `Copy.post`. Both checks must finish before publication.
 This tests native AnTT alone. The Rattle check follows separately.
 
 The release [checker](../../antt/crates/antt-core/src/lib.rs) requires Linux

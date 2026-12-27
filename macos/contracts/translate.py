@@ -116,6 +116,10 @@ class Parser:
                 break
             self.take(",")
         self.expect(")", "->", "bool", "ensures", "{", "result", "≡")
+        start, stop = self.words[self.i - 1][1]
+        if (stop == len(self.text) or not self.text[start - 1].isspace()
+                or not self.text[stop].isspace()):
+            raise ValueError("use whitespace around ≡ in the postcondition")
         claim = self.atom()
         span = self.words[self.i - 1][1]
         self.take("}")

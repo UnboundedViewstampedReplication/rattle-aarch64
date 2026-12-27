@@ -108,8 +108,7 @@ def validate(run_result, contract, *, reject):
     if stdout.splitlines()[:1] != ["kernel: new"]:
         raise ValueError(f"missing native kernel result\n{(stdout + stderr)[-500:]}")
     if reject:
-        install.rejected(status, stdout + stderr, translate.NAME)
-        return
+        return install.rejected(status, stdout + stderr, translate.NAME)
     statement = f'"{translate.NAME}" : {contract.statement()}'
     tail = (re.escape(statement) + r"\n-- it rests on [1-9][0-9]* other items?; "
             r"items that took an answer from native code: 0; axioms: none\npassed\n?\Z")
@@ -164,10 +163,10 @@ def check(path, checker, cache=None, prefix=None, output=None):
     positive = contract.core()
     for bits, actual, wanted in contract.table():
         if actual != wanted:
-            validate(run(checker, positive), contract, reject=True)
+            reason = validate(run(checker, positive), contract, reject=True)
             current()
             values = ", ".join(f"{n}={str(b).lower()}" for n, b in zip(contract.args, bits))
-            raise Rejected(f"{translate.NAME} TypeMismatch for {values}, "
+            raise Rejected(f"{translate.NAME} {reason} for {values}, "
                            f"returned {str(actual).lower()}, expected {str(wanted).lower()}")
 
     negative = contract.control(source).core()
@@ -187,12 +186,12 @@ def check(path, checker, cache=None, prefix=None, output=None):
     validate(record.get("accepted"), contract, reject=False)
     if not reused:
         record["control"] = run(checker, negative)
-    validate(record.get("control"), contract, reject=True)
+    control = validate(record.get("control"), contract, reject=True)
     current()
     if receipt is not None and not reused:
         store(receipt, record)
     report = dict(**key, function=contract.name, statement=contract.statement(),
-                  kernel="new", control="TypeMismatch", receipt_reused=reused,
+                  kernel="new", control=control, receipt_reused=reused,
                   rattle_verdict=False, macho_proved=False)
     if prefix is not None:
         report.update(test_build(prefix, output, source, contract, current))
