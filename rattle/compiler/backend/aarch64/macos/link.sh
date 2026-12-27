@@ -25,8 +25,13 @@ if [ -n "$flags" ] && [ -z "${PLANT:-}" ]; then
         *) echo "RATTLE_LINKER must be auto, lld or apple" >&2; exit 1 ;;
     esac
 fi
+# Keep the syscall return labels as symbols so a text offset past 8 MiB
+# does not overflow a relocation addend. Apply -Wa,-L to the image alone.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+xcrun clang -arch arm64 -Wa,-L -c -x assembler "$1" -o "$tmp/image.o"
 # PLANT=1 makes the shim lose the last byte of each write, for compare.sh.
 # The new linker crashes as it writes the compact unwind table of this image.
 xcrun clang -arch arm64 -O1 -Wall ${PLANT:+-DPLANT_WRITE} "$here/shim.c" "$here/gate.s" \
-    -x assembler "$1" $flags -Wl,-no_compact_unwind -o "$2"
+    "$tmp/image.o" $flags -Wl,-no_compact_unwind -o "$2"
 codesign --verify --strict "$2"

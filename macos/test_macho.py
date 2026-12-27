@@ -68,6 +68,22 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             macho.build(self.obj, self.exe)
 
+    def test_large_text_return_label(self):
+        # A temporary label above 2^23 bytes cannot be represented as a
+        # section-relative addend in the ADRP and ADD relocations.
+        image = IMAGE.replace("0x101008000", "0x101808000").replace(
+            "ldr x0, [sp]", """b L_stub0
+.space 8388608
+L_back0:
+ldr x0, [sp]""").replace("b _rat_gate", """b _rat_gate
+L_stub0:
+adrp x17, L_back0@PAGE
+add x17, x17, L_back0@PAGEOFF
+br x17""")
+        self.image.write_text(image)
+        macho.build(self.image, self.exe)
+        self.verify(self.exe)
+
     def test_large_bss(self):
         self.image.write_text(large(0x7fff0000))
         macho.build(self.image, self.exe)

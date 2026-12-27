@@ -135,7 +135,11 @@ def find_lld():
 
 
 def compile_one(source, obj, sdk_path):
-    subprocess.run(["xcrun", "clang", "-c", "-arch", "arm64", "-O1",
+    # Preserve the return labels of the syscall stubs. Otherwise Apple's
+    # assembler can encode L_backN as a section offset in a signed 24-bit
+    # relocation addend. Text beyond 8 MiB then fails before link time.
+    local_symbols = ["-Wa,-L"] if source.suffix == ".s" else []
+    subprocess.run(["xcrun", "clang", "-c", "-arch", "arm64", "-O1", *local_symbols,
                     "-isysroot", sdk_path, "-mmacosx-version-min=15.0",
                     source, "-o", obj], check=True)
 
