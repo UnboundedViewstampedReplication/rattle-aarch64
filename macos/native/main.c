@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Standalone .rt build driver. Its only child before --run is the kit's own
+// native Rattle compiler. Keep stdin untouched for the resulting program.
+#include "link.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define LIBS "core,os,access,heap,global,alloc,std"
+#define COMMON "--library-crates", LIBS, "--crate-name", "app"
+static char work[PATH_MAX];
+static const char *names[] = {"main.rt", "app.object", "app.elf", "program"};
+
+static void cleanup(void) {
+    if (!work[0]) return;
+    int dir = open(work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir >= 0) {
+        for (size_t i = 0; i < sizeof(names)/sizeof(*names); i++)
+            unlinkat(dir, names[i], 0);
+        close(dir);
+    }
+    rmdir(work);
+    work[0] = 0;
+}
+
+static char *join(const char *dir, const char *name) {
+    char *result;
+    if (asprintf(&result, "%s/%s", dir, name) < 0) err(1, "path");
+    return result;
+}
+
+static byte *read_file(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) err(1, "%s", path);
+    struct stat s;
+    if (fstat(fd, &s)) err(1, "%s", path);
+    if (!S_ISREG(s.st_mode) || s.st_size <= 0 || s.st_size > MAX_FILE)
+        errx(1, "expected a nonempty regular file of at most 64 MiB at %s", path);
+    *len = (size_t)s.st_size;
+    byte *data = malloc(*len);
+    if (!data) err(1, "allocate file");
+    for (size_t pos = 0; pos < *len;) {
+        ssize_t n = read(fd, data + pos, *len - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) err(1, "%s", path);
+        if (!n) errx(1, "short input at %s", path);
+        pos += n;
+    }
+    close(fd);
+    return data;
+}
+
+static void write_file(const char *path, const byte *data, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+    if (fd < 0) err(1, "%s", path);
+    while (len) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) err(1, "write %s", path);
+        data += n;
+        len -= n;
+    }
+    if (close(fd)) err(1, "close %s", path);
+}
+
+static void compile(char **args) {
+    pid_t pid = fork();
+    if (pid < 0) err(1, "fork");
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 || chdir(work)) _exit(126);
+        if (fd != STDIN_FILENO) close(fd);
+        execv(args[0], args);
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) err(1, "waitpid");
+    if (WIFSIGNALED(status))
+        errx(1, "bootstrap %s terminated by signal %d", args[1], WTERMSIG(status));
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+        errx(1, "bootstrap %s failed (status %d)", args[1], WEXITSTATUS(status));
+}
+
+static void build(const char *src, const char *out) {
+    const char *ext = strrchr(src, '.');
+    if (!ext || strcmp(ext, ".rt")) errx(1, "expected one standalone .rt input");
+    struct stat s;
+    if (!*out || !lstat(out, &s) || errno != ENOENT) errx(1, "choose a new output file");
+    char path[PATH_MAX], bin[PATH_MAX];
+    uint32_t n = sizeof(path);
+    if (_NSGetExecutablePath(path, &n) || !realpath(path, bin))
+        errx(1, "cannot locate installed driver");
+    *strrchr(bin, '/') = 0;
+    char *compiler = join(bin, "rattle-bootstrap");
+    char *lib = join(bin, "../lib");
+    if (access(compiler, X_OK)) err(1, "%s", compiler);
+
+    char *dir = strdup(out);
+    if (!dir) err(1, "path");
+    char *slash = strrchr(dir, '/');
+    if (slash) slash[1] = 0;
+    int count = snprintf(work, sizeof(work), "%s.rattle.XXXXXX", slash ? dir : "");
+    if (count < 0 || (size_t)count >= sizeof(work)) errx(1, "output path too long");
+    if (!mkdtemp(work)) err(1, "create build directory");
+    if (atexit(cleanup)) {
+        cleanup();
+        errx(1, "cannot register cleanup");
+    }
+    size_t size;
+    byte *source = read_file(src, &size);
+    write_file(join(work, names[0]), source, size, 0600);
+    free(source);
+
+    compile((char *[]){
+        compiler, "object", COMMON, "--output", "app.object", "--baseline",
+        "--interface", join(lib, "core.interface"),
+        "--codegen-interface", join(lib, "core.codegen-interface"),
+        "--interface", join(lib, "std.interface"),
+        "--codegen-interface", join(lib, "std.codegen-interface"), "main.rt", NULL
+    });
+    compile((char *[]){
+        compiler, "link", COMMON, "--output", "app.elf", "--unproved",
+        join(lib, "core.object"), join(lib, "os.object"), join(lib, "access.object"),
+        join(lib, "heap.object"), join(lib, "global.object"), join(lib, "alloc.object"),
+        join(lib, "std.object"), "app.object", NULL
+    });
+
+    byte *elf = read_file(join(work, names[2]), &size);
+    Guest guest = parse(elf, size);
+    byte *image = link_image(guest, &size);
+    free(elf);
+    char *program = join(work, names[3]);
+    write_file(program, image, size, 0755);
+    free(image);
+    // Publish a finished executable on the same filesystem without overwriting.
+    if (link(program, out)) err(1, "publish %s", out);
+    cleanup();
+}
+
+int main(int argc, char **argv) {
+    const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]";
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        puts(usage);
+        return 0;
+    }
+    if (argc < 4 || strcmp(argv[2], "-o") ||
+        (argc > 4 && strcmp(argv[4], "--run")) || (argc > 5 && strcmp(argv[5], "--")))
+        errx(2, "%s", usage);
+    build(argv[1], argv[3]);
+    if (argc > 4) {
+        char **args = argv + (argc > 5 ? 5 : 4);
+        args[0] = argv[3];
+        execv(argv[3], args);
+        err(1, "%s", argv[3]);
+    }
+    return 0;
+}
