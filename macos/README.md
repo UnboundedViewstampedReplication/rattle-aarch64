@@ -6,6 +6,11 @@ Docker. The compiler still needs Linux. The runtime implements a subset of
 the Linux interface using Darwin calls. **No proof covers a Mac executable.**
 Use trusted sources, compilers and images only.
 
+[Build the experimental bootstrap compiler](bootstrap/README.md) to try the
+standalone baseline path. Its Linux stage builds a small compiler and a matching
+library. The Mac stage must pass a native compilation test before installation.
+That compiler does not include the prover or optimizers.
+
 ## First program
 
 From the checkout root on Apple Silicon with macOS 15 or newer, Python 3 and

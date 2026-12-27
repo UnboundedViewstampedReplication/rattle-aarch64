@@ -3,6 +3,7 @@
 #define RATTLE_MACOS_IO_H
 
 #include "linux-error.h"
+#include "fs.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -57,9 +58,45 @@ static int64_t rat_dup3(int from, int to, unsigned flags) {
     if (fcntl(to, F_SETFD, FD_CLOEXEC) < 0) {
         int64_t err = fail();
         close(to);
+        rat_forget(to);
         return err;
     }
     return to;
+}
+
+/* With an exact target use dup3. Otherwise request the lowest available
+   descriptor at or above the minimum, as dup and fcntl do. */
+static int64_t rat_duplicate(int from, int to, unsigned flags, int exact) {
+    if (exact && (from == to || (flags & ~RAT_CLOEXEC))) return -22;
+    pthread_mutex_lock(&rat_list_lock);
+    int64_t result = -9;
+    if (rat_private_fd(from) || (exact && rat_private_fd(to))) goto done;
+    struct rat_listing *item = rat_lookup(from);
+    if (!item) {
+        struct stat st;
+        if (fstat(from, &st) < 0) { result = fail(); goto done; }
+        if (S_ISDIR(st.st_mode)) {
+            item = rat_track_dir(from);
+            if (!item) { result = -12; goto done; }
+        }
+    }
+    struct rat_alias *alias = item ? malloc(sizeof *alias) : NULL;
+    if (item && !alias) { result = -12; goto done; }
+    result = exact ? rat_dup3(from, to, flags) :
+        rat_io_result(fcntl(from, flags ? F_DUPFD_CLOEXEC : F_DUPFD, to));
+    if (result < 0) {
+        free(alias);
+    } else {
+        if (exact) rat_forget(to);
+        if (item) {
+            *alias = (struct rat_alias){rat_aliases, (int)result, item};
+            rat_aliases = alias;
+            ++item->refs;
+        }
+    }
+done:
+    pthread_mutex_unlock(&rat_list_lock);
+    return result;
 }
 
 // AArch64 Linux and Darwin use different flock layouts and lock kinds.
@@ -97,7 +134,7 @@ static int64_t rat_lock(int fd, int cmd, struct rat_io_lock *arg) {
 static int64_t rat_fcntl(int fd, int cmd, uint64_t arg) {
     switch (cmd) {
     case 0: case 1030:
-        return rat_io_result(fcntl(fd, cmd ? F_DUPFD_CLOEXEC : F_DUPFD, (int)arg));
+        return rat_duplicate(fd, (int)arg, cmd ? RAT_CLOEXEC : 0, 0);
     case 1: return rat_io_result(fcntl(fd, F_GETFD));
     case 2: return rat_io_result(fcntl(fd, F_SETFD, (int)arg & FD_CLOEXEC));
     case 3: case 4: {
@@ -246,8 +283,8 @@ static int64_t rat_vector_io(uint64_t *x) {
 static int64_t rat_io_call(uint64_t *x) {
     int fd = (int)x[0];
     switch (x[8]) {
-    case 23: return rat_io_result(dup(fd));
-    case 24: return rat_dup3(fd, (int)x[1], (unsigned)x[2]);
+    case 23: return rat_duplicate(fd, 0, 0, 0);
+    case 24: return rat_duplicate(fd, (int)x[1], (unsigned)x[2], 1);
     case 25: return rat_fcntl(fd, (int)x[1], x[2]);
     case 29: return rat_ioctl(fd, (unsigned)x[1], (void *)x[2]);
     case 59: return rat_pipe2((int *)x[0], (unsigned)x[1]);

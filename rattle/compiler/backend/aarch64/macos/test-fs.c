@@ -3,6 +3,8 @@
 // Run that executable in a writable directory. No Rattle compiler is required.
 #include "linux-error.h"
 #include "fs.h"
+#include "io.h"
+#define IO(n, ...) rat_io_call((uint64_t[9]){ __VA_ARGS__, [8] = (n) })
 
 #define SYS(n,a,b,c,d,e) rat_fs_call((uint64_t[9]){(uint64_t)(a), (uint64_t)(b), \
     (uint64_t)(c), (uint64_t)(d), (uint64_t)(e), [8] = (n)})
@@ -84,6 +86,39 @@ static void check_listing(int dir) {
     CHECK(SYS(61, dir, p, 32, 0, 0) >= 24);
 }
 
+/* Buffered readdir state belongs to the open file description, not to the
+   descriptor number. Exercise replacement while a record is pending. */
+static void check_aliases(int dir) {
+    unsigned char buf[32];
+    int a = (int)SYS(56, dir, ".", 0040000, 0, 0);
+    CHECK(a >= 0);
+    int b = (int)IO(23, a);
+    CHECK(b >= 0 && b != a);
+    CHECK(SYS(61, a, buf, 32, 0, 0) >= 24 && get64(buf + 8) == 1);
+    CHECK(SYS(62, b, 0, 1, 0, 0) == 1);
+    CHECK(SYS(61, b, buf, 32, 0, 0) >= 24 && get64(buf + 8) == 2);
+    int c = (int)IO(25, b, 1030, 0);
+    CHECK(c >= 0 && IO(25, c, 1) == 1);
+    CHECK(SYS(57, a, 0, 0, 0, 0) == 0);
+    CHECK(SYS(61, c, buf, 32, 0, 0) >= 24 && get64(buf + 8) == 3);
+    int file = (int)SYS(56, dir, "a", 0, 0, 0);
+    CHECK(file >= 0);
+    CHECK(IO(24, -1, b, 0) == -9);
+    CHECK(SYS(62, b, 0, 1, 0, 0) == 3);
+    CHECK(IO(24, file, b, 0) == b);
+    CHECK(SYS(61, b, buf, 32, 0, 0) == -20);
+    CHECK(SYS(62, b, 2, 0, 0, 0) == 2);
+    CHECK(SYS(62, c, 0, 1, 0, 0) == 3);
+    CHECK(IO(24, c, b, 0x80000) == b && IO(25, b, 1) == 1);
+    CHECK(SYS(62, b, 0, 0, 0, 0) == 0);
+    CHECK(SYS(61, c, buf, 32, 0, 0) >= 24 && get64(buf + 8) == 1);
+    CHECK(SYS(57, b, 0, 0, 0, 0) == 0);
+    CHECK(IO(24, file, c, 0) == c);
+    CHECK(SYS(62, c, 0, 1, 0, 0) == 2);
+    CHECK(SYS(57, c, 0, 0, 0, 0) == 0);
+    CHECK(SYS(57, file, 0, 0, 0, 0) == 0);
+}
+
 int main(void) {
     char temp[] = "./rattle-fs.XXXXXX";
     CHECK(mkdtemp(temp));
@@ -138,6 +173,7 @@ int main(void) {
     CHECK(S_ISLNK(get32(status + 16)));
     CHECK(SYS(37, dir, "a", dir, "hardlink", 0) == 0);
     CHECK(SYS(35, CWD, "dir", 0x200, 0, 0) == -39);
+    check_aliases(dir);
     check_listing(dir);
     CHECK(SYS(35, dir, "hardlink", 0, 0, 0) == 0);
     CHECK(SYS(35, dir, "symlink", 0, 0, 0) == 0);
@@ -149,5 +185,5 @@ int main(void) {
     CHECK(SYS(50, cwd, 0, 0, 0, 0) == 0);
     CHECK(SYS(57, cwd, 0, 0, 0, 0) == 0);
     CHECK(rmdir(temp) == 0);
-    puts("PASS filesystem, Linux AArch64 status buffers, multibatch directory reads and errno");
+    puts("PASS filesystem, Linux AArch64 status buffers, directory reads, dup/dup3/fcntl aliases and errno");
 }

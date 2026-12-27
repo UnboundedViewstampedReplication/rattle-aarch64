@@ -106,32 +106,79 @@ static int64_t rat_stat(int dir, const char *path, unsigned char *p, unsigned fl
     return 0;
 }
 
-/* readdir may fetch a whole block. Keep its stream and the first record
-   that would not fit until the next getdents64, rewind, or close.
-   The shim owns the fd until closedir closes it. */
+/* readdir buffers a block. All duplicates share this buffer and offset.
+   Keep the DIR on a private CLOEXEC descriptor so closing or replacing
+   the first guest descriptor cannot invalidate its surviving aliases.
+   Hold rat_list_lock across close, duplication and changes to this list. */
 struct rat_listing {
-    struct rat_listing *next;
     DIR *stream;
     const struct dirent *pending;
     uint64_t position;
+    size_t refs;
 };
-static struct rat_listing *rat_listings;
+struct rat_alias {
+    struct rat_alias *next;
+    int fd;
+    struct rat_listing *listing;
+};
+static struct rat_alias *rat_aliases;
 static pthread_mutex_t rat_list_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int64_t rat_entries(struct rat_listing **slot, int fd, unsigned char *p, uint32_t size) {
+static struct rat_listing *rat_lookup(int fd) {
+    for (struct rat_alias *p = rat_aliases; p; p = p->next)
+        if (p->fd == fd) return p->listing;
+    return NULL;
+}
+
+static int rat_private_fd(int fd) {
+    for (struct rat_alias *p = rat_aliases; p; p = p->next)
+        if (p->listing->stream && dirfd(p->listing->stream) == fd) return 1;
+    return 0;
+}
+
+static void rat_forget(int fd) {
+    struct rat_alias **slot = &rat_aliases;
+    while (*slot && (*slot)->fd != fd) slot = &(*slot)->next;
+    struct rat_alias *p = *slot;
+    if (!p) return;
+    *slot = p->next;
+    if (--p->listing->refs == 0) {
+        if (p->listing->stream) closedir(p->listing->stream);
+        free(p->listing);
+    }
+    free(p);
+}
+
+static struct rat_listing *rat_track_dir(int fd) {
+    struct rat_listing *item = calloc(1, sizeof *item);
+    if (!item) return NULL;
+    struct rat_alias *p = malloc(sizeof *p);
+    if (!p) { free(item); return NULL; }
+    *p = (struct rat_alias){rat_aliases, fd, item};
+    rat_aliases = p;
+    item->refs = 1;
+    return item;
+}
+
+static int64_t rat_entries(struct rat_listing *item, int fd, unsigned char *p, uint32_t size) {
     if (!p) return -14;
-    if (!*slot) {
-        struct rat_listing *item = calloc(1, sizeof *item);
+    if (!item) {
+        struct stat st;
+        if (fstat(fd, &st) < 0) return fail();
+        if (!S_ISDIR(st.st_mode)) return -20;
+        item = rat_track_dir(fd);
         if (!item) return -12;
-        item->stream = fdopendir(fd);
+    }
+    if (!item->stream) {
+        int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) return fail();
+        item->stream = fdopendir(copy);
         if (!item->stream) {
             int64_t err = fail();
-            free(item);
+            close(copy);
             return err;
         }
-        *slot = item;
     }
-    struct rat_listing *item = *slot;
     uint32_t used = 0;
     for (;;) {
         errno = 0;
@@ -158,18 +205,15 @@ static int64_t rat_dir_call(uint64_t *x) {
     int fd = (int)x[0];
     int64_t r;
     pthread_mutex_lock(&rat_list_lock);
-    struct rat_listing **slot = &rat_listings;
-    while (*slot && dirfd((*slot)->stream) != fd) slot = &(*slot)->next;
-    struct rat_listing *item = *slot;
-    if (x[8] == 61) {
-        r = rat_entries(slot, fd, (unsigned char *)x[1], (uint32_t)x[2]);
+    struct rat_listing *item = rat_lookup(fd);
+    if (rat_private_fd(fd)) {
+        r = -9;
+    } else if (x[8] == 61) {
+        r = rat_entries(item, fd, (unsigned char *)x[1], (uint32_t)x[2]);
     } else if (x[8] == 57) {
-        if (item) {
-            *slot = item->next;
-            r = rat_fs_result(closedir(item->stream));
-            free(item);
-        } else r = rat_fs_result(close(fd));
-    } else if (item) {
+        rat_forget(fd);
+        r = rat_fs_result(close(fd));
+    } else if (item && item->stream) {
         if (x[1] == 0 && (int)x[2] == SEEK_SET) {
             rewinddir(item->stream);
             item->pending = NULL;
@@ -211,7 +255,7 @@ static int64_t rat_times(uint64_t *x) {
     return rat_fs_result(utimensat(rat_dirfd(x[0]), path, t, f & 0x100 ? AT_SYMLINK_NOFOLLOW : 0));
 }
 
-static int64_t rat_fs_call(uint64_t *x) {
+static inline int64_t rat_fs_call(uint64_t *x) {
     int fd = (int)x[0], dir = rat_dirfd(x[0]);
     const char *path = (const char *)x[1];
     unsigned f;

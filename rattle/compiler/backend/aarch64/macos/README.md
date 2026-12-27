@@ -43,7 +43,8 @@ a different operating system.
 Only use trusted programs. The shim trusts guest pointers. Unknown system calls stop
 with status 125. Unsupported options can return errors. Unknown Darwin errors map
 to Linux EIO. Directory enumeration supports rewinding but no arbitrary seeks.
-Do not replace an actively enumerated descriptor with dup3. A signal subscription
+Duplicated directory descriptors share the cursor. An active stream uses one
+private descriptor that dup3 cannot replace. A signal subscription
 uses a kqueue and reports the signal number. It does not reproduce Linux pending
 signal or thread-directed delivery semantics. Abstract socket names and arbitrary
 ioctls are unsupported. Some descriptor flags require multiple calls on older Macs.
