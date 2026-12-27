@@ -44,7 +44,10 @@ argument and memory hypotheses. Indirect vectors have their own route in
 The [recorded backend tests](../../bazel.txt) include the runtime theory
 and the Linux claim. This is a source inventory of their conditional
 coverage. It does not certify 90 binaries or prove a Linux kernel correct.
-The 3 translated forms still require an extension to the theorem.
+[Local adapter proofs](proof/adapter/README.md) cover the three remaining
+forms for completed requests. The production observer still lacks their
+translation rows. The [wrapper proofs](proof/README.md) check registers
+and operand footprints separately.
 The [backend assumptions](../../../ARM64.md#limits) apply throughout.
 
 ## Native service comparisons (OW22, OW25)

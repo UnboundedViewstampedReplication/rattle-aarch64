@@ -127,9 +127,20 @@ only after the kernel accepts the term, the verdict and term report no
 axioms, both hashes agree with the file and all three changes are refused.
 Treat intermediate files as unchecked. A resource failure, missing tool,
 unsupported target or failed control leaves logs where available and
-publishes no checked file. There is no Quick or baseline fallback.
+publishes no checked file. The command also rejects overflow stubs, a
+missing summary and a size or hash that changes during checking. The
+baseline Bazel target produces MIR and the verdict. The output must
+come from the small generator. No Quick or baseline image is substituted.
 
-The receipt parser accepted the two archived cat kernel reports and the
-ended report and rejected a different digest for each. The missing
-compiler path stopped before publication. These tests did not bootstrap
-a new compiler or rerun those historical program proofs.
+[The new execution](../program/README.md) recovered the same bytes from
+the committed linked MIR. The [publication tests](test_program.py)
+accept the archived cat and ended reports and refuse a changed digest,
+a missing negative control, an extra axiom or a duplicate report. Run
+`python3 -B arm64-evidence/ow/theory/test_program.py`. The real rebuilt
+file and summary also passed `image_digest`.
+
+A fresh source verdict remains open. The cat path calls
+[mini/check.sh](../../../rattle/bootstrap/aarch64/mini/check.sh) to
+compare new `verdict --mir` bytes to `CatBytes.antt`. That step needs
+the seven library theorems. Neither the staged compiler nor the archived
+receipts supply them. Use the complete Bazel bootstrap for this step.
