@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Checks Relax.antt, RelaxCases.antt and Relocated.antt, then that three altered versions are refused.
+# Checks the AnTT files beside it, then that altered versions are refused.
 # Run on AArch64 Linux from anywhere in a checkout, with ANTT set to a built checker.
 set -euo pipefail
 export LC_ALL=C
@@ -9,7 +9,7 @@ root=$(cd "$here/../../.." && pwd)
 antt=$(realpath "${ANTT:?set ANTT to a built Linux antt executable}")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/src" "$work/cache" "$work/darwin/src"
+mkdir -p "$work/src" "$work/cache" "$work/darwin/src" "$work/processor/src/specs"
 export ANTT_CACHE_DIR=$work/cache
 cp -R "$root/rattle" "$work/rattle"
 rm -rf "$work/rattle/build"
@@ -26,6 +26,14 @@ cat > "$work/antt-project.json" <<END
   "Rattle.object": "$r/build/mounts-proofs/object",
   "Rattle.base": "$r/build/mounts-proofs/base",
   "Rattle.limits": "$r/build/mounts-proofs/limits",
+  "RattleFunction": "$r/compiler/backend/aarch64/proofs/refinement/function",
+  "RattleInstances": "$r/compiler/backend/refinement/instances",
+  "Rattle.a64_processor": "$work/processor",
+  "RattleLanguage": "$r/logic/semantics/language",
+  "RattleDenotation": "$r/logic/semantics/denotation",
+  "RattleMachine": "$r/logic/semantics/machine",
+  "RattleMemory": "$r/logic/semantics/memory",
+  "RattleTrees": "$r/logic/semantics/trees",
   "RattleIeee": "$r/logic/semantics/ieee",
   "RattleIntegers": "$r/logic/semantics/integers",
   "RattleLemmas": "$r/compiler/lemmas",
@@ -34,7 +42,7 @@ cat > "$work/antt-project.json" <<END
  "native-extensions": ["nat", "char", "string"]}
 END
 cp "$here"/*.antt "$work/src/"
-printf 'pub mod %s\n' Relax RelaxCases Relocated > "$work/src/Lib.antt"
+printf 'pub mod %s\n' Relax RelaxCases Relocated Holds Returns HoldsCases > "$work/src/Lib.antt"
 # The register theorems are those of ../src, a library of its own.
 cp "$here"/../src/*.antt "$work/darwin/src/"
 for f in "$work"/darwin/src/*.antt; do
@@ -42,6 +50,11 @@ for f in "$work"/darwin/src/*.antt; do
     [[ $name == Lib ]] || echo "pub mod $name"
 done > "$work/darwin/src/Lib.antt"
 sed 's/"name": "Jumps"/"name": "Darwin"/; /"Darwin":/d' "$work/antt-project.json" > "$work/darwin/antt-project.json"
+# The word that is fetched, under the name that ../src knows it by.
+cp "$r/compiler/backend/aarch64/theory/processor/src/Fetch.antt" "$work/processor/src/specs/"
+echo 'pub mod Fetch' > "$work/processor/src/specs.antt"
+echo 'pub mod specs' > "$work/processor/src/Lib.antt"
+sed 's/"name": "Jumps"/"name": "a64_processor"/; /"Darwin":/d; /"Rattle.a64_processor":/d' "$work/antt-project.json" > "$work/processor/antt-project.json"
 cd "$work"
 "$antt" --version
 sha256sum "$antt" src/*.antt
@@ -54,10 +67,11 @@ refused() {
     if "$antt" check -j "${JOBS:-2}" --step-limit 4000000000 src > refused.log 2>&1; then
         echo "error: accepted: $4" >&2; exit 1
     fi
-    grep -q "src/$1:[0-9:]* \(TypeMismatch\|TacticRefused\)" refused.log || { cat refused.log >&2; exit 1; }
+    grep -q "src/$1:[0-9:]* \(TypeMismatch\|TacticRefused\|NoProofFound\)" refused.log || { cat refused.log >&2; exit 1; }
     echo "refused: $4"
     cp "$here/$1" "src/$1"
 }
 refused Relax.antt 'jump_word = 0xD61F0200' 'jump_word = 0xD61F0220' 'a veneer that jumps through x17'
 refused RelaxCases.antt 'ltb d (2 ^ 27)' 'ltb d (2 ^ 28)' 'a short call accepted across 200 MiB'
 refused Relocated.antt 'w % 1024 + field_value Low12' 'w % 512 + field_value Low12' 'an edit of an add that drops a register bit'
+refused Holds.antt '2 ^ 27 - 1)' '2 ^ 28 - 1)' 'a branch accepted beyond 128 MiB'

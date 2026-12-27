@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Checks that a signed Mac executable holds the linked AArch64 image that it was made of.
+
+  holds.py PREFIX SOURCE              build both with the compiler under PREFIX, then check
+  holds.py PREFIX SOURCE --controls   then check that four patched copies are refused
+
+SOURCE is a .rt file or a .crates list, PREFIX an installed bootstrap compiler. The comparison is the
+one that Holds.antt states (`words_hold`, `stub_holds`, the bytes of the data); this script is a second
+writing of it, not a proof of it."""
+import os
+import platform
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+BASE = 0x1_0100_0000
+
+
+def number(data, at, width):
+    if at < 0 or at + width > len(data):
+        raise ValueError("a file is cut short")
+    return int.from_bytes(data[at:at + width], "little")
+
+
+def image_of(elf):
+    """The linked image: its three segments, its code, its functions and its entry."""
+    table, size, count = number(elf, 32, 8), number(elf, 54, 2), number(elf, 56, 2)
+    loads = []
+    for index in range(count):
+        at = table + index * size
+        if number(elf, at, 4) == 1:
+            loads.append(dict(offset=number(elf, at + 8, 8), address=number(elf, at + 16, 8),
+                              file=number(elf, at + 32, 8), memory=number(elf, at + 40, 8)))
+    if len(loads) != 3:
+        raise ValueError("the image has no three segments")
+    table, count = number(elf, 40, 8), number(elf, 60, 2)
+    code, functions = None, []
+    for index in range(1, count):
+        at = table + index * 64
+        kind = number(elf, at + 4, 4)
+        if kind == 1 and number(elf, at + 8, 8) & 4:
+            code = number(elf, at + 32, 8)
+        if kind == 2:
+            start, length = number(elf, at + 24, 8), number(elf, at + 32, 8)
+            for symbol in range(start, start + length, 24):
+                if number(elf, symbol + 4, 1) & 15 == 2:
+                    first = number(elf, symbol + 8, 8) - loads[1]["address"]
+                    functions.append((first, first + number(elf, symbol + 16, 8)))
+    if code is None or not functions:
+        raise ValueError("the image has no code section or no functions")
+    return loads, code, functions, number(elf, 24, 8)
+
+
+def mach(data):
+    """The segments of a Mach-O file, and where `_rat_entry` is."""
+    if number(data, 0, 4) != 0xFEEDFACF:
+        raise ValueError("not a 64-bit Mach-O file")
+    at, segments, symbols = 32, {}, None
+    for _ in range(number(data, 16, 4)):
+        command, size = number(data, at, 4), number(data, at + 4, 4)
+        if command == 0x19:
+            name = data[at + 8:at + 24].rstrip(b"\0").decode()
+            segments[name] = dict(address=number(data, at + 24, 8), size=number(data, at + 32, 8),
+                                  offset=number(data, at + 40, 8), file=number(data, at + 48, 8),
+                                  rights=number(data, at + 60, 4))
+        if command == 2:
+            symbols = [number(data, at + 8 + 4 * i, 4) for i in range(4)]
+        at += size
+    entry = None
+    if symbols:
+        table, count, strings, _ = symbols
+        for index in range(count):
+            here = table + 16 * index
+            name = strings + number(data, here, 4)
+            if data[name:data.index(b"\0", name)] == b"_rat_entry":
+                entry = number(data, here + 8, 8)
+    if entry is None:
+        raise ValueError("no _rat_entry")
+    return segments, entry
+
+
+def offset_of(segments, address, length):
+    for segment in segments.values():
+        k = address - segment["address"]
+        if 0 <= k and k + length <= segment["file"]:
+            return segment["offset"] + k
+    raise ValueError(f"{address:#x} is in no segment of the file")
+
+
+def field_page(place, target):
+    pages = ((target >> 12) - (place >> 12)) % 2 ** 64
+    if not (pages < 2 ** 20 or pages >= 2 ** 64 - 2 ** 20):
+        raise ValueError("a stub is beyond the reach of adrp")
+    pages %= 2 ** 32
+    return (pages % 4) * 2 ** 29 + (pages // 4 % 2 ** 19) * 2 ** 5
+
+
+def stub_holds(data, segments, target, back):
+    at = offset_of(segments, target, 40)
+    w = [number(data, at + 4 * i, 4) for i in range(10)]
+    return (w[0] == 0xD53BD070 and w[1] == 0x927DF210
+            and w[2] >> 31 == 1 and (w[2] >> 24) % 32 == 16 and w[2] % 32 == 17
+            and w[3] >> 22 == 0x3E5 and w[3] % 32 == 17
+            and w[4] == 0xF8716A10 and w[5] == 0xF9000200
+            and w[6] == 0x90000011 + field_page(target + 24, back)
+            and w[7] == 0x91000231 + (back % 4096) * 1024
+            and w[8] == 0xF9004E11 and w[9] >> 26 == 5)
+
+
+def check(elf, data):
+    loads, code, functions, entry = image_of(elf)
+    segments, entry_at = mach(data)
+    read, execute, write = loads
+    for name, load, rights in (("__RRO", read, 1), ("__RTEXT", execute, 5), ("__RDATA", write, 3)):
+        segment = segments.get(name)
+        if segment is None or segment["address"] != BASE + load["address"]:
+            raise ValueError(f"{name} is not at its place")
+        if segment["address"] % 16384 or segment["offset"] % 16384:
+            raise ValueError(f"{name} is not on a 16 KiB boundary")
+        # Behind the code, the image's second segment is padding, which the file needn't have.
+        if segment["rights"] != rights or (name != "__RTEXT" and segment["size"] < load["memory"]):
+            raise ValueError(f"{name} has wrong rights or too little room")
+    for name, load in (("__RRO", read), ("__RDATA", write)):
+        segment, length = segments[name], load["file"]
+        if segment["file"] < length or data[segment["offset"]:segment["offset"] + length] \
+                != elf[load["offset"]:load["offset"] + length]:
+            raise ValueError(f"the bytes of {name} are not the image's")
+        # Behind the image's bytes there are only zeros.
+        if any(data[segment["offset"] + length:segment["offset"] + segment["file"]]):
+            raise ValueError(f"{name} has more than zeros behind the image's bytes")
+
+    inside = bytearray(code // 4)
+    for first, last in functions:
+        inside[first // 4:last // 4] = b"\x01" * ((last - first) // 4)
+    made = segments["__RTEXT"]
+    if made["file"] < code:
+        raise ValueError("__RTEXT is shorter than the code")
+    calls = 0
+    for index in range(code // 4):
+        e = number(elf, execute["offset"] + 4 * index, 4)
+        m = number(data, made["offset"] + 4 * index, 4)
+        svc = e % 32 == 1 and e >> 21 == 0x6A0
+        if m == e and not (svc and inside[index]):
+            continue
+        place = made["address"] + 4 * index
+        if not svc or m >> 26 != 5:
+            raise ValueError(f"the word at {place:#x} is not the image's")
+        offset = m % 2 ** 26
+        target = place + 4 * offset - (2 ** 28 if offset >= 2 ** 25 else 0)
+        if not stub_holds(data, segments, target, place + 4):
+            raise ValueError(f"the branch at {place:#x} goes to no stub of its own")
+        calls += 1
+    # Plain, or a chained rebase: the low 36 bits are the address, from 0 or from the file's start.
+    pointer = number(data, offset_of(segments, entry_at, 8), 8)
+    target, start = pointer % 2 ** 36, segments["__TEXT"]["address"]
+    if pointer >> 63 or BASE + entry not in (pointer, target, start + target):
+        raise ValueError("_rat_entry is not the image's entry")
+    return code // 4, calls, segments
+
+
+def build(prefix, source, work):
+    sys.path.insert(0, str(prefix / "libexec/macos/bootstrap"))
+    import build as bootstrap
+
+    out = []
+    for linux, name in ((True, "image.elf"), (False, "image.s")):
+        folder = work / ("linux" if linux else "mac")
+        folder.mkdir()
+        bootstrap.compile_project(prefix / "bin/rattle-bootstrap", prefix / "lib", source, folder,
+                                  folder / name, linux=linux)
+        out.append(folder / name)
+    bootstrap.link(out[1], work / "program")
+    return out[0].read_bytes(), (work / "program").read_bytes()
+
+
+def patched(data, at, value, width=4):
+    out = bytearray(data)
+    out[at:at + width] = value.to_bytes(width, "little")
+    return bytes(out)
+
+
+def controls(elf, data, segments):
+    loads, code = image_of(elf)[:2]
+    made, execute = segments["__RTEXT"], loads[1]
+    words = [(number(elf, execute["offset"] + 4 * i, 4), number(data, made["offset"] + 4 * i, 4))
+             for i in range(code // 4)]
+    plain = next(i for i, (e, m) in enumerate(words) if e == m)
+    call = next(i for i, (e, m) in enumerate(words) if e != m)
+    m = words[call][1]
+    place = made["address"] + 4 * call
+    offset = m % 2 ** 26
+    stub = offset_of(segments, place + 4 * offset - (2 ** 28 if offset >= 2 ** 25 else 0), 40)
+    variable = segments["__RRO"]["offset"]
+    for name, copy, expected in (
+            ("a changed word of code", patched(data, made["offset"] + 4 * plain, words[plain][1] ^ 1),
+             "is not the image's"),
+            ("a changed byte of read-only data", patched(data, variable, data[variable] ^ 1, 1),
+             "bytes of __RRO"),
+            ("a call sent past its stub", patched(data, made["offset"] + 4 * call, m + 1),
+             "goes to no stub of its own"),
+            ("a stub that returns one word on",
+             patched(data, stub + 28, number(data, stub + 28, 4) + (4 << 10)),
+             "goes to no stub of its own")):
+        try:
+            check(elf, copy)
+        except ValueError as error:
+            if expected not in str(error):
+                sys.exit(f"error: {name} was refused for another reason: {error}")
+            print(f"refused: {name} ({error})")
+        else:
+            sys.exit(f"error: accepted {name}")
+
+
+def main():
+    if len(sys.argv) < 3 or platform.system() != "Darwin":
+        sys.exit(__doc__)
+    prefix, source = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    with tempfile.TemporaryDirectory() as folder:
+        elf, data = build(prefix, source, Path(folder).resolve())
+    words, calls, segments = check(elf, data)
+    print(f"holds: {words} words of code, {calls} system calls through their stubs, the data and the "
+          f"entry, in {len(data)} bytes (macOS {platform.mac_ver()[0]})")
+    if sys.argv[3:] == ["--controls"]:
+        controls(elf, data, segments)
+
+
+if __name__ == "__main__":
+    main()

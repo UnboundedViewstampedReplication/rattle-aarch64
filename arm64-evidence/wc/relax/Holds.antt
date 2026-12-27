@@ -1,0 +1,362 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a Mac executable has to say for it to hold the linked image that it was made of, and what that
+-- gives. The file is made by Apple's assembler and linker, which nothing here models. The comparison
+-- is of the file that they wrote: any size, no count of relocations.
+--
+-- The image's bytes stand at the same distances from each other at `base`, so the linker's theorem
+-- about them speaks of the file. A word of code is the image's, or a system call turned into `b` to
+-- its stub.
+use Darwin.MachO as M
+use Darwin.MachOFetch as F
+use A64.Step as Step
+from Darwin.MachO use Loaded, Segment, byte_of, image_of, load, page
+from Darwin.MachOFetch use word_at
+from Jumps.Relax use rebased
+from Jumps.Relocated use goto_decodes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use Branch, Relative
+from Rattle.a64_processor.specs.Fetch use Fetches
+from Rattle.object.specs.Code use distance, field_value, long_distance
+from Rattle.object.specs.Lemmas.Aarch64 use IsInBranchRange, IsInPageRange, fills_branch
+from Rattle.object.types use Branch26, Low12, Page21
+from RattleFunction.Processor use Image
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, take
+from native.Nat use add-mul-mod_self_left
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the image stands: past the zero page and the host's own code, a multiple of 16 MiB.
+abbrev pub base : ℕ
+base = 0x101000000
+
+-- ## The words
+
+abbrev pub is_svc : ℕ → Bool
+is_svc w = eqb (w % 32) 1 && eqb (w / 2 ^ 21) 0x6A0
+
+-- Where `b` at `place` with this word goes: 26 bits of words, either way.
+abbrev pub branch_target : (place word : ℕ) → ℕ
+branch_target place w =
+    cond (leb (2 ^ 25) (w % 2 ^ 26))
+      (place + 4 * (w % 2 ^ 26) - 2 ^ 28)
+      (place + 4 * (w % 2 ^ 26))
+
+-- The word at `place` is the `b` that the linker's `fill` makes for some target within its reach.
+abbrev pub is_goto : (place word : ℕ) → Bool
+is_goto place w =
+    let target = branch_target place w in
+    eqb w (0x14000000 + field_value Branch26 place target)
+    && eqb (long_distance place target % 4) 0
+    && (leb (long_distance place target) (2 ^ 27 - 1) || leb (2 ^ 64 - 2 ^ 27) (long_distance place target))
+
+-- ## A stub's way back
+
+-- A stub is ten words. The seventh and eighth make the address after the call that came to it: the
+-- ninth stores it, the tenth goes to the host's gate. The third, fourth and tenth name things of the
+-- host and are only looked at for their instruction.
+abbrev pub is_word : Option ℕ → ℕ → Bool
+is_word (some w) v = eqb w v
+is_word none _ = false
+
+abbrev pub is_host_page : Option ℕ → Bool
+is_host_page (some w) = eqb (w / 2 ^ 31) 1 && eqb (w / 2 ^ 24 % 32) 16 && eqb (w % 32) 17
+is_host_page none = false
+
+abbrev pub is_host_load : Option ℕ → Bool
+is_host_load (some w) = eqb (w / 2 ^ 22) 0x3E5 && eqb (w % 32) 17
+is_host_load none = false
+
+abbrev pub is_host_goto : Option ℕ → Bool
+is_host_goto (some w) = eqb (w / 2 ^ 26) 5
+is_host_goto none = false
+
+abbrev pub page_reaches : (place target : ℕ) → Bool
+page_reaches place target =
+    leb (long_distance (place / 4096) (target / 4096)) (2 ^ 20 - 1)
+    || leb (2 ^ 64 - 2 ^ 20) (long_distance (place / 4096) (target / 4096))
+
+-- The stub whose first word is at `at` in the file and at `place` in memory goes back to `back`.
+unfoldable pub stub_holds : (file : List ℕ) (at place back : ℕ) → Bool
+stub_holds file at place back =
+    is_word (word_at file at) 0xD53BD070
+    && is_word (word_at file (at + 4)) 0x927DF210
+    && is_host_page (word_at file (at + 8))
+    && is_host_load (word_at file (at + 12))
+    && is_word (word_at file (at + 16)) 0xF8716A10
+    && is_word (word_at file (at + 20)) 0xF9000200
+    && is_word (word_at file (at + 24)) (0x90000011 + field_value Page21 (place + 24) back)
+    && is_word (word_at file (at + 28)) (0x91000231 + field_value Low12 (place + 28) back)
+    && is_word (word_at file (at + 32)) 0xF9004E11
+    && is_host_goto (word_at file (at + 36))
+    && page_reaches (place + 24) back
+
+-- The branch's target is a stub in `stubs` that goes back to the word after the call.
+unfoldable pub stub_at : (file : List ℕ) (stubs : Segment) (target back : ℕ) → Bool
+stub_at file stubs target back =
+    leb stubs.address target
+    && eqb ((target - stubs.address) % 4) 0
+    && leb (target - stubs.address + 40) stubs.file_size
+    && stub_holds file (stubs.offset + (target - stubs.address)) target back
+
+-- The image's word, or a system call turned into a branch.
+abbrev pub word_holds : (file : List ℕ) (stubs : Segment) (image made place : ℕ) → Bool
+word_holds file stubs e m place =
+    eqb m e
+    || (is_svc e && is_goto place m && stub_at file stubs (branch_target place m) (place + 4))
+
+abbrev pub both_hold :
+    (file : List ℕ) (stubs : Segment) → Option ℕ → Option ℕ → (place : ℕ) → Bool
+both_hold file stubs (some e) (some m) place = word_holds file stubs e m place
+both_hold _ _ _ _ _ = false
+
+-- `count` words of the file from `code` on, at the address `place`, against those of the image from
+-- `at` on.
+unfoldable pub words_hold : (image file : List ℕ) (stubs : Segment) (at code place count : ℕ) → Bool
+words_hold image file stubs at code place zero = true
+words_hold image file stubs at code place (suc count) =
+    both_hold file stubs (word_at image at) (word_at file code) place
+    && words_hold image file stubs (at + 4) (code + 4) (place + 4) count
+
+record Held (image file : List ℕ) (stubs : Segment) (at code place : ℕ) : Type 0 where
+  e : ℕ
+  m : ℕ
+  in_image : word_at image at ≡ some e
+  in_file : word_at file code ≡ some m
+  holds : word_holds file stubs e m place ≡ true
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both a b h = grind_qf
+
+held : (image file : List ℕ) (stubs : Segment) (at code place : ℕ)
+    → both_hold file stubs (word_at image at) (word_at file code) place ≡ true
+    → Held image file stubs at code place
+held image file stubs at code place h = go (word_at image at) (word_at file code) refl refl h
+  where
+    go : (x y : Option ℕ)
+        → word_at image at ≡ x
+        → word_at file code ≡ y
+        → both_hold file stubs x y place ≡ true
+        → Held image file stubs at code place
+    go (some e) (some m) a b h = record { e = e; m = m; in_image = a; in_file = b; holds = h }
+    go none _ a b h = absurd (cc only h)
+    go (some _) none a b h = absurd (cc only h)
+
+nth : (image file : List ℕ) (stubs : Segment) (at code place count i : ℕ)
+    → words_hold image file stubs at code place count ≡ true
+    → i < count
+    → both_hold file stubs (word_at image (at + 4 * i)) (word_at file (code + 4 * i))
+        (place + 4 * i)
+      ≡ true
+nth image file stubs at code place zero i h below = absurd (omega only below)
+nth image file stubs at code place (suc count) zero h below =
+    let split :
+        (both_hold file stubs (word_at image at) (word_at file code) place
+          && words_hold image file stubs (at + 4) (code + 4) (place + 4) count) ≡ true =
+      unfold words_hold in h in
+    let first = (both (both_hold file stubs (word_at image at) (word_at file code) place)
+          (words_hold image file stubs (at + 4) (code + 4) (place + 4) count) split).0 in
+    let a : at + 4 * 0 ≡ at = omega in
+    let b : code + 4 * 0 ≡ code = omega in
+    let c : place + 4 * 0 ≡ place = omega in
+    rw (a, b, c) first
+nth image file stubs at code place (suc count) (suc i) h below =
+    let split :
+        (both_hold file stubs (word_at image at) (word_at file code) place
+          && words_hold image file stubs (at + 4) (code + 4) (place + 4) count) ≡ true =
+      unfold words_hold in h in
+    let rest = (both (both_hold file stubs (word_at image at) (word_at file code) place)
+          (words_hold image file stubs (at + 4) (code + 4) (place + 4) count) split).1 in
+    let next =
+      nth image file stubs (at + 4) (code + 4) (place + 4) count i rest (omega only below) in
+    let a : at + 4 * suc i ≡ at + 4 + 4 * i = omega in
+    let b : code + 4 * suc i ≡ code + 4 + 4 * i = omega in
+    let c : place + 4 * suc i ≡ place + 4 + 4 * i = omega in
+    rw (a, b, c) next
+
+-- ## A system call's branch, wherever the file is loaded
+
+moved_goto : (place target slide : ℕ)
+    → slide % page ≡ 0
+    → IsInBranchRange place target
+    → IsInBranchRange (place + slide) (target + slide)
+      × field_value Branch26 (place + slide) (target + slide) ≡ field_value Branch26 place target
+moved_goto place target slide aligned (four, side) =
+    let same : long_distance (place + slide) (target + slide) ≡ long_distance place target = omega in
+    let small : slide % 4096 ≡ 0 = omega in
+    ((rw same four, rw same side), rebased fills_branch place target slide small)
+
+pub reach_of : (place word : ℕ)
+    → is_goto place word ≡ true
+    → (word ≡ 0x14000000 + field_value Branch26 place (branch_target place word))
+      × IsInBranchRange place (branch_target place word)
+reach_of place w h =
+    let target = branch_target place w in
+    let d = long_distance place target in
+    let one = eqb w (0x14000000 + field_value Branch26 place target) in
+    let two = eqb (d % 4) 0 in
+    let three = leb d (2 ^ 27 - 1) || leb (2 ^ 64 - 2 ^ 27) d in
+    let all : ((one && two) && three) ≡ true = h in
+    let outer = both (one && two) three all in
+    let inner = both one two outer.0 in
+    let is_word : eqb w (0x14000000 + field_value Branch26 place target) ≡ true = inner.0 in
+    let is_four : eqb (d % 4) 0 ≡ true = inner.1 in
+    let same : w ≡ 0x14000000 + field_value Branch26 place target = grind_qf only is_word in
+    let four : d % 4 ≡ 0 = grind_qf only is_four in
+    (same, (four, side d outer.1))
+  where
+    side : (d : ℕ) → (leb d (2 ^ 27 - 1) || leb (2 ^ 64 - 2 ^ 27) d) ≡ true
+        → (d < 2 ^ 27) ⊎ (2 ^ 64 - 2 ^ 27 ≤ d)
+    side d h = go (leb d (2 ^ 27 - 1)) refl
+      where
+        go : (near : Bool) → leb d (2 ^ 27 - 1) ≡ near → (d < 2 ^ 27) ⊎ (2 ^ 64 - 2 ^ 27 ≤ d)
+        go true q = inl grind_qf
+        go false q = inr grind_qf
+
+-- ## The fetch
+
+-- Word `i` of the file's code, at any slide, is the image's word, or the image has a system call there
+-- and the file a `b` to a target that is `slide` further on than the file was linked for.
+pub fetched :
+    (image file : List ℕ) (slide : ℕ) (l : Loaded) (rest : Image) (before after : List Segment)
+    (code stubs : Segment) (at count i : ℕ)
+    → load file ≡ some l
+    → l.segments ≡ before ++ code ∷ after
+    → M.can_read code ≡ true
+    → M.can_execute code ≡ true
+    → slide % page ≡ 0
+    → 4 * count ≤ code.file_size
+    → words_hold image file stubs at code.offset code.address count ≡ true
+    → i < count
+    → (e m : ℕ)
+      × word_at image (at + 4 * i) ≡ some e
+      × Fetches (image_of file slide l code rest) (code.address + slide + 4 * i) m
+      × ((m ≡ e)
+        ⊎ (is_svc e ≡ true × (target : ℕ)
+          × Step.decode m
+              ≡ some (Relative Branch (distance (code.address + slide + 4 * i) (target + slide)))
+          × stub_at file stubs target (code.address + 4 * i + 4) ≡ true))
+fetched image file slide l rest before after code stubs at count i loaded place readable executable slid
+      inside holds below =
+    let here = code.address + 4 * i in
+    let h = held image file stubs (at + 4 * i) (code.offset + 4 * i) here
+          (nth image file stubs at code.offset code.address count i holds below) in
+    let k = 4 * i in
+    let aligned : k % 4 ≡ 0 = omega in
+    let within : k + 4 ≤ code.file_size = omega only (inside, below) in
+    let fetch = F.fetched file slide l rest before after code k h.m loaded place readable executable
+          slid aligned within h.in_file in
+    let moved : code.address + slide + 4 * i ≡ here + slide = omega in
+    (h.e, h.m, h.in_image, fetch, which h.e h.m h.holds moved)
+  where
+    which : (e m : ℕ)
+        → word_holds file stubs e m (code.address + 4 * i) ≡ true
+        → code.address + slide + 4 * i ≡ code.address + 4 * i + slide
+        → (m ≡ e)
+          ⊎ (is_svc e ≡ true × (target : ℕ)
+            × Step.decode m
+                ≡ some (Relative Branch (distance (code.address + slide + 4 * i) (target + slide)))
+            × stub_at file stubs target (code.address + 4 * i + 4) ≡ true)
+    which e m h moved = go (eqb m e) refl
+      where
+        go : (same : Bool) → eqb m e ≡ same
+            → (m ≡ e)
+              ⊎ (is_svc e ≡ true × (target : ℕ)
+                × Step.decode m
+                    ≡ some (Relative Branch (distance (code.address + slide + 4 * i) (target + slide)))
+                × stub_at file stubs target (code.address + 4 * i + 4) ≡ true)
+        go true q = inl (grind_qf only q)
+        go false q =
+            let place = code.address + 4 * i in
+            let goto = is_svc e && is_goto place m in
+            let back = stub_at file stubs (branch_target place m) (place + 4) in
+            let parts : (goto && back) ≡ true = grind_qf only (q, h) in
+            let split = both goto back parts in
+            let kind = both (is_svc e) (is_goto place m) split.0 in
+            let r = reach_of place m kind.1 in
+            let target = branch_target place m in
+            let shifted = moved_goto place target slide slid r.1 in
+            let word : m ≡ 0x14000000 + field_value Branch26 (place + slide) (target + slide) =
+              r.0 ∙ ap (λ v. 0x14000000 + v) (sym shifted.1) in
+            inr (kind.0, target,
+              subst (λ v. Step.decode m ≡ some v)
+                (ap (λ p. Relative Branch (distance p (target + slide))) (sym moved))
+                (ap Step.decode word ∙ goto_decodes (place + slide) (target + slide) shifted.0),
+              split.1)
+
+-- ## Placement
+
+-- Every segment of a file that the loader takes starts on a 16 KiB boundary, in the file and, at any
+-- slide, in memory.
+pub placed : (file : List ℕ) (slide : ℕ) (l : Loaded) (before after : List Segment) (s : Segment)
+    → load file ≡ some l
+    → l.segments ≡ before ++ s ∷ after
+    → slide % page ≡ 0
+    → (s.address + slide) % page ≡ 0 × s.offset % page ≡ 0
+placed file slide l before after s loaded place slid =
+    let good : M.all_mappable (length file) 0 (before ++ s ∷ after) ≡ true =
+      rw place at (F.checked file l loaded).all in
+    let m = (F.later (length file) 0 before after s good).1 in
+    (omega only (m.address_aligned, slid), m.offset_aligned)
+
+-- ## Data
+
+same_at : (l : List ℕ) (n k : ℕ) → k < n → get_elem? (take n l) k ≡ get_elem? l k
+same_at [] zero k h = absurd (omega only h)
+same_at [] (suc n) k h = refl
+same_at (x ∷ l) zero k h = absurd (omega only h)
+same_at (x ∷ l) (suc n) zero h = refl
+same_at (x ∷ l) (suc n) (suc k) h = same_at l n k (omega only h)
+
+from_at : (l : List ℕ) (n k : ℕ) → get_elem? (drop n l) k ≡ get_elem? l (n + k)
+from_at l zero k = ap (get_elem? l) omega
+from_at [] (suc n) k = refl
+from_at (_ ∷ l) (suc n) k = let next : suc n + k ≡ suc (n + k) = omega in rw next (from_at l n k)
+
+-- A segment whose bytes in the file are the image's from `at` on starts with them in memory, and with
+-- zeros behind what the file has: the variables. Read-only data, variables and the thread locals'
+-- first values are all such bytes, at any size.
+pub bytes_hold : (image file : List ℕ) (s : Segment) (at k : ℕ)
+    → take s.file_size (drop s.offset file) ≡ take s.file_size (drop at image)
+    → (k < s.file_size → byte_of file s k ≡ get_elem? image (at + k))
+      × (s.file_size ≤ k → byte_of file s k ≡ some 0)
+unfolding byte_of
+bytes_hold image file s at k same =
+    (λ below.
+       let small : native.Bool.ltb k s.file_size ≡ true = grind_qf only below in
+       rw small (
+         sym (from_at file s.offset k)
+         ∙ sym (same_at (drop s.offset file) s.file_size k below)
+         ∙ ap (λ l. get_elem? l k) same
+         ∙ same_at (drop at image) s.file_size k below
+         ∙ from_at image at k),
+     λ past.
+       let large : native.Bool.ltb k s.file_size ≡ false = grind_qf only past in
+       rw large refl)
+
+-- A segment at `base + a` is at a multiple of 16 KiB, and every alignment up to 16 MiB that an
+-- address of the image has, it has at `base` too: thread locals aligned above 4 KiB included.
+pub keeps_alignment : (align a : ℕ) → (q : ℕ) → align * q ≡ 2 ^ 24 → a % align ≡ 0
+    → (base + a) % align ≡ 0
+keeps_alignment align a q whole aligned =
+    let shape : base + a ≡ a + align * (257 * q) =
+      omega only (whole) in
+    ap (λ n. n % align) shape ∙ add-mul-mod_self_left a align (257 * q) ∙ aligned
+
+-- ## The limits
+--
+-- No premise above bounds the size of the image or of the file. A `b` reaches 128 MiB: `reach_of`
+-- gives that of every branch that is accepted, so a stub further off is refused. An `adrp` reaches
+-- every address of an image that is under 4 GiB, less a page.
+pub page_range : (place target : ℕ)
+    → place < 2 ^ 63 → target < 2 ^ 63
+    → place ≤ target + (2 ^ 32 - 4096) → target ≤ place + (2 ^ 32 - 4096)
+    → IsInPageRange place target
+page_range place target small_place small_target forward back = go (leb (place / 4096) (target / 4096)) refl
+  where
+    go : (up : Bool) → leb (place / 4096) (target / 4096) ≡ up → IsInPageRange place target
+    go true q = inl grind
+    go false q = inr grind
