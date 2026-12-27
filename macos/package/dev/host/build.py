@@ -84,9 +84,13 @@ def compile_graph(source, output, crates, prove, *, fixture=False):
         image, program = work / "image.s", work / "program"
         checked = inputs(source, crates)
         if prove:
-            from proof import verify
+            from proof import project_files, verify
+            projects = project_files(crates)
+            for specs, proofs in projects.values():
+                for path in (*specs.values(), *proofs.values()):
+                    checked[path] = digest(path)
             checked[EMITTER] = digest(EMITTER)
-            mir = verify(COMPILER, SHARE, crates, work, fixture=fixture)
+            mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects)
             emit_mir(work, image, mir, checked)
             checked[image] = digest(image)
         else:
@@ -97,6 +101,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False):
         subprocess.run(["/bin/sh", cross.LINK, image, program], cwd=work, check=True,
                        stdin=subprocess.DEVNULL)
         require_unchanged(checked, "during compilation")
+        if prove and projects != project_files(crates):
+            raise ValueError("project proof file list changed during compilation")
         os.link(program, output)
 
 

@@ -31,10 +31,30 @@ the general proof claim.
 | alloc | alloc-unproved, object-unproved, vec-unproved |
 | std | error-unproved, object-unproved, rc-object-counts-unproved, string-unproved, sync-arc-object-counts-unproved |
 
-Project crates use the automatic tactic from the release's prover tests.
-Unsolved goals stop the build. Projects with custom specifications or
-tactics need the compiler's lower level commands. No trial, axiom override,
-untracked output or additional unproved module is selected by this driver.
+## Project specifications and proof terms
+
+With 0.3.2 or newer, try the [example project](project-example) from the
+repository root. Its main function promises to return `specs.status`.
+The specification defines that value as zero, and the proof uses `omega`.
+
+```sh
+rattle-mac macos/package/dev/host/project-example/app.crates --prove -o ./checked --run
+```
+
+For a crate rooted at `app/src/main.rt`, put the specification in
+`app/specs/Lib.antt` and the proof in `app/proofs/Lib.antt`. For a root
+outside a directory named `src`, put those directories next to the root
+file. Give each crate with its own proof files a separate directory.
+The driver reads nested `.antt` files too. It exposes `lemmas/` as
+`Lemmas/` in the specification and shares `proofs/Impls.antt` and
+`proofs/Impls/` with the specification. Use regular files without symlinks.
+
+The driver uses the bundled automatic tactic only when a crate has no
+proof files. If a custom proof fails, the compiler points to the source
+and the driver stops before publishing an executable. The driver selects
+no trial, axiom override, untracked output or additional unproved module.
+
+## What reaches the executable
 
 A verdict concerns the ARM64 Linux model used by Rattle. The driver keeps
 the exact whole-program MIR in memory and sends it on standard input to
@@ -44,8 +64,9 @@ path or source fallback. Only the separate Quick path calls `build --unproved`.
 
 Before linking and again before publishing the signed executable, the
 driver checks SHA-256 digests of the verdict file, emitter, manifest,
-crate roots and emitted assembly. A mismatch stops the build. These checks
-do not establish a theorem about code generation, the compiler, assembly,
+crate roots, project proof inputs and emitted assembly. It also checks the
+list of project proof inputs before publishing. A mismatch stops the build.
+These checks do not establish a theorem about code generation, the compiler, assembly,
 Darwin runtime, linker or executable.
 
 Each normal run uses fresh temporary files. Library proofs can take many
@@ -94,7 +115,7 @@ direct dependencies from the checked generation inventory.
 ```sh
 python3 -IB "$HOST/compile.py" "$STAGE" --emitter-only \
     --generation "$GENERATION" --receipt-sha256 "$RECEIPT_SHA256"
-python3 -B macos/package/dev/resources.py rattle-driver-0.3.1.tar.gz \
+python3 -B macos/package/dev/resources.py rattle-driver-0.3.2.tar.gz \
     --emitter "$STAGE/share/rattle/host/rattle-emit"
 ```
 
@@ -113,6 +134,18 @@ graph. Its minimal prelude comes from the upstream prover tests. The helper
 checks the crate returning zero and a main that calls it, runs the signed
 result, then separately rejects a function that promises zero but returns
 eight. The final command is the full standard library check.
+
+## Test the installed project proof driver
+
+```sh
+kit="$(brew --prefix rattle-arm64)/libexec"
+"$kit/tools/python3" -IB macos/package/dev/host/project_control.py "$kit"
+```
+
+This runs the example with the minimal test prelude for `core`. It checks
+the signature and exit status, then replaces `omega` with `8` in a temporary
+copy. The test requires an error at `proofs/Lib.antt:5:32` and no executable
+from the failing build. The ordinary command above uses the installed library.
 
 ## Imported module regression on Apple Silicon
 

@@ -22,15 +22,68 @@ def pairs(flag, names):
     return [word for name in names for word in (flag, name)]
 
 
-def antt(folder, part):
-    root = folder / part
-    names = {path.relative_to(root).as_posix(): path
-             for path in root.rglob("*.antt")}
-    if part == "specs":
-        for path in (folder / "proofs").rglob("*.antt"):
-            if path.relative_to(folder / "proofs").parts[0] in ("Impls", "Impls.antt"):
-                names["../" + path.relative_to(folder).as_posix()] = path
-    return pairs("--antt", [f"{n}={path}" for n, path in sorted(names.items())])
+def antt_files(root):
+    """Enumerate a proof tree without silently skipping inaccessible inputs."""
+    if root.is_symlink():
+        raise ValueError(f"symlink in proof tree: {root}")
+    try:
+        children = sorted(root.iterdir())
+    except FileNotFoundError:
+        return
+    for path in children:
+        if path.is_symlink():
+            raise ValueError(f"symlink in proof tree: {path}")
+        if path.is_dir():
+            yield from antt_files(path)
+        elif path.suffix == ".antt":
+            if not path.is_file() or "=" in path.name:
+                raise ValueError(f"invalid AnTT input: {path}")
+            yield path
+
+
+def proof_files(folder):
+    # Match the logical file names in rattle/bazel/proofs.bzl. Keep the
+    # actual paths in the command so diagnostics point to the user's files.
+    specs, proofs = {}, {}
+    for part in ("specs", "lemmas", "proofs"):
+        root = folder / part
+        for path in antt_files(root):
+            name = path.relative_to(root).as_posix()
+            if "=" in name:
+                raise ValueError(f"invalid AnTT module path: {path}")
+            if part == "proofs":
+                proofs[name] = path
+                if name == "Impls.antt" or name.startswith("Impls/"):
+                    specs["../proofs/" + name] = path
+            else:
+                if part == "lemmas":
+                    name = "Lemmas/" + name
+                if name in specs:
+                    raise ValueError(f"duplicate specification {specs[name]} and {path}")
+                specs[name] = path
+    return specs, proofs
+
+
+def project_files(crates):
+    projects, owners = {}, {}
+    for name, source, _ in crates:
+        if name in cross.LIBRARY:
+            continue
+        folder = source.parent
+        if folder.name == "src":
+            folder = folder.parent
+        specs, proofs = proof_files(folder)
+        if specs or proofs:
+            if folder in owners:
+                raise ValueError(f"{owners[folder]} and {name} share proof files in {folder}. "
+                                 "Put each crate in its own directory.")
+            owners[folder] = name
+            projects[name] = (specs, proofs)
+    return projects
+
+
+def antt(flag, files):
+    return pairs(flag, [f"{name}={path}" for name, path in sorted(files.items())])
 
 
 def policy(folder):
@@ -46,7 +99,7 @@ def policy(folder):
     return limit, ["--sliced", *pairs("--unproved-module", omitted)]
 
 
-def verify(compiler, share, crates, work, *, fixture=False):
+def verify(compiler, share, crates, work, *, fixture=False, projects=None):
     # All caches are initially absent. Never load a pre-existing user cache.
     def step(action, name, output, *args):
         print(f"Rattle {action} {name}", file=sys.stderr, flush=True)
@@ -56,6 +109,8 @@ def verify(compiler, share, crates, work, *, fixture=False):
         if not (work / output).exists():
             raise ValueError(f"missing compiler output for {name} {action}")
 
+    if projects is None:
+        projects = project_files(crates)
     logic = share / "logic"
     pins = logic / "hashes"
     options = ["--logic-hashes", pins]
@@ -83,18 +138,24 @@ def verify(compiler, share, crates, work, *, fixture=False):
         read = [d for d in cross.LIBRARY if d in below] + list(deps)
         inputs = [*faces, *codegen, *options,
                   *pairs("--contracts", [d + ".contracts" for d in dict.fromkeys(read)])]
-        limit, selection, specs = [], [], []
+        limit, selection = [], []
         if standard:
             root = share / "library" / name
             limit, selection = policy(root)
-            specs = antt(root, "specs")
-            proofs = antt(root, "proofs")
+            specs, proofs = proof_files(root)
         else:
-            proofs = ["--antt", f"Lib.antt={share / 'host/Lib.antt'}"]
+            specs, proofs = projects.get(name, ({}, {}))
+            if not proofs:
+                proofs = {"Lib.antt": share / "host/Lib.antt"}
         if shared:
-            step("contracts", name, name + ".contracts", source, *inputs, *specs, *limit)
+            step("contracts", name, name + ".contracts", source, *inputs,
+                 *antt("--antt", specs), *limit)
             inputs.extend(["--contracts", name + ".contracts"])
-        step("theorem", name, name + ".theorem", source, *inputs, *proofs, *selection, *limit)
+        else:
+            # The program has no separate contracts step.
+            inputs.extend(antt("--spec", specs))
+        step("theorem", name, name + ".theorem", source, *inputs,
+             *antt("--antt", proofs), *selection, *limit)
         if shared:
             contracts = [d + ".contracts" for d in trees if d in below]
             step("typing", name, name + ".typing", name + ".theorem",
