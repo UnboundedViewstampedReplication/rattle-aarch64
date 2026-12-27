@@ -190,3 +190,35 @@ The [runner](matrix/check.sh) requires zero holes, all 500 positive
 encoding and round trip checks, and a type mismatch for the changed
 word. The [step runner](matrix/steps.sh) checks 35 more declarations.
 The negative control is separate from the 535 passing checks.
+
+## Calls, veneers and the load address
+
+A call reaches its function either directly or through a veneer of three
+words. The linker adds veneers to the code of a large program, and a Mac
+executable keeps those words and distances. [Relax](relax/Relax.antt)
+proves on the model's decoder and steps, for the words that `fill` makes:
+
+| Theorem | Statement |
+| --- | --- |
+| `call_arrives` | A `bl` whose target is within 128 MiB goes there and keeps the return address. |
+| `veneer_arrives` | `adrp`, `add` and `br x16` go to any target in page range, when the veneer is in one page. |
+| `rebased` | A base that is a multiple of 4096 changes no field of a call or veneer. The Mac writer's `0x1_0100_0000` is one. |
+
+[RelaxCases](relax/RelaxCases.antt) links three functions that call each
+other with the linker's `with_veneers` and `relocate`, for all eight
+choices of short or long calls. Near each other, all arrive. With one
+function 200 MiB away, the two calls across that distance must be long:
+the other six choices are refused and none arrives. These eight runs are
+computations on two layouts. The general theorems are about one call.
+That the linker puts veneers on every branch of a function once the
+program is large is in its own contract, not here.
+
+On AArch64 Linux, with a built checker:
+
+```sh
+ANTT=/path/to/antt bash arm64-evidence/wc/relax/check.sh
+```
+
+It checks 35 declarations from an empty cache, then that the checker
+refuses a veneer that jumps through x17 and a short call accepted across
+200 MiB.

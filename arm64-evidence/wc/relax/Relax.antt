@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Jump sizes and rebasing. A call is one branch word, or a branch word to a veneer of three words that
+-- loads its target's address into x16. Both arrive, by the words that the linker's `fill` makes and the
+-- model's decoder and steps. A base that is a multiple of 4096 changes no field.
+use A64.Step as Step
+use A64.Proofs.RoundTrip.BranchGroup as BranchRt
+use A64.Proofs.RoundTrip.IntGroup as IntRt
+from A64.Base use update, word_of, wrap
+from Rattle.a64_assembler.specs.Encoding use reaches
+from A64.State use State, advance, jump, stepped
+from A64.Registers use read_zr, write_zr
+from A64.Insn.Branch use link_of, page_target_of, target_of
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use encode, encode_word, relative, word
+from Rattle.a64_assembler.specs.Instructions use
+    Add, AluImm, BranchLink, JumpIndirect, LoadPage, Relative, X16, X30
+from Rattle.object.specs.Code use distance, field_value, long_distance
+from Rattle.object.specs.Lemmas.Aarch64 use
+    IsFilled, IsInBranchRange, IsInPageRange, fills_branch, fills_low, fills_page
+from Rattle.object.types use Branch26, Low12, Page21, relocation-Field as Field
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from native.Bool use leb, ltb
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Rebasing
+
+pub rebased : {field : Field} → IsFilled field → (place target base : ℕ)
+    → base % 4096 ≡ 0
+    → field_value field (place + base) (target + base) ≡ field_value field place target
+rebased fills_branch place target base aligned = omega
+rebased fills_page place target base aligned = omega
+rebased fills_low place target base aligned = omega
+
+-- ## The words, as the linker fills them in
+
+abbrev pub call_word : (place target : ℕ) → ℕ
+call_word place target = 0x94000000 + field_value Branch26 place target
+
+abbrev pub page_word : (place target : ℕ) → ℕ
+page_word place target = 0x90000010 + field_value Page21 place target
+
+abbrev pub add_word : (place target : ℕ) → ℕ
+add_word place target = 0x91000210 + field_value Low12 place target
+
+abbrev pub jump_word : ℕ
+jump_word = 0xD61F0200
+
+-- Where a call goes, with the return address in x30.
+abbrev pub called : (target : ℕ) → State → State
+called target s = jump target (write_zr X30 (link_of s) s)
+
+runs : (w : ℕ) (s t : State) {i : _} → Step.decode w ≡ some i → Step.exec i s ≡ stepped t
+    → Step.run_word w s ≡ stepped t
+runs w s t decoded ran = rw decoded ran
+
+-- ## A call that reaches
+
+-- The word of an instruction, from its encoding.
+word_value : (n : ℕ) → n < 2 ^ 32 → word_of (word n) ≡ n
+word_value n small = omega
+
+call_decodes : (place target : ℕ)
+    → IsInBranchRange place target
+    → Step.decode (call_word place target) ≡ some (Relative BranchLink (distance place target))
+unfolding encode encode_word relative
+call_decodes place target (aligned, side) =
+    let d = distance place target in
+    let near : (d < 2 ^ 27) ⊎ (2 ^ 32 - 2 ^ 27 ≤ d) =
+      elim side [ | inl h ↦ inl omega | inr h ↦ inr omega ] in
+    let fits : (d % 4 ≡ 0) × ((d < 2 ^ 27) ⊎ (2 ^ 32 - 2 ^ 27 ≤ d)) × (d < 2 ^ 32) =
+      (omega, near, omega) in
+    let ok : reaches 26 d ≡ true = elim near [ | inl h ↦ grind_qf | inr h ↦ grind_qf ] in
+    let same : encode (Relative BranchLink d) ≡ word (call_word place target) =
+      rw ok (ap word omega) in
+    ap Step.decode (sym (word_value (call_word place target) omega) ∙ ap word_of (sym same))
+    ∙ BranchRt.branch_link_steps d fits
+
+pub call_arrives : (place target : ℕ) (s : State)
+    → s.pc ≡ place → place < 2 ^ 64 → target < 2 ^ 64
+    → IsInBranchRange place target
+    → Step.run_word (call_word place target) s ≡ stepped (called target s)
+call_arrives place target s here small small_target (aligned, side) =
+    let d = distance place target in
+    let there : target_of d s ≡ target =
+      elim side [ | inl h ↦ grind | inr h ↦ grind ] in
+    runs (call_word place target) s _ (call_decodes place target (aligned, side))
+      (ap (λ t. stepped (jump t (write_zr X30 (link_of s) s))) there)
+
+-- ## A call through a veneer
+
+abbrev pub loaded : (page : ℕ) → State → State
+loaded page s = advance (write_zr X16 page s)
+
+page_decodes : (place target : ℕ)
+    → IsInPageRange place target
+    → Step.decode (page_word place target)
+      ≡ some (Relative (LoadPage X16) (long_distance (place / 4096) (target / 4096) % 2 ^ 32))
+unfolding encode encode_word relative
+page_decodes place target in_range =
+    let pages = long_distance (place / 4096) (target / 4096) in
+    let d = pages % 2 ^ 32 in
+    let near : (d < 2 ^ 20) ⊎ (2 ^ 32 - 2 ^ 20 ≤ d) =
+      elim in_range [ | inl h ↦ inl omega | inr h ↦ inr omega ] in
+    let fits : ((d < 2 ^ 20) ⊎ (2 ^ 32 - 2 ^ 20 ≤ d)) × (d < 2 ^ 32) = (near, omega) in
+    let ok : (ltb d (2 ^ 20) || leb (2 ^ 32 - 2 ^ 20) d) && ltb d (2 ^ 32) ≡ true =
+      elim near [ | inl h ↦ grind_qf | inr h ↦ grind_qf ] in
+    let same : encode (Relative (LoadPage X16) d) ≡ word (page_word place target) =
+      rw ok (ap word omega) in
+    ap Step.decode (sym (word_value (page_word place target) omega) ∙ ap word_of (sym same))
+    ∙ BranchRt.page_steps X16 d fits refl
+
+add_decodes : (place target : ℕ)
+    → Step.decode (add_word place target) ≡ some (AluImm Add X16 X16 (target % 4096) false)
+unfolding encode encode_word
+add_decodes place target =
+    let k = target % 4096 in
+    let ok : ltb k 4096 ≡ true = grind_qf in
+    let same : encode (AluImm Add X16 X16 k false) ≡ word (add_word place target) =
+      rw ok (ap word omega) in
+    ap Step.decode (sym (word_value (add_word place target) omega) ∙ ap word_of (sym same))
+    ∙ IntRt.alu_imm_add_steps X16 X16 k false (tt, omega) refl refl
+
+br_decodes : Step.decode jump_word ≡ some (JumpIndirect X16)
+unfolding encode encode_word
+br_decodes = BranchRt.jump_indirect_steps X16 refl
+
+pub veneer_arrives : (place target : ℕ) (s : State)
+    → s.pc ≡ place → place % 4096 + 12 ≤ 4096 → place < 2 ^ 63 → target < 2 ^ 63
+    → IsInPageRange place target
+    → Step.run_word (page_word place target) s
+        ≡ stepped (loaded (target / 4096 * 4096) s)
+      × Step.run_word (add_word (place + 4) target) (loaded (target / 4096 * 4096) s)
+        ≡ stepped (loaded target (loaded (target / 4096 * 4096) s))
+      × Step.run_word jump_word (loaded target (loaded (target / 4096 * 4096) s))
+        ≡ stepped (jump target (loaded target (loaded (target / 4096 * 4096) s)))
+veneer_arrives place target s here aligned small small_target in_range =
+    let d = long_distance (place / 4096) (target / 4096) % 2 ^ 32 in
+    let there : page_target_of d s ≡ target / 4096 * 4096 = grind in
+    let page = target / 4096 * 4096 in
+    let a = loaded page s in
+    let b = loaded target a in
+    let sum : (page + target % 4096) % 2 ^ 64 ≡ target = omega in
+    let value : wrap ((wrap page + target % 4096) % 2 ^ 64) ≡ wrap target = omega in
+    let ok : ltb (target % 4096) 4096 ≡ true = grind_qf in
+    let added : Step.exec (AluImm Add X16 X16 (target % 4096) false) a ≡ stepped b =
+      rw ok (ap (λ v. stepped (record a { x = update a.x 16 v; pc = wrap (a.pc + 4) })) value) in
+    let read : read_zr X16 b ≡ target =
+      let same : target % 2 ^ 64 ≡ target = omega in same in
+    (runs (page_word place target) s _ (page_decodes place target in_range)
+       (ap (λ t. stepped (advance (write_zr X16 t s))) there),
+     runs (add_word (place + 4) target) a b (add_decodes (place + 4) target) added,
+     runs jump_word b _ br_decodes (ap (λ t. stepped (jump t b)) read))

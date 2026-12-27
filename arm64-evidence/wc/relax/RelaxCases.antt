@@ -1,0 +1,135 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Three functions of one call each, linked with the linker's own `with_veneers` and `relocate`, every
+-- choice of a short or a long call for each, and each call run on the model's decoder and steps.
+--
+use A64.Step as Step
+from A64.State use State, stepped
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.object.specs.Code use Code, little_endian, long_distance, relocate, word_at
+from Rattle.object.specs.Veneers use with_veneers
+from Rattle.object.types use Branch26, Function, symbol-Symbol as Symbol
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Where the three functions are.
+record Layout : Type 0 where
+  first : ℕ
+  second : ℕ
+  third : ℕ
+
+near : Layout
+near = record { first = 0x1000; second = 0x2000; third = 0x3000 }
+
+-- The third is 200 MiB from the others, past the 128 MiB of a branch.
+far : Layout
+far = record { first = 0x1000; second = 0x2000; third = 0x0C80_1000 }
+
+address : Layout → Symbol → ℕ
+address l (Function zero) = l.first
+address l (Function (suc zero)) = l.second
+address l (Function (suc (suc zero))) = l.third
+address _ _ = 0
+
+-- `bl` to a function, then `ret`.
+calling : (callee : ℕ) → Code
+calling callee =
+    record {
+      bytes = little_endian 4 0x9400_0000 ++ little_endian 4 0xD65F_03C0;
+      relocations = [ record { offset = 0; field = Branch26; target = Function callee } ];
+    }
+
+sized : (long : Bool) → Code → Code
+sized long code = cond long (with_veneers (2 ^ 27) code) code
+
+start : State
+start = record {
+  x = λ _. 0; sp = 0; pc = 0;
+  nzcv = record { negative = false; zero = false; carry = false; overflow = false };
+  vec = λ _. 0; tpidr = 0; fpcr = 0; fpsr = 0; bytes = λ _. 0;
+}
+
+-- Runs from `pc` until it leaves the function's bytes, and gives where it went.
+walk : (fuel base : ℕ) (bytes : List ℕ) → State → ℕ
+walk zero _ _ _ = 0
+walk (suc fuel) base bytes s =
+    cond (leb base s.pc && ltb s.pc (base + length bytes))
+      (elim (Step.run_word (word_at (s.pc - base) bytes) s) [
+        | stepped t ↦ walk fuel base bytes t
+        | _ ↦ 0
+      ])
+      s.pc
+
+linked : Layout → (moved caller callee : ℕ) (long : Bool) → List ℕ
+linked l moved caller callee long =
+    let code = sized long (calling callee) in
+    relocate (λ t. address l t + moved) (address l (Function caller) + moved) code.relocations
+      code.bytes
+
+arrives : Layout → (moved caller callee : ℕ) (long : Bool) → Bool
+arrives l moved caller callee long =
+    let base = address l (Function caller) + moved in
+    eqb (walk 8 base (linked l moved caller callee long) (record start { pc = base }))
+      (address l (Function callee) + moved)
+
+-- The first calls the third, the second the first, and the third the second.
+record Choice : Type 0 where
+  a : Bool
+  b : Bool
+  c : Bool
+
+choices : List Choice
+choices =
+    [
+      record { a = false; b = false; c = false }, record { a = false; b = false; c = true },
+      record { a = false; b = true; c = false }, record { a = false; b = true; c = true },
+      record { a = true; b = false; c = false }, record { a = true; b = false; c = true },
+      record { a = true; b = true; c = false }, record { a = true; b = true; c = true },
+    ]
+
+all_arrive : Layout → (moved : ℕ) → Choice → Bool
+all_arrive l moved c =
+    arrives l moved 0 2 c.a && arrives l moved 1 0 c.b && arrives l moved 2 1 c.c
+
+-- A short call is accepted if its target is within a branch's reach, and a long one always is.
+reaches_short : (from to : ℕ) → Bool
+reaches_short from to =
+    let d = long_distance from to in ltb d (2 ^ 27) || leb (2 ^ 64 - 2 ^ 27) d
+
+accepted : Layout → Choice → Bool
+accepted l c =
+    (c.a || reaches_short l.first l.third) && (c.b || reaches_short l.second l.first)
+    && (c.c || reaches_short l.third l.second)
+
+-- Near: all eight assignments are accepted and arrive.
+near_all : map (all_arrive near 0) choices ≡ [ true, true, true, true, true, true, true, true ]
+unfolding near address calling sized start walk linked arrives choices all_arrive with_veneers little_endian
+    Rattle.object.specs.Code.overwrite A64.Insn.Atomic.first native.List.replicate
+near_all = refl
+
+-- Far: the two calls across 200 MiB must be long. The other six assignments are refused, and none of
+-- them arrives.
+far_accepted :
+    map (accepted far) choices ≡ [ false, false, false, false, false, true, false, true ]
+unfolding far choices accepted reaches_short
+far_accepted = refl
+
+far_all : map (all_arrive far 0) choices ≡ map (accepted far) choices
+unfolding far address calling sized start walk linked arrives choices all_arrive accepted reaches_short with_veneers little_endian
+    Rattle.object.specs.Code.overwrite A64.Insn.Atomic.first native.List.replicate
+far_all = refl
+
+-- The Mac executable loads the image at 0x1_0100_0000: the same bytes, and the same arrivals.
+moved_bytes :
+    (linked far 0x1_0100_0000 0 2 true ≡ linked far 0 0 2 true)
+    × (linked far 0x1_0100_0000 1 0 false ≡ linked far 0 1 0 false)
+unfolding far address calling sized linked with_veneers little_endian
+    Rattle.object.specs.Code.overwrite A64.Insn.Atomic.first native.List.replicate
+moved_bytes = (refl, refl)
+
+moved_all : map (all_arrive far 0x1_0100_0000) choices ≡ map (accepted far) choices
+unfolding far address calling sized start walk linked arrives choices all_arrive accepted reaches_short with_veneers little_endian
+    Rattle.object.specs.Code.overwrite A64.Insn.Atomic.first native.List.replicate
+moved_all = refl
