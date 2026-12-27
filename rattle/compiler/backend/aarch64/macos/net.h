@@ -48,6 +48,7 @@ static int rat_net_address(struct sockaddr_storage *storage, const void *address
         if (n < size) return -22;
         n = size;
     }
+    memset(storage, 0, sizeof *storage);
     memcpy(storage, address, n);
     storage->ss_len = n;
     storage->ss_family = family;
@@ -66,6 +67,7 @@ static void rat_net_copy(void *dst, void *len, const void *src, uint32_t n) {
 static void rat_net_name(void *dst, void *len, struct sockaddr_storage *storage, socklen_t n) {
     unsigned char *p = (unsigned char *)storage;
     uint16_t number = 0;
+    if (n > sizeof *storage) n = sizeof *storage;
     if (n >= 2) {
         switch (storage->ss_family) {
         case AF_INET: number = 2; break;
@@ -73,7 +75,11 @@ static void rat_net_name(void *dst, void *len, struct sockaddr_storage *storage,
         case AF_UNIX:
             number = 1;
             /* Linux includes the terminating zero for a pathname. */
-            if (n > 2 && p[2]) n = 3 + strnlen((char *)p + 2, n - 2);
+            if (n > sizeof(struct sockaddr_un)) n = sizeof(struct sockaddr_un);
+            if (n > 2 && p[2]) {
+                n = 3 + strnlen((char *)p + 2, n - 2);
+                p[n - 1] = 0;
+            }
             else n = 2;
             break;
         }

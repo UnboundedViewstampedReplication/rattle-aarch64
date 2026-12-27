@@ -127,6 +127,7 @@ static int64_t rat_fcntl(int fd, int cmd, uint64_t arg) {
 static int64_t rat_ioctl(int fd, unsigned request, void *arg) {
     unsigned long host;
     switch (request) {
+    case 0x5411: host = TIOCOUTQ; break;
     case 0x5413: host = TIOCGWINSZ; break;
     case 0x541b: host = FIONREAD; break;
     case 0x5421: host = FIONBIO; break;
@@ -200,8 +201,9 @@ static int64_t rat_ppoll(uint64_t *x) {
         int ms = -1;
         if (t) {
             clock_gettime(CLOCK_MONOTONIC, &start);
-            ms = t->tv_sec >= INT_MAX / 1000 ? INT_MAX :
-                 (int)t->tv_sec * 1000 + (int)(t->tv_nsec + 999999) / 1000000;
+            long long delay = t->tv_sec > INT_MAX / 1000 ? INT_MAX :
+                 t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000;
+            ms = delay > INT_MAX ? INT_MAX : (int)delay;
         }
         r = rat_io_result(poll(host, n, ms));
         if (t) rat_time_left(t, start);
