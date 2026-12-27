@@ -37,6 +37,19 @@ variables is refused. Add `--writer-source OLD.rt` to see an older writer
 refuse. The guests are built by the script, not compiled from Rattle, and no
 theorem covers them.
 
+## Thread locals
+
+```sh
+python3 -B macos/native/tls.py "$PREFIX"
+```
+
+[tls.rt](tls.rt) has 4,096 or 8,192 bytes of thread locals and uses them on two
+threads. Both sizes exit with 7 through macos.rt and through the native linker.
+Neither writer has a size limit for thread locals, so there is no fallback to
+report: the main thread's copy is part of the image's writable segment, and
+the runtime maps each other thread's with its stack. This is a run of unproved
+baseline builds, and no theorem covers either writer.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
