@@ -3,6 +3,7 @@
 // byte. Scalars of up to 64 bits are WebAssembly locals. Every other value
 // lives in a slot of a stack in linear memory and is named by its address.
 // Addresses are 64-bit values, as natively, and are cut to 32 bits on access.
+import { blocks } from './cfg.mjs';
 import { refuse, ABORTS } from './read.mjs';
 import { scalarClass } from './program.mjs';
 
@@ -11,7 +12,7 @@ const CLASS = { i32: I32, i64: I64, f32: F32, f64: F64 };
 const PAGE = 65536;
 const STATICS_AT = 1024;
 export const STACK_BYTES = 8 << 20;
-export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom', 'fstat', 'newfstatat'];
+export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom', 'fstat', 'newfstatat', 'open', 'ftruncate', 'readv', 'writev'];
 // The operations on wider numbers that the host does, on values in memory.
 export const WIDE = ['add', 'sub', 'mul', 'div', 'rem', 'shl', 'shr', 'rotl', 'rotr', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'cmp', 'min', 'max', 'and', 'or', 'xor', 'neg', 'not', 'abs', 'ctlz', 'cttz', 'ctpop', 'bswap', 'bitreverse', 'cast', 'overflowing_add', 'overflowing_sub', 'overflowing_mul', 'widening_mul'];
 export const MODE = { strict: 0, wrapping: 1, saturating: 2, anynan: 1 };
@@ -148,9 +149,13 @@ class Body {
   // Pushes the address of an operand that lives in memory.
   address(o) {
     if (o.v !== undefined) return this.frameAddress(this.slot(o.v));
-    // A constant of an aggregate type is all zeros.
+    // A constant in memory: a 128-bit number's bits, and zeros elsewhere.
     const at = this.alloc(o.type.layout);
     this.frameAddress(at).i32(0).i32(o.type.layout.size).fill();
+    for (let half = 0; o.c && half * 8 < Math.min(o.type.layout.size, 16); half++) {
+      this.frameAddress(at + half * 8).i64(BigInt.asIntN(64, o.c >> BigInt(half * 64)));
+      this.storeSized(8, 0);
+    }
     return this.frameAddress(at);
   }
   // Loads or stores a scalar of a type at the i32 address on the stack.
@@ -236,7 +241,9 @@ class Body {
   // Calls the host for numbers that need more than 64 bits. Operands are
   // written into memory as 16 bytes each, and so is the result.
   wide(op, mode, type, operands, resultSize) {
-    const at = this.alloc({ size: 16 * (operands.length + 1) + 16, align: 16 });
+    const at = this.alloc({ size: 16 * 5, align: 16 });
+    // Four operands, with zero for each that the operation doesn't take.
+    for (let i = operands.length; i < 4; i++) for (const half of [0, 8]) { this.frameAddress(at + 16 * (i + 1) + half).i64(0); this.storeSized(8, 0); }
     operands.forEach((o, i) => {
       const c = scalarClass(o.type);
       const to = at + 16 * (i + 1);
@@ -249,8 +256,8 @@ class Body {
       this.storeSized(8, 8);
     });
     const info = (type.signed ? 1 : 0) | (type.bits << 8) | (MODE[mode] << 2);
-    this.i32(WIDE.indexOf(op)).i32(info).frameAddress(at).frameAddress(at + 16).frameAddress(at + 32);
-    this.host('wide', [I32, I32, I32, I32, I32], [I32]);
+    this.i32(WIDE.indexOf(op)).i32(info).frameAddress(at).frameAddress(at + 16).frameAddress(at + 32).frameAddress(at + 48).frameAddress(at + 64);
+    this.host('wide', [I32, I32, I32, I32, I32, I32, I32], [I32]);
     return at;
   }
   // The result of `wide` into local `v`.
@@ -371,6 +378,14 @@ class Body {
       else if (name === 'abs') this.op(base);
       else if (name === 'sqrt') this.op(base + 6);
       else if (name === 'towhole' && rounding !== 'away') this.op(base + { up: 2, down: 3, zero: 4, even: 5 }[rounding]);
+      else if (name === 'towhole') {
+        // Halves go away from zero: add the number just under a half, with
+        // the value's sign, and cut.
+        const bits = new DataView(new ArrayBuffer(8));
+        if (c === 'f64') bits.setFloat64(0, 0.49999999999999994, true); else bits.setFloat32(0, 0.4999999701976776, true);
+        this.op(c === 'f64' ? 0x44 : 0x43, ...new Uint8Array(bits.buffer, 0, c === 'f64' ? 8 : 4));
+        this.value(a).op(c === 'f64' ? 0xa6 : 0x98, c === 'f64' ? 0xa0 : 0x92, c === 'f64' ? 0x9d : 0x8f);
+      }
       else if (name !== 'canonical') refuse(`\`${name}\` on floats isn't supported`);
       this.set(local);
       return;
@@ -533,7 +548,15 @@ class Body {
         } else this.value(a).value(b).value(test).op(0x1b).set(this.local(v));
         return;
       }
-      case 'muladd': refuse('a fused multiply and add isn\'t supported'); return;
+      case 'muladd': {
+        // WebAssembly has no fused multiply and add, so the host rounds once.
+        if (c !== 'f32' && c !== 'f64') refuse('a fused multiply and add on integers isn\'t supported');
+        const type = c === 'f32' ? F32 : F64;
+        this.value(r[1]).value(r[2]).value(r[3]);
+        this.host(c === 'f32' ? 'fma32' : 'fma64', [type, type, type], [type]);
+        this.set(this.local(v));
+        return;
+      }
       case 'syscall': {
         const [, name, args] = r;
         if (!SYSTEM_CALLS.includes(name)) refuse(`the system call \`${name}\` isn't supported`);
@@ -728,6 +751,58 @@ class Body {
     }
   }
 
+  // A body that can be entered in its middle, as a coroutine's is: its basic
+  // blocks in a loop, each chosen by number.
+  flat({ blocks: list, labels }) {
+    const pc = this.temp(I32), n = list.length;
+    this.i32(0).set(pc);
+    this.open(0x03, false);
+    for (let i = 0; i < n; i++) this.open(0x02, false);
+    this.get(pc).op(0x0e).u(n);
+    for (let i = 0; i < n; i++) this.u(i);
+    this.u(0);
+    list.forEach(({ code, end }, k) => {
+      this.close();
+      for (const s of code) this.statement(s);
+      const again = (depth = 0) => this.op(0x0c).u(n - 1 - k + depth);
+      const go = (to, depth = 0) => { this.i32(to).set(pc); again(depth); };
+      const when = (test, to) => { test(); this.open(0x04, false); go(to, 1); this.close(); };
+      switch (end[0]) {
+        case 'jump': go(end[1]); break;
+        case 'branch': when(() => this.value(end[1]), end[2]); go(end[3]); break;
+        case 'switch': {
+          const [, o, arms, other] = end;
+          const mask = (1n << BigInt(o.type.bits ?? 8)) - 1n;
+          for (const arm of arms) for (const key of arm.keys) when(() => this.equals(o, key & mask), arm.block);
+          go(other);
+          break;
+        }
+        case 'switchtable':
+          for (const arm of end[2]) when(() => this.value(end[1]).i64(arm.number + 1).op(0x51), arm.block);
+          go(end[3]);
+          break;
+        case 'resume': {
+          const [, state, count] = end;
+          for (const [label, block] of labels) if (label < count) when(() => this.equals(state, BigInt(label)), block);
+          this.trap(ABORTS.indexOf('user'));
+          break;
+        }
+        default: this.statement(end);
+      }
+    });
+    this.close();
+    this.release(I32, pc);
+  }
+
+  // Whether an integer has these bits.
+  equals(o, bits) {
+    const c = scalarClass(o.type);
+    if (c === 'mem') refuse('a switch on a 128-bit integer isn\'t supported');
+    this.value(o);
+    if (c === 'i64') this.i64(bits).op(0x51);
+    else this.i32(o.type.signed ? BigInt.asIntN(o.type.bits, bits) : bits).op(0x46);
+  }
+
   switch(o, arms, otherwise) {
     const c = scalarClass(o.type);
     if (c === 'mem') refuse('a switch on a 128-bit integer isn\'t supported');
@@ -810,9 +885,12 @@ export function emit(program, exports) {
   section(3, new Bytes().vec(functionTypes, (b, t) => b.u(t)));
   section(4, new Bytes().u(1).byte(0x70, 0).u(program.functions.length + 1));
   section(5, new Bytes().u(1).byte(0).u(Math.ceil(stackTop / PAGE)));
-  section(6, new Bytes().u(1).byte(I32, 1, 0x41).s(stackTop).byte(0x0b));
+  const globals = new Bytes().u(program.inputs ? 2 : 1).byte(I32, 1, 0x41).s(stackTop).byte(0x0b);
+  if (program.inputs) globals.byte(I32, 0, 0x41).s(m.staticAt[program.inputs.index]).byte(0x0b);
+  section(6, globals);
   const exported = [...exports].map(([name, fn]) => ({ name, kind: 0, index: m.imports.length + fn.index }));
   exported.push({ name: 'memory', kind: 2, index: 0 }, { name: 'stack_pointer', kind: 3, index: 0 });
+  if (program.inputs) exported.push({ name: 'inputs', kind: 3, index: 1 });
   section(7, new Bytes().vec(exported, (b, e) => b.name(e.name).byte(e.kind).u(e.index)));
   section(9, new Bytes().u(1).byte(0, 0x41, 1, 0x0b).vec(program.functions, (b, fn) => b.u(m.imports.length + fn.index)));
   section(10, new Bytes().vec(bodies, (b, body) => b.u(body.a.length).raw(body.a)));
@@ -835,7 +913,8 @@ function compile(m, fn, stackLimit) {
   const size = body.newLocal(I32);
   body.leave = () => body.get(body.fp).get(size).op(0x6a).op(0x24, 0);
   try {
-    for (const s of fn.body) body.statement(s);
+    if (fn.resumes) body.flat(blocks(fn.body));
+    else for (const s of fn.body) body.statement(s);
   } catch (error) {
     if (error.name === 'Refused' && !error.located) { error.message = `${fn.name}: ${error.message}`; error.located = true; }
     throw error;

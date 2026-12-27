@@ -58,9 +58,24 @@ match the native program's in Node and in a headless Chrome, with the files kept
 in memory. Three programs have to be refused at build, each by name: a call of a
 C function, a thread, and a socket. This is a test, not a proof.
 
+## The compiler's test programs
+
+```sh
+python3 macos/mir/programs.py
+```
+
+It builds every `program_test` of `rattle/tests/programs` and
+`rattle/tests/first_programs` that links no C or Rust library (144 programs)
+into a module, runs it in Node, and compares status and output with what the
+BUILD file declares. On macOS 27.3 with compiler 0.3.2: 109 match, none gives a
+wrong answer, and 35 are refused when they're built, 29 for threads (one of
+them also waits for a signal) and 6 for system calls that the host doesn't
+have. The programs that are written for an x86-64 processor level are built as
+any other. A match is a test result, not a proof, and the signal is never sent.
+
 ## Limits of the WebAssembly back end
 
-It refuses, by name, threads, coroutines, C functions, fused multiply-add,
+It refuses, by name, threads, C functions,
 SHA-256 operations and system calls that the host doesn't have. A `dev`
 overflow or index check is part of the program's MIR, so it panics as natively;
 undefined behavior has no defined result here either. Addresses stay 64-bit

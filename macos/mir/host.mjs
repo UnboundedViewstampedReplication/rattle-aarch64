@@ -13,10 +13,44 @@ export class Trap extends Error {
 }
 class Exit { constructor(status) { this.status = status; } }
 
-const NAMES = ['abort', 'map', 'unmap', 'remap', 'wide', ...SYSTEM_CALLS.map((n) => `syscall_${n}`)];
+const NAMES = ['abort', 'map', 'unmap', 'remap', 'wide', 'fma32', 'fma64', ...SYSTEM_CALLS.map((n) => `syscall_${n}`)];
+
+// A finite number as `mantissa * 2 ** exponent`.
+function parts(x) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0), exponent = Number((bits >> 52n) & 0x7ffn);
+  const mantissa = (bits & ((1n << 52n) - 1n)) | (exponent ? 1n << 52n : 0n);
+  return [bits >> 63n ? -mantissa : mantissa, (exponent || 1) - 1075];
+}
+
+// `a * b + c`, exact and then rounded once, to the nearest with ties to even,
+// for a format of this precision and least exponent.
+function fusedMultiplyAdd(a, b, c, precision, least) {
+  if (![a, b, c].every(Number.isFinite)) return a * b + c;
+  const [ma, ea] = parts(a), [mb, eb] = parts(b), [mc, ec] = parts(c);
+  const low = Math.min(ea + eb, ec);
+  const sum = ((ma * mb) << BigInt(ea + eb - low)) + (mc << BigInt(ec - low));
+  if (sum === 0n) return a * b === 0 && c === 0 ? a * b + c : 0;
+  let size = sum < 0n ? -sum : sum, exponent = low;
+  const drop = Math.max(size.toString(2).length - precision, least - low);
+  if (drop > 0) {
+    const half = 1n << BigInt(drop - 1), rest = size & ((half << 1n) - 1n);
+    size >>= BigInt(drop);
+    if (rest > half || (rest === half && size & 1n)) size += 1n;
+    exponent += drop;
+  }
+  // In two steps, as 2 ** exponent alone may be out of range.
+  const first = Math.trunc(exponent / 2);
+  const rounded = Number(size) * 2 ** first * 2 ** (exponent - first);
+  const signed = sum < 0n ? -rounded : rounded;
+  return precision === 24 ? Math.fround(signed) : signed;
+}
 
 export class Host {
-  constructor({ stdin = new Uint8Array(), files = {}, onOutput = null, maxBytes = MAX_BYTES } = {}) {
+  constructor({ stdin = new Uint8Array(), files = {}, onOutput = null, maxBytes = MAX_BYTES, args = ['program'], env = {} } = {}) {
+    this.args = args;
+    this.env = env;
     this.stdin = stdin;
     this.files = new Map(Object.entries(files));
     this.output = [[], []];
@@ -32,7 +66,8 @@ export class Host {
 
   // Fresh zeroed pages, or 0 if there is no room.
   map(size) {
-    const pages = Math.ceil(Number(size) / PAGE);
+    // Sizes are unsigned, and a module passes them as signed numbers.
+    const pages = Math.ceil(Number(BigInt.asUintN(64, BigInt(size))) / PAGE);
     if (pages === 0 || pages * PAGE > this.maxBytes) return 0n;
     for (let i = 0; i < this.free.length; i++) {
       const [at, count] = this.free[i];
@@ -49,6 +84,7 @@ export class Host {
   }
   unmap(at, size) { this.free.push([Number(at), Math.ceil(Number(size) / PAGE)]); }
   remap(at, size, wanted) {
+    wanted = BigInt.asUintN(64, BigInt(wanted));
     const to = this.map(wanted);
     if (to === 0n) return 0n;
     const from = Number(at);
@@ -123,6 +159,30 @@ export class Host {
         this.open.set(fd, { path, bytes, at: flags & 0o2000n ? bytes.length : 0, writable: access !== 0 });
         return BigInt(fd);
       }
+      case 'open': return this.syscall('openat', [-100n, ...a]);
+      case 'ftruncate': {
+        const file = this.open.get(Number(a[0]));
+        if (!file?.writable) return -22n;
+        const bytes = new Uint8Array(Number(a[1]));
+        bytes.set(file.bytes.subarray(0, bytes.length));
+        file.bytes = bytes;
+        this.files.set(file.path, bytes);
+        return 0n;
+      }
+      case 'readv': case 'writev': {
+        // Each entry is an address and a length.
+        const [fd, list, count] = a;
+        let total = 0n;
+        for (let i = 0; i < Number(count); i++) {
+          const at = Number(list) + 16 * i;
+          const size = this.view.getBigUint64(at + 8, true);
+          const done = this.syscall(name === 'readv' ? 'read' : 'write', [fd, this.view.getBigUint64(at, true), size]);
+          if (done < 0n) return total || done;
+          total += done;
+          if (done < size) break;
+        }
+        return total;
+      }
       case 'fstat': {
         const file = this.open.get(Number(a[0]));
         if (!file) return -9n;
@@ -169,12 +229,14 @@ export class Host {
   }
 
   // 128-bit arithmetic on values in memory, 16 bytes each.
-  wide(op, info, dst, a, b) {
+  wide(op, info, dst, a, b, c, d) {
     const signed = !!(info & 1), mode = (info >> 2) & 3, bits = info >> 8;
     const view = this.view;
     const raw = (at) => view.getBigUint64(at, true) | (view.getBigUint64(at + 8, true) << 64n);
     const fit = (x) => (signed ? BigInt.asIntN(bits, x) : BigInt.asUintN(bits, x));
     const x = fit(raw(a)), y = fit(raw(b));
+    // A carry and a term, where the operation takes them.
+    const z = fit(raw(c)), w = fit(raw(d));
     const put = (at, v) => { view.setBigUint64(at, BigInt.asUintN(64, v), true); view.setBigUint64(at + 8, BigInt.asUintN(64, v >> 64n), true); };
     const max = signed ? (1n << BigInt(bits - 1)) - 1n : (1n << BigInt(bits)) - 1n;
     const min = signed ? -(1n << BigInt(bits - 1)) : 0n;
@@ -233,13 +295,13 @@ export class Host {
         break;
       }
       case 'overflowing_add': case 'overflowing_sub': case 'overflowing_mul': {
-        const v = name === 'overflowing_add' ? x + y : name === 'overflowing_sub' ? x - y : x * y;
+        const v = name === 'overflowing_add' ? x + y + z : name === 'overflowing_sub' ? x - y - z : x * y;
         put(dst, fit(v));
         view.setUint8(dst + 16, fit(v) === v ? 0 : 1);
         break;
       }
       case 'widening_mul': {
-        const v = x * y;
+        const v = x * y + z + w;
         put(dst, BigInt.asUintN(bits, v));
         put(dst + 16, fit(v >> BigInt(bits)));
         break;
@@ -249,6 +311,33 @@ export class Host {
     return 0;
   }
 
+  // The program's arguments and environment, as the runtime lays them out: the
+  // strings, then `argv` and `envp`, each with its null, and six bounds.
+  inputs(bounds) {
+    const encode = (list) => list.map((text) => new TextEncoder().encode(`${text}\0`));
+    const args = encode(this.args), env = encode(Object.entries(this.env).map(([name, value]) => `${name}=${value}`));
+    const size = (list) => list.reduce((n, s) => n + s.length, 0);
+    const strings = size(args) + size(env), pointers = (strings + 7) & ~7;
+    const start = Number(this.map(pointers + 8 * (args.length + env.length + 2)));
+    let at = start, pointer = start + pointers;
+    const write = (list) => {
+      for (const s of list) {
+        this.bytes.set(s, at);
+        this.view.setBigUint64(pointer, BigInt(at), true);
+        at += s.length;
+        pointer += 8;
+      }
+    };
+    const argv = pointer;
+    write(args);
+    const variables = at;
+    pointer += 8;
+    const envp = pointer;
+    write(env);
+    pointer += 8;
+    [start, variables, at, argv, envp, pointer].forEach((bound, n) => this.view.setBigUint64(bounds + 8 * n, BigInt(bound), true));
+  }
+
   imports() {
     const env = {
       abort: (code) => { throw new Trap(code === ABORTS.length ? 'deadlock' : ABORTS[code] === 'user' ? 'abort' : ABORTS[code]); },
@@ -256,6 +345,8 @@ export class Host {
       unmap: (at, size) => this.unmap(at, size),
       remap: (at, size, wanted) => this.remap(at, size, wanted),
       wide: (...args) => this.wide(...args),
+      fma32: (a, b, c) => fusedMultiplyAdd(a, b, c, 24, -149),
+      fma64: (a, b, c) => fusedMultiplyAdd(a, b, c, 53, -1074),
     };
     for (const name of SYSTEM_CALLS) env[`syscall_${name}`] = (...args) => this.syscall(name, args);
     return { env };
@@ -269,6 +360,7 @@ export class Host {
     const instance = await WebAssembly.instantiate(module, this.imports());
     this.memory = instance.exports.memory;
     this.exports = instance.exports;
+    if (instance.exports.inputs) this.inputs(Number(instance.exports.inputs.value));
     return instance.exports;
   }
 

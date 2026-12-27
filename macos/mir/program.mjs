@@ -70,8 +70,14 @@ export class Program {
       fn.params = source.parameters.map((t) => this.concrete(t, env));
       fn.result = this.concrete(source.result, env);
       fn.locals = [...fn.params, ...source.variables.map((t) => this.concrete(t, env))];
-      if (source.entry) refuse('a coroutine (`async` or a generator) isn\'t supported');
       fn.body = this.body(source.body, { fn, env, map: fn.locals.map((_, i) => i) });
+      if (source.entry) {
+        // A coroutine's body is entered at the label that its state names.
+        const cx = { fn, env, map: fn.locals.map((_, i) => i) };
+        const state = this.local(source.entry.local, cx), place = this.place(source.entry.tag, cx);
+        fn.body.unshift(['assign', state, ['load', place]], ['resume', { v: state, type: fn.locals[state] }, source.entry.labels]);
+        fn.resumes = true;
+      }
     } catch (error) {
       if (error.name === 'Refused' && !error.located) { error.message = `${item.name}: ${error.message}`; error.located = true; }
       throw error;
@@ -143,10 +149,17 @@ export class Program {
   // `use` gets it and returns statements; with a table, they go into a switch.
   generic(argument, trait, cx, out, use) {
     if (argument[0] === 'known') { out.push(...use(cx.env[argument[1]])); return; }
-    if (trait === null) refuse('a size or identity read from a table (`dyn Any`) isn\'t supported');
     const table = this.operand(argument[1], cx);
-    const arm = argument[0] === 'table' ? use : (w) => use(this.types.part(w, argument[2]));
-    this.switchTable(table, trait, out, (w) => arm(w));
+    if (argument[0] === 'table') { this.switchTable(table, trait, out, use); return; }
+    // A part of a table: any table may be the one here, and only those whose
+    // part is what's wanted get an arm.
+    this.switchTable(table, null, out, (w) => {
+      const d = this.types.impl(w);
+      if (argument[2] >= d.parts.length) return [];
+      const part = this.types.part(w, argument[2]);
+      if (trait !== null && (part.k !== 'witness' || this.types.impl(part).trait !== trait)) return [];
+      return use(part);
+    });
   }
 
   // A switch over the tables of a trait, which gains an arm for each table
@@ -157,7 +170,16 @@ export class Program {
     const site = (number) => () => node[2].push({ number, body: lower(this.tables[number]) });
     if (!this.sites.has(trait)) this.sites.set(trait, []);
     this.sites.get(trait).push(site);
-    for (const number of this.tablesByTrait.get(trait) ?? []) this.pending.push(site(number));
+    // With no trait, as for a size read from a `dyn` value's table, any table may be it.
+    const made = trait === null ? this.tables.keys() : this.tablesByTrait.get(trait) ?? [];
+    for (const number of made) this.pending.push(site(number));
+  }
+
+  // The type that a table is for: the table of a `dyn` value has it as its
+  // first part, and an `Identity` impl takes it as its first argument.
+  typeOf(found) {
+    if (found.k !== 'witness') return found;
+    return this.types.impl(found).parts.length ? this.types.part(found, 0) : this.types.implEnv(found)[0];
   }
 
   table(witness) {
@@ -169,7 +191,7 @@ export class Program {
     this.tablesByWitness.set(witness, number);
     if (!this.tablesByTrait.has(trait)) this.tablesByTrait.set(trait, []);
     this.tablesByTrait.get(trait).push(number);
-    for (const site of this.sites.get(trait) ?? []) this.pending.push(site(number));
+    for (const site of [...(this.sites.get(trait) ?? []), ...(this.sites.get(null) ?? [])]) this.pending.push(site(number));
     return number;
   }
 
@@ -243,7 +265,7 @@ export class Program {
       case 'block': case 'loop': out.push([s[0], this.body(s[1], cx)]); return;
       case 'exit': out.push(['exit', s[1]]); return;
       case 'return': out.push(['return', this.operand(s[1], cx)]); return;
-      case 'label': return;
+      case 'label': out.push(['label', s[1]]); return;
       case 'abort': out.push(['abort', s[1]]); return;
       case 'unreachable': out.push(['unreachable']); return;
       case 'vector': this.vector(local(s[1]), s[2], cx, out); return;
@@ -437,8 +459,8 @@ export class Program {
       case 'addressof': set(['addressof', this.place(r[1], cx)]); return;
       case 'sizeof': number(this.concrete(r[1], cx.env).layout.size); return;
       case 'alignof': number(this.concrete(r[1], cx.env).layout.align); return;
-      case 'sizefrom': this.generic(r[1], null, cx, out, (t) => [['assign', target, ['use', { c: BigInt(this.types.layout(t).size), type: to }]]]); return;
-      case 'alignfrom': this.generic(r[1], null, cx, out, (t) => [['assign', target, ['use', { c: BigInt(this.types.layout(t).align), type: to }]]]); return;
+      case 'sizefrom': this.generic(r[1], null, cx, out, (t) => [['assign', target, ['use', { c: BigInt(this.types.layout(this.typeOf(t)).size), type: to }]]]); return;
+      case 'alignfrom': this.generic(r[1], null, cx, out, (t) => [['assign', target, ['use', { c: BigInt(this.types.layout(this.typeOf(t)).align), type: to }]]]); return;
       case 'constvalue': number(cx.env[r[1]].value); return;
       case 'issame': this.generic(r[1], null, cx, out, (a) => { const found = []; this.generic(r[2], null, cx, found, (b) => [['assign', target, ['use', { c: a === b ? 1n : 0n, type: to }]]]); return found; }); return;
       case 'fnpointer': this.callee(r[1], cx, out, (c) => (c.fn ? [['assign', target, ['function', c.fn]]] : [['assign', target, ['use', c.pointer]]])); return;
@@ -479,6 +501,12 @@ export class Program {
   }
 
   static(id) {
+    // The runtime defines this one: where the arguments and the environment
+    // start. The host fills it before `main`.
+    if (id === 2001n) {
+      this.inputs ??= this.data('inputs', 'inputs', { size: 48, align: 8 });
+      return this.inputs;
+    }
     const key = `static ${id}`;
     let found = this.staticsByKey.get(key);
     if (found) return found;
