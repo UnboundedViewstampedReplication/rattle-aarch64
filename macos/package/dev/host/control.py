@@ -72,7 +72,8 @@ def run(prefix, work, negative=False, *, edit=False):
 
 
 def check(prefix):
-    os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0")
+    os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0",
+                      RATTLE_PROOF_CACHE="off")
     with tempfile.TemporaryDirectory() as tmp:
         run(prefix, Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:

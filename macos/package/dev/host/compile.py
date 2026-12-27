@@ -125,7 +125,7 @@ def assemble(args):
     if not args.emitter_only:
         build_host(args, chain, repo, generation, report, prefix)
     build_emitter(chain, generation, report, host)
-    for file in ("build.py", "proof.py", "Lib.antt"):
+    for file in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "Lib.antt"):
         shutil.copyfile(HERE / file, host / file)
 
 

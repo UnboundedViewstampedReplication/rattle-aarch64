@@ -68,5 +68,6 @@ if __name__ == "__main__":
     if not CASES.keys() >= set(args.cases):
         parser.error(f"the cases are {', '.join(CASES)}")
     args.work.mkdir(parents=True)
+    os.environ["RATTLE_PROOF_CACHE"] = "off"  # every case proves from nothing
     for case in args.cases or DEFAULT:
         check(args.command, case, args.work.resolve() / case)

@@ -85,12 +85,14 @@ def compile_graph(source, output, crates, prove, *, fixture=False):
         checked = inputs(source, crates)
         if prove:
             from proof import project_files, verify
+            from proof_cache import directory
             projects = project_files(crates)
             for specs, proofs in projects.values():
                 for path in (*specs.values(), *proofs.values()):
                     checked[path] = digest(path)
             checked[EMITTER] = digest(EMITTER)
-            mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects)
+            mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects,
+                         cache=directory())
             emit_mir(work, image, mir, checked)
             checked[image] = digest(image)
         else:

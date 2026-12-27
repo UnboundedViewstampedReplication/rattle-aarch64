@@ -25,7 +25,8 @@ def compile_project(prefix, work, output):
 
 
 def check(prefix):
-    os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0")
+    os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0",
+                      RATTLE_PROOF_CACHE="off")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve() / "explicit proof"
         shutil.copytree(HERE / "project-example", work)

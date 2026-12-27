@@ -117,4 +117,5 @@ if __name__ == "__main__":
     parser.add_argument("--command", default="rattle-mac")
     args = parser.parse_args()
     args.work.mkdir(parents=True)
+    os.environ["RATTLE_PROOF_CACHE"] = "off"  # both versions prove from nothing
     check(args.command, args.work.resolve())

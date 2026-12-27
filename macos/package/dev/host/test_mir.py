@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fault injection at the proof driver's link boundary, with no external tools."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,8 @@ class LinkBoundary(unittest.TestCase):
                     args[2].write_bytes(b"edited")
 
             with patch.object(build, "EMITTER", emitter), patch.object(proof, "verify", verify), \
-                    patch.object(build.cross, "check_image"), patch.object(subprocess, "run", run):
+                    patch.object(build.cross, "check_image"), patch.object(subprocess, "run", run), \
+                    patch.dict(os.environ, RATTLE_PROOF_CACHE="off"):
                 failure = subprocess.CalledProcessError if change == "failure" else ValueError
                 with self.assertRaisesRegex(failure, message):
                     build.compile_graph(source, output, [("app", source, [])], True)

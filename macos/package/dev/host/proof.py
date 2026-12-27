@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fresh native checks following the release's bazel/proofs.bzl dependency graph."""
+"""Native checks following the release's bazel/proofs.bzl dependency graph."""
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 import cross
+from proof_cache import Cache
 
 # The upstream library rules limit proof selection, never a project crate.
 # In particular, a verdict rejects a use that the sliced theorem left out.
@@ -99,15 +100,26 @@ def policy(folder):
     return limit, ["--sliced", *pairs("--unproved-module", omitted)]
 
 
-def verify(compiler, share, crates, work, *, fixture=False, projects=None):
-    # All caches are initially absent. Never load a pre-existing user cache.
-    def step(action, name, output, *args):
-        print(f"Rattle {action} {name}", file=sys.stderr, flush=True)
+def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None):
+    # Without a cache directory every step runs. The verdict is never cached.
+    def command(action, name, output, *args):
         cmd = [compiler, action, "--crate-name", name, "--threads", "5",
                "--output", output, "--library-crates", ",".join(n for n, _, _ in crates if n in cross.LIBRARY)]
-        subprocess.run([*cmd, *args], cwd=work, check=True, stdin=subprocess.DEVNULL)
-        if not (work / output).exists():
-            raise ValueError(f"missing compiler output for {name} {action}")
+        return [*cmd, *args]
+
+    def run(commands):
+        for cmd in commands:
+            action, name = cmd[1], cmd[3]
+            print(f"Rattle {action} {name}", file=sys.stderr, flush=True)
+            subprocess.run(cmd, cwd=work, check=True, stdin=subprocess.DEVNULL)
+            if not (work / cmd[7]).exists():
+                raise ValueError(f"missing compiler output for {name} {action}")
+
+    def step(*args):
+        run([command(*args)])
+
+    if cache is not None:
+        cache = Cache(cache, Path(compiler), share, work)
 
     if projects is None:
         projects = project_files(crates)
@@ -131,9 +143,10 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None):
         trees[name] = below
         faces = pairs("--interface", [d + ".interface" for d in deps])
         codegen = pairs("--codegen-interface", [d + ".rtc" for d in deps])
+        steps, record = [], None
         if shared:
-            step("interface", name, name + ".interface", source, *faces,
-                 *codegen, "--codegen-output", name + ".rtc")
+            steps.append(command("interface", name, name + ".interface", source, *faces,
+                                 *codegen, "--codegen-output", name + ".rtc"))
         # The standard library's indirect contracts must also be present.
         read = [d for d in cross.LIBRARY if d in below] + list(deps)
         inputs = [*faces, *codegen, *options,
@@ -141,6 +154,7 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None):
         limit, selection = [], []
         if standard:
             root = share / "library" / name
+            record = root / "BUILD.bazel"
             limit, selection = policy(root)
             specs, proofs = proof_files(root)
         else:
@@ -148,18 +162,23 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None):
             if not proofs:
                 proofs = {"Lib.antt": share / "host/Lib.antt"}
         if shared:
-            step("contracts", name, name + ".contracts", source, *inputs,
-                 *antt("--antt", specs), *limit)
+            steps.append(command("contracts", name, name + ".contracts", source, *inputs,
+                                 *antt("--antt", specs), *limit))
             inputs.extend(["--contracts", name + ".contracts"])
         else:
             # The program has no separate contracts step.
             inputs.extend(antt("--spec", specs))
-        step("theorem", name, name + ".theorem", source, *inputs,
-             *antt("--antt", proofs), *selection, *limit)
+        steps.append(command("theorem", name, name + ".theorem", source, *inputs,
+                             *antt("--antt", proofs), *selection, *limit))
         if shared:
             contracts = [d + ".contracts" for d in trees if d in below]
-            step("typing", name, name + ".typing", name + ".theorem",
-                 *options, *pairs("--contracts", contracts), *(["--sliced"] if standard else []))
+            steps.append(command("typing", name, name + ".typing", name + ".theorem", *options,
+                                 *pairs("--contracts", contracts),
+                                 *(["--sliced"] if standard else [])))
+        if shared and cache is not None:
+            cache.dependency(name, source, deps, steps, record, run)
+        else:
+            run(steps)
         linked.append(name + (".typing" if shared and not standard else ".theorem"))
     step("verdict", main, "program.mir", *options, "--mir", *linked)
     path = work / "program.mir"
@@ -168,4 +187,6 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None):
     mir = path.read_bytes()
     if not mir:
         raise ValueError("the proof verdict wrote no MIR")
+    if cache is not None:
+        cache.publish()
     return mir

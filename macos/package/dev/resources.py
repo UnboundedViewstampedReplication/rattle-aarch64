@@ -19,7 +19,8 @@ def driver(emitter, target):
         folder = Path(tmp)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", emitter], check=True)
         shutil.copy(emitter, folder / "rattle-emit")
-        for name in ("build.py", "proof.py", "Lib.antt"):
+        for name in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py",
+                     "Lib.antt"):
             shutil.copyfile(HERE / "host" / name, folder / name)
         bundle.archive(folder, target)
 
