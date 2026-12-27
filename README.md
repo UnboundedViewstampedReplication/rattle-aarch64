@@ -1,5 +1,7 @@
 # Rattle for ARM64 Linux and Apple Silicon
 
+Both the Linux and Apple Silicon ports use [`main`](https://github.com/parasxos/rattle-arm64/tree/main). The [integration notes](INTEGRATION.md) cover existing checkouts, deployment and archived releases.
+
 This independent fork adds a native compiler, assembler, linker and runtime for ARM64 Linux. It includes AnTT proofs for parts of the backend and a proof about the bytes of one ARM64 executable, a copy of `cat`. No theorem covers what `rattle build` writes.
 
 A clean build from AnTT reproduced the tested ARM64 compiler byte for byte. The [bootstrap results](RESULTS.md#compiler-bootstrap) include the checksum and the differences between the tested source tree and Preview 2.
