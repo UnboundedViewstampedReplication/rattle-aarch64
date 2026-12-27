@@ -1,7 +1,7 @@
 # AArch64 Linux verification and experiments
 
-**32 of 37 criteria have evidence at their stated scope.** Two more
-have results for an isolated compiler variant. Three have partial evidence.
+**33 of 37 criteria have evidence at their stated scope.** One more
+has a partial simulation. Three have partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
 The count measures distinct tasks. A test, a comparison and a machine
@@ -17,6 +17,10 @@ cache. It does not certify every weak execution of the emitted ELF.
 scalar integer loads and stores. Eight emitted cases match the expected
 44 words. Unaligned accesses remain non-atomic.
 
+[OW29](services/proof/ordered.md) covers guarded compare exchange and
+one-buffer handoffs. The unproved Linux and libc objects both fence all
+93 service wrappers. The proof-producing Linux layout is unchanged.
+
 ## What remains open
 
 * **OW18.** The [Linux pin and snapshot proofs](theory/README.md)
@@ -31,15 +35,9 @@ scalar integer loads and stores. Eight emitted cases match the expected
   covered 114,387,410 input bytes per kernel. The machines were an
   Apple M2 Max hosting LinuxKit and QEMU TCG running a 64 KiB Linux kernel.
   M5 and DGX Spark measurements are outstanding.
-* **OW29 and OW35.** A [typed fragment](ordering/fragment/README.md)
-  proves byte separation, ordered instruction shapes and a graph replay.
-  The [selector](ordering/owners/README.md) derives private bytes from the sharing invariant. The
-  [service proof](services/proof/handoff/README.md) derives transfer
-  bounds from MIR and the machine. The [store-buffer proof](theory/README.md)
-  covers multithreaded programs with strong byte operations.
-  A [separate build](ordering/variant/README.md) tested guards and fences
-  in generated code with the unproved linker. Transferring the proofs to
-  the production selection of instructions remains open.
+* **OW35.** The [store-buffer proof](theory/README.md) covers
+  multithreaded programs with strong byte operations. Connecting the
+  instruction replay and runtime service steps remains open.
 
 ## How to read the results
 
@@ -110,7 +108,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW26 | partial | [Stress dynamic stack and register setup](cases/README.md) | 15,000 matched launches per page size on M2 Max and QEMU TCG. Missing M5 and DGX Spark. |
 | OW27 | test | [Exercise float and unaligned memory semantics](cases/results/edges.txt) | Float, unaligned and fourteen-argument program on hardware and emulation. |
 | OW28 | antt | [Prove ordered accesses for shared state](ordering/ordered.md) | Frame ownership and scalar ordering. Quick emits guarded integer transfers. Baseline and O3 unchanged. |
-| OW29 | fragment | [Prove kernel handoff and compare exchange ordering](services/proof/runtime/README.md) | Checked guarded CAS behavior. Production syscall wrappers lack both barriers. Fenced generation is isolated. |
+| OW29 | antt | [Prove kernel handoff and compare exchange ordering](services/proof/ordered.md) | Guarded CASAL and fenced traps. One-buffer thread transfer under matching replies. Emission checked on unproved paths. |
 | OW30 | test | [Compare weak-memory litmus outcomes](ordering/herd.txt) | herd7 7.59, 15 allowed and 17 forbidden outcomes. |
 | OW31 | test | [Exercise oversubscribed wait and wake paths](ordering/THREADS.md) | Forty workers with bounded timeouts and deliberate missing wakes. |
 | OW32 | test | [Exercise refused thread creation and reclamation](ordering/THREADS.md) | Refused starts and memory reuse after reclamation at a 64 MiB limit. |

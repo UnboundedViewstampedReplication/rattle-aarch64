@@ -1,36 +1,58 @@
-# Production syscall handoff diagnostic
+# Linux and libc runtime object comparison
 
-After running the [production service generator](../../README.md#reproduce),
-check its unlinked wrapper binaries with the following command.
+[The check](run.sh) compares all definitions emitted by
+[`runtime::object` and `runtime::unproved_object`](../../../../../rattle/compiler/backend/aarch64/runtime/src/lib.rt)
+with a cached control from before the syscall and slot changes. The
+[dump driver](dump.rt) uses the native harness settings, all calls, no
+fills and 4112 bytes of reserve. It captures the code bytes, imports,
+definitions, zeroed data and relocations before linking.
+
+The original Linux entry point remains byte-identical across 312 code
+definitions. The unproved Linux and libc links have different startup
+routines, each compared with its own original. [The receipt](checked.txt)
+covers both objects.
+
+| Checked | Linux | libc |
+| --- | ---: | ---: |
+| Selected wrappers fenced | 93/93 | 93/93 |
+| All SVC sites with DMB ISH on each side | 328 | 329 |
+| Slot CASAL sites with CBZ X9 to the adjacent instruction | 2 | 2 |
+| Internal branch targets | 271 | 292 |
+| Changed branch displacements | 39 | 39 |
+| Relocations | 104 | 105 |
+| Moved relocation offsets | 81 | 86 |
+
+[The comparator](compare.py) matches the original words against each
+candidate. It consumes only the specified insertions, mapping each old
+destination to the beginning of its new prefix. Every internal branch
+retains its opcode and non-displacement fields and must reach that mapped
+destination. Each relocation retains its placeholder, field and target.
+All remaining words must match. [The wrapper check](check.py) also verifies
+the expected X8 number, SVC label and X0 to X9 result move for each of the
+93 calls.
+
+The previous unfenced result, `wrappers=93 bracketed=0 missing_pre=93
+missing_post=93` with exit 1, still describes **only the stock
+`runtime::object` control**. Both current `runtime::unproved_object`
+starters pass with 93 bracketed wrappers.
+
+This checks production generator output with native harness stand-ins.
+It does not run the generated routines, verify a final executable or
+establish kernel memory ordering. [The local ISA proof](../fences/README.md)
+covers the instruction sequences.
+
+## Reproduce
+
+On AArch64 Linux, use the staged compiler and matching pre-change crates
+from the [native harness](../../../../../rattle/compiler/backend/aarch64/runtime/tests/native/run.sh).
+Use revision `9f6ebc0fe` for the original runtime. Set `OW_CRATES` to the
+harness's `$WORK/crates` directory. Keep that control intact. The runner copies dependencies into separate temporary
+directories. It recompiles the current object stand-in, assembler, runtime
+and dump driver using the harness's crate driver, and builds the control
+driver against its original matching interfaces. It needs Bash, GNU
+coreutils, sed and Python 3.
 
 ```sh
-python3 -IB arm64-evidence/ow/services/proof/runtime/check.py "$w/out/linux"
+RATTLE=/path/to/rattle OW_CRATES=/path/to/work/crates \
+  bash arm64-evidence/ow/services/proof/runtime/run.sh
 ```
-
-The check requires a single SVC per selected wrapper, the right X8
-number and SVC tag, and a move of X0 to X9 after returning. It looks for
-a DMB ISH immediately before and after the trap. Exit 0 means the
-instruction pattern is present throughout. Exit 1 means missing barriers.
-Exit 2 means invalid inputs or an unrecognized wrapper shape. This checks
-the bytes at each trap. It does not prove a control path reaches them,
-or that a barrier pair suffices for Linux memory ordering.
-
-The recorded production generator output gave **exit 1**.
-
-```text
-wrappers=93 bracketed=0 missing_pre=93 missing_post=93
-```
-
-The [production emitter](../../../../../rattle/compiler/backend/aarch64/runtime/src/linux.rt#L54-L87)
-promises 8 bytes for the raw call and 12 for either returning form.
-[RawCalls and CallsNamed](../../../../../rattle/compiler/backend/aarch64/runtime/specs/Routines.antt#L52-L60)
-fix the instruction order. The
-[plain](../../../../../rattle/compiler/backend/aarch64/runtime/theory/lemmas/Requests.antt#L127-L147)
-and [tagged](../../../../../rattle/compiler/backend/aarch64/runtime/theory/lemmas/Named.antt#L49-L82)
-proofs use the instruction immediately after the number load as the trap.
-The startup barrier after ignoring SIGPIPE does not bracket ordinary calls.
-Adding two barriers would require 16 and 20 bytes respectively, updates
-to the exact fragments and their consumers, and new ordering proofs.
-The [Linux chip model](../../../../../rattle/compiler/backend/aarch64/model/a64-linux/OVERRIDES.md)
-also assumes TSO memory. The isolated fenced handoff proof therefore
-leaves this production obligation open.

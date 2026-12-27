@@ -1,5 +1,9 @@
 # Isolated OW28 and OW29 generator experiment
 
+Use revision `9f6ebc0fe` to reproduce this historical experiment. Later
+[production changes](../../services/proof/ordered.md) already include
+these guards and barriers on the unproved paths.
+
 On AArch64 Linux with LSE, Bash, GNU sed, GCC, Python 3.9+ and a staged
 AArch64 Rattle compiler, run from the repository root with a fresh output path.
 

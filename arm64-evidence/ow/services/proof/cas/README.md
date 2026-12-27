@@ -26,8 +26,8 @@ CBZ outcomes both reaching the adjacent CASAL. It leaves instruction
 fetch, relocation, concrete encoding and interleaving with other threads
 outside its scope. The access classifier is conservative on a missed
 comparison. This result alone gives no weak-memory ordering guarantee.
-Neither production emitter selects this alternative. Adding a word would
-change exact code and layout statements, which remain untouched.
+[Quick and the O3 sync paths](emission/README.md) now select the guard.
+The baseline path retains the original five words and layout.
 
 From a disposable Linux checkout with AnTT on PATH, run
 

@@ -112,6 +112,32 @@ def scalar_ordering():
     require(result[1:-1] == expected and result[-1].startswith("PASS OW28"), "Quick emission")
 
 
+def checked_module(receipt, module, count):
+    log = (HERE / receipt).read_text()
+    require(f"src/{module}.antt: {count} declaration(s) admitted, 0 rejected, 0 with holes" in log
+            and not re.search(r"[1-9]\d* (?:rejected|with holes)", log), receipt)
+
+
+def service_ordering():
+    base = HERE / "services/proof"
+    checked_module(base / "cas/checked.txt", "Lib", 20)
+    checked_module(base / "fences/checked.txt", "Lib", 27)
+    checked_module("theory/bridge/service.txt", "Service", 35)
+    emit = base / "cas/emission"
+    expected = (emit / "expected").read_text().splitlines()
+    result = (emit / "result.txt").read_text().splitlines()
+    require(len(expected) == 16 and sum(len(r.split()) - 1 for r in expected) == 80
+            and result[1:-1] == expected and result[-1].startswith("PASS OW29"), "CAS words")
+    lines = (base / "runtime/checked.txt").read_text().splitlines()
+    wrappers = "wrappers=93 bracketed=93 missing_pre=0 missing_post=0"
+    require(lines[2:] == [
+        "stock Linux unchanged across 312 code definitions",
+        "linux branches=271 cas=2 moved=81 relocs=104 retargeted=39 svc=328", wrappers,
+        "libc branches=292 cas=2 moved=86 relocs=105 retargeted=39 svc=329", wrappers,
+        "PASS OW29 runtime objects, Linux and libc",
+    ], "runtime profiles")
+
+
 def ledger():
     with (HERE / "coverage.tsv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
@@ -146,6 +172,7 @@ def main():
     theory("samples.txt", dict(Pins=6, Samples=6))
     separation()
     scalar_ordering()
+    service_ordering()
     variant()
     cat = (HERE / "program/result.txt").read_text()
     require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and
