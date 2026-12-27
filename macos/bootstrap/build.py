@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build a .rt program or a .crates project using the native bootstrap CLI."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import errno
 import hashlib
 import json
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 sys.dont_write_bytecode = True
 from cache import Cache, location
@@ -29,31 +31,80 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, timeout=1800, **kwargs)
 
 
-def compile_project(compiler, library, source, work, image, *, linux=False, cache=None):
+def schedule(units, compile_unit, jobs):
+    """Run each crate after its dependencies, at most `jobs` at a time.
+
+    After a failure nothing new starts. The crates that are running finish.
+    """
+    waiting = list(units)
+    done = set(LIBS.split(","))
+    running = {}
+    failure = None
+    with ThreadPoolExecutor(jobs) as pool:
+        while running or (waiting and not failure):
+            for unit in list(waiting):
+                if failure or len(running) == jobs:
+                    break
+                if done.issuperset(unit[2]):
+                    waiting.remove(unit)
+                    running[pool.submit(compile_unit, *unit)] = unit[0]
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                name = running.pop(future)
+                if future.exception():
+                    failure = failure or future.exception()
+                else:
+                    done.add(name)
+    if failure:
+        raise failure
+
+
+def compile_project(compiler, library, source, work, image, *, linux=False, cache=None, jobs=1):
     """Use the exact library objects belonging to this compiler generation."""
     units = cross.project(source)
     files = {name: library / name for name in LIBS.split(",")}
     common = ("--library-crates", LIBS)
     stages = [(kind, ["--baseline"] if kind == "object" else []) for kind in KINDS]
-    for name, root, deps in units:
-        prefix = work / name
-        files[name] = prefix
-        outputs = [prefix.with_suffix("." + kind) for kind in KINDS]
-        if cache:
-            key = cache.key(name, root, deps, (common, stages))
-            if cache.restore(key, outputs):
-                continue
+    files.update({name: work / name for name, _, _ in units})
+    outputs = {name: [files[name].with_suffix("." + kind) for kind in KINDS] for name, _, _ in units}
+    # A key names its dependencies' keys, so compute them all in manifest order first.
+    keys = {name: cache.key(name, root, deps, (common, stages))
+            for name, root, deps in units} if cache else {}
+    printing = threading.Lock()
+
+    def compile_unit(name, root, deps):
+        if cache and cache.restore(keys[name], outputs[name]):
+            return
         inputs = []
         for dep in deps:
             inputs += ["--interface", files[dep].with_suffix(".interface"),
                        "--codegen-interface", files[dep].with_suffix(".codegen-interface")]
-        for (kind, options), output in zip(stages, outputs):
-            run(compiler, kind, *common, "--crate-name", name, "--output", output,
-                *options, *inputs, root, cwd=source.parent)
+        for (kind, options), output in zip(stages, outputs[name]):
+            command = (compiler, kind, *common, "--crate-name", name, "--output", output,
+                       *options, *inputs, root)
+            if jobs == 1:
+                run(*command, cwd=source.parent)
+            else:
+                # Keep what each compiler says in one piece.
+                try:
+                    said = run(*command, cwd=source.parent, stderr=subprocess.PIPE).stderr
+                except subprocess.CalledProcessError as error:
+                    said = error.stderr
+                    raise
+                finally:
+                    with printing:
+                        sys.stderr.buffer.write(said or b"")
+                        sys.stderr.flush()
             if output.is_symlink() or not output.is_file() or output.stat().st_size == 0:
                 raise ValueError(f"{kind} did not write {output}")
         if cache:
-            cache.publish(key, outputs)
+            cache.publish(keys[name], outputs[name])
+
+    if jobs == 1:
+        for unit in units:
+            compile_unit(*unit)
+    else:
+        schedule(units, compile_unit, jobs)
     target = [] if linux else ["--target", "aarch64-macos"]
     run(compiler, "link", *common, "--crate-name", units[-1][0], "--output", image,
         "--unproved", *target, *(p.with_suffix(".object") for p in files.values()),
@@ -93,7 +144,8 @@ def describe(writer, files):
             "inputs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}}
 
 
-def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None):
+def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None,
+          jobs=1):
     require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
@@ -118,7 +170,8 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         native = not (emit_asm or apple_link) and linker.is_file() and b"--image" in linker.read_bytes()
         if native:
             image = work / "image.elf"
-        compile_project(compiler, library, source, work, image, linux=native, cache=cache)
+        compile_project(compiler, library, source, work, image, linux=native, cache=cache,
+                        jobs=jobs)
         if record:
             files = {"compiler": compiler, "image": image}
             files.update({"library/" + f: library / f for f in LIB_FILES if f.endswith(".object")})
@@ -158,16 +211,20 @@ def main():
     parser.add_argument("--apple-link", action="store_true",
                         help="link with Apple's tools, not the kit's linker")
     parser.add_argument("--record", type=Path, help="write the writer and its inputs to a new JSON file")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="compile this many independent crates at once (default 1)")
     parser.add_argument("--run", action="store_true", help="execute a trusted program after linking")
     args = parser.parse_args()
     if args.run and args.emit_asm:
         parser.error("--run requires an executable")
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
     try:
         output = args.output.absolute()
         if args.cache and args.source.is_symlink():
             raise ValueError("expected a regular project file")
         build(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
-              output, args.emit_asm, args.cache, args.apple_link, args.record and args.record.absolute())
+              output, args.emit_asm, args.cache, args.apple_link, args.record and args.record.absolute(), args.jobs)
         if args.run:
             return subprocess.run([output]).returncode
     except subprocess.CalledProcessError as error:

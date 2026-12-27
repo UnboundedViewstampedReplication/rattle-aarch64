@@ -99,6 +99,19 @@ was compared, 3 when only Rattle refuses it and 4 for other failures. The
 second command gives it a program for each of the first four. Standard error
 isn't compared, and agreement on one input proves nothing about others.
 
+`--jobs 4` compiles up to four crates of a project at once. A crate starts
+when its dependencies are done. After a failure nothing new starts, the
+running crates finish and no program is written. The default is one, since
+each compiler needs its own memory.
+
+```sh
+python3 -B macos/bootstrap/test_jobs.py "$HOME/rattle-native"
+```
+
+This builds a diamond of four crates both ways. It requires the two middle
+crates to overlap only with four jobs, the same program bytes from both, and
+no program when one of the middle crates has a type error.
+
 ## 4. Reuse unchanged crates
 
 Pass `--cache DIR` to keep intermediate files in a private directory outside the
