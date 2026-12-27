@@ -83,6 +83,22 @@ a clear refusal and no program for an undeclared dependency, a dependency out
 of order, a missing name, a contract in the `.rs` file and a dialect
 attribute there.
 
+To compare a `.rs` program of your own with a `rustc` build of it, give the
+kit, the crate root and the program's arguments. Keep the crate in a
+directory of its own, which is copied for each compiler.
+
+```sh
+python3 -B macos/dialect/differential.py "$HOME/rattle-native" path/main.rs -- ARGS
+python3 -B macos/dialect/test_differential.py "$HOME/rattle-native"
+```
+
+Each program runs in an empty directory with the same arguments and standard
+input. The comparison exits with 0 when standard output and exit status
+agree, 1 when they differ, 2 when `rustc` refuses the source, so that nothing
+was compared, 3 when only Rattle refuses it and 4 for other failures. The
+second command gives it a program for each of the first four. Standard error
+isn't compared, and agreement on one input proves nothing about others.
+
 ## 4. Reuse unchanged crates
 
 Pass `--cache DIR` to keep intermediate files in a private directory outside the
