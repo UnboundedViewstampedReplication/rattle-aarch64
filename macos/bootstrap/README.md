@@ -106,3 +106,16 @@ substitute compiler. This test exercises no actual Rattle code.
 Run `python3 -B macos/bootstrap/test_bootstrap.py` for the fast orchestration
 tests. These tests substitute the compiler and linker. Only the two-host build
 above tests a real native bootstrap compiler.
+
+## Continuous integration
+
+The [Linux workflow](../../.github/workflows/mac-bootstrap.yml) exports the
+bootstrap and captures generated inputs for the [Mac rebuild](../rebuild/README.md).
+The [native checks](../../.github/workflows/mac-native.yml) use the default
+branch's Mac driver after a trusted Linux run. The two revisions may differ.
+The handoff's SOURCE identifies the compiler revision. The native run identifies
+the revision of the driver, linker, gate and tests. The native workflow can also
+be dispatched with the Linux run ID while the artifact remains available.
+It refuses pull request artifacts and checks the producing repository, workflow,
+branch, commit, job result and artifact name. A run without generated source
+inputs can test the first compiler but cannot establish a native rebuild.

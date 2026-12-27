@@ -157,3 +157,11 @@ assembly fixtures and checks rejection of a single changed instruction.
 * [Use the C and Rust callback bridge](ffi/README.md) with a static library
   or dylib. The worker runs in a separate process. The host can catch a Rust
   callback panic. No Rattle stack is unwound through a C function.
+
+## Experimental checks
+
+The [Darwin source bindings](darwin/BINDINGS.md) include a process extension
+that requires a separate linker and a rebuilt compiler. The [native AnTT
+checker](proofs/README.md) has its own build and negative controls. Replaying a
+Linux ARM64 theorem still requires matching proof inputs from Linux. It does
+not certify a Mac program.

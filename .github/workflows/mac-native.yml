@@ -1,0 +1,123 @@
+name: Test the independent Mac compiler
+on:
+  workflow_run:
+    workflows: ['Build the Apple Silicon bootstrap compiler']
+    types: [completed]
+    branches: [arm64, 'verify/apple-silicon-runtime']
+  workflow_dispatch:
+    inputs:
+      linux_run:
+        description: Run ID of a trusted bootstrap in this repository
+        required: true
+        type: string
+
+# Never check out a workflow_run head or accept a handoff from a fork or a PR.
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  source:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      id: ${{ steps.verify.outputs.id }}
+    steps:
+      - name: Require this repository's trusted ARM64 bootstrap workflow
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.linux_run || github.event.workflow_run.id }}
+        run: |
+          set -eu
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          gh api "$run" > run.json
+          sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.head_repository.full_name == $repo and
+                   .path == ".github/workflows/mac-bootstrap.yml" and
+                   (.event == "push" or .event == "workflow_dispatch") and
+                   (.head_branch == "arm64" or .head_branch == "verify/apple-silicon-runtime"))
+            | .head_sha' run.json)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "$run/jobs" | jq -e 'any(.jobs[]; .name == "bootstrap" and .conclusion == "success")'
+          gh api "$run/artifacts" | jq -e --arg label "mac-bootstrap-$sha" \
+            'any(.artifacts[]; .name == $label and .expired == false)'
+          echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: source
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            macos
+            rattle/compiler/backend/aarch64/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mac-bootstrap-${{ needs.source.outputs.sha }}
+          run-id: ${{ needs.source.outputs.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/handoff
+      - name: Compile hello on the Mac and compare with Linux
+        id: compiler
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -eu
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          test "$(uname -m)" = arm64
+          test "$(cat "$RUNNER_TEMP/handoff/SOURCE")" = "$SOURCE_SHA"
+          shasum -a 256 "$RUNNER_TEMP/handoff/SHA256SUMS"
+          python3 -B macos/bootstrap/mac.py "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/native"
+          python3 -B macos/bootstrap/build.py "$RUNNER_TEMP/native" macos/hello.crates -o "$RUNNER_TEMP/project"
+          test "$("$RUNNER_TEMP/project")" = 'Hello from ARM64'
+          python3 -B macos/compare.py --triple "$RUNNER_TEMP/project"
+          echo 'PASS P01 P02 P03'
+      - name: Check incremental builds, crash recovery and Rust parity
+        run: python3 -B macos/checks/developer.py "$RUNNER_TEMP/native"
+      - name: Run a native live application
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_LIVE_NATIVE: ${{ runner.temp }}/native
+        run: python3 -B macos/test_live.py -v
+      - name: Check native calls from Python and install a self-contained wheel
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_PY_NATIVE: ${{ runner.temp }}/native
+        run: python3 -B macos/python/test_python.py -v
+      - name: Link to the real Rattle guest and exercise host callbacks
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: python3 -B macos/ffi/test.py --native "$RUNNER_TEMP/native"
+      - name: Verify native identity calls
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_NATIVE_PREFIX: ${{ runner.temp }}/native
+        run: python3 -B macos/darwin/test_bind.py -v
+      - name: Install twice offline and test a private copy of Homebrew
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: python3 -B macos/package/lifecycle.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" --brew
+      - name: Rebuild twice when the handoff includes generated sources
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -eu
+          if ! test -f "$RUNNER_TEMP/handoff/rebuild/manifest.json"; then
+            echo '::warning::Older handoff lacks generated sources. Rebuild and MIR checks remain open.'
+            exit 0
+          fi
+          export RATTLE_NATIVE_PREFIX="$RUNNER_TEMP/native"
+          export RATTLE_REBUILT_PREFIX="$RUNNER_TEMP/rebuilt" RATTLE_HANDOFF="$RUNNER_TEMP/handoff"
+          python3 -B macos/rebuild/native.py "$RATTLE_NATIVE_PREFIX" "$RATTLE_HANDOFF" "$RATTLE_REBUILT_PREFIX"
+          python3 -B macos/inspect/test_show.py -v
+          python3 -B macos/darwin/test_bind.py -v
