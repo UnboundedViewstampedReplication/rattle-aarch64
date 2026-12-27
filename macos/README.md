@@ -203,6 +203,8 @@ assembly fixtures and checks rejection of a single changed instruction.
 
 * [Exchange zlib streams with zlib 1.4](compression/README.md) at every level
   with the native programs of the zlib example.
+* [Contend for a locked file](locking/README.md) with two compiled processes,
+  on the Mac and on ARM64 Linux.
 * [Try the WebAssembly example](web/README.md) using a small pure integer
   subset of Rust-dialect source.
 * [Check native builds](checks/README.md) against clean, cached and watched
