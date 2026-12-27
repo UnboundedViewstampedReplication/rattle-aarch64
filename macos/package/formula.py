@@ -11,6 +11,14 @@ from install import digest, unpack, require_mac
 NAME = "rattle-arm64"
 REPOSITORY = "https://github.com/parasxos/rattle-arm64"
 
+# Applied inside the test block after Homebrew resets SDKROOT.
+TEST_LINKER = """    %w[LINKER LLD TEST_SDKROOT].each do |setting|
+      key = "RATTLE_#{setting}"
+      ENV[key] = ENV.fetch("HOMEBREW_#{key}") if ENV.key?("HOMEBREW_#{key}")
+    end
+    ENV["SDKROOT"] = ENV.fetch("RATTLE_TEST_SDKROOT") if ENV.key?("RATTLE_TEST_SDKROOT")
+"""
+
 TEMPLATE = '''# SPDX-License-Identifier: Apache-2.0
 class RattleArm64 < Formula
   desc "Experimental Rattle baseline compiler for Apple Silicon"
@@ -31,8 +39,7 @@ class RattleArm64 < Formula
   end
 
   test do
-    ENV["SDKROOT"] = ENV.fetch("RATTLE_TEST_SDKROOT") if ENV.key?("RATTLE_TEST_SDKROOT")
-    %w[rt crates].each do |extension|
+''' + TEST_LINKER + '''    %w[rt crates].each do |extension|
       program = testpath/"hello-#{extension}"
       system bin/"rattle-mac", libexec/"examples/hello.#{extension}", "-o", program
       assert_equal "Hello from ARM64\\n", shell_output(program)

@@ -56,11 +56,29 @@ def brew_environment(work, root):
         driver = shutil.which(macho.find_lld())
         if not driver:
             raise ValueError("expected an executable RATTLE_LLD for Homebrew tests")
-        # Preserve the driver name. A symlink can select LLD's Darwin flavor.
-        env["RATTLE_LLD"] = str(Path(driver).absolute())
+        # Homebrew's test sandbox can deny reads under the original user
+        # home, even with a disposable HOME. Move a copy of a rustup linker
+        # into the private workspace. Preserve argv[0] for ld64.lld symlinks.
+        driver = Path(driver).absolute()
+        home = Path.home().resolve()
+        if home in driver.parents or home in driver.resolve(strict=True).parents:
+            staged = work / "linker" / driver.name
+            staged.parent.mkdir()
+            shutil.copyfile(driver, staged)
+            staged.chmod(0o755)
+            driver = staged
+        env["RATTLE_LLD"] = str(driver)
         # /usr/bin/python3 can set an SDK too new for the selected LLD.
         # Homebrew also resets SDKROOT before evaluating a formula's test.
-        env["SDKROOT"] = env["RATTLE_TEST_SDKROOT"] = str(macho.sdk())
+        sdk = macho.sdk().resolve(strict=True)
+        if home in sdk.parents:
+            raise ValueError("brew test needs an SDKROOT outside the user home")
+        env["SDKROOT"] = env["RATTLE_TEST_SDKROOT"] = str(sdk)
+    # bin/brew re-execs with a filtered environment. Keep the ordinary
+    # variables too for the standalone launcher and direct formula checks.
+    for key in ("RATTLE_LINKER", "RATTLE_LLD", "RATTLE_TEST_SDKROOT"):
+        if key in env:
+            env["HOMEBREW_" + key] = env[key]
     for key in ("HOME", "HOMEBREW_CACHE", "HOMEBREW_LOGS", "HOMEBREW_TEMP", "TMPDIR"):
         directory = work / key.lower()
         directory.mkdir()

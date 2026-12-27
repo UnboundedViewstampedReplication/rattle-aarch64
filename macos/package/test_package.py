@@ -142,16 +142,33 @@ class PackageTests(unittest.TestCase):
                     lifecycle.platform, "mac_ver", return_value=("15.7", (), "arm64")):
                 env = lifecycle.brew_environment(work, work / "brew")
             self.assertEqual(env["RATTLE_LINKER"], "lld")
-            self.assertTrue(Path(env["RATTLE_LLD"]).is_absolute())
+            driver = Path(env["RATTLE_LLD"])
+            self.assertTrue(driver.is_absolute() and os.access(driver, os.X_OK))
+            self.assertNotIn(Path.home().resolve(), driver.resolve().parents)
+            for key in ("RATTLE_LINKER", "RATTLE_LLD", "RATTLE_TEST_SDKROOT"):
+                self.assertEqual(env["HOMEBREW_" + key], env[key])
             self.assertEqual(env["RATTLE_TEST_SDKROOT"], env["SDKROOT"])
             self.assertTrue((Path(env["SDKROOT"]) / "usr/lib/libSystem.tbd").is_file())
             self.assertEqual(env["HOME"], str(work / "home"))
+            self.assertEqual(env["HOMEBREW_NO_INSTALL_FROM_API"], "1")
+            self.assertEqual(env["HOMEBREW_AUTOMATICALLY_SET_NO_INSTALL_FROM_API"], "1")
             self.assertIsNone(shutil.which("rustup", path=env["PATH"]))
             prefix = work / "package"
             install.install(self.archive, prefix, self.sha)
+            # Exercise the generated Ruby preamble with only the variables
+            # that survive bin/brew's env -i. Then run the installed driver.
+            filtered = {k: v for k, v in env.items() if not k.startswith("RATTLE_")}
+            filtered["SDKROOT"] = str(work / "reset SDK")
+            launch = ["/usr/bin/ruby", "-e", formula.TEST_LINKER + "exec(*ARGV)",
+                      "--", prefix / install.LAUNCHER]
+            report = json.loads(subprocess.check_output([*launch, "--doctor"], cwd=work,
+                                                        env=filtered, timeout=90))
+            self.assertEqual(report["linker"], "lld")
+            self.assertEqual(report["sdk"], env["SDKROOT"])
+            self.assertEqual(report["driver"], env["RATTLE_LLD"])
             app = work / "app"
-            subprocess.run([prefix / install.LAUNCHER, prefix / "examples/hello.rt", "-o", app],
-                           cwd=work, env=env, check=True, timeout=120)
+            subprocess.run([*launch, prefix / "examples/hello.rt", "-o", app],
+                           cwd=work, env=filtered, check=True, timeout=120)
             self.assertEqual(subprocess.run([app, "one"], timeout=10).returncode, 2)
 
     def test_brew_explicit_linker(self):
@@ -160,7 +177,9 @@ class PackageTests(unittest.TestCase):
             with patch.dict(os.environ, RATTLE_LINKER="apple", RATTLE_LLD="missing"):
                 env = lifecycle.brew_environment(work, work / "brew")
             self.assertEqual(env["RATTLE_LINKER"], "apple")
+            self.assertEqual(env["HOMEBREW_RATTLE_LINKER"], "apple")
             self.assertNotIn("RATTLE_LLD", env)
+            self.assertNotIn("HOMEBREW_RATTLE_LLD", env)
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
             with patch.dict(os.environ, RATTLE_LINKER="lld", RATTLE_LLD=str(work / "missing")):
@@ -176,6 +195,7 @@ class PackageTests(unittest.TestCase):
                 formula.generate(self.archive, version, target, bad)
         formula.generate(self.archive, "1.2.3", target, url)
         text = target.read_text()
+        self.assertIn("  test do\n" + formula.TEST_LINKER, text)
         self.assertIn(f'url "{url}"', text)
         self.assertIn(f'sha256 "{self.sha}"', text)
         self.assertIn(r'assert_equal "Hello from ARM64\n", shell_output(program)', text)
@@ -199,7 +219,12 @@ class PackageTests(unittest.TestCase):
             staging.mkdir()
             install.unpack(self.archive, staging)
             prefix = root / "Cellar/rattle-arm64/0.1.0"
-            brew("ruby", "-e", """
+            brew("ruby", "-e", formula.TEST_LINKER + """
+raise unless ENV.fetch("RATTLE_LINKER") == ENV.fetch("HOMEBREW_RATTLE_LINKER")
+if ENV["RATTLE_LINKER"] == "lld"
+  raise unless File.executable?(ENV.fetch("RATTLE_LLD"))
+  raise unless File.file?(File.join(ENV.fetch("SDKROOT"), "usr/lib/libSystem.tbd"))
+end
 require "formulary"
 f = Formulary.from_path(Pathname(ARGV.fetch(0)))
 raise unless f.test_defined? && f.prefix == Pathname(ARGV.fetch(2))
