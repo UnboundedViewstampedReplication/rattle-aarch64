@@ -1,6 +1,6 @@
 # Bit loom
 
-Open `index.html` in a browser with WebAssembly enabled. No server, npm
+[Open the live demo](https://parasxos.github.io/rattle-arm64/) or open `index.html` in a browser with WebAssembly enabled. No server, npm
 dependencies or network connection are required. Edit the expression in
 `pattern`, compile, and choose a row. The slider picks the input and every
 square shows one bit of the result. The first example gives 4128831 for 42.

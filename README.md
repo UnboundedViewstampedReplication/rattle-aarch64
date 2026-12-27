@@ -12,6 +12,8 @@ Run `python3 check-arm64.py` from this directory to check generated proof source
 
 [Build a Mac program](macos/README.md) with the ARM64 Linux compiler and the experimental [Darwin runtime](rattle/compiler/backend/aarch64/macos/). No theorem covers the Mac executable.
 
+[Try the browser demo](https://parasxos.github.io/rattle-arm64/) to compile a small integer function to WebAssembly without installing anything. It supports a [limited expression language](macos/web/README.md). [See the Mac acceptance checks](macos/coverage.tsv) and [recorded evidence](macos/evidence.tsv).
+
 ## Original Rattle documentation
 
 Modified by parasxos for the independent ARM64 port. The text below describes the [upstream x86-64 release](https://github.com/anthropics/rattle). Its performance and verification claims apply to that release.
