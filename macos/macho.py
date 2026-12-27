@@ -16,6 +16,13 @@ import cross
 RUNTIME = cross.LINK.parent
 PAGE = 16384
 LIMIT = 1 << 31
+# macOS 26 SDK, mach/shared_region.h: the ARM64 dyld shared region is
+# [6 GiB, 12 GiB). A 4 GiB base plus an almost 2 GiB guest leaves no room
+# for the host, __LINKEDIT or a PIE slide. Keep at least 1 GiB of headroom
+# for small images. Start larger ones above that region, retaining PIE and
+# chained fixups. PAGEZERO is a no-access guard with no file payload.
+LARGE_IMAGE = 1 << 30
+LARGE_BASE = 16 << 30
 PROTECTION = {"__RRO": 1, "__RTEXT": 5, "__RDATA": 3}
 
 
@@ -183,12 +190,19 @@ def link(obj, work, sdk_path):
     version = json.loads((sdk_path / "SDKSettings.json").read_text())["Version"]
     rt = subprocess.check_output(["xcrun", "clang", "--print-resource-dir"],
                                  text=True).strip()
+    large = sum(sizes) >= LARGE_IMAGE
+    if large:
+        command.extend(["-pagezero_size", hex(LARGE_BASE)])
     subprocess.run([*command, "-arch", "arm64", "-platform_version", "macos", "15.0", version,
                     "-syslibroot", sdk_path, "-lSystem", "-adhoc_codesign",
                     "-segprot", "__RRO", "r", "r", "-segprot", "__RTEXT", "rx", "rx",
                     "-segprot", "__RDATA", "rw", "rw", "-o", target, shim, gate, obj,
                     Path(rt) / "lib/darwin/libclang_rt.osx.a"], check=True)
     segments, _ = layout(target, 2)
+    if large and (segments.get("__PAGEZERO") != (0, LARGE_BASE, 0)
+                  or any(start < LARGE_BASE for name, (start, _, _) in segments.items()
+                         if name != "__PAGEZERO")):
+        raise ValueError("unexpected large executable placement")
     if "__RRO" not in segments:
         raise ValueError("missing read-only image")
     addr = segments["__RRO"][0]

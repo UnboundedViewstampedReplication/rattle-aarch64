@@ -63,6 +63,7 @@ class NativeTests(unittest.TestCase):
         self.image.unlink()
         macho.build(self.obj, self.exe)
         self.verify(self.exe)
+        self.assertEqual(macho.layout(self.exe, 2)[0]["__PAGEZERO"], (0, 4 << 30, 0))
         # Repeated invocation must not replace an existing program.
         with self.assertRaises(ValueError):
             macho.build(self.obj, self.exe)
@@ -72,6 +73,13 @@ class NativeTests(unittest.TestCase):
         macho.build(self.image, self.exe)
         self.verify(self.exe)
         segments, sections = macho.layout(self.exe, 2)
+        # No mapped segment, including the linker metadata, may intersect
+        # macOS 26's ARM64 shared-cache range. Do not disable ASLR to fit.
+        for name, (start, size, _) in segments.items():
+            if name != "__PAGEZERO":
+                self.assertGreaterEqual(start, 12 << 30, name)
+        with self.exe.open("rb") as f:
+            self.assertTrue(int.from_bytes(f.read(28)[24:28], "little") & 0x200000)  # MH_PIE
         self.assertEqual(sections["__RDATA", "__bss"][1], 0x7fff0000)
         self.assertGreater(segments["__RDATA"][1], 0x7fff0000)
         self.assertLess(self.exe.stat().st_size, 1024*1024)
