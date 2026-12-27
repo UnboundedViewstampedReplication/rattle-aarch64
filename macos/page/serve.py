@@ -22,7 +22,7 @@ import threading
 import time
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent), str(HERE)]
+sys.path[:0] = [str(HERE.parent), str(HERE), str(HERE.parent / "trace")]
 sys.dont_write_bytecode = True
 import live  # noqa: E402
 from editors import Editors  # noqa: E402
@@ -192,6 +192,10 @@ class Server(ThreadingHTTPServer):
         self.url = f"{self.origin}/#{self.token}"
         self.refused = []
 
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -272,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.command, self.path) == ("GET", "/api/editor/status"):
             return self.reply(200, {"editor": self.editor, "version": app.current_version(),
                                     "proposals": [p for p in editors.proposals()
-                                                  if p["editor"] == self.editor]})
+                                                  if p["editor"] == self.editor],
+                                    "notices": editors.notices(self.editor)})
         if (self.command, self.path) == ("POST", "/api/editor/build"):
             return self.reply(200, editors.build(self.editor))
         if (self.command, self.path) == ("POST", "/api/editors"):

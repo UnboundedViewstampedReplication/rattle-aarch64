@@ -58,6 +58,12 @@ owner swaps a proposal in or rejects it, undoes a swap, and writes an editor's
 changes back with "Keep in my files", a three-way merge against what the editor
 was given that writes nothing if a save of the owner's overlaps.
 
+An editor's status also lists notices: what another editor's last successful
+build changed that the editor's own changed declarations use, as `body`,
+`contract`, `signature` or `type`, with the new header for the last three. Text
+that never built is not shown to anyone else. The reading is textual and covers
+crate-root declarations only. `test_notices.py` checks a function and its caller.
+
 `python3 -B macos/page/test_editors.py` drives the owner's page in Chrome and
 the editor's calls, with a concurrent save.
 

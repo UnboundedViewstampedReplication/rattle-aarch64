@@ -12,6 +12,7 @@ import tempfile
 import threading
 
 import live
+import notices
 
 SUFFIXES = (".rt", ".rs", ".crates")
 
@@ -24,6 +25,7 @@ class Editors:
         if root == self.folder or root in self.folder.parents:
             raise ValueError("editors' copies have to lie outside the project")
         self.tokens, self.building = {}, {}
+        self.built = {}  # the sources of each editor's last successful build
 
     def base(self, name):
         """What the owner's files held when the editor last got or gave them. Kept from the editor."""
@@ -75,7 +77,21 @@ class Editors:
             args = self.app.arguments("build", source=source, editor=name)
             result = live.build(args, digest)
             self.app.record(digest, texts)
+            self.built[name] = texts
             return {"ticket": result["ticket"]}
+
+    def notices(self, name):
+        """Changes of others that my changes use. Only text that built is ever shown."""
+        try:
+            mine = self.files(name)
+            notices.declarations(mine)
+        except ValueError:
+            mine = self.built.get(name, self.base(name))  # My copy is mid-edit.
+        found = []
+        for other, built in sorted(self.built.items()):
+            if other != name:
+                found += notices.notices(self.base(name), mine, other, self.base(other), built)
+        return found
 
     def proposals(self):
         current = self.app.current_version()
