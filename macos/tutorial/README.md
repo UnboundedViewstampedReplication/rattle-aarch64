@@ -1,5 +1,7 @@
 # Your first Rattle contract
 
+For a first contract entirely on a Mac, start with [the relay](RELAY.md).
+
 Add the item counts of two trays on Apple Silicon. Then use the full Linux
 compiler to check the arithmetic for every pair of counts. The Mac bootstrap
 can run the code while you edit it. It has no proof driver.

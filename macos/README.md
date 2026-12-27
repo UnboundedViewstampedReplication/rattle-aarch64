@@ -15,8 +15,9 @@ standalone baseline path. Its Linux stage builds a small compiler and a matching
 library. The Mac stage must pass a native compilation test before installation.
 That compiler does not include the prover or optimizers.
 
-[Follow the installation and contract lesson](tutorial/README.md) to start with
-a two-input program. Its proof steps require the full Linux toolchain.
+[Install the Mac checker and build a relay](tutorial/RELAY.md) to try a
+Boolean contract, a failing edit and a repair. The [arithmetic lesson](tutorial/README.md)
+uses the general compiler and requires Linux for its proof steps.
 
 ## Check the Mac tools
 
