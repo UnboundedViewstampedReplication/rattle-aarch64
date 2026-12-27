@@ -131,13 +131,18 @@ def _exports(source):
     return exports
 
 
-def _read(source):
+def _read(source, *, llvm=False):
     path = Path(source).resolve(strict=True)
     if path.suffix != ".rt":
         raise SignatureError("expected a single .rt module")
     _identifier(path.stem)
     raw = path.read_bytes()
+    if llvm and len(raw) > 32768:
+        raise SignatureError("LLVM mode accepts at most 32 KiB of ASCII source")
     functions = _exports(raw.decode("utf-8"))
+    if llvm:
+        digest = hashlib.sha256(b"rattle-py:llvm-u32-v1\0" + raw).hexdigest()
+        return path, raw, {"functions": functions, "id": digest, "backend": "llvm-u32"}
     digest = hashlib.sha256(b"rattle-py:scalar-v1\0" + raw).hexdigest()
     return path, raw, {"functions": functions, "id": digest}
 
@@ -175,6 +180,9 @@ def wrapper(source, directory):
 
 
 def _build(raw, api, work, prefix, driver):
+    if api.get("backend") == "llvm-u32":
+        from . import _llvm
+        return _llvm.build(raw, api, work)
     prefix = prefix or os.getenv("RATTLE_PY_NATIVE")
     if not prefix:
         raise ValueError("supply prefix or set RATTLE_PY_NATIVE to a native bootstrap installation")
@@ -190,10 +198,18 @@ def _build(raw, api, work, prefix, driver):
     return program
 
 
-def _populate(module, source, *, prefix=None, driver=None, executable=None, timeout=5):
-    path, raw, api = _read(source)
+def _mode(llvm, prefix, driver, executable):
+    if not isinstance(llvm, bool):
+        raise TypeError("llvm must be True or False")
+    if llvm and any(x is not None for x in (prefix, driver, executable)):
+        raise ValueError("LLVM mode cannot use a bootstrap prefix, driver or executable")
     if executable is not None and (prefix is not None or driver is not None):
         raise ValueError("choose a compiler or a prelinked program")
+
+
+def _populate(module, source, *, prefix=None, driver=None, executable=None, timeout=5, llvm=False):
+    _mode(llvm, prefix, driver, executable)
+    path, raw, api = _read(source, llvm=llvm)
     work = tempfile.TemporaryDirectory(prefix="rattle-py-")
     try:
         if executable is None:
@@ -202,6 +218,8 @@ def _populate(module, source, *, prefix=None, driver=None, executable=None, time
             program = Path(work.name) / "module"
             program.write_bytes(Path(executable).read_bytes())
             program.chmod(0o700)
+        if llvm:
+            _platform(program)
         populate(module.__dict__, program, api, timeout)
         lifetime = _Lifetime()
         weakref.finalize(lifetime, work.cleanup)
@@ -286,15 +304,14 @@ def _platform(program):
     return f"macosx_{max(11, major)}_0_arm64"
 
 
-def wheel(source, output, *, executable=None, prefix=None, driver=None, timeout=5):
-    """Build an independent arm64 wheel using a native installation or a prelinked wrapper."""
+def wheel(source, output, *, executable=None, prefix=None, driver=None, timeout=5, llvm=False):
+    """Build an independent arm64 wheel using bootstrap, prelinked or explicit LLVM mode."""
     from ._wheel import write_wheel
-    path, raw, api = _read(source)
+    _mode(llvm, prefix, driver, executable)
+    path, raw, api = _read(source, llvm=llvm)
     package = path.stem
     if not re.fullmatch(r"[a-z][a-z0-9_]*", package) or package.endswith("_") or "__" in package:
         raise SignatureError("use a lowercase Python module name with single internal underscores")
-    if executable is not None and (prefix is not None or driver is not None):
-        raise ValueError("choose a compiler or a prelinked program")
     with tempfile.TemporaryDirectory(prefix="rattle-wheel-") as tmp:
         if executable is None:
             program = _build(raw, api, Path(tmp), prefix, driver)

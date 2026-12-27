@@ -38,7 +38,7 @@ class CallTimeout(RattleError, TimeoutError):
     """The call exceeded its time budget."""
 
 
-def execute(program, words, timeout):
+def execute(program, words, timeout, *, rattle=True):
     if not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or not 0 < timeout <= 86400:
         raise ValueError("timeout must be positive and at most one day")
     with selectors.DefaultSelector() as streams, subprocess.Popen(
@@ -72,7 +72,7 @@ def execute(program, words, timeout):
             raise
     if status:
         reason = err[:2048].decode("utf-8", "replace").strip()
-        if status == -signal.SIGILL:
+        if rattle and status == -signal.SIGILL:
             raise RattlePanic(reason or "SIGILL at the Rattle panic boundary")
         raise RattleCrash(f"program returned {status} {reason}".rstrip())
     return bytes(out)
@@ -100,7 +100,7 @@ def decode(raw, kind):
     raise ProtocolError(f"expected one {kind} line")
 
 
-def binding(module, program, name, params, result, timeout):
+def binding(module, program, name, params, result, timeout, *, rattle=True):
     signature = inspect.Signature(
         [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=TYPES[kind])
          for key, kind in params], return_annotation=TYPES[result])
@@ -108,7 +108,7 @@ def binding(module, program, name, params, result, timeout):
     def invoke(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
         words = [name, *(scalar(bound.arguments[key], kind) for key, kind in params)]
-        return decode(execute(program, words, timeout), result)
+        return decode(execute(program, words, timeout, rattle=rattle), result)
 
     invoke.__name__ = invoke.__qualname__ = name
     invoke.__module__ = module
@@ -119,8 +119,11 @@ def binding(module, program, name, params, result, timeout):
 
 
 def populate(namespace, program, manifest, timeout):
-    if execute(program, ["--rattle-api"], timeout) != (manifest["id"] + "\n").encode():
+    rattle = manifest.get("backend") != "llvm-u32"
+    if not rattle:
+        namespace["__rattle_backend__"] = "llvm-u32"
+    if execute(program, ["--rattle-api"], timeout, rattle=rattle) != (manifest["id"] + "\n").encode():
         raise ProtocolError("program and source signatures do not match")
     for name, (params, result) in manifest["functions"].items():
-        namespace[name] = binding(namespace["__name__"], program, name, params, result, timeout)
+        namespace[name] = binding(namespace["__name__"], program, name, params, result, timeout, rattle=rattle)
     namespace["__all__"] = list(manifest["functions"])
