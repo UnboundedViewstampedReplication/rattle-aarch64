@@ -48,6 +48,25 @@ Each tick is a process, so the rate is modest and not guaranteed. Replay is
 exact only for a program that reads nothing but its input. The journal keeps
 the last 10,000 steps, state included, unencrypted.
 
+## Editors with their own copies
+
+"Add editor" on the owner's page makes a copy of the source outside the project
+(in `PROJECT.editors/NAME`) and shows a token for it. With that token a tool can
+call two things: `POST /api/editor/build`, which builds the copy and stages it,
+and `GET /api/editor/status`. Everything else is refused to it. On the page the
+owner swaps a proposal in or rejects it, undoes a swap, and writes an editor's
+changes back with "Keep in my files", a three-way merge against what the editor
+was given that writes nothing if a save of the owner's overlaps.
+
+`python3 -B macos/page/test_editors.py` drives the owner's page in Chrome and
+the editor's calls, with a concurrent save.
+
+Adding an editor confines the program from then on, since staging runs its
+migration. This limits what the token can do, not what a process with access to
+your files can: run an editor that can't read this database or your page. The
+compiler runs unconfined on the editor's source, and `include_str!` there can
+read any file you can.
+
 ## From an address in a running program
 
 `resolve.py record PREFIX PROJECT.crates RECORD` keeps the program it builds,
