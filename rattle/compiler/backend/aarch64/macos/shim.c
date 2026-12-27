@@ -7,7 +7,10 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 140400 && __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
+#define RAT_WAIT_ON_ADDRESS 1
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -90,6 +93,7 @@ static int64_t spawn(const struct frame *parent) {
     return getpid() + atomic_fetch_add(&threads, 1);
 }
 
+#ifdef RAT_WAIT_ON_ADDRESS
 /* futex, private: wait and wake. macOS doesn't say how many it woke. */
 static int64_t futex(const uint64_t *x) {
     uint32_t *at = (uint32_t *)x[0], value = (uint32_t)x[2];
@@ -121,6 +125,55 @@ static int64_t futex(const uint64_t *x) {
     }
     return -38;
 }
+
+#else
+/* Ventura lacks os_sync_wait_on_address. Serialize the value check and
+   queue insertion with wake. Each entry belongs to a waiting thread and
+   remains linked until it regains the lock, including on timeout. */
+struct rat_waiter {
+    uint32_t *address;
+    pthread_cond_t ready;
+    int signaled;
+    struct rat_waiter *next;
+};
+static struct rat_waiter *waiters;
+static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t futex(const uint64_t *x) {
+    uint32_t *at = (uint32_t *)x[0], value = (uint32_t)x[2];
+    if (x[1] != 128 && x[1] != 129) return -38;
+    if (x[0] & 3) return -22;
+    pthread_mutex_lock(&wait_lock);
+    if (x[1] == 129) {
+        uint32_t woken = 0;
+        for (struct rat_waiter *w = waiters; w && woken < value; w = w->next) {
+            if (w->address != at || w->signaled) continue;
+            w->signaled = 1;
+            pthread_cond_signal(&w->ready);
+            woken++;
+        }
+        pthread_mutex_unlock(&wait_lock);
+        return woken;
+    }
+    if (atomic_load((_Atomic uint32_t *)at) != value) {
+        pthread_mutex_unlock(&wait_lock);
+        return -11;
+    }
+    struct rat_waiter w = {at, PTHREAD_COND_INITIALIZER, 0, waiters};
+    waiters = &w;
+    const struct timespec *timeout = (const struct timespec *)x[3];
+    /* A spurious wake is allowed. The guest rechecks its condition. */
+    int error = timeout ? pthread_cond_timedwait_relative_np(&w.ready, &wait_lock, timeout)
+                        : pthread_cond_wait(&w.ready, &wait_lock);
+    struct rat_waiter **slot = &waiters;
+    while (*slot != &w) slot = &(*slot)->next;
+    *slot = w.next;
+    pthread_mutex_unlock(&wait_lock);
+    pthread_cond_destroy(&w.ready);
+    if (!error || w.signaled) return 0;
+    return error == ETIMEDOUT ? -110 : -22;
+}
+#endif
 
 static int64_t result(int64_t r) { return r < 0 ? fail() : r; }
 

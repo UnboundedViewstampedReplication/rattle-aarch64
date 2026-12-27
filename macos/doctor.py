@@ -42,11 +42,11 @@ def installed(prefix):
 def inspect(prefix=None):
     build.require_mac()
     os_version = output("/usr/bin/sw_vers", "-productVersion")
-    if int(os_version.split(".")[0]) < 15:
-        raise ValueError("macOS 15 or later is required")
+    if int(os_version.split(".")[0]) < 13:
+        raise ValueError("macOS 13 or later is required")
     mode = os.environ.get("RATTLE_LINKER", "") or "auto"
     if mode == "auto":
-        mode = "lld" if os_version.startswith("15.") else "apple"
+        mode = "lld" if os_version.startswith(("13.", "14.", "15.")) else "apple"
     if mode not in ("apple", "lld"):
         raise ValueError("RATTLE_LINKER must be auto, apple or lld")
     info = {"os": os_version, "arch": platform.machine(), "python": sys.executable,

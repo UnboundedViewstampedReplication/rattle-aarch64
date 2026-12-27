@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SIZES = {"D": ("Distribution", 11), "N": ("Native", 15),
          "P": ("Development", 13), "I": ("Integration", 16),
-         "L": ("Live", 20), "O": ("Other", 5)}
+         "L": ("Live", 20), "O": ("Other", 5), "S": ("One install", 7)}
 FIELDS = {"coverage.tsv": ["id", "area", "acceptance"],
           "evidence.tsv": ["id", "provider", "check", "scope"]}
 
@@ -30,7 +30,7 @@ def report(directory=HERE):
     rows = read("coverage.tsv", directory)
     expected = {key + str(i + 1).zfill(2): area for key, (area, n) in SIZES.items()
                 for i in range(n)}
-    if (len(rows) != 80 or {r["id"]: r["area"] for r in rows} != expected
+    if (len(rows) != 87 or {r["id"]: r["area"] for r in rows} != expected
             or len(set(r["acceptance"] for r in rows)) != len(rows)):
         raise ValueError("invalid coverage matrix")
     evidence = {}
@@ -39,7 +39,9 @@ def report(directory=HERE):
         if key in evidence or key not in expected or row["provider"] != "port":
             raise ValueError(f"invalid evidence for {key}")
         evidence[key] = {k: v for k, v in row.items() if k != "id"}
+    installed = sum(key.startswith("S") for key in evidence)
     return {"recorded": len(evidence), "total": len(rows),
+            "original": len(evidence) - installed, "one_install": installed,
             "open": [r["id"] for r in rows if r["id"] not in evidence],
             "checks": [dict(row, evidence=evidence.get(row["id"])) for row in rows]}
 
@@ -59,6 +61,7 @@ def main():
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         print(f'{result["recorded"]}/{result["total"]} recorded passes')
+        print(f'Original {result["original"]}/80 | One install {result["one_install"]}/7')
         if args.open:
             for row in result["checks"]:
                 if row["evidence"] is None:

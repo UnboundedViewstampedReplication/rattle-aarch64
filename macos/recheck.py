@@ -87,7 +87,7 @@ def run(offline, checker=None, contracts_only=False, preview=None):
         runs.append({"ids": sorted(keys), "script": script, "passed": ok, "exit": code,
                      "output_sha256": hashlib.sha256(output).hexdigest(),
                      "elapsed_seconds": round(time.monotonic()-started, 3)})
-    return {"machine": platform.machine(), "macos": platform.mac_ver()[0],
+    return {"total": len(ids), "machine": platform.machine(), "macos": platform.mac_ver()[0],
             "passed": sorted(passed), "failed_or_skipped": sorted(failed),
             "recorded_elsewhere": sorted(set(rows) - passed - failed),
             "open": sorted(ids - set(rows)), "runs": runs}
@@ -108,7 +108,7 @@ def main():
     if args.json and (args.json.exists() or args.json.is_symlink()):
         parser.error("choose a new JSON path")
     report = run(args.offline, args.checker, args.contracts_only, args.preview)
-    print(f'{len(report["passed"])}/80 passed here, '
+    print(f'{len(report["passed"])}/{report["total"]} passed here, '
           f'{len(report["failed_or_skipped"])} selected checks failed or skipped')
     print("Other recorded checks", *report["recorded_elsewhere"])
     if args.json:

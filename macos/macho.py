@@ -135,13 +135,22 @@ def find_lld():
     raise ValueError("set RATTLE_LLD to ld64.lld or rust-lld")
 
 
+def minimum():
+    # Keep the original baseline preview reproducible. The full Mac
+    # package uses Ventura as its deployment target.
+    value = os.environ.get("RATTLE_MACOS_MIN", "15.0")
+    if value not in ("13.0", "14.0", "15.0"):
+        raise ValueError("RATTLE_MACOS_MIN must be 13.0, 14.0 or 15.0")
+    return value
+
+
 def compile_one(source, obj, sdk_path):
     # Preserve the return labels of the syscall stubs. Otherwise Apple's
     # assembler can encode L_backN as a section offset in a signed 24-bit
     # relocation addend. Text beyond 8 MiB then fails before link time.
     local_symbols = ["-Wa,-L"] if source.suffix == ".s" else []
     subprocess.run(["xcrun", "clang", "-c", "-arch", "arm64", "-O1", *local_symbols,
-                    "-isysroot", sdk_path, "-mmacosx-version-min=15.0",
+                    "-isysroot", sdk_path, "-mmacosx-version-min=" + minimum(),
                     source, "-o", obj], check=True)
 
 
@@ -225,7 +234,7 @@ def link(obj, work, sdk_path):
                         "-no_adhoc_codesign"])
     else:
         command.append("-adhoc_codesign")
-    subprocess.run([*command, "-arch", "arm64", "-platform_version", "macos", "15.0", version,
+    subprocess.run([*command, "-arch", "arm64", "-platform_version", "macos", minimum(), version,
                     "-syslibroot", sdk_path, "-lSystem",
                     "-segprot", "__RRO", "r", "r", "-segprot", "__RTEXT", "rx", "rx",
                     "-segprot", "__RDATA", "rw", "rw", "-o", target, shim, gate, obj,

@@ -2,7 +2,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 #
-# Modified to select the LLVM linker on macOS 15.
+# Modified to select the LLVM linker on macOS 13 through 15.
 # link.sh IMAGE.s OUTPUT: on a Mac, makes the executable of what `--target aarch64-macos` wrote.
 # No theorem covers this file.
 set -eu
@@ -15,7 +15,7 @@ if [ -n "$flags" ] && [ -z "${PLANT:-}" ]; then
     linker=${RATTLE_LINKER:-auto}
     if [ "$linker" = auto ]; then
         case $(sw_vers -productVersion) in
-            15.*) linker=lld ;;
+            13.*|14.*|15.*) linker=lld ;;
             *) linker=apple ;;
         esac
     fi

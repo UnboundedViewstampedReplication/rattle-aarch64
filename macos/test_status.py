@@ -18,11 +18,13 @@ class Ledger(unittest.TestCase):
 
     def test_partition(self):
         report = status.report(self.root)
-        self.assertEqual(len(report["open"]) + report["recorded"], 80)
+        self.assertEqual(len(report["open"]) + report["recorded"], 87)
+        self.assertEqual(report["one_install"] + report["original"], report["recorded"])
+        self.assertEqual(sum(r["area"] == "One install" for r in report["checks"]), 7)
         for check in report["checks"]:
             self.assertEqual(check["id"] in report["open"], check["evidence"] is None)
         self.results.write_text(self.results.read_text().splitlines()[0] + "\n")
-        self.assertEqual(len(status.report(self.root)["open"]), 80)
+        self.assertEqual(len(status.report(self.root)["open"]), 87)
 
     def test_duplicate_missing_or_bad_evidence(self):
         header, row, *_ = self.results.read_text().splitlines()
