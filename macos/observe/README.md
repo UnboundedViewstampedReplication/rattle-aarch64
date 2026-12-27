@@ -79,3 +79,20 @@ where Linux waits for a datagram.
 
 Limits: these calls on the loopback, baseline build. The expected answers are Linux's as its
 source gives them. They were not run on Linux here.
+
+## widths
+
+The atomics of one program reach memory by 8 to 64 bits. This check has two threads reach one
+64-bit word, one with 32-bit and one with 64-bit instructions, on each half and in both
+assignments of the widths: a message passed by a flag, two stores each followed by a load of the
+other's, additions, and data in the other half of the flag's own word. The ordered forms are the
+instructions that Rattle's code uses (`stlr`, `ldar`, `ldaddal`). The relaxed controls use `swp`,
+`ldr` and `ldadd`, the unfenced ones `str`, `ldr`, and for additions a load, an add and a store.
+[widths.c](widths.c) has the cases and [widths-results.txt](widths-results.txt) one run of
+1,000,000 attempts per case. It needs no Rattle compiler.
+
+No ordered case gave the forbidden outcome. The controls showed it for the crossed stores 253
+times, and the unfenced additions lost updates. The controls of the two message cases never
+showed it, so those ordered rows are no evidence of ordering here.
+
+This is a test on hardware and no proof. A zero means that the run didn't see it.
