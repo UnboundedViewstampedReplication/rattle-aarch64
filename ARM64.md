@@ -55,6 +55,11 @@ The [launch check](arm64-evidence/launch/README.md) stops the archived
 `cat` at its first instruction on a real kernel and proves that this state
 meets the launch condition of the process theorem.
 
+The [long loop](arm64-evidence/loop/README.md) counts 2⁶⁴ − 1 rounds. Its
+termination argument and the process theorem show, without running it, that
+no fair run of its ARM64 file goes on forever, and that it exits with 255,
+or stops for lack of room for its stack.
+
 The [nested calls](arm64-evidence/calls/README.md) are four functions that
 the compiler wrote. For all arguments and load addresses, the A64 model
 returns the right result from their real `bl` instructions within 544 bytes
