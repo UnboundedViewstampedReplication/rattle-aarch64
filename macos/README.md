@@ -192,6 +192,8 @@ assembly fixtures and checks rejection of a single changed instruction.
   covers 214 crates, the signed CLI and a program built by each CLI.
   [See the measured results](hosted/generation-results.json).
 
+* [Exchange zlib streams with zlib 1.4](compression/README.md) at every level
+  with the native programs of the zlib example.
 * [Try the WebAssembly example](web/README.md) using a small pure integer
   subset of Rust-dialect source.
 * [Check native builds](checks/README.md) against clean, cached and watched
