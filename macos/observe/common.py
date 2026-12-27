@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What the checks share: the kit, building a program, running tools, reading a Mach-O file."""
+
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class Failed(Exception):
+    pass
+
+
+def need(condition, message):
+    if not condition:
+        raise Failed(message)
+
+
+def run(*command, **options):
+    """Run a command that has to succeed and return its standard output."""
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True,
+                          timeout=options.pop("timeout", 600), **options)
+    need(done.returncode == 0, f"{command[0]} exited {done.returncode}: {done.stderr[-2000:]}")
+    return done.stdout
+
+
+def kit(given=None):
+    """The installed Mac compiler: --kit, RATTLE_KIT, or the one `rattle-mac` on PATH belongs to."""
+    given = given or os.environ.get("RATTLE_KIT")
+    if not given:
+        found = shutil.which("rattle-mac")
+        need(found, "no kit: pass --kit PREFIX or set RATTLE_KIT")
+        given = Path(found).resolve().parents[1]
+    prefix = Path(given)
+    need((prefix / "bin/rattle-mac").is_file(), f"{prefix} has no bin/rattle-mac")
+    return prefix
+
+
+def build(prefix, source, output, *flags):
+    run(prefix / "bin/rattle-mac", source, *flags, "-o", output)
+    return Path(output)
+
+
+@contextmanager
+def scratch():
+    with tempfile.TemporaryDirectory(prefix="rattle-observe-") as folder:
+        yield Path(folder)
+
+
+def host():
+    version = run("sw_vers", "-productVersion").strip()
+    build_number = run("sw_vers", "-buildVersion").strip()
+    chip = run("sysctl", "-n", "machdep.cpu.brand_string").strip()
+    return f"macOS {version} ({build_number}), {chip}"
+
+
+def sections(path):
+    """(segment, section, address, file offset, size, flags) of a thin 64-bit Mach-O file."""
+    data = Path(path).read_bytes()
+    need(data[:4] == b"\xcf\xfa\xed\xfe", f"{path}: not a thin 64-bit Mach-O file")
+    found, at = [], 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, at)
+        if command == 0x19:  # LC_SEGMENT_64
+            initial = struct.unpack_from("<I", data, at + 60)[0]
+            for i in range(struct.unpack_from("<I", data, at + 64)[0]):
+                entry = at + 72 + 80 * i
+                name, segment = struct.unpack_from("<16s16s", data, entry)
+                address, length, offset = struct.unpack_from("<QQI", data, entry + 32)
+                flags = struct.unpack_from("<I", data, entry + 64)[0]
+                found.append((segment.rstrip(b"\0").decode(), name.rstrip(b"\0").decode(),
+                              address, offset, length, flags, initial))
+        at += size
+    return data, found
+
+
+def imports(path):
+    """The names the file takes from other libraries."""
+    return sorted(set(run("nm", "-u", "-j", path).split()))

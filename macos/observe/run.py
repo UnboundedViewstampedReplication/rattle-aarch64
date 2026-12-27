@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""python3 -B macos/observe/run.py CHECK [--kit PREFIX]"""
+
+import argparse
+import importlib
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import common  # noqa: E402
+
+CHECKS = ("symbols",)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("check", choices=CHECKS)
+    parser.add_argument("--kit", help="installed Mac compiler prefix")
+    arguments = parser.parse_args()
+    print(common.host())
+    try:
+        importlib.import_module(arguments.check).check(arguments)
+    except common.Failed as failure:
+        sys.exit(f"FAIL {arguments.check}: {failure}")
+    print(f"PASS {arguments.check}")
+
+
+if __name__ == "__main__":
+    main()
