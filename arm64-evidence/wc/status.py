@@ -111,5 +111,7 @@ if __name__ == '__main__':
     print(f'WC03   {abi} declarations and two Mach-O prologues')
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
+    spill = receipt('spill.txt', 'Spill SpillCases')
+    print(f'WC08   {spill} declarations for a 16-byte frame, six altered programs')
     oracle()
     matrix()
