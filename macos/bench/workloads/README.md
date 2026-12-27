@@ -34,3 +34,26 @@ Blood is not installed on this Mac, so it was not run.
 One machine, three runs of each, under load. The same source doesn't mean the same checks: rustc
 checks every index at run time, and these unproved Rattle builds check none. The standard
 libraries differ too, among them the hash and tree maps and the channel.
+
+## Fallbacks and code size
+
+```sh
+python3 -B macos/bench/workloads/run.py profile --kit PREFIX
+```
+
+It builds the same program and says which functions each generator left to the baseline, and why,
+the size of the code, and time and instructions for compression, trees, numbers and atomics. In
+[profile-m2.txt](profile-m2.txt):
+
+| Build | Code bytes | Left to the baseline |
+| --- | ---: | ---: |
+| Rust | 281,704 | |
+| Baseline | 747,816 | all |
+| Quick | 261,464 | 13 |
+| O3 | 272,648 | 0 |
+| Whole program | 269,624 | 0 |
+
+All 13 fallbacks are Quick's, for operations on vectors, most in the hash tables. `app::maps` is
+one, and it costs: that workload takes Quick about six times O3's instructions. So O3's figures
+involve no fallback, while Quick's maps measure mostly the baseline. The code sizes include the
+linked standard library.
