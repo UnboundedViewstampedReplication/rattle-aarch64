@@ -100,6 +100,34 @@ python3 -B arm64-evidence/atomics/run.py OUT --host PREFIX/bin/rattle-host --pre
 
 It writes `OUT/results.json`. The builds alone take about half a minute each.
 
+## A failed compare-exchange
+
+A proof about the lowering, in
+[`virtual/specs/Ordered.antt`](../../rattle/compiler/backend/aarch64/virtual/specs/Ordered.antt).
+For each width, address and register:
+
+- the baseline generator's words are `compare_swap_is_casal`'s. No branch is among them.
+- the ordered path of Quick and O3 (`ordered_compare_swap_is_casal`) has one branch before
+  `casal`, to the next word, so both of its outcomes execute `casal`. The proof of the crate
+  also ties the Rust function to this list.
+- the word has the acquire and release bits (`compare_swap_encodes_as_casal`,
+  `casal_acquires_and_releases`).
+
+So the failed path needs no barrier after it: by Arm's rules a `casal` that writes nothing still
+acquires, and no later access passes it. The sequences call nothing.
+
+On an Apple Silicon Mac with the Linux proof container:
+
+```sh
+rattle-bazel test --define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on \
+    //compiler/backend/aarch64/virtual:assembler_test
+```
+
+A branch that goes one word further, over `casal`, is refused. Not covered: that a generator uses
+these sequences for each compare-exchange of the source (the finite test above reads that), Arm's
+rule itself, which is assumed, and a program that never starts a thread, where O3 makes a
+read-modify-write of plain accesses.
+
 ## What it does not show
 
 - It is a test with finite inputs and no proof. The emulator is our own. It
