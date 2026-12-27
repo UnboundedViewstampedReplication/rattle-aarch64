@@ -11,8 +11,12 @@ python3 -B macos/inspect/show.py "$REBUILT_PREFIX" macos/checks/score.rs weighte
 
 Supply one standalone executable source file in `.rt` or the supported Rust
 dialect in `.rs`. The chosen function must have a unique, simple top-level
-name and remain present in linked code under that exact name. The source
-scanner does not expand macros, resolve methods or load additional modules.
+name and remain present in linked code under that exact name. The scanner
+includes outer attributes and Rattle contract clauses, and stops at the
+closing brace of the function body. It skips nested functions, methods and
+declarations without bodies. It refuses ambiguous names and functions
+guarded by `cfg` or `cfg_attr`. It does not expand macros or load additional
+modules.
 
 The command verifies the rebuilt compiler and artifacts against their stage
 digests. It compiles [reader.rt](reader.rt) against that build's compiler

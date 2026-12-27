@@ -97,12 +97,14 @@ and end. Touching an insertion boundary counts as a possible conflict.
 Identical edits are identified separately. Function spans use one-based
 inclusive lines.
 
-For ordinary named Rattle functions the checker compares the declaration,
-adjacent attributes and preconditions or postconditions up to the body.
-Whitespace or comment changes in that text count too. Removed and added
-names are included. Duplicate function names are refused. This scanner
-does not expand macros, handle raw strings or prove contract equivalence.
-For an AnTT file every textual edit is flagged for review.
+For named functions at the file root the checker compares the declaration,
+outer attributes and contract clauses up to the body. Whitespace or comment
+changes inside that text count too. Removed and added names are included.
+The scanner skips nested items, methods, declarations without bodies and
+contents of comments, strings and raw strings. It refuses duplicate root
+functions. It does not expand macros, evaluate conditional compilation or
+prove contract equivalence. For an AnTT file every textual edit is flagged
+for review.
 
 ## Tests
 

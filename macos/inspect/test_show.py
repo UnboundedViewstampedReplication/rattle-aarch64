@@ -48,6 +48,33 @@ class Inspection(unittest.TestCase):
         self.assertEqual(lines[-1], "}")
         self.assertNotIn("fn main()", "\n".join(lines))
 
+    def test_exact_top_level_source(self):
+        source = self.work / "selection.rt"
+        source.write_text("""mod nested {
+    fn weighted_score() -> u8 { 7 }
+}
+#[inline] fn weighted_score() -> u8
+    panics_only_if { ⊥ }
+{ 9 } fn main() -> u8 { weighted_score() }
+""")
+        first, excerpt = show.sources.excerpt(source, "weighted_score")
+        self.assertEqual(first, 4)
+        self.assertEqual(excerpt, "#[inline] fn weighted_score() -> u8\n"
+                         "    panics_only_if { ⊥ }\n{ 9 }")
+        self.assertEqual(show.sources.excerpt(source, "main"),
+                         (6, "fn main() -> u8 { weighted_score() }"))
+
+    def test_refuse_indirect_or_conditional_source(self):
+        source = self.work / "selection.rs"
+        for text, why in (("mod other { fn score() {} }", "top-level"),
+                          ("make!(fn score() {});", "top-level"),
+                          ("#[cfg(any())] fn score() {}", "conditional"),
+                          ("#[cfg_attr(test, inline)] fn score() {}", "conditional"),
+                          ("fn score() {} fn score() {}", "ambiguous")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, why):
+                source.write_text(text)
+                show.sources.excerpt(source, "score")
+
     @unittest.skipUnless(MAC, "requires Apple Silicon and the paired ELF/Mach-O fixture")
     def test_instruction_range(self):
         from test_validate import PairedLinks

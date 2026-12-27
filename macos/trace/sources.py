@@ -9,6 +9,10 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+RAW_STRING = re.compile(r'(?<!\w)(?:br|cr|r)(#*)"')
+CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\n])'")
+
+
 def masked(text):
     """Preserve offsets and newlines while skipping nested comments and strings."""
     work = list(text)
@@ -30,6 +34,12 @@ def masked(text):
                     i += 1
             if level:
                 raise ValueError("unclosed comment")
+        elif text[i] in "bcr" and (raw := RAW_STRING.match(text, i)):
+            marker = '"' + raw[1]
+            end = text.find(marker, raw.end())
+            if end < 0:
+                raise ValueError("unclosed raw string")
+            i = end + len(marker)
         elif text[i] == '"':
             i += 1
             while i < len(text) and text[i] != '"':
@@ -37,7 +47,7 @@ def masked(text):
             if i >= len(text):
                 raise ValueError("unclosed string")
             i += 1
-        elif text[i] == "'" and (char := re.match(r"'(?:\\.|[^'\n])'", text[i:i+5])):
+        elif text[i] == "'" and (char := CHAR.match(text, i)):
             i += len(char[0])
         else:
             i += 1
@@ -48,54 +58,116 @@ def masked(text):
     return "".join(work)
 
 
-DECL = re.compile(r"^[ \t]*(?:(?:pub(?:\([^)]*\))?|unsafe|async|const)\s+)*fn\s+([A-Za-z_]\w*)\b", re.M)
-CLAUSE = re.compile(r"\b(?:requires|ensures|invariant)(?:\s+\w+)?\s*$")
+DECL = re.compile(r"\s*(?:(?:pub(?:\s*\([^)]*\))?|unsafe|async|const|extern|asm)\s+)*"
+                  r"fn\s+([A-Za-z_]\w*)\b")
+# compiler/syntax/src/parser/{types,signatures}.rt. Quoted targets after
+# `for` have already been masked. A clause can have a star and a label.
+CLAUSE = re.compile(r"\b(?:(?:requires|ensures|always|canceled|panics_only_if|spec|total_if|invariant)"
+                    r"(?:\s*\*\s*\w*|\s+\w+)?|ghost\s+\w+\s*:|for)\s*$")
+AFTER_BODY = re.compile(r"\s*[>{,+]")
+FIRST = re.compile(r"\S")
+
+
+def groups(code):
+    """Yield only complete outermost groups and statement separators."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    for token in re.finditer(r"[()\[\]{};]", code):
+        c = token[0]
+        if c in pairs:
+            if not stack:
+                start = token.start()
+            stack.append(pairs[c])
+        elif c == ";":
+            if not stack:
+                yield token.start(), token.end()
+        else:
+            if not stack or stack.pop() != c:
+                raise ValueError("unbalanced source delimiters")
+            if not stack:
+                yield start, token.end()
+    if stack:
+        raise ValueError("unbalanced source delimiters")
+
+
+def declarations(text):
+    """Map unique crate-root names to attribute, declaration and body bounds."""
+    code = masked(text)
+    result = {}
+    start = decl = 0
+    pending = None
+    for pos, end in groups(code):
+        # A declaration cannot start in a module, method, macro argument,
+        # attribute or function body. Only an outer attribute belongs to it.
+        if code[pos] == "[":
+            prefix = code[decl:pos].strip()
+            if prefix == "#!":
+                start = decl = end
+            elif prefix == "#":
+                decl = end
+            continue
+        if code[pos] == "(":
+            continue
+        if pending is None:
+            match = DECL.match(code, decl, pos)
+            if not match:
+                start = decl = end
+                continue
+            name = match[1]
+            if name in result:
+                raise ValueError(f"ambiguous declaration of {name}")
+            header = code[match.end():pos]
+        else:
+            header = code[pending:pos]
+        if code[pos] == ";":
+            # A declaration without a body (e.g. a system call) cannot
+            # supply source for the code behind that name.
+            start = decl = end
+            pending = None
+            continue
+        if CLAUSE.search(header):
+            pending = end
+            continue
+        if (pending is not None and header.strip()) or re.search(r"(?:\w\s*!|<)\s*$", header):
+            raise ValueError(f"ambiguous body of {name}")
+        # A brace inside a const generic or a missed clause is not the body.
+        if AFTER_BODY.match(code, end):
+            raise ValueError(f"ambiguous body of {name}")
+        first = FIRST.search(code, start, pos).start()
+        definition = FIRST.search(code, decl, pos).start()
+        result[name] = first, definition, pos, end
+        start = decl = end
+        pending = None
+    if pending is not None:
+        raise ValueError(f"could not bound function {name}")
+    return result
 
 
 def functions(source):
-    raw = source.read_bytes()
-    text = raw.decode("utf-8")
-    code = masked(text)
+    text = source.read_bytes().decode("utf-8")
     result = {}
-    for match in DECL.finditer(code):
-        name = match[1]
-        if name in result:
-            raise ValueError(f"ambiguous declaration of {name}")
-        start = match.start()
-        while start > 0:
-            previous = code.rfind("\n", 0, start - 1) + 1
-            attr = code[previous:start].strip()
-            if not (attr.startswith("#[") and attr.endswith("]")):
-                break
-            start = previous
-        brace = depth = parens = 0
-        for i in range(match.end(), len(code)):
-            c = code[i]
-            if c in "([":
-                parens += 1
-            elif c in ")]":
-                parens -= 1
-            elif c == "{":
-                if depth == 0 and not parens and not CLAUSE.search(code[match.start():i]):
-                    brace = i
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if brace and depth == 0:
-                    break
-            elif c == ";" and not depth and not parens:
-                raise ValueError(f"no body for {name}")
-        else:
-            raise ValueError(f"could not bound function {name}")
+    for name, (start, decl, brace, end) in declarations(text).items():
         result[name] = {
             "function": name,
             "first_line": text.count("\n", 0, start) + 1,
-            "declaration_line": text.count("\n", 0, match.start()) + 1,
-            "last_line": text.count("\n", 0, i) + 1,
+            "declaration_line": text.count("\n", 0, decl) + 1,
+            "last_line": text.count("\n", 0, end) + 1,
             "contract_sha256": sha(text[start:brace].encode()),
-            "span_sha256": sha(text[start:i+1].encode()),
+            "span_sha256": sha(text[start:end].encode()),
         }
     return result
+
+
+def excerpt(source, function):
+    """Give the exact declaration, excluding neighbors even on a shared line."""
+    text = source.read_bytes().decode("utf-8")
+    bounds = declarations(text).get(function)
+    if not bounds:
+        raise ValueError(f"no unique top-level function {function}")
+    start, decl, _, end = bounds
+    if re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b", masked(text[start:decl])):
+        raise ValueError(f"conditional declaration of {function}")
+    return text.count("\n", 0, start) + 1, text[start:end]
 
 
 def changes(original, edited):

@@ -51,6 +51,68 @@ class Review(unittest.TestCase):
         self.assertEqual(result["contract_changes"], {"left": ["add"], "right": [], "both": []})
         self.assertEqual(result["overlaps"], [])
 
+    def test_all_header_clauses_and_nested_groups(self):
+        # Exercise the different header token forms, without type checking
+        # their deliberately schematic AnTT expressions.
+        source = """#![total]
+#[inline] pub fn select(value: u32) -> u32
+    ghost copy: { Nat }
+    requires* label { group { nested } }
+    ensures same { result ≡ value }
+    always io { kept }
+    canceled { kept }
+    total_if { yes }
+    panics_only_if { ⊥ }
+    spec rows { exact }
+    for "aarch64-linux" { reference }
+{
+    value
+}
+"""
+        self.base.write_text(source)
+        item = functions(self.base)["select"]
+        self.assertEqual((item["first_line"], item["declaration_line"], item["last_line"]),
+                         (2, 2, 14))
+        self.left.write_text(source.replace("⊥", "⊤"))
+        self.right.write_text(source.replace("    value\n", "    0\n"))
+        self.assertEqual(edits(*self.paths)["contract_changes"],
+                         {"left": ["select"], "right": [], "both": []})
+
+    def test_no_nested_declarations(self):
+        self.base.write_text('''mod nested {
+    fn unrelated() {}
+}
+impl Example { fn method() {} }
+declare!(fn in_macro() {});
+fn keep() {
+    fn local() {}
+    let text = r##" } " }
+fn in_string() {}
+"##;
+    let c = '}';
+    /* nested { /* } */ } */
+}
+''')
+        spans = functions(self.base)
+        self.assertEqual(list(spans), ["keep"])
+        self.assertEqual(spans["keep"]["last_line"], 13)
+
+    def test_skip_declarations_without_bodies(self):
+        self.base.write_text('''#[system_call = "exit"]
+unsafe fn raw_exit(code: u8) -> !;
+fn terminate() -> ! { loop {} }
+''')
+        spans = functions(self.base)
+        self.assertEqual(list(spans), ["terminate"])
+        self.assertEqual(spans["terminate"]["first_line"], 3)
+
+    def test_incomplete_or_ambiguous_source(self):
+        for text in ('fn f() panics_only_if { ⊥ }', 'fn f() {',
+                     'fn f() unknown { one } { two }', 'fn f() { r#"hello" }'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.base.write_text(text)
+                functions(self.base)
+
     def test_insertions_and_ambiguous_names(self):
         self.left.write_text("// first\n" + MODULE)
         self.right.write_text("// second\n" + MODULE)

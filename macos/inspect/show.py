@@ -103,12 +103,8 @@ def prepare(prefix, source, function, work):
         raise ValueError("expected a standalone .rt or .rs file and a function identifier")
     src = work / ("input" + source.suffix)
     shutil.copyfile(source, src)
-    span = sources.functions(src).get(function)
-    if not span:
-        raise ValueError(f"no unique function {function}")
-    first, last = span["first_line"], span["last_line"]
-    listing = "\n".join(f"{n:4}  {line}" for n, line in enumerate(src.read_text().splitlines(), 1)
-                        if first <= n <= last)
+    first, text = sources.excerpt(src, function)
+    listing = "\n".join(f"{n:4}  {line}" for n, line in enumerate(text.splitlines(), first))
     compiler, folder, objects = inputs(prefix)
     build.run("/usr/bin/codesign", "--verify", "--strict", compiler)
     deps = ("core", "std", "base", "encoding", "limits", "mir", "mir_library",
