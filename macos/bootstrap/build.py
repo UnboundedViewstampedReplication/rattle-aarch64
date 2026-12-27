@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build a .rt program or a .crates project using the native bootstrap CLI."""
 import argparse
+import errno
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,20 @@ def require_mac():
         raise ValueError("the native bootstrap requires Apple Silicon")
 
 
+def publish(artifact, output):
+    try:
+        os.link(artifact, output)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # A cache can be on another volume. Finish a complete copy on the
+        # output volume before exposing it, preserving the executable mode.
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            copy = Path(tmp) / artifact.name
+            shutil.copy(artifact, copy)
+            os.link(copy, output)
+
+
 def build(prefix, source, output, emit_asm=False, cache_dir=None):
     require_mac()
     if output.exists() or output.is_symlink():
@@ -94,7 +110,7 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None):
             link(image, artifact)
         if cache:
             cache.check()
-        os.link(artifact, output)
+        publish(artifact, output)
 
 
 def main():

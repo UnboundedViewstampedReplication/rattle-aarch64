@@ -52,10 +52,48 @@ jobs:
           echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  mac:
+  recover:
     needs: source
+    if: needs.source.outputs.sha == '770aa00d271383e63fdb1323cd566a56c395f8bb'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mac-bootstrap-${{ needs.source.outputs.sha }}
+          run-id: ${{ needs.source.outputs.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/handoff
+      - name: Recover compiler inputs from the original source revision
+        run: |
+          set -eu
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          bundle="$RUNNER_TEMP/generated"
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+          bash macos/rebuild/regenerate.sh prepare "$PWD" "$SOURCE_SHA" "$bundle"
+          expected=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)
+          bash macos/rebuild/regenerate.sh attach "$PWD" "$bundle" "$expected" "$RUNNER_TEMP/handoff" --optimizer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recovered-inputs-${{ needs.source.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/handoff/rebuild
+            ${{ runner.temp }}/handoff/optimizer
+          if-no-files-found: error
+          retention-days: 5
+
+  mac:
+    needs: [source, recover]
+    if: "!cancelled() && needs.source.result == 'success'"
     runs-on: macos-latest
-    timeout-minutes: 150
+    timeout-minutes: 320
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -111,16 +149,41 @@ jobs:
       - name: Install twice offline and test a private copy of Homebrew
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: python3 -B macos/package/lifecycle.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" --brew
-      - name: Rebuild twice when the handoff includes generated sources
+      - name: Get the extra source trees for the first handoff
+        if: "!cancelled() && steps.compiler.outcome == 'success' && needs.recover.result == 'success'"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: recovered-inputs-${{ needs.source.outputs.sha }}
+          path: ${{ runner.temp }}/handoff
+      - name: Rebuild twice on the Mac and compare both stages
+        id: rebuild
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: |
           set -eu
-          if ! test -f "$RUNNER_TEMP/handoff/rebuild/manifest.json"; then
-            echo '::warning::Older handoff lacks generated sources. Rebuild and MIR checks remain open.'
-            exit 0
-          fi
+          python3 -B macos/rebuild/native.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/rebuilt"
+      - name: Inspect source, MIR and assembly and verify native symbols
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        run: |
+          set -eu
           export RATTLE_NATIVE_PREFIX="$RUNNER_TEMP/native"
           export RATTLE_REBUILT_PREFIX="$RUNNER_TEMP/rebuilt" RATTLE_HANDOFF="$RUNNER_TEMP/handoff"
-          python3 -B macos/rebuild/native.py "$RATTLE_NATIVE_PREFIX" "$RATTLE_HANDOFF" "$RATTLE_REBUILT_PREFIX"
           python3 -B macos/inspect/test_show.py -v
           python3 -B macos/darwin/test_bind.py -v
+      - name: Build the native optimizer and run Quick and O3
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/optimizer/install.py "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/opt" --full-objects
+          for mode in quick o3; do
+            python3 -B macos/optimizer/compile.py "$RUNNER_TEMP/opt" macos/hello.crates --mode "$mode" -o "$RUNNER_TEMP/$mode"
+            test "$("$RUNNER_TEMP/$mode")" = 'Hello from ARM64'
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        with:
+          name: native-comparisons-${{ needs.source.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/rebuilt/comparison.json
+            ${{ runner.temp }}/opt/optimizer.json
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,94 @@
+# Native Rattle Quick and O3 object builds
+
+These commands exercise the ARM64 object generators in this release. They
+build a small unproved CLI on Apple Silicon using the compiler's own
+`bodies`, `config` and `notes` modules. A local error formatter replaces
+one import from the verdict writer. The driver accepts interfaces, bodies,
+optimized objects and unproved links. It has no proof commands.
+
+Rattle Quick and Rattle O3 both generate ARM64 code. LLVM O3 remains open.
+Clang assembles the Mac image. It does not optimize the Rattle program.
+The regular hosted CLI needs additional Rust/AnTT integration.
+
+## Capture the matching compiler sources
+
+Use a trusted checkout and the Linux handoff from
+[the bootstrap](../bootstrap/README.md). Run immediately after
+`macos/rebuild/inputs.py` in the same Linux build, while the three
+generated source crates are present. For an older pristine handoff, the
+[regeneration procedure](../rebuild/REGENERATE.md) can attach both captures
+using its `--optimizer` option.
+
+```sh
+python3 -B macos/optimizer/capture.py "$HANDOFF"
+```
+
+This saves the extra compiler sources under `$HANDOFF/optimizer`. Transfer
+the entire handoff privately. Check the printed SHA256 of
+`optimizer/manifest.json` against the Linux builder before use. The
+release's 16 digit compiler identifier is an additional compatibility
+check. Establish trust in the checkout, compiler and files separately.
+
+The source graph must agree with the 214 labels captured by
+`bootstrap/steps.sh`. The ID is recomputed over both source sets using the
+release's path normalization and sort order. It includes the generated
+ARM64 listings and the logic hashes and excludes the identifier's own
+source. The optimizer needs 195 release crates. Of these, 80 come from
+the two matching native baseline builds and 115 are newly compiled.
+
+## Build and run on Apple Silicon
+
+Use the output of [the native rebuild](../rebuild/README.md) as
+`REBUILT_PREFIX`. The destination must be new.
+
+```sh
+python3 -B macos/optimizer/install.py "$REBUILT_PREFIX" "$HANDOFF" "$OPT_PREFIX"
+python3 -B macos/optimizer/compile.py "$OPT_PREFIX" macos/hello.rt --mode quick -o ./quick
+python3 -B macos/optimizer/compile.py "$OPT_PREFIX" macos/hello.crates --mode o3 -o ./o3
+./quick
+./o3
+```
+
+The installer builds the driver, generates the seven library crates'
+bodies, compiles each library in both modes and runs two hello programs.
+A failure prevents publication. `optimizer.json` records the inputs, file
+hashes and the hashes of the executed programs. App builds check the
+installed files and accept the same source forms as
+`macos/bootstrap/build.py`.
+
+Quick selects the release's default development object policy. O3 selects
+`-O3 --no-fallback` for each crate. This refuses retries at a reduced
+budget. Both generators may still decline individual functions and the
+driver requests `--notes` to report them. The driver uses one worker. O3
+needs about 9 GiB of virtual address space for its tables. No benchmark or
+proof follows from choosing a mode.
+
+## Full compiler object stage
+
+To isolate the step before the hosted image, use a separate destination.
+
+```sh
+python3 -B macos/optimizer/install.py "$REBUILT_PREFIX" "$HANDOFF" "$OBJECT_PREFIX" --objects-only
+```
+
+This builds the 134 remaining release crates and saves 214 complete
+baseline artifact sets, `antt.shims` and `rattle.imports` under `full/`.
+To also install and test the optimizer in one run use `--full-objects`
+instead. The upstream next step in
+[bootstrap/steps.sh](../../rattle/bootstrap/steps.sh) builds a Linux musl
+image with Rust and AnTT. These commands stop before that step and
+record `hosted_cli: false`.
+
+## Tests
+
+```sh
+python3 -B macos/optimizer/test_optimizer.py -v
+```
+
+The source tests read the release graph and compare the hash implementation
+to the original shell script where `sha256sum` is available. Set
+`RATTLE_OPT_TREE` to an alternate matching `rattle/` source directory in
+an overlay checkout. Set both `RATTLE_REBUILT_PREFIX` and
+`RATTLE_OPT_HANDOFF` for the native integration test. Add
+`RATTLE_FULL_OBJECTS=1` to include all 214 object sets. The integration
+test skips when its real inputs are unavailable.

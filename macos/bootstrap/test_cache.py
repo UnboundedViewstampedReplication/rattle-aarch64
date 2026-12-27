@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the actual driver with a deterministic stand-in for the bootstrap compiler."""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -83,6 +84,35 @@ class CacheTests(unittest.TestCase):
         lines = self.trace.read_text().splitlines()
         self.trace.unlink()
         return lines
+
+    def test_publish_from_another_volume(self):
+        real_link = os.link
+        def link(source, target):
+            if self.directory in source.parents:
+                raise OSError(errno.EXDEV, "different volume")
+            self.assertEqual(source.parent.parent, target.parent)
+            real_link(source, target)
+
+        with patch.object(build.os, "link", link):
+            first = self.invoke("initial")
+            self.assertEqual(self.invoke("cached"), first)
+            binary = self.directory / "program"
+            binary.write_bytes(b"finished")
+            binary.chmod(0o751)
+            dest = self.root / "app"
+            build.publish(binary, dest)
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o751)
+            binary.write_bytes(b"replacement")
+            with self.assertRaises(FileExistsError):
+                build.publish(binary, dest)
+            self.assertEqual(dest.read_bytes(), b"finished")
+            with patch.object(build.shutil, "copy", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                build.publish(binary, self.root / "interrupted")
+            self.assertFalse((self.root / "interrupted").exists())
+        with patch.object(build.os, "link", side_effect=PermissionError(errno.EACCES, "denied")), \
+                patch.object(build.shutil, "copy") as copy, self.assertRaises(PermissionError):
+            build.publish(binary, self.root / "denied")
+        copy.assert_not_called()
 
     def test_graph_incremental_matches_clean(self):
         self.src.unlink()
