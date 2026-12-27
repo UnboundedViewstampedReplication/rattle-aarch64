@@ -119,6 +119,10 @@ class PackageTests(unittest.TestCase):
         command.symlink_to(dst / install.LAUNCHER)
         usage = subprocess.check_output([command, "--help"], cwd=self.work, timeout=10)
         self.assertIn(b"usage: rattle-mac SOURCE", usage)
+        report = json.loads(subprocess.check_output([command, "--doctor"], cwd=self.work, timeout=90))
+        self.assertEqual(report["runtime_probe"], "passed")
+        self.assertEqual(report["compiler"], str(dst / install.COMPILER))
+        self.assertEqual(report["library_files"], 21)
         for ext in ("rt", "crates"):
             app = self.work / ("fixture-" + ext)
             options = ["--cache", self.work / "cache"] if ext == "crates" else []

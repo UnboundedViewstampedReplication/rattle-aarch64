@@ -18,6 +18,16 @@ That compiler does not include the prover or optimizers.
 [Follow the installation and contract lesson](tutorial/README.md) to start with
 a two-input program. Its proof steps require the full Linux toolchain.
 
+## Check the Mac tools
+
+Run `python3 -B macos/doctor.py` from the repository root or
+`rattle-mac --doctor` from a standalone installation. The command finds
+Clang, the selected linker, the SDK and codesign. It assembles a small
+ARM64 guest, verifies its signature and runs it twice. The installed
+command also checks the compiler signature and all 21 library files against
+the compiler handoff. No project, network or Docker daemon is required.
+The probe checks local tools and linkage. It does not rebuild the compiler.
+
 ## First program
 
 From the checkout root on Apple Silicon with macOS 15 or newer, Python 3 and

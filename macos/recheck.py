@@ -20,6 +20,7 @@ GATE = "rattle/compiler/backend/aarch64/macos"
 def checks(offline):
     ids = "D10 N08 N09 N10 N12 N13 N14"
     yield ids if offline else ids+" N11", f"{GATE}/test-runtime.py" + (" --offline" if offline else "")
+    yield "D05", "macos/test_doctor.py"
     yield "N05 N06 N15", "macos/test_macho.py"
     yield "P13", "macos/test_validate.py"
     yield "O01", "macos/test_compare.py"
