@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Validate the evidence and summarize reviewed classifications. No proof replay."""
+from collections import Counter
+import csv
+from hashlib import sha256
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+COVERED = ("audit", "inventory", "solver", "antt", "test")
+OPEN = ("fragment", "partial")
+
+
+def require(ok, label):
+    if not ok:
+        raise ValueError(label)
+
+
+def theory(name, counts):
+    log = (HERE / "theory" / name).read_text()
+    require(re.fullmatch(r"[a-f0-9]{40}", log.splitlines()[0]), f"missing revision in {name}")
+    require(not re.search(r"ON TRUST|[1-9]\d* (?:rejected|with holes)|^axiom ", log, re.M), name)
+    checked = re.findall(r"^bootstrap/proof/src/(\w+)\.antt: (\d+) declaration\(s\) admitted, "
+                         r"0 rejected, 0 with holes", log, re.M)
+    require(Counter(checked) == Counter((key, str(n)) for key, n in counts.items()), name)
+    digests = re.findall(r"^([0-9a-f]{64})  bootstrap/proof/src/(\w+).antt$", log, re.M)
+    require(set(counts) <= {module for _, module in digests}, f"missing digests in {name}")
+    for digest, module in digests:
+        if module == "OWAtoms":
+            path = HERE / "ordering/atomic/src/Lib.antt"
+        elif module.startswith("OW"):
+            path = HERE / "ordering/fragment/src" / (module[2:] + ".antt")
+        else:
+            path = HERE / "theory" / (module + ".antt")
+        data = path.read_bytes().replace(b"OrderedFragment.", b"RattleMiniProof.OW")
+        data = data.replace(b"from OrderedAtoms use", b"from RattleMiniProof.OWAtoms use")
+        require(sha256(data).hexdigest() == digest, f"source changed since {name}: {module}")
+    if name == "checked.txt":
+        require(re.findall(r"TypeMismatch: in `(\w+)`", log) == ["reply", "has_parts"], "proof controls")
+
+
+def variant():
+    log = (HERE / "ordering/fragment/check.txt").read_text()
+    modules = re.findall(r"^src/\w+.antt: (\d+) declaration\(s\) admitted, 0 rejected, 0 with holes", log, re.M)
+    require(len(modules) == 15 and sum(map(int, modules)) == 214, "fragment declarations")
+    program = "64ed13eda71bb3db1c3e006877152bcd6aa155133e068ce6747fd9d38e7a7f87"
+    for page in [4096, 65536]:
+        log = (HERE / f"ordering/variant/linux{page}.txt").read_text()
+        require(program in log and "PASS threads" in log and f"AT_PAGESZ={page}" in log, "variant run")
+        if page == 4096:
+            for profile, count in (("linux", 328), ("libc", 329)):
+                require(f"{profile} svc {count} casal 2 mutants rejected 2 " in log, profile)
+            require("PASS virtual and sync lowering across 8, 16, 32, 64 bits" in log, "ordered operations")
+        else:
+            require(log.splitlines().count("OW_GUEST_EXIT=0") == 1, "64K variant")
+
+
+def ledger():
+    with (HERE / "coverage.tsv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    ids = [f"OW{i:02}" for i in range(1, 38)]
+    require([r["id"] for r in rows] == ids, "expected OW01 through OW37 exactly once")
+    for row in rows:
+        require(row["result"] in COVERED + OPEN and all(row[k] for k in ("scope", "title", "criterion")),
+                row["id"])
+        require(not row["dependencies"] or set(row["dependencies"].split(",")) <= set(ids), row["id"])
+        require((HERE / row["evidence"]).is_file(), row["evidence"])
+    return rows
+
+
+def table(rows):
+    print("| ID | Result | Evidence | Scope |")
+    print("| --- | --- | --- | --- |")
+    for r in rows:
+        print(f'| {r["id"]} | {r["result"]} | [{r["title"]}]({r["evidence"]}) | {r["scope"]} |')
+
+
+def main():
+    rows = ledger()
+    if sys.argv[1:] == ["--table"]:
+        table(rows)
+        return
+    require(not sys.argv[1:], "usage: status.py [--table]")
+    theory("checked.txt", dict(Construct=25, Graph=2, Finite=4, Events=5))
+    theory("samples.txt", dict(Pins=6, Samples=6))
+    variant()
+    cat = (HERE / "program/result.txt").read_text()
+    require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and
+            cat.count("81762d7af15d17ed351fe603dfc459ba7087c1554862abc0bbe4d5d10b6ad5b3") == 3,
+            "linked MIR rebuild")
+    for script in ("receipts.py", "theory/test_program.py"):
+        subprocess.run([sys.executable, "-B", HERE / script], check=True)
+    total = sum(r["result"] in COVERED for r in rows)
+    print(f"Reviewed coverage {total}/{len(rows)}. Remaining {len(rows) - total}.")
+    for kind in OPEN:
+        print(kind, " ".join(r["id"] for r in rows if r["result"] == kind))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Evidence check failed: {error}")

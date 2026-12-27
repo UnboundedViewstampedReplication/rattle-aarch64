@@ -46,9 +46,14 @@ bazel test --define=a64_logic=on //compiler/backend/aarch64:proved
 
 [REPRODUCE.md](rattle/compiler/backend/aarch64/REPRODUCE.md) lists each claim with its command and what it does not show. [PORT.md](rattle/compiler/backend/aarch64/PORT.md) says what is proved and what is open.
 
+The [Linux verification ledger](arm64-evidence/ow/README.md) lists the
+conditional process proofs, 4 KiB and 64 KiB kernel experiments and the
+remaining production gaps. Run `python3 -IB arm64-evidence/ow/status.py`
+to check the recorded evidence offline.
+
 ## Limits
 
-The optimiser writes its instructions without a proof, and the development generator has none as a whole. For one thread and one-byte accesses the memory of the Linux model is shown to serve what ARM allows; this is not yet joined to the `cat` proof. Nothing is proved for several threads. The model of Linux has 4 KiB pages only. In the part about the order of memory, the fetching of instructions is assumed, not proved. Some Linux system calls that are translated, foreign code and programs over 4 GiB are outside the proofs. This is research software. Use an isolated environment and trusted inputs.
+The optimiser writes its instructions without a proof, and the development generator has none as a whole. For one thread and one-byte accesses the memory of the Linux model is shown to serve what ARM allows; this is not yet joined to the `cat` proof. The production proof does not cover general weakly ordered multithreaded executions. The model of Linux has 4 KiB pages only. In the part about the order of memory, the fetching of instructions is assumed, not proved. Some Linux system calls that are translated, foreign code and programs over 4 GiB are outside the proofs. This is research software. Use an isolated environment and trusted inputs.
 
 ## Trusted
 

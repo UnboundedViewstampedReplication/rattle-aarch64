@@ -144,3 +144,53 @@ A fresh source verdict remains open. The cat path calls
 compare new `verdict --mir` bytes to `CatBytes.antt`. That step needs
 the seven library theorems. Neither the staged compiler nor the archived
 receipts supply them. Use the complete Bazel bootstrap for this step.
+
+## OW17, OW18 and OW35. From typed samples to snapshots
+
+Run this second check in the same Linux environment as above.
+
+```sh
+bash arm64-evidence/ow/theory/samples-check.sh /tmp/rattle-samples
+```
+
+[Fresh receipt](samples.txt) at `9dd56a098a9765bb754ee87aa00c86e0943dd50a`
+records six declarations each for [Pins](Pins.antt) and [Samples](Samples.antt).
+Both checks disabled the cache, used the same native extensions and
+reported zero holes and rejections.
+
+For **each reachable ordered process**, `Pins.excludes` projects the
+closed machine's race check down to any single pinned range held by a
+different thread. No pending buffered store overlaps a non-yielding pin.
+For fixed pins, the modeled update and write sets cannot overlap it.
+For output pins, the analogous read exclusion holds for every possible
+choice of junk bytes. These sets have a precise meaning in
+`Machine.Pins.Thread-accesses`. They include kernel accesses and
+instruction fetches. Ordinary user loads are outside that read set, and
+the model has separate rules for loose or yielding pins. A proof about
+all ordinary loads cannot be deduced from the pin invariant.
+
+[Typed.run](../ordering/fragment/src/Typed.antt) derives a sequential
+replay of the visible actions of a finite set of instruction samples.
+`Samples.process` lifts that result to the Linux machine. It takes
+`RunsWell` from the ordered side. On the weak-memory side it needs
+typed instructions in one ownership epoch, a consistent whole-cell
+layout, observations and the [graph premises](../ordering/fragment/README.md).
+The relation between prefixes and Linux states must have three properties.
+
+1. The empty prefix relates to the boot process.
+2. For each enabled event whose read matches replay, a nonempty sequence
+   of machine steps extends the relation. This is `Advance`. It applies
+   to any eligible prefix closed under dependencies.
+3. At a complete permutation the related state has the proposed snapshot.
+
+The proof constructs a permutation, shows the read values, composes the
+step sequences and produces a reachable process. It concludes memory
+rights, a valid descriptor trace, the claim including exit and panic,
+and a possible source observation. The relation may be nondeterministic.
+There is no fairness requirement, bound on waiting or termination claim.
+
+The production compiler still needs a derivation of the ownership and
+graph hypotheses from actual executions, plus a proof of `Advance` and
+the snapshot correspondence. The [private generator](../ordering/variant/README.md)
+is tested separately. The implication above cannot by itself certify a
+weakly ordered execution of an arbitrary Linux ELF.
