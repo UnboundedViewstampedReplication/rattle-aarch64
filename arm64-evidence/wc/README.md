@@ -70,3 +70,11 @@ compiler-wide calling convention or function simulation is claimed.
 
 [Scoped record](records/processor.txt). From the view used for WC03 run
 `bash ../arm64-evidence/wc/check.sh Roles Calling DarwinStep Processor`.
+
+## WC12. Four-way instruction comparison
+
+[The fixed 26-instruction comparison](oracle/README.md) connects
+Rattle's actual assembler, Lean, AnTT and native execution on an
+Apple M2 Max. Both models agree on all 442 recorded state fields
+across 34 steps. See [the input rows](records/before.txt) and
+[hardware outputs](records/after.txt).

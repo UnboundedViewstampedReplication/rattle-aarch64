@@ -4,6 +4,7 @@
 import hashlib
 from pathlib import Path
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parent
 
@@ -36,9 +37,35 @@ def frames():
                 log[row].split()[4:] == words, name)
 
 
+def hashed(log, paths):
+    for path in paths:
+        digest = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+        require(any(line.startswith(digest + '  ') and line.endswith(path)
+                    for line in log.splitlines()), path)
+
+
+def oracle():
+    sys.path.insert(0, str(ROOT / 'oracle'))
+    from compare import compare
+    result = compare(ROOT / 'records')
+    log = (ROOT / 'records/oracle.txt').read_text()
+    proof = (ROOT / 'records/antt.txt').read_text()
+    require(result in log.splitlines(), 'Lean comparison')
+    require('run_word equalities: 34, 13 fields per case' in proof
+            and 'src/Model.antt: 36 declaration(s) admitted, 0 rejected, 0 with holes' in proof,
+            'AnTT comparison')
+    inputs = ['records/before.txt', 'records/after.txt']
+    hashed(log, inputs + ['records/encoded.txt', 'records/lean.txt', 'oracle/encode.rt',
+                          'oracle/encode.sh', 'oracle/Model.lean', 'oracle/driver.c',
+                          'oracle/hardware.py', 'oracle/compare.py'])
+    hashed(proof, inputs + ['oracle/Model.antt', 'oracle/model.py', 'oracle/model.sh'])
+    print('WC12   26 forms, 34 steps, 442 fields per model')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
     print(f'WC03   {abi} declarations and two Mach-O prologues')
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
+    oracle()
