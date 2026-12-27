@@ -44,6 +44,7 @@ for script in \
     macos/hosted/test_hosted.py \
     macos/hosted/test_generations.py \
     macos/hosted/test_mixed.py \
+    macos/smoke/test_smoke.py \
     macos/llvm/test_llvm.py \
     macos/contracts/test_build_llvm.py
 do
