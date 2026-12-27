@@ -96,3 +96,15 @@ graph. Its minimal prelude comes from the upstream prover tests. The helper
 checks the crate returning zero and a main that calls it, runs the signed
 result, then separately rejects a function that promises zero but returns
 eight. The final command is the full standard library check.
+
+## Result on Apple Silicon
+
+[The 31-stage receipt](verified.json) records the checked program and
+library inputs, linked MIR and negative control for the 0.3.0 compiler.
+The public compiler and proof tools ran the stages with independent
+library work scheduled in parallel. The project theorem and verdict used
+the installed driver's arguments. The resulting MIR was 130,269 bytes.
+A deliberately false return contract failed before producing a theorem.
+This was a staged run. The ordinary cold command above runs the stages
+sequentially and can take longer. The signed program printed
+`Hello from ARM64`. It was compiled separately from the same sources.
