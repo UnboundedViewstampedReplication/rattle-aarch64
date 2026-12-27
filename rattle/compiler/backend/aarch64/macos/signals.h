@@ -60,6 +60,9 @@ static int64_t rat_signal_call(uint64_t *x) {
    reads of at least a signalfd_siginfo. There are no other kqueue users
    in this shim. No global descriptor table to race with close or dup. */
 static int64_t rat_read(int fd, void *p, size_t n) {
+    /* Linux reads at most this much at once. Darwin refuses a count above INT_MAX. */
+    if ((ssize_t)n < 0) return -14;
+    if (n > 0x7ffff000) n = 0x7ffff000;
     ssize_t r = read(fd, p, n);
     if (r >= 0) return r;
     int64_t error = fail();

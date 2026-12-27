@@ -205,6 +205,8 @@ assembly fixtures and checks rejection of a single changed instruction.
 
 * [Exchange zlib streams with zlib 1.4](compression/README.md) at every level
   with the native programs of the zlib example.
+* [Force four system calls to fail](replies/README.md) and compare each answer
+  and every byte written with Linux's.
 * [Contend for a locked file](locking/README.md) with two compiled processes,
   on the Mac and on ARM64 Linux.
 * [Render small pictures](raytracer/README.md) with the native ray tracer
