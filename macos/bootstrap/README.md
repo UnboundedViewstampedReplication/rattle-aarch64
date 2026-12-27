@@ -70,6 +70,19 @@ single-step `build` command. The sample comparison checks one program.
 It proves neither compiler correctness nor general reproducibility.
 There is no theorem about the native compiler, shim or Mac executables.
 
+A manifest root can be a `.rt` file or a `.rs` file. The `.rs` extension
+selects the Rust dialect, so such a file has no `#![dialect(Rust)]`, and no
+contracts. It names the crates that it uses in the manifest like any other.
+
+```sh
+python3 -B macos/dialect/test_manifest.py "$HOME/rattle-native"
+```
+
+This builds a `.rs` program over a `.rt` library and runs it, then requires
+a clear refusal and no program for an undeclared dependency, a dependency out
+of order, a missing name, a contract in the `.rs` file and a dialect
+attribute there.
+
 ## 4. Reuse unchanged crates
 
 Pass `--cache DIR` to keep intermediate files in a private directory outside the

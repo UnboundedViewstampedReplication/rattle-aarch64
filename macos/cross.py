@@ -59,7 +59,7 @@ def project(source):
         where = f"{source}:{line_no}"
         words = shlex.split(line)
         if len(words) < 2:
-            raise ValueError(f"{where}: expected NAME ROOT.rt [DEPENDENCIES...]")
+            raise ValueError(f"{where}: expected NAME ROOT.rt|ROOT.rs [DEPENDENCIES...]")
         name, filename, *deps = words
         if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name)
                 or name in RESERVED or name in seen):
@@ -67,8 +67,8 @@ def project(source):
         if len(set(deps)) != len(deps) or not seen.issuperset(deps):
             raise ValueError(f"{where}: repeated, unknown or out-of-order dependency")
         path = Path(filename)
-        if path.is_absolute() or ".." in path.parts or path.suffix != ".rt":
-            raise ValueError(f"{where}: expected a relative .rt root within the project")
+        if path.is_absolute() or ".." in path.parts or path.suffix not in (".rt", ".rs"):
+            raise ValueError(f"{where}: expected a relative .rt or .rs root within the project")
         root = (source.parent / path).resolve(strict=True)
         if not root.is_file() or source.parent not in root.parents:
             raise ValueError(f"{where}: crate root outside the project or not a file")
