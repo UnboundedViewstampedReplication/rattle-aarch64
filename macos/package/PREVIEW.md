@@ -67,6 +67,19 @@ test pass. Missing prerequisites produce a skip.
 
 ## Homebrew formula check
 
+The [public tap](https://github.com/parasxos/homebrew-tap) installed the baseline
+preview with one command on a clean macOS 26.7.3 runner. The [install job](https://github.com/parasxos/rattle-arm64/actions/runs/52109566558/job/161129162004)
+resolved both aliases, built and ran a single source file and a project,
+then removed the formula. The tap may now serve a newer version.
+Use the archive above for exactly 0.1.1.
+
+```sh
+brew install parasxos/tap/rattle-arm64
+brew test parasxos/tap/rattle-arm64
+```
+
+### Earlier disposable tap checks
+
 The [ordinary Homebrew lifecycle step](https://github.com/parasxos/rattle-arm64/actions/runs/52104016943/job/161122785677)
 installed version 0.1.0, ran `brew test`, upgraded to 0.1.1, ran the tests
 again and uninstalled both versions. Each test compiled and ran the two

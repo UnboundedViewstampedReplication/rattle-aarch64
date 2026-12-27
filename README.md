@@ -10,6 +10,14 @@ Run `python3 check-arm64.py` from this directory to check generated proof source
 
 ## Apple Silicon
 
+On Apple Silicon with Homebrew and the Xcode command line tools, install
+the experimental compiler and run its two examples.
+
+```sh
+brew install parasxos/tap/rattle-arm64
+brew test parasxos/tap/rattle-arm64
+```
+
 [Install the standalone compiler preview](macos/package/PREVIEW.md) on an
 Apple Silicon Mac. The native compiler ships with the seven standard library
 crates. You can build a single file or a project offline using Python and
