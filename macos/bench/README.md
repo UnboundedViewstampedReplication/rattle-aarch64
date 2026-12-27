@@ -53,6 +53,13 @@ with the other modes. These are compiler settings, with different optimizers,
 runtime libraries and defaults. Rust uses overflow checks and panic=abort.
 Rattle builds are unproved. Each output must be a thin arm64 executable.
 
+Before compiling, the harness copies the four input files to a private
+directory. Rust and Rattle read the same copy of `sieve.rs`. The Blood build
+uses a separate working copy of the snapshot's Blood project. The JSON
+records the four initial file hashes, including inputs for any controls
+omitted from this run. Changes to the private snapshot detected after
+compilation or timing prevent report publication.
+
 The harness first checks small inputs, square boundaries and the requested
 limit with an independent Python sieve storing odd candidates only. At the
 default limit of 4,000,000 the expected answer is `283146 544501644261`.

@@ -50,6 +50,17 @@ class Preflight(unittest.TestCase):
         self.assertEqual(len(list(src.parent.rglob("*.rt"))), 2)
         self.assertFalse(list(src.parent.rglob("*.sqlite*")))
 
+    def test_only_exact_baseline_function_counts(self):
+        target = ("score::weighted_score", 0x4000, 16)
+        decoys = [(name, 0x5000, 8) for name in (
+            "weighted_score", "other::weighted_score", "score::sub::weighted_score",
+            "score::weighted_score_extra", "score::weighted_score.thunk",
+            "score::weighted_score.shortcut", "score::weighted_score#0123456789abcdef")]
+        self.assertEqual(developer.score_symbol([*decoys, target]), target[0])
+        for table in ([], [target, target], *([entry] for entry in decoys)):
+            with self.subTest(table=table), self.assertRaisesRegex(ValueError, "score::weighted_score"):
+                developer.score_symbol(table)
+
     def test_adjacent_database_and_output(self):
         src = developer.project(self.work)
         units = developer.build.cross.project(src)

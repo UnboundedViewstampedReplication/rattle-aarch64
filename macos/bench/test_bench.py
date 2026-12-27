@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bench
 
@@ -27,6 +28,48 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.trial(Path(command), 10, bench.expected(10))
 
+    def test_snapshot_is_shared_across_builds(self):
+        # Record invocations without executing compilers. Deterministically
+        # edit a private checkout between the rustc and Rattle invocations.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            origin, sources = work / "checkout", work / "inputs"
+            original = bench.snapshot(bench.HERE, origin)
+            manifest = bench.snapshot(origin, sources)
+            prefix = work / "native"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin/rattle-bootstrap").write_bytes(b"fixture")
+            (prefix / "lib").mkdir()
+            args = argparse.Namespace(native=prefix, image=None, fetch_blood=False,
+                                      blood_archive=work / "unused")
+            blood = work / "blood"
+            blood.write_bytes(b"fixture")
+            seen = []
+
+            def record(command, **kwargs):
+                source = Path(command[command.index("-o") - 1])
+                seen.append(source)
+                if len(seen) == 1:
+                    (origin / "src/sieve.rs").write_text("edited after rustc")
+                    (origin / "blood/main.blood").write_text("edited after rustc")
+                Path(command[-1]).write_bytes(b"fixture")
+
+            with patch.object(bench.shutil, "which", return_value="rustc"), \
+                    patch.object(bench.subprocess, "run", side_effect=record), \
+                    patch.object(bench, "build_blood", return_value=(blood, {})) as build_blood, \
+                    patch.object(bench, "tool", return_value="arm64"):
+                bench.build(args, work, sources)
+            build_blood.assert_called_once_with(args, work, True, sources / "blood")
+            self.assertEqual(seen, [sources / "src/sieve.rs", sources / "src/main.rt"])
+            self.assertEqual(seen[1].with_name("sieve.rs"), seen[0])
+            self.assertEqual(manifest, original)
+            bench.verify_snapshot(sources, manifest)
+            for name in ("src/sieve.rs", "blood/main.blood"):
+                self.assertNotEqual(bench.digest(origin / name), manifest[name])
+            (sources / "src/sieve.rs").write_text("changed private copy")
+            with self.assertRaisesRegex(ValueError, "snapshot changed"):
+                bench.verify_snapshot(sources, manifest)
+
     def test_invalid_archive_never_unpacked(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -34,7 +77,7 @@ class BenchmarkTests(unittest.TestCase):
             archive.write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 bench.build_blood(argparse.Namespace(blood_archive=archive,
-                                                    fetch_blood=False), work, False)
+                                                    fetch_blood=False), work, False, work / "unused")
             self.assertFalse((work / "toolchain").exists())
 
     @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64"
@@ -47,6 +90,8 @@ class BenchmarkTests(unittest.TestCase):
             subprocess.run(cmd, check=True, timeout=180)
             data = json.loads(report.read_text())
             self.assertEqual(data["scope"], "Rust control only")
+            self.assertEqual(data["source"], {
+                name: bench.digest(bench.HERE / name) for name in bench.SOURCE_FILES})
             self.assertEqual(list(data["programs"]), ["rust"])
             self.assertEqual(len(data["rounds"]), 3)
             self.assertTrue(all(r[0]["ns"] > 0 for r in data["rounds"]))

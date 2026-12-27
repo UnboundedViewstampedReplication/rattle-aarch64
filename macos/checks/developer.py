@@ -206,12 +206,19 @@ def observation(binary, seed):
     return result
 
 
+def score_symbol(symbols):
+    # This fixture is a non-generic root function in a baseline build.
+    # Neither a helper nor a specialized instance establishes its identity.
+    wanted = "score::weighted_score"
+    count = sum(name == wanted for name, _, _ in symbols)
+    require(count == 1, f"expected one {wanted} function, found {count}")
+    return wanted
+
+
 def linked(elf, program):
     import validate
-    names = [name for name, _, _ in validate.symbols(elf)
-             if "weighted_score" in name and not name.endswith((".thunk", ".shortcut"))]
-    require(len(names) == 1, f"expected one weighted_score function, found {names!r}")
-    offset = validate.check(elf, program, names)[names[0]]
+    name = score_symbol(validate.symbols(elf))
+    offset = validate.check(elf, program, [name])[name]
     broken = program.with_name("damaged.macho")
     shutil.copyfile(program, broken)
     # This copy is never executed. Change one byte inside the selected function.
@@ -221,12 +228,12 @@ def linked(elf, program):
         f.seek(offset)
         f.write(bytes([byte ^ 1]))
     try:
-        validate.check(elf, broken, names)
+        validate.check(elf, broken, [name])
     except ValueError as exc:
         require("differs in Mac image" in str(exc), f"unexpected validation error: {exc}")
     else:
         raise ValueError("function validator accepted damaged program")
-    return names[0]
+    return name
 
 
 def main():

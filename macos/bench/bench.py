@@ -17,7 +17,7 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-SRC = HERE / "src"
+SOURCE_FILES = ("src/main.rt", "src/sieve.rs", "blood/main.blood", "blood/package.blood")
 BLOOD = "0.0.25"
 BLOOD_URL = (f"https://github.com/anomalyco/blood/releases/download/v{BLOOD}/"
              f"blood-{BLOOD}-macos-arm64.tar.gz")
@@ -30,6 +30,26 @@ def digest(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def snapshot(origin, dest):
+    """Both compilers must see the same sieve, even if the checkout changes."""
+    dest.mkdir()
+    manifest = {}
+    for name in SOURCE_FILES:
+        data = (origin / name).read_bytes()
+        manifest[name] = sha256(data).hexdigest()
+        target = dest / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+    return manifest
+
+
+def verify_snapshot(folder, manifest):
+    actual = {p.relative_to(folder).as_posix(): digest(p) for p in folder.rglob("*")
+              if p.is_file()}
+    if actual != manifest:
+        raise ValueError("benchmark source snapshot changed")
 
 
 def expected(n):
@@ -50,7 +70,7 @@ def tool(*command):
     return subprocess.check_output(command, timeout=30, text=True, stdin=subprocess.DEVNULL).strip()
 
 
-def build_blood(args, work, baseline):
+def build_blood(args, work, baseline, source):
     """Keep the pinned compiler, std-store, source and caches in the private job."""
     archive = work / "blood.tar.gz"
     if args.fetch_blood:
@@ -69,7 +89,7 @@ def build_blood(args, work, baseline):
     if not (toolchain / "std-store/sysroot.k2").is_file() or compiler.is_symlink():
         raise ValueError("incomplete Blood toolchain")
     project = work / "sieve"
-    shutil.copytree(HERE / "blood", project)
+    shutil.copytree(source, project)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
     env.update(BLOOD_TOOLCHAIN="local", BLOOD_CACHE_DIR=str(work / "cache"),
                HOME=str(work), TMPDIR=str(work))
@@ -85,7 +105,7 @@ def build_blood(args, work, baseline):
                     "archive": BLOOD_URL, "compiler_sha256": digest(compiler)}
 
 
-def build(args, work):
+def build(args, work, sources):
     native = args.native is not None
     baseline = native or args.baseline
     rustc = shutil.which("rustc")
@@ -94,7 +114,7 @@ def build(args, work):
     flags = ["--edition=2024", "-C", "panic=abort", "-C", "overflow-checks=yes",
              "-C", "opt-level=0" if baseline else "opt-level=3"]
     rust = work / "rust"
-    subprocess.run([rustc, *flags, SRC / "sieve.rs", "-o", rust],
+    subprocess.run([rustc, *flags, sources / "src/sieve.rs", "-o", rust],
                    check=True, timeout=180, stdin=subprocess.DEVNULL)
     programs = {"rust": rust}
     info = {"rust": {"compiler": tool(rustc, "-Vv"), "flags": flags}}
@@ -113,13 +133,13 @@ def build(args, work):
             command = [HERE.parent / "cross.py", "--image", image, "--compiler", args.compiler,
                        "--baseline" if baseline else "-O3"]
             compiler = {"image": image, "compiler": args.compiler}
-        subprocess.run([sys.executable, "-B", *command, SRC / "main.rt", "-o", rattle],
+        subprocess.run([sys.executable, "-B", *command, sources / "src/main.rt", "-o", rattle],
                        check=True, timeout=1800, stdin=subprocess.DEVNULL)
         programs["rattle"] = rattle
         info["rattle"] = dict(compiler, flags=["--baseline" if baseline else "-O3",
                                                "--target", "aarch64-macos", "--unproved"])
     if args.fetch_blood or args.blood_archive:
-        programs["blood"], info["blood"] = build_blood(args, work, baseline)
+        programs["blood"], info["blood"] = build_blood(args, work, baseline, sources / "blood")
     for name, program in programs.items():
         if tool("xcrun", "lipo", "-archs", program) != "arm64":
             raise ValueError(f"{name} did not produce a thin arm64 executable")
@@ -198,17 +218,20 @@ def main():
         except subprocess.CalledProcessError:
             chip = "unavailable"
         with tempfile.TemporaryDirectory(prefix="rattle bench ") as tmp:
-            programs, info = build(args, Path(tmp).resolve())
+            work = Path(tmp).resolve()
+            sources = work / "inputs"
+            manifest = snapshot(HERE, sources)
+            programs, info = build(args, work, sources)
+            verify_snapshot(sources, manifest)
             data = measure(programs, args.limit, args.cycles)
+            verify_snapshot(sources, manifest)
             scope = "Rust control only" if args.rust_only else "Rust and Rattle"
             if with_blood:
                 scope = "Rust and Blood controls" if args.rust_blood else "Rust, Rattle and Blood"
             data.update(scope=scope,
                         utc=datetime.now(timezone.utc).isoformat(), chip=chip,
                         os=tool("sw_vers", "-productVersion"), arch=platform.machine(),
-                        source={str(p.relative_to(HERE)): digest(p) for folder in (SRC, HERE / "blood")
-                                for p in sorted(folder.iterdir()) if p.is_file()},
-                        programs=info)
+                        source=manifest, programs=info)
             with tempfile.TemporaryDirectory(dir=args.output.parent) as stage:
                 dest = Path(stage) / "report.json"
                 dest.write_text(json.dumps(data, indent=2) + "\n")

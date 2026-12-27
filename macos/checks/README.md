@@ -28,9 +28,10 @@ reported result applies to this example, prefix, machine and toolchain only.
   including a wrapping arithmetic case. The bootstrap accepts a Rust dialect
   root directly even though the project wrapper expects `.rt` roots.
 * P13 links the exact same object files to ELF and to a Mac image and compares
-  the selected score function using [validate.py](../validate.py). Changing
-  one byte in a private, unexecuted copy must trigger a mismatch. This checks
-  the selected machine code bytes only.
+  the unique baseline symbol `score::weighted_score` using [validate.py](../validate.py).
+  Helpers and specialized instances cannot substitute for this non-generic
+  function. Changing one byte in a private, unexecuted copy must trigger a
+  mismatch. This checks the selected machine code bytes only.
 
 ## Cache boundaries
 
