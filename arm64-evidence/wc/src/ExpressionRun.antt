@@ -1,0 +1,891 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running the code of an expression from any state that has its arguments
+-- in X0 to X7 and room for its pushes. Every step can run, whichever way
+-- the processor goes, and what the caller owns holds in each state.
+from A64.Base use load, stored, update, wrap
+from A64.Insn.IntOps use insert_field
+from A64.Proofs.Frame use load_same, stored_outside
+from A64.Registers use write_zr
+use A64.State as A
+from A64.State use advance, stepped
+from A64.Step use access_of, exec
+from Darwin.Always use forced
+use Darwin.DarwinStep as D
+from Darwin.DarwinStep use state_of
+from Darwin.Expression use
+    Expression, Operator, Uses, apply, apply_small, argument, argument_register, binary, code_into,
+    constant, digit, free_after, is_computed, keep, load_constant, minus, operate, place, plus, pop,
+    push, pushes, temporary, times, unless_argument, value, word_for
+from Darwin.ExpressionWords use
+    Encoded, Plain, argument_field, argument_plain, digit_small, encoded_keep, encoded_move,
+    encoded_operate, encoded_pop, encoded_push, encoded_zero, free_after_few, place_plain,
+    temporary_field, temporary_plain
+from Darwin.Spill use load_stored
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Alu, Instruction, MovKeep, MovZero, Or, Register, X15, X16, Zr
+from Rattle.a64_native.specs.Chip64 use AllPass
+from Rattle.a64_processor.specs.Fetch use Fetches
+from Rattle.a64_processor.specs.Registers use Registers
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use range
+from native.Bits use zero-bit_or
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length, length-append
+from native.Nat use le-max_left, le-max_right, mod-eq_of_lt, zero-add
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- As `Always`, with a condition that holds in each state from now to the
+-- goal, both included.
+pub data Safely (image : Image) (rights : Rights) (Kept Goal : Cpu Registers → Type 0)
+    : Cpu Registers → Type 0 where
+  reached : {now : Cpu Registers} → Kept now → Goal now → Safely image rights Kept Goal now
+  onward : {now : Cpu Registers}
+      → Kept now
+      → D.MayRun image rights now
+      → ((next : Cpu Registers) → D.Step image rights now next → Safely image rights Kept Goal next)
+      → Safely image rights Kept Goal now
+
+-- The code is at an address, and ends before the last word below 2^64.
+abbrev pub Placed : Image → (at : ℕ) → List Instruction → Type 0
+Placed image at [] = Unit
+Placed image at (i ∷ rest) =
+    Fetches image at (word_for i) × (at + 4 < 2 ^ 64) × Placed image (at + 4) rest
+
+pub placed_left :
+    (image : Image) (at : ℕ) (a b : List Instruction) → Placed image at (a ++ b) → Placed image at a
+placed_left image at [] b _ = tt
+placed_left image at (i ∷ a) b (here, fits, rest) =
+    (here, fits, placed_left image (at + 4) a b rest)
+
+pub placed_right : (image : Image) (at : ℕ) (a b : List Instruction)
+    → Placed image at (a ++ b)
+    → Placed image (at + 4 * length a) b
+placed_right image at [] b all = subst (λ n. Placed image n b) omega all
+placed_right image at (i ∷ a) b (_, _, rest) =
+    subst (λ n. Placed image n b) omega (placed_right image (at + 4) a b rest)
+
+-- What the caller owns, and where the stack pointer may be. The frame is
+-- the `slots` times 16 bytes below the stack pointer at the entry.
+pub record Kept (start : Cpu Registers) (slots : ℕ) (now : A.State) : Type 0 where
+  pub saved : (i : ℕ) → 17 ≤ i → now.x i ≡ start.registers.x i
+  pub vectors : now.vec ≡ start.registers.vec
+  pub aligned : now.sp % 16 ≡ 0
+  pub above : start.registers.sp ≤ now.sp + 16 * slots
+  pub below : now.sp ≤ start.registers.sp
+  pub outside : (p : ℕ)
+      → (p < start.registers.sp - 16 * slots) ⊎ (start.registers.sp ≤ p)
+      → now.bytes p ≡ start.bytes p
+
+-- What the frame needs. Nothing is asked if there are no pushes.
+pub record Frame (readable writable : ℕ → Bool) (start : Cpu Registers) (slots : ℕ) : Type 0 where
+  pub room : 16 * slots ≤ start.registers.sp
+  pub is_low : 0 < slots → start.registers.sp ≤ 2 ^ 48
+  pub rights : (p : ℕ)
+      → start.registers.sp - 16 * slots ≤ p
+      → p < start.registers.sp
+      → (readable p ≡ true) × (writable p ≡ true)
+
+-- From `now` to `then`, an expression's code ran and left its value in a
+-- register. It may have written `into`, the temporaries that were free
+-- and memory below the stack pointer.
+pub record Done (now then : A.State) (result into : Register) (free value size : ℕ) : Type 0 where
+  pub gives : then.x (reg_field result) ≡ value
+  pub others : (i : ℕ) → i + free < 15 → eqb i (reg_field into) ≡ false → then.x i ≡ now.x i
+  pub stack : then.sp ≡ now.sp
+  pub goes : then.pc ≡ now.pc + 4 * size
+  pub memory : (p : ℕ) → now.sp ≤ p → then.bytes p ≡ now.bytes p
+
+not_31 : (r : Register) → Plain r → eqb (reg_field r) 31 ≡ false
+not_31 r is_plain = grind only is_plain.0
+
+same_index : (i : ℕ) → eqb i i ≡ true
+same_index i = grind
+
+update_small : (x : ℕ → ℕ) (index value : ℕ)
+    → ((i : ℕ) → x i < 2 ^ 64)
+    → value < 2 ^ 64
+    → (i : ℕ) → update x index value i < 2 ^ 64
+update_small x index value small fits i = split (eqb i index)
+  where
+    split : (b : Bool) → cond b value (x i) < 2 ^ 64
+    split true = fits
+    split false = small i
+
+-- The state after an instruction that writes one register.
+abbrev written : (s : Cpu Registers) (index value : ℕ) → value < 2 ^ 64 → Cpu Registers
+written s index value fits = record s {
+  registers.x = update s.registers.x index value;
+  registers.x_small = update_small s.registers.x index value s.registers.x_small fits;
+  registers.pc = s.registers.pc + 4;
+}
+
+-- After `push`: X15 and zero are on the stack.
+abbrev pushed : Cpu Registers → Cpu Registers
+pushed s = record s {
+  registers.sp = s.registers.sp - 16;
+  registers.sp_small = omega only s.registers.sp_small;
+  registers.pc = s.registers.pc + 4;
+  bytes =
+      stored 8 (s.registers.sp - 16 + 8) 0
+        (stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes);
+}
+
+-- After `pop`, if `v` was on the stack.
+abbrev popped :
+    (s : Cpu Registers) (v : ℕ) → v < 2 ^ 64 → s.registers.sp + 16 < 2 ^ 64 → Cpu Registers
+popped s v fits higher = record s {
+  registers.x = update s.registers.x 16 v;
+  registers.x_small = update_small s.registers.x 16 v s.registers.x_small fits;
+  registers.sp = s.registers.sp + 16;
+  registers.sp_small = higher;
+  registers.pc = s.registers.pc + 4;
+}
+
+mod _ (image : Image) (readable writable : ℕ → Bool) (start : Cpu Registers) (slots : ℕ)
+    (Goal : Cpu Registers → Type 0) where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  abbrev Holds : Cpu Registers → Type 0
+  Holds now = Kept start slots (state_of now)
+
+  abbrev Runs : Cpu Registers → Type 0
+  Runs = Safely image rights Holds Goal
+
+  -- If one step is known, every step ends in its state.
+  pub go : (now to : Cpu Registers)
+      → Holds now
+      → D.Step image rights now to
+      → ((next : Cpu Registers) → state_of next ≡ state_of to → Runs next)
+      → Runs now
+  go now to kept step rest =
+      onward kept (to, step)
+        λ next other. rest next (
+          forced now next step.word step.instruction (state_of to) step.fetches step.decodes
+            step.executed other)
+
+  -- ## An instruction that writes one register
+
+  write : (s : Cpu Registers) (i : Instruction) (into : Register) (v free : ℕ)
+      → Encoded i
+      → Plain into
+      → Holds s
+      → Fetches image s.registers.pc (word_for i)
+      → s.registers.pc + 4 < 2 ^ 64
+      → v < 2 ^ 64
+      → access_of i (state_of s) ≡ none
+      → exec i (state_of s) ≡ stepped (advance (write_zr into v (state_of s)))
+      → ((t : Cpu Registers) → Holds t → Done (state_of s) (state_of t) into into free v 1 → Runs t)
+      → Runs s
+  write s i into v free encoded into_plain kept fetched near fits quiet runs rest =
+      go s to kept
+        (record {
+          word = word_for i;
+          fetches = fetched;
+          instruction = i;
+          decodes = encoded.decodes;
+          supported = encoded.supported;
+          aligned = kept.aligned;
+          suitable = tt;
+          allowed = rw quiet tt;
+          executed = runs ∙ rw (not_31 into into_plain, mod-eq_of_lt fits, mod-eq_of_lt near) refl;
+        })
+        λ t same.
+          rest t (subst⁻¹ (Kept start slots) same kept_after)
+            (subst⁻¹ (λ u. Done (state_of s) u into into free v 1) same done)
+    where
+      to : Cpu Registers
+      to = written s (reg_field into) v fits
+
+      kept_after : Kept start slots (state_of (written s (reg_field into) v fits))
+      kept_after = record {
+        saved = λ i high. ap (λ b. cond b v (s.registers.x i)) (apart i high) ∙ kept.saved i high;
+        vectors = kept.vectors;
+        aligned = kept.aligned;
+        above = kept.above;
+        below = kept.below;
+        outside = kept.outside;
+      }
+        where
+          apart : (i : ℕ) → 17 ≤ i → eqb i (reg_field into) ≡ false
+          apart i high = grind only (high, into_plain.0)
+
+      done : Done (state_of s) (state_of (written s (reg_field into) v fits)) into into free v 1
+      done = record {
+        gives = rw (same_index (reg_field into)) refl;
+        others = λ i _ other. rw other refl;
+        stack = refl;
+        goes = omega;
+        memory = λ _ _. refl;
+      }
+
+  -- ## The stack
+
+  mod _ (frame : Frame readable writable start slots) where
+    push_step : (s : Cpu Registers)
+        → Holds s
+        → Fetches image s.registers.pc (word_for push)
+        → s.registers.pc + 4 < 2 ^ 64
+        → start.registers.sp + 16 ≤ s.registers.sp + 16 * slots
+        → ((t : Cpu Registers)
+            → Holds t
+            → t.registers.x ≡ s.registers.x
+            → t.registers.sp + 16 ≡ s.registers.sp
+            → t.registers.pc ≡ s.registers.pc + 4
+            → ((p : ℕ) → s.registers.sp ≤ p → t.bytes p ≡ s.bytes p)
+            → load 8 t.registers.sp t.bytes ≡ s.registers.x 15
+            → Runs t)
+        → Runs s
+    push_step s kept fetched near room rest = go s to kept step λ t same.
+        rest t (subst⁻¹ (Kept start slots) same kept_after) (ap (λ u. u.x) same)
+          (ap (λ u. u.sp + 16) same ∙ omega only enough) (ap (λ u. u.pc) same)
+          (λ p high. ap (λ u. u.bytes p) same ∙ above_same p high)
+          (ap (λ u. load 8 u.sp u.bytes) same ∙ top)
+      where
+        enough : 16 ≤ s.registers.sp
+        enough = omega only (room, frame.room)
+
+        to : Cpu Registers
+        to = pushed s
+
+        untouched : (p : ℕ)
+            → (p < s.registers.sp - 16) ⊎ (s.registers.sp ≤ p)
+            → (pushed s).bytes p ≡ s.bytes p
+        untouched p (inl low) =
+            stored_outside (stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes) 8
+              (s.registers.sp - 16 + 8) 0 p (inl (omega only low))
+            ∙ stored_outside s.bytes 8 (s.registers.sp - 16) (s.registers.x 15) p (inl low)
+        untouched p (inr high) =
+            stored_outside (stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes) 8
+              (s.registers.sp - 16 + 8) 0 p (inr (omega only (high, enough)))
+            ∙ stored_outside s.bytes 8 (s.registers.sp - 16) (s.registers.x 15) p
+                (inr (omega only (high, enough)))
+
+        kept_after : Kept start slots (state_of (pushed s))
+        kept_after = record {
+          saved = kept.saved;
+          vectors = kept.vectors;
+          aligned = omega only (kept.aligned, enough);
+          above = omega only (room, enough);
+          below = omega only kept.below;
+          outside = λ p away. untouched p (further p away) ∙ kept.outside p away;
+        }
+          where
+            further : (p : ℕ)
+                → (p < start.registers.sp - 16 * slots) ⊎ (start.registers.sp ≤ p)
+                → (p < s.registers.sp - 16) ⊎ (s.registers.sp ≤ p)
+            further p (inl low) = inl (omega only (low, room, enough))
+            further p (inr high) = inr (omega only (high, kept.below))
+
+        above_same : (p : ℕ) → s.registers.sp ≤ p → (pushed s).bytes p ≡ s.bytes p
+        above_same p high = untouched p (inr high)
+
+        top : load 8 (s.registers.sp - 16) (pushed s).bytes ≡ s.registers.x 15
+        top =
+            load_same (pushed s).bytes (stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes) 8
+              (s.registers.sp - 16)
+              (λ k few.
+                stored_outside (stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes) 8
+                  (s.registers.sp - 16 + 8) 0 (s.registers.sp - 16 + k) (inl (omega only few)))
+            ∙ load_stored 8 (s.registers.sp - 16) (s.registers.x 15) s.bytes
+            ∙ mod-eq_of_lt (s.registers.x_small 15)
+
+        sp_ok : eqb (s.registers.sp % 16) 0 ≡ true
+        sp_ok = (eqb-eq-true_iff (s.registers.sp % 16) 0).1 kept.aligned
+
+        there : wrap (s.registers.sp + (2 ^ 64 - 16)) ≡ s.registers.sp - 16
+        there = omega only (enough, s.registers.sp_small)
+
+        low_fits : s.registers.sp - 16 < 2 ^ 64
+        low_fits = omega only s.registers.sp_small
+
+        may_write : AllPass writable (range (s.registers.sp - 16) 16)
+        may_write = record {
+          each = λ p low high.
+              (frame.rights p (omega only (low, room)) (omega only (high, enough, kept.below))).1;
+          is_low = omega only (frame.is_low (omega only (room, kept.below)), kept.below, enough);
+        }
+
+        step : D.Step image rights s (pushed s)
+        step = record {
+          word = word_for push;
+          fetches = fetched;
+          instruction = push;
+          decodes = encoded_push.decodes;
+          supported = encoded_push.supported;
+          aligned = kept.aligned;
+          suitable = tt;
+          allowed = subst (λ n. AllPass writable (range n 16)) (sym there) may_write;
+          executed = rw (sp_ok, there, mod-eq_of_lt low_fits, mod-eq_of_lt near) refl;
+        }
+
+    pop_step : (s : Cpu Registers) (v : ℕ)
+        → Holds s
+        → Fetches image s.registers.pc (word_for pop)
+        → s.registers.pc + 4 < 2 ^ 64
+        → s.registers.sp + 16 ≤ start.registers.sp
+        → load 8 s.registers.sp s.bytes ≡ v
+        → v < 2 ^ 64
+        → ((t : Cpu Registers)
+            → Holds t
+            → t.registers.x ≡ update s.registers.x 16 v
+            → t.registers.sp ≡ s.registers.sp + 16
+            → t.registers.pc ≡ s.registers.pc + 4
+            → t.bytes ≡ s.bytes
+            → Runs t)
+        → Runs s
+    pop_step s v kept fetched near room holds fits rest = go s to kept step λ t same.
+        rest t (subst⁻¹ (Kept start slots) same kept_after) (ap (λ u. u.x) same)
+          (ap (λ u. u.sp) same) (ap (λ u. u.pc) same) (ap (λ u. u.bytes) same)
+      where
+        higher : s.registers.sp + 16 < 2 ^ 64
+        higher = omega only (room, start.registers.sp_small)
+
+        to : Cpu Registers
+        to = popped s v fits higher
+
+        kept_after : Kept start slots (state_of (popped s v fits higher))
+        kept_after = record {
+          saved = λ i high. rw (apart i high) (kept.saved i high);
+          vectors = kept.vectors;
+          aligned = omega only kept.aligned;
+          above = omega only kept.above;
+          below = room;
+          outside = kept.outside;
+        }
+          where
+            apart : (i : ℕ) → 17 ≤ i → eqb i 16 ≡ false
+            apart i high = grind only high
+
+        sp_ok : eqb (s.registers.sp % 16) 0 ≡ true
+        sp_ok = (eqb-eq-true_iff (s.registers.sp % 16) 0).1 kept.aligned
+
+        may_read : AllPass readable (range s.registers.sp 16)
+        may_read = record {
+          each = λ p low high.
+              (frame.rights p (omega only (low, kept.above)) (omega only (high, room))).0;
+          is_low = omega only (frame.is_low (omega only (room, kept.above)), room);
+        }
+
+        step : D.Step image rights s (popped s v fits higher)
+        step = record {
+          word = word_for pop;
+          fetches = fetched;
+          instruction = pop;
+          decodes = encoded_pop.decodes;
+          supported = encoded_pop.supported;
+          aligned = kept.aligned;
+          suitable = tt;
+          allowed = may_read;
+          executed =
+              rw (sp_ok, holds, mod-eq_of_lt fits, mod-eq_of_lt higher, mod-eq_of_lt higher,
+                  mod-eq_of_lt near)
+                refl;
+        }
+
+  -- ## Constants
+
+  is_digit : (index n : ℕ) → ltb (digit index n) 65536 ≡ true
+  is_digit index n = (ltb-eq-true_iff (digit index n) 65536).1 (digit_small index n)
+
+  chained : {a b c : A.State} {into : Register} {free v w m n : ℕ}
+      → Done a b into into free v m
+      → Done b c into into free w n
+      → Done a c into into free w (m + n)
+  chained one two = record {
+    gives = two.gives;
+    others = λ i low other. two.others i low other ∙ one.others i low other;
+    stack = two.stack ∙ one.stack;
+    goes = omega only (two.goes, one.goes);
+    memory = λ p high. two.memory p (omega only (high, one.stack)) ∙ one.memory p high;
+  }
+
+  keep_digit : (s : Cpu Registers) (into : Register) (free n index : ℕ)
+      → Plain into
+      → index < 4
+      → n % 2 ^ (16 * suc index) < 2 ^ 64
+      → (digit index n ≡ 0 → n % 2 ^ (16 * index) ≡ n % 2 ^ (16 * suc index))
+      → insert_field (n % 2 ^ (16 * index)) (digit index n) (16 * index) 16
+        ≡ n % 2 ^ (16 * suc index)
+      → Holds s
+      → Placed image s.registers.pc (keep into index n)
+      → s.registers.x (reg_field into) ≡ n % 2 ^ (16 * index)
+      → ((t : Cpu Registers)
+          → Holds t
+          → Done
+              (state_of s)
+              (state_of t)
+              into into free
+              (n % 2 ^ (16 * suc index))
+              (length (keep into index n))
+          → Runs t)
+      → Runs s
+  keep_digit s into free n index into_plain few fits skips inserts kept = split _ refl
+    where
+      split : (is_zero : Bool)
+          → eqb (digit index n) 0 ≡ is_zero
+          → Placed image s.registers.pc (cond is_zero [] [ MovKeep into (digit index n) index ])
+          → s.registers.x (reg_field into) ≡ n % 2 ^ (16 * index)
+          → ((t : Cpu Registers)
+              → Holds t
+              → Done
+                  (state_of s)
+                  (state_of t)
+                  into into free
+                  (n % 2 ^ (16 * suc index))
+                  (length (cond is_zero [] [ MovKeep into (digit index n) index ]))
+              → Runs t)
+          → Runs s
+      split true zero_digit _ before rest = rest s kept (record {
+        gives = before ∙ skips ((eqb-eq-true_iff (digit index n) 0).0 zero_digit);
+        others = λ _ _ _. refl;
+        stack = refl;
+        goes = omega;
+        memory = λ _ _. refl;
+      })
+      split false _ (fetched, near, _) before rest =
+          write s (MovKeep into (digit index n) index) into (n % 2 ^ (16 * suc index)) free
+            (encoded_keep into (digit index n) index into_plain (digit_small index n) few)
+            into_plain kept fetched near fits refl
+            (rw (is_digit index n, (ltb-eq-true_iff index 4).1 few, not_31 into into_plain, before,
+                inserts)
+              refl)
+            rest
+
+  constant_runs : (s : Cpu Registers) (into : Register) (free n : ℕ)
+      → Plain into
+      → Holds s
+      → Placed image s.registers.pc (load_constant into n)
+      → ((t : Cpu Registers)
+          → Holds t
+          → Done
+              (state_of s)
+              (state_of t)
+              into into free
+              (n % 2 ^ 64)
+              (length (load_constant into n))
+          → Runs t)
+      → Runs s
+  constant_runs s into free n into_plain kept (fetched, near, digits) rest =
+      write s (MovZero into (digit 0 n) 0) into (n % 2 ^ 16) free
+        (encoded_zero into (digit 0 n) 0 into_plain (digit_small 0 n) omega) into_plain kept fetched
+        near omega refl
+        (rw (is_digit 0 n) (ap (λ v. stepped (advance (write_zr into v (state_of s)))) omega))
+        λ t1 kept1 done1.
+          let at1 = subst (λ p. Placed image p _) (sym done1.goes) digits in
+          keep_digit t1 into free n 1 into_plain omega omega (λ z. omega only z) omega kept1
+            (placed_left image _ (keep into 1 n) _ at1) done1.gives
+            λ t2 kept2 done2.
+              let at2 =
+                subst (λ p. Placed image p (keep into 2 n ++ keep into 3 n)) (sym done2.goes)
+                  (placed_right image _ (keep into 1 n) _ at1) in
+              keep_digit t2 into free n 2 into_plain omega omega (λ z. omega only z) omega kept2
+                (placed_left image _ (keep into 2 n) _ at2) done2.gives
+                λ t3 kept3 done3.
+                  let at3 =
+                    subst (λ p. Placed image p (keep into 3 n)) (sym done3.goes)
+                      (placed_right image _ (keep into 2 n) _ at2) in
+                  keep_digit t3 into free n 3 into_plain omega omega (λ z. omega only z) omega kept3
+                    at3 done3.gives
+                    λ t4 kept4 done4. rest t4 kept4 (
+                      subst (λ m. Done (state_of s) (state_of t4) into into free (n % 2 ^ 64) m)
+                        (sizes (keep into 1 n) (keep into 2 n) (keep into 3 n))
+                        (chained done1 (chained done2 (chained done3 done4))))
+    where
+      sizes : (a b c : List Instruction)
+          → 1 + (length a + (length b + length c)) ≡ suc (length (a ++ (b ++ c)))
+      sizes a b c = omega (length-append a (b ++ c), length-append b c)
+
+  -- ## Operators
+
+  computes : (s : Cpu Registers) (op : Operator) (into a b : Register) (v w : ℕ)
+      → Plain a
+      → Plain b
+      → s.registers.x (reg_field a) ≡ v
+      → s.registers.x (reg_field b) ≡ w
+      → w < 2 ^ 64
+      → exec (operate op into a b) (state_of s)
+        ≡ stepped (advance (write_zr into (apply op v w) (state_of s)))
+  computes s plus into a b v w a_plain b_plain left right _ =
+      rw (not_31 a a_plain, not_31 b b_plain, left, right) refl
+  computes s minus into a b v w a_plain b_plain left right small =
+      rw (not_31 a a_plain, not_31 b b_plain, left, right, mod-eq_of_lt small) refl
+  computes s times into a b v w a_plain b_plain left right _ =
+      rw (not_31 a a_plain, not_31 b b_plain, left, right, zero-add (v * w)) refl
+
+  quiet : (s : Cpu Registers) (op : Operator) (into a b : Register)
+      → access_of (operate op into a b) (state_of s) ≡ none
+  quiet s plus into a b = refl
+  quiet s minus into a b = refl
+  quiet s times into a b = refl
+
+  -- ## Expressions
+
+  mod _ (frame : Frame readable writable start slots) (arguments : ℕ → ℕ)
+      (arguments_small : (i : ℕ) → arguments i < 2 ^ 64) where
+    value_small : (e : Expression) → value arguments e < 2 ^ 64
+    value_small (constant n) = omega
+    value_small (argument i) = arguments_small i
+    value_small (binary op l r) = apply_small op (value arguments l) (value arguments r)
+
+    abbrev HasArguments : Cpu Registers → Type 0
+    HasArguments s = (i : ℕ) → i < 8 → s.registers.x i ≡ arguments i
+
+    abbrev HasRoom : Cpu Registers → ℕ → Type 0
+    HasRoom s count = start.registers.sp + 16 * count ≤ s.registers.sp + 16 * slots
+
+    -- An expression's code can run from here, if what follows it can.
+    abbrev Runner : (e : Expression) (into : Register) (free : ℕ) → Type 0
+    Runner e into free =
+        (s : Cpu Registers)
+        → Holds s
+        → HasArguments s
+        → HasRoom s (pushes e free)
+        → Placed image s.registers.pc (code_into e into free)
+        → ((t : Cpu Registers)
+            → Holds t
+            → Done (state_of s) (state_of t) into into free (value arguments e)
+                (length (code_into e into free))
+            → Runs t)
+        → Runs s
+
+    -- From `now` to `then`, an operand became ready in its place.
+    record Read (now then : A.State) (e : Expression) (free size : ℕ) : Type 0 where
+      gives : then.x (reg_field (place e (temporary free))) ≡ value arguments e
+      others : (i : ℕ) → i + free < 15 → then.x i ≡ now.x i
+      idle : is_computed e ≡ false → then.x ≡ now.x
+      stack : then.sp ≡ now.sp
+      goes : then.pc ≡ now.pc + 4 * size
+      memory : (p : ℕ) → now.sp ≤ p → then.bytes p ≡ now.bytes p
+
+    apart_from :
+        (free i : ℕ) → free ≤ 6 → i + free < 15 → eqb i (reg_field (temporary free)) ≡ false
+    apart_from free i few low = grind only (temporary_field free few, low)
+
+    reads : {now then : A.State} (e : Expression) (free size : ℕ)
+        → free ≤ 6
+        → is_computed e ≡ true
+        → place e (temporary free) ≡ temporary free
+        → Done now then (temporary free) (temporary free) free (value arguments e) size
+        → Read now then e free size
+    reads {then = then} e free size few computed here done = record {
+      gives = ap (λ r. then.x (reg_field r)) here ∙ done.gives;
+      others = λ i low. done.others i low (apart_from free i few low);
+      idle = λ other. absurd (cc only (computed, other));
+      stack = done.stack;
+      goes = done.goes;
+      memory = done.memory;
+    }
+
+    operand : (e : Expression) (free : ℕ)
+        → free ≤ 6
+        → Uses 8 e
+        → Runner e (temporary free) free
+        → (s : Cpu Registers) → Holds s
+        → HasArguments s
+        → HasRoom s (pushes e free)
+        → Placed image s.registers.pc (unless_argument e (code_into e (temporary free) free))
+        → ((t : Cpu Registers)
+            → Holds t
+            → Read
+                (state_of s)
+                (state_of t)
+                e free
+                (length (unless_argument e (code_into e (temporary free) free)))
+            → Runs t)
+        → Runs s
+    operand (argument i) free few used runner s kept has room placed rest = rest s kept (record {
+      gives = ap s.registers.x (argument_field i used) ∙ has i used;
+      others = λ _ _. refl;
+      idle = λ _. refl;
+      stack = refl;
+      goes = omega;
+      memory = λ _ _. refl;
+    })
+    operand (constant n) free few used runner s kept has room placed rest =
+        runner s kept has room placed
+          λ t kept_t done. rest t kept_t (reads (constant n) free _ few refl refl done)
+    operand (binary op l r) free few used runner s kept has room placed rest =
+        runner s kept has room placed
+          λ t kept_t done. rest t kept_t (reads (binary op l r) free _ few refl refl done)
+
+    still : {s t : Cpu Registers} {e : Expression} {free size : ℕ}
+        → free ≤ 6
+        → Read (state_of s) (state_of t) e free size
+        → HasArguments s
+        → HasArguments t
+    still few read has i low = read.others i (omega only (few, low)) ∙ has i low
+
+    -- Two operands, neither on the stack, and then the operator.
+    direct : (op : Operator) (l r : Expression) (into : Register) (free after : ℕ)
+        → free ≤ 6
+        → after ≤ free
+        → Uses 8 l
+        → Uses 8 r
+        → Plain into
+        → Runner l (temporary free) free
+        → Runner r (temporary after) after
+        → ((s t : Cpu Registers) (size : ℕ)
+            → Read (state_of s) (state_of t) r after size
+            → t.registers.x (reg_field (place l (temporary free)))
+              ≡ s.registers.x (reg_field (place l (temporary free))))
+        → (s : Cpu Registers) → Holds s
+        → HasArguments s
+        → HasRoom s (max (pushes l free) (pushes r after))
+        → Placed image s.registers.pc (
+            unless_argument l (code_into l (temporary free) free)
+            ++ (unless_argument r (code_into r (temporary after) after)
+                ++ [ operate op into (place l (temporary free)) (place r (temporary after)) ]))
+        → ((t : Cpu Registers)
+            → Holds t
+            → Done
+                (state_of s)
+                (state_of t)
+                into into free
+                (apply op (value arguments l) (value arguments r))
+                (length (
+                  unless_argument l (code_into l (temporary free) free)
+                  ++ (unless_argument r (code_into r (temporary after) after)
+                      ++ [ operate op into
+                            (place l (temporary free))
+                            (place r (temporary after)) ])))
+            → Runs t)
+        → Runs s
+    direct op l r into free after few fewer used_l used_r into_plain run_l run_r keeps s kept has
+          room placed rest =
+        let left_code = unless_argument l (code_into l (temporary free) free) in
+        let right_code = unless_argument r (code_into r (temporary after) after) in
+        let a = place l (temporary free) in
+        let b = place r (temporary after) in
+        let few_after : after ≤ 6 = omega only (few, fewer) in
+        operand l free few used_l run_l s kept has
+          (omega only (room, le-max_left (pushes l free) (pushes r after)))
+          (placed_left image _ left_code _ placed)
+          λ t1 kept1 read1.
+            let at1 =
+              subst (λ p. Placed image p (right_code ++ [ operate op into a b ])) (sym read1.goes)
+                (placed_right image _ left_code _ placed) in
+            operand r after few_after used_r run_r t1 kept1 (still {s = s} {t = t1} few read1 has)
+              (omega only (room, le-max_right (pushes l free) (pushes r after), read1.stack))
+              (placed_left image _ right_code _ at1)
+              λ t2 kept2 read2.
+                let at2 =
+                  subst (λ p. Placed image p [ operate op into a b ]) (sym read2.goes)
+                    (placed_right image _ right_code _ at1) in
+                let a_plain = place_plain l (temporary free) used_l (temporary_plain free few) in
+                let b_plain =
+                  place_plain r (temporary after) used_r (temporary_plain after few_after) in
+                write t2 (operate op into a b) into
+                  (apply op (value arguments l) (value arguments r)) free
+                  (encoded_operate op into a b into_plain a_plain b_plain) into_plain kept2 at2.0
+                  at2.1 (apply_small op _ _) (quiet t2 op into a b)
+                  (computes t2 op into a b _ _ a_plain b_plain (keeps t1 t2 _ read2 ∙ read1.gives)
+                    read2.gives (value_small r))
+                  λ t3 kept3 done3. rest t3 kept3 (record {
+                    gives = done3.gives;
+                    others = λ i low other.
+                        done3.others i low other
+                        ∙ read2.others i (omega only (low, fewer))
+                        ∙ read1.others i low;
+                    stack = done3.stack ∙ read2.stack ∙ read1.stack;
+                    goes = omega only (done3.goes, read2.goes, read1.goes,
+                        length-append left_code (right_code ++ [ operate op into a b ]),
+                        length-append right_code [ operate op into a b ]);
+                    memory = λ p high.
+                        done3.memory p (omega only (high, read2.stack, read1.stack))
+                        ∙ read2.memory p (omega only (high, read1.stack))
+                        ∙ read1.memory p high;
+                  })
+
+    -- The left operand waits on the stack.
+    by_stack : (op : Operator) (l r : Expression) (into : Register)
+        → Plain into
+        → Runner l X15 0
+        → Runner r X15 0
+        → (s : Cpu Registers) → Holds s
+        → HasArguments s
+        → HasRoom s (max (pushes l 0) (suc (pushes r 0)))
+        → Placed image s.registers.pc
+            (code_into l X15 0 ++ (push ∷ (code_into r X15 0 ++ [ pop, operate op into X16 X15 ])))
+        → ((t : Cpu Registers)
+            → Holds t
+            → Done
+                (state_of s)
+                (state_of t)
+                into into 0
+                (apply op (value arguments l) (value arguments r))
+                (length (
+                  code_into l X15 0
+                  ++ (push ∷ (code_into r X15 0 ++ [ pop, operate op into X16 X15 ]))))
+            → Runs t)
+        → Runs s
+    by_stack op l r into into_plain run_l run_r s kept has room placed rest =
+        let left_code = code_into l X15 0 in
+        let right_code = code_into r X15 0 in
+        let last = [ pop, operate op into X16 X15 ] in
+        let more = le-max_right (pushes l 0) (suc (pushes r 0)) in
+        run_l s kept has (omega only (room, le-max_left (pushes l 0) (suc (pushes r 0))))
+          (placed_left image _ left_code _ placed)
+          λ t1 kept1 done1.
+            let at1 =
+              subst (λ p. Placed image p (push ∷ (right_code ++ last))) (sym done1.goes)
+                (placed_right image _ left_code _ placed) in
+            push_step frame t1 kept1 at1.0 at1.1 (omega only (room, more, done1.stack))
+              λ t2 kept2 same2 stack2 goes2 memory2 top2.
+                let at2 = subst (λ p. Placed image p (right_code ++ last)) (sym goes2) at1.2 in
+                run_r t2 kept2
+                  (λ i low.
+                    ap (λ x. x i) same2
+                    ∙ done1.others i (omega only low) (grind only low)
+                    ∙ has i low)
+                  (omega only (room, more, done1.stack, stack2))
+                  (placed_left image _ right_code _ at2)
+                  λ t3 kept3 done3.
+                    let at3 =
+                      subst (λ p. Placed image p last) (sym done3.goes)
+                        (placed_right image _ right_code _ at2) in
+                    let waiting : load 8 t3.registers.sp t3.bytes ≡ value arguments l =
+                      ap (λ p. load 8 p t3.bytes) done3.stack
+                      ∙ load_same t3.bytes t2.bytes 8 t2.registers.sp
+                          (λ k _. done3.memory (t2.registers.sp + k) omega)
+                      ∙ top2
+                      ∙ done1.gives in
+                    pop_step frame t3 (value arguments l) kept3 at3.0 at3.1
+                      (omega only (done3.stack, stack2, done1.stack, kept.below)) waiting
+                      (value_small l)
+                      λ t4 kept4 same4 stack4 goes4 memory4.
+                        let at4 =
+                          subst (λ p. Placed image p [ operate op into X16 X15 ]) (sym goes4)
+                            at3.2 in
+                        write t4 (operate op into X16 X15) into
+                          (apply op (value arguments l) (value arguments r)) 0
+                          (encoded_operate op into X16 X15 into_plain (omega, refl) (omega, refl))
+                          into_plain kept4 at4.0 at4.1 (apply_small op _ _)
+                          (quiet t4 op into X16 X15)
+                          (computes t4 op into X16 X15 _ _ (omega, refl) (omega, refl)
+                            (ap (λ x. x 16) same4) (ap (λ x. x 15) same4 ∙ done3.gives)
+                            (value_small r))
+                          λ t5 kept5 done5. rest t5 kept5 (record {
+                            gives = done5.gives;
+                            others = λ i low other.
+                                let not_15 : eqb i 15 ≡ false = grind only low in
+                                let not_16 : eqb i 16 ≡ false = grind only low in
+                                done5.others i low other
+                                ∙ ap (λ x. x i) same4
+                                ∙ ap (λ b. cond b (value arguments l) (t3.registers.x i)) not_16
+                                ∙ done3.others i low not_15
+                                ∙ ap (λ x. x i) same2
+                                ∙ done1.others i low not_15;
+                            stack =
+                                omega only (done5.stack, stack4, done3.stack, stack2, done1.stack);
+                            goes = omega only (done5.goes, goes4, done3.goes, goes2, done1.goes,
+                                length-append left_code (push ∷ (right_code ++ last)),
+                                length-append right_code last);
+                            memory = λ p high.
+                                done5.memory p
+                                  (omega only (high, stack4, done3.stack, stack2, done1.stack))
+                                ∙ ap (λ m. m p) memory4
+                                ∙ done3.memory p (omega only (high, stack2, done1.stack))
+                                ∙ memory2 p (omega only (high, done1.stack))
+                                ∙ done1.memory p high;
+                          })
+
+    left_stays : (l r : Expression) (free : ℕ)
+        → suc free ≤ 6
+        → Uses 8 l
+        → (s t : Cpu Registers) (size : ℕ)
+        → Read (state_of s) (state_of t) r (free_after l free) size
+        → t.registers.x (reg_field (place l (temporary (suc free))))
+          ≡ s.registers.x (reg_field (place l (temporary (suc free))))
+    left_stays (argument i) r free few used s t size read =
+        read.others _ (omega only (few, used, argument_field i used))
+    left_stays (constant _) r free few used s t size read =
+        read.others _ (omega only (temporary_field (suc free) few))
+    left_stays (binary _ _ _) r free few used s t size read =
+        read.others _ (omega only (temporary_field (suc free) few))
+
+    -- With one temporary, the left operand stays if one is an argument.
+    one_stays : (l r : Expression)
+        → is_computed l && is_computed r ≡ false
+        → Uses 8 l
+        → (s t : Cpu Registers) (size : ℕ) → Read (state_of s) (state_of t) r 0 size
+        → t.registers.x (reg_field (place l X15)) ≡ s.registers.x (reg_field (place l X15))
+    one_stays (argument i) r _ used s t size read =
+        read.others _ (omega only (used, argument_field i used))
+    one_stays (constant _) r one used s t size read = ap (λ x. x 15) (read.idle one)
+    one_stays (binary _ _ _) r one used s t size read = ap (λ x. x 15) (read.idle one)
+
+    after_fewer : (e : Expression) (free : ℕ) → free_after e free ≤ suc free
+    after_fewer (argument _) free = omega
+    after_fewer (constant _) free = omega
+    after_fewer (binary _ _ _) free = omega
+
+    pub code_runs : (e : Expression) (into : Register) (free : ℕ)
+        → Uses 8 e
+        → Plain into
+        → free ≤ 6
+        → Runner e into free
+    code_runs (constant n) into free _ into_plain _ =
+        λ s kept _ _ placed rest. constant_runs s into free n into_plain kept placed rest
+    code_runs (argument i) into free used into_plain _ = λ s kept has _ (fetched, near, _) rest.
+        write s (Alu Or into Zr (argument_register i)) into (arguments i) free
+          (encoded_move into (argument_register i) into_plain (argument_plain i used)) into_plain
+          kept fetched near (arguments_small i) refl
+          (rw (not_31 (argument_register i) (argument_plain i used), argument_field i used,
+              has i used, zero-bit_or (arguments i))
+            refl)
+          rest
+    code_runs (binary op l r) into zero (used_l, used_r) into_plain few =
+        split (is_computed l && is_computed r) refl (code_runs l X15 0 used_l (omega, refl) omega)
+          (code_runs r X15 0 used_r (omega, refl) omega)
+      where
+        split : (both : Bool)
+            → is_computed l && is_computed r ≡ both
+            → Runner l X15 0
+            → Runner r X15 0
+            → (s : Cpu Registers) → Holds s
+            → HasArguments s
+            → HasRoom s
+                (cond both (max (pushes l 0) (suc (pushes r 0))) (max (pushes l 0) (pushes r 0)))
+            → Placed image s.registers.pc (
+                cond both
+                  (code_into l X15 0
+                    ++ (push ∷ (code_into r X15 0 ++ [ pop, operate op into X16 X15 ])))
+                  (unless_argument l (code_into l X15 0)
+                    ++ (unless_argument r (code_into r X15 0)
+                        ++ [ operate op into (place l X15) (place r X15) ])))
+            → ((t : Cpu Registers)
+                → Holds t
+                → Done
+                    (state_of s)
+                    (state_of t)
+                    into into 0
+                    (apply op (value arguments l) (value arguments r))
+                    (length (
+                      cond both
+                        (code_into l X15 0
+                          ++ (push ∷ (code_into r X15 0 ++ [ pop, operate op into X16 X15 ])))
+                        (unless_argument l (code_into l X15 0)
+                          ++ (unless_argument r (code_into r X15 0)
+                              ++ [ operate op into (place l X15) (place r X15) ]))))
+                → Runs t)
+            → Runs s
+        split true _ run_l run_r = by_stack op l r into into_plain run_l run_r
+        split false one run_l run_r =
+            direct op l r into 0 0 omega omega used_l used_r into_plain run_l run_r
+              (one_stays l r one used_l)
+    code_runs (binary op l r) into (suc free) (used_l, used_r) into_plain few =
+        let later = free_after_few l free few in
+        direct op l r into (suc free) (free_after l free) few (after_fewer l free) used_l used_r
+          into_plain
+          (code_runs l (temporary (suc free)) (suc free) used_l (temporary_plain (suc free) few)
+            few)
+          (code_runs r (temporary (free_after l free)) (free_after l free) used_r
+            (temporary_plain (free_after l free) later) later)
+          (left_stays l r free few used_l)

@@ -180,6 +180,24 @@ def composed():
           f'{altered} altered versions rejected')
 
 
+def expressions():
+    sys.path.insert(0, str(ROOT / 'expression'))
+    from changed import CONTROLS
+
+    count = receipt('expression.txt', 'Expression ExpressionWords ExpressionRun ExpressionCorrect ExpressionSource '
+                    'ExpressionImplements ExpressionStacked ExpressionExample')
+    log = (ROOT / 'records/expression.txt').read_text().splitlines()
+    for name, _, _, refused, *_ in CONTROLS:
+        told = f"refused {', '.join(sorted(refused))}" if refused else 'accepted'
+        require(f'PASS {name}: {told}' in log, name)
+    emulated = [line for line in log if re.match(r'PASS \d+ expressions, \d+ calls: ', line)]
+    require(len(emulated) == 1 and sum(line.startswith('PASS ') for line in log) == len(CONTROLS) + 1,
+            'altered compilers')
+    altered = sum(bool(refused) for _, _, _, refused, *_ in CONTROLS)
+    print(f'WC10   {count} declarations, {emulated[0].split()[1]} expressions in an emulator, '
+          f'{altered} altered versions rejected')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
@@ -192,5 +210,6 @@ if __name__ == '__main__':
     spill = receipt('spill.txt', 'Spill SpillCases')
     print(f'WC08   {spill} declarations for a 16-byte frame, six altered programs')
     composed()
+    expressions()
     oracle()
     matrix()

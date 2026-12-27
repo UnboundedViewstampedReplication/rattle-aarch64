@@ -1,0 +1,320 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The premises can be met, for every expression: a program that has it, an
+-- image with its words, and a call for any arguments. And the words of a
+-- few expressions.
+from A64.Insn.Atomic use first
+use Darwin.Calling as C
+from Darwin.Calling use word
+from Darwin.DarwinStep use state_of
+from Darwin.Expression use
+    Expression, Uses, argument, binary, code_into, compile, constant, minus, plus, stack_slots,
+    times, value, word_for, words
+from Darwin.ExpressionCorrect use Code, HasWords, count_is, given, own_frame, uses_more
+use Darwin.ExpressionImplements
+from Darwin.ExpressionRun use Kept, Safely
+from Darwin.ExpressionSource use numbers_only, source
+use Darwin.ExpressionStacked
+from Darwin.ExpressionWords use Each, Encoded, well_formed
+from Darwin.Processor use darwin
+from Darwin.Stacked use Needs, stacked
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use encode, encode_word, pair, pair_offset
+from Rattle.a64_assembler.specs.Instructions use Instruction, Ret, X0
+from Rattle.a64_processor.specs.Registers use Registers
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleFunction.Function use Implements
+from RattleFunction.Processor use Cpu, Encoding, Image, Routine, Setting, function, plain
+from RattleInstances.Program use as_callee, no_instances
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use int as integer, u64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A program and an image for an expression
+
+abbrev pub base : ℕ
+base = 0x100000000
+
+mod _ (count : ℕ) (e : Expression) where
+  -- `fn f(a: u64, b: u64, …) -> u64 { the expression }`, as function 0.
+  abbrev pub program : Program
+  program = record {
+    declarations = record {
+      target = x86_64;
+      limits = record { max_type_depth = 0 };
+      types = λ _. none;
+      impls = λ _. none;
+      any_trait = 0;
+      thread_locals = λ _. none;
+    };
+    functions = λ id. cond (eqb id 0) (some (source count e)) none;
+    statics = [];
+    system_calls = λ _. none;
+    foreign = no_foreign_code;
+  }
+
+-- The bytes of some words, low byte first.
+abbrev pub text : List ℕ → (offset : ℕ) → Option ℕ
+text [] _ = none
+text (w ∷ _) zero = some (w % 256)
+text (w ∷ _) (suc zero) = some (w / 256 % 256)
+text (w ∷ _) (suc (suc zero)) = some (w / 65536 % 256)
+text (w ∷ _) (suc (suc (suc zero))) = some (w / 16777216 % 256)
+text (_ ∷ rest) (suc (suc (suc (suc offset)))) = text rest offset
+
+abbrev pub image : Expression → Image
+image e = record {
+  bytes = λ address. cond (leb base address) (text (words e) (address - base)) none;
+  code = range base (4 * length (words e));
+  entry = elim [ function _ _ _ ↦ some base | _ ↦ none ];
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = no_instances;
+}
+
+abbrev pub setting : (count : ℕ) → Expression → Setting
+setting count e = record {
+  program = program count e;
+  image = image e;
+  stack = range 0x16F000000 0x800000;
+  thread_pointer = 0;
+}
+
+-- ## Its words are there
+
+abbrev Small : List ℕ → Type 0
+Small [] = Unit
+Small (w ∷ rest) = (w < 2 ^ 32) × Small rest
+
+small_words : (code : List Instruction) → Each Encoded code → Small (map word_for code)
+small_words [] _ = tt
+small_words (_ ∷ rest) (one, all) = (one.small, small_words rest all)
+
+has_words : (image : Image) (ws : List ℕ) (at : ℕ)
+    → at % 4 ≡ 0
+    → Small ws
+    → ((k : ℕ) → k < 4 * length ws → in_range image.code (at + k) ≡ true)
+    → ((k : ℕ) → k < 4 * length ws → image.bytes (at + k) ≡ text ws k)
+    → HasWords image at ws
+has_words image [] at _ _ _ _ = tt
+has_words image (w ∷ rest) at aligned (small, others) inside bytes =
+    (record {
+      is_aligned = aligned;
+      first_is_code = ap (in_range image.code) omega ∙ inside 0 omega;
+      last_is_code = inside 3 omega;
+      byte0 = w % 256;
+      byte1 = w / 256 % 256;
+      byte2 = w / 65536 % 256;
+      byte3 = w / 16777216 % 256;
+      has0 = ap image.bytes omega ∙ bytes 0 omega;
+      has1 = bytes 1 omega;
+      has2 = bytes 2 omega;
+      has3 = bytes 3 omega;
+      is_word = omega only small;
+    },
+      has_words image rest (at + 4) (omega only aligned) others
+        (λ k low.
+          ap (in_range image.code) omega ∙ inside (suc (suc (suc (suc k)))) (omega only low))
+        λ k low. ap image.bytes omega ∙ bytes (suc (suc (suc (suc k)))) (omega only low))
+
+-- ## A call for any arguments
+
+pub pick_small : (numbers : List ℕ) (i x : ℕ) (is_given : Bool)
+    → ((i : ℕ) → given numbers i < 2 ^ 64)
+    → x < 2 ^ 64
+    → cond is_given (given numbers i) x < 2 ^ 64
+pick_small numbers i x true all _ = all i
+pick_small numbers i x false _ small = small
+
+-- Any registers, with the numbers for the arguments and the stack empty.
+abbrev pub calling :
+    (numbers : List ℕ) → ((i : ℕ) → given numbers i < 2 ^ 64) → Cpu Registers → Cpu Registers
+calling numbers small cpu = record cpu {
+  registers.x = λ i. cond (ltb i (length numbers)) (given numbers i) (cpu.registers.x i);
+  registers.x_small = λ i.
+      pick_small numbers i (cpu.registers.x i) (ltb i (length numbers)) small
+        (cpu.registers.x_small i);
+  registers.sp = 0x16F800000;
+  registers.sp_small = omega;
+  registers.pc = base;
+}
+
+abbrev pub called : Routine
+called = function (as_callee 0) (scalar (integer u64)) 0
+
+in_registers : (registers : Registers) (numbers : List ℕ) (first : ℕ)
+    → ((i : ℕ) → i < length numbers → registers.x (first + i) ≡ given numbers i)
+    → C.InRegisters registers first (map word numbers)
+in_registers registers [] first _ = tt
+in_registers registers (n ∷ rest) first has = (ap word (sym (ap registers.x omega ∙ has 0 omega)),
+    in_registers registers rest (suc first)
+      λ i low. ap registers.x omega ∙ has (suc i) (omega only low))
+
+same_types :
+    (numbers : List ℕ) → numbers_only (length numbers) ≡ map (λ _. integer u64) (map word numbers)
+same_types [] = refl
+same_types (_ ∷ rest) = ap (λ types. integer u64 ∷ types) (same_types rest)
+
+not_empty :
+    (code : List Instruction) (last : Instruction) → 1 ≤ length (map word_for (code ++ [ last ]))
+not_empty [] last = omega
+not_empty (_ ∷ _) last = omega
+
+-- The code is at most 256 MiB, and what it pushes fits in the 8 MiB of the
+-- stack. Nothing else is asked of the expression or its arguments.
+mod _ (e : Expression) (numbers : List ℕ) (small : (i : ℕ) → given numbers i < 2 ^ 64)
+    (few : length numbers ≤ 8) (used : Uses (length numbers) e)
+    (short : 4 * length (compile e) ≤ 2 ^ 28) where
+  pub has_code : Code (image e) base e
+  has_code = record {
+    text =
+        has_words (image e) (words e) base refl
+          (small_words (compile e) (well_formed e (uses_more e (length numbers) 8 few used)))
+          (λ k low. grind_qf only low)
+          λ k _.
+            rw ((leb-eq-true_iff base (base + k)).1 omega)
+              (ap (text (words e)) {x = base + k - base} {y = k} omega);
+    fits = omega only short;
+  }
+
+  pub passes : (encoding : Encoding) (private : ℕ → Bool) (cpu : Cpu Registers)
+      → darwin.Passes
+          (setting (length numbers) e)
+          tt encoding private called
+          (map word numbers)
+          (calling numbers small cpu)
+  passes _ _ cpu = record {
+    callee = as_callee 0;
+    direct = refl;
+    declaration = source (length numbers) e;
+    declared = refl;
+    specialized = refl;
+    parameters = same_types numbers;
+    result_type = refl;
+    address = refl;
+    aligned = refl;
+    lower = omega;
+    upper = omega only (not_empty (code_into e X0 6) Ret);
+    stack = record { lower = omega; upper = omega; aligned = refl };
+    fits = omega only (few, count_is numbers);
+    registers = in_registers (calling numbers small cpu).registers numbers 0 λ i low.
+        ap (calling numbers small cpu).registers.x {x = 0 + i} {y = i} omega
+        ∙ rw ((ltb-eq-true_iff i (length numbers)).1 low) refl;
+  }
+
+  -- So this call can run, and only to the value of the expression.
+  pub runs : (encoding : Encoding) (cpu : Cpu Registers)
+      → 16 * stack_slots e ≤ 2 ^ 23
+      → let start = calling numbers small cpu in
+        let own = in_range (range (0x16F800000 - 16 * stack_slots e) (16 * stack_slots e)) in
+        Safely
+          (image e)
+          (plain own own)
+          (λ now. Kept start (stack_slots e) (state_of now))
+          (darwin.Returns
+            (setting (length numbers) e)
+            encoding called
+            (map word numbers)
+            start
+            (word (value (given numbers) e)))
+          start
+  runs encoding cpu shallow =
+      own_frame (setting (length numbers) e) encoding (λ _. false) called numbers
+        (calling numbers small cpu) e (passes encoding (λ _. false) cpu) used has_code
+        (omega only shallow) omega
+
+  pub implemented : stack_slots e ≡ 0 → Implements darwin (setting (length numbers) e) 0
+  implemented no_pushes =
+      ExpressionImplements.implements (setting (length numbers) e) 0 (length numbers) e refl used
+        no_pushes
+        λ address at. subst (λ n. Code (image e) n e) (some-injective base address at) has_code
+
+  -- With pushes too, if a call has to have that much stack.
+  abbrev pub needs : Needs
+  needs _ = some (16 * stack_slots e)
+
+  pub implemented_with_pushes : Implements (stacked needs) (setting (length numbers) e) 0
+  implemented_with_pushes =
+      ExpressionStacked.implements (setting (length numbers) e) 0 (length numbers) e refl used
+        (16 * stack_slots e) refl omega
+        λ address at. subst (λ n. Code (image e) n e) (some-injective base address at) has_code
+
+  pub passes_with_stack : (encoding : Encoding) (private : ℕ → Bool) (cpu : Cpu Registers)
+      → 16 * stack_slots e ≤ 2 ^ 23
+      → (stacked needs).Passes
+          (setting (length numbers) e)
+          tt encoding private called
+          (map word numbers)
+          (calling numbers small cpu)
+  passes_with_stack encoding private cpu shallow =
+      (passes encoding private cpu, (16 * stack_slots e, refl, omega only shallow))
+
+-- ## The words of a few
+
+-- WC06's two functions compile to the words that it proves.
+pub sum_words : words (binary plus (argument 0) (argument 1)) ≡ [ 0x8B010000, 0xD65F03C0 ]
+unfolding encode encode_word
+sum_words = refl
+
+pub constant_words : words (constant 42) ≡ [ 0xD2800540, 0xD65F03C0 ]
+unfolding encode encode_word
+constant_words = refl
+
+-- (a + 3) * (b - a) - c * 65537
+abbrev pub mixed : Expression
+mixed =
+    binary minus
+      (binary times (binary plus (argument 0) (constant 3))
+        (binary minus (argument 1) (argument 0)))
+      (binary times (argument 2) (constant 65537))
+
+--    mov  x9, #3
+--    add  x9, x0, x9
+--    sub  x10, x1, x0
+--    mul  x9, x9, x10
+--    mov  x10, #1
+--    movk x10, #1, lsl #16
+--    mul  x10, x2, x10
+--    sub  x0, x9, x10
+--    ret
+pub mixed_words : words mixed ≡ [ 0xD2800069, 0x8B090009, 0xCB00002A, 0x9B0A7D29, 0xD280002A,
+    0xF2A0002A, 0x9B0A7C4A, 0xCB0A0120, 0xD65F03C0 ]
+unfolding encode encode_word
+mixed_words = refl
+
+pub mixed_value : value (given [ 4, 10, 1 ]) mixed ≡ 2 ^ 64 - 65495
+mixed_value = refl
+
+-- A sum of products to the right: (a * a) + ((a * a) + … (a * a)).
+abbrev pub nested : ℕ → Expression
+nested zero = binary times (argument 0) (argument 0)
+nested (suc n) = binary plus (binary times (argument 0) (argument 0)) (nested n)
+
+-- `nested n` has n + 1 products to keep at a time, in seven temporaries
+-- and on the stack.
+pub pushing :
+    (stack_slots (nested 6) ≡ 0) × (stack_slots (nested 7) ≡ 1) × (stack_slots (nested 20) ≡ 14)
+pushing = (refl, refl, refl)
+
+--    mul  x9, x0, x0             and so on, up to
+--    mul  x15, x0, x0
+--    stp  x15, xzr, [sp, #-16]!
+--    mul  x15, x0, x0
+--    ldp  x16, xzr, [sp], #16
+--    add  x15, x16, x15
+--    add  x14, x14, x15          and so on, down to
+--    add  x0, x9, x10
+--    ret
+pub nested_words : words (nested 7) ≡ [ 0x9B007C09, 0x9B007C0A, 0x9B007C0B, 0x9B007C0C, 0x9B007C0D,
+    0x9B007C0E, 0x9B007C0F, 0xA9BF7FEF, 0x9B007C0F, 0xA8C17FF0, 0x8B0F020F, 0x8B0F01CE, 0x8B0E01AD,
+    0x8B0D018C, 0x8B0C016B, 0x8B0B014A, 0x8B0A0120, 0xD65F03C0 ]
+unfolding encode encode_word pair pair_offset
+nested_words = refl

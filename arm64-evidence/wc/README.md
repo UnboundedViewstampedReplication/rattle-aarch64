@@ -1,6 +1,6 @@
 # Darwin ARM64 checks
 
-**9 of 9 requested checks passed.** Run `python3 -IB arm64-evidence/wc/status.py`
+**10 of 10 requested checks passed.** Run `python3 -IB arm64-evidence/wc/status.py`
 from the repository root to verify the recorded results and input hashes.
 This command also regenerates the WC14 declarations in memory and checks
 their hashes. The sections below explain how to rerun the actual checks.
@@ -14,6 +14,7 @@ their hashes. The sections below explain how to rerun the actual checks.
 | [WC07](max/README.md) | 89 checked declarations for the unsigned maximum of all pairs, with 15 altered branches rejected |
 | [WC08](#wc08-stack-spill) | 81 checked declarations for a 16-byte frame and every `u64`, with six altered programs that fail |
 | [WC09](compose/README.md) | 202 checked declarations for a caller and the addition in one simulation, with argument passing, return and preserved state, and 13 altered versions rejected |
+| [WC10](expression/README.md) | 191 checked declarations for a compiler of constants, sums, differences and products, correct for every expression and all arguments, with 15 altered versions rejected and 468 expressions run in an emulator |
 | [WC12](#wc12-four-way-instruction-comparison) | 34 hardware steps, 442 matching fields per model |
 | [WC14](#wc14-kernel-checks) | 535 successful checks and one expected rejection |
 

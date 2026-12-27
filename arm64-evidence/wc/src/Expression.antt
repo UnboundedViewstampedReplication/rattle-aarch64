@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A small compiler for arithmetic on `u64`: constants, up to eight
+-- arguments, and wrapping sums, differences and products, nested in any
+-- way. Its functions take their arguments in X0 to X7 and return in X0.
+--
+-- A result on the way goes to one of seven temporaries, X9 to X15. An
+-- expression that needs more of them pushes to the stack, 16 bytes each.
+from A64.Base use word_of
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use encode
+from Rattle.a64_assembler.specs.Instructions use
+    Add, Alu, Instruction, LoadPair, MovKeep, MovZero, MulAdd, Or, PostIndex, PreIndex, Register,
+    Ret, Sp, StorePair, Sub, X0, X1, X10, X11, X12, X13, X14, X15, X16, X2, X3, X4, X5, X6, X7, X9,
+    Zr
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from native.List use get_or
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+-- ## Expressions
+
+pub data Operator : Type 0 where
+  plus minus times : Operator
+
+pub data Expression : Type 0 where
+  constant : ℕ → Expression
+  argument : ℕ → Expression
+  binary : Operator → Expression → Expression → Expression
+
+-- What an operator gives for two numbers below 2^64. All three wrap.
+abbrev pub apply : Operator → (a b : ℕ) → ℕ
+apply plus a b = (a + b) % 2 ^ 64
+apply minus a b = (a + (2 ^ 64 - b)) % 2 ^ 64
+apply times a b = a * b % 2 ^ 64
+
+pub apply_small : (op : Operator) (a b : ℕ) → apply op a b < 2 ^ 64
+apply_small plus a b = omega
+apply_small minus a b = omega
+apply_small times a b = mod-lt (a * b) omega
+
+abbrev pub value : (arguments : ℕ → ℕ) → Expression → ℕ
+value arguments (constant n) = n % 2 ^ 64
+value arguments (argument i) = arguments i
+value arguments (binary op l r) = apply op (value arguments l) (value arguments r)
+
+-- Each argument that it names is one of the first `count`.
+abbrev pub Uses : (count : ℕ) → Expression → Type 0
+Uses count (constant _) = Unit
+Uses count (argument i) = i < count
+Uses count (binary _ l r) = Uses count l × Uses count r
+
+-- ## Registers
+
+abbrev pub argument_register : ℕ → Register
+argument_register i = get_or [ X0, X1, X2, X3, X4, X5, X6, X7 ] i X7
+
+-- The temporary to use while this many others are still free.
+abbrev pub temporary : (free : ℕ) → Register
+temporary free = get_or [ X15, X14, X13, X12, X11, X10, X9 ] free X9
+
+-- An argument is used from its own register, and any other value from a
+-- temporary.
+abbrev pub is_computed : Expression → Bool
+is_computed (argument _) = false
+is_computed _ = true
+
+abbrev pub place : Expression → Register → Register
+place (argument i) _ = argument_register i
+place _ into = into
+
+-- How many temporaries are free for the right operand.
+abbrev pub free_after : Expression → (free : ℕ) → ℕ
+free_after (argument _) free = suc free
+free_after _ free = free
+
+-- ## Code
+
+-- The digit of a number in base 2^16.
+abbrev pub digit : (index n : ℕ) → ℕ
+digit index n = n / 2 ^ (16 * index) % 65536
+
+abbrev pub keep : Register → (index n : ℕ) → List Instruction
+keep into index n = cond (eqb (digit index n) 0) [] [ MovKeep into (digit index n) index ]
+
+abbrev pub load_constant : Register → ℕ → List Instruction
+load_constant into n =
+    MovZero into (digit 0 n) 0 ∷ (keep into 1 n ++ (keep into 2 n ++ keep into 3 n))
+
+abbrev pub operate : Operator → (into left right : Register) → Instruction
+operate plus into left right = Alu Add into left right
+operate minus into left right = Alu Sub into left right
+operate times into left right = MulAdd into left right Zr
+
+-- stp x15, xzr, [sp, #-16]!
+abbrev pub push : Instruction
+push = StorePair PreIndex X15 Zr (record { base = Sp; offset = negsuc 15 })
+
+-- ldp x16, xzr, [sp], #16
+abbrev pub pop : Instruction
+pop = LoadPair PostIndex X16 Zr (record { base = Sp; offset = pos 16 })
+
+-- An operand that is an argument needs no code.
+abbrev pub unless_argument : Expression → List Instruction → List Instruction
+unless_argument (argument _) _ = []
+unless_argument _ code = code
+
+-- Code that leaves the value in a register, with this many temporaries
+-- free besides `temporary free`. It writes `into` only once it has read
+-- all that it needs.
+abbrev pub code_into : Expression → (into : Register) (free : ℕ) → List Instruction
+code_into (constant n) into _ = load_constant into n
+code_into (argument i) into _ = [ Alu Or into Zr (argument_register i) ]
+code_into (binary op l r) into zero =
+    cond (is_computed l && is_computed r)
+      (code_into l X15 0 ++ (push ∷ (code_into r X15 0 ++ [ pop, operate op into X16 X15 ])))
+      (unless_argument l (code_into l X15 0)
+        ++ (unless_argument r (code_into r X15 0)
+            ++ [ operate op into (place l X15) (place r X15) ]))
+code_into (binary op l r) into (suc free) =
+    unless_argument l (code_into l (temporary (suc free)) (suc free))
+    ++ (unless_argument r (code_into r (temporary (free_after l free)) (free_after l free))
+        ++ [ operate op into (place l (temporary (suc free)))
+              (place r (temporary (free_after l free))) ])
+
+-- The most values that this code has on the stack at a time.
+abbrev pub pushes : Expression → (free : ℕ) → ℕ
+pushes (constant _) _ = 0
+pushes (argument _) _ = 0
+pushes (binary _ l r) zero =
+    cond (is_computed l && is_computed r) (max (pushes l 0) (suc (pushes r 0)))
+      (max (pushes l 0) (pushes r 0))
+pushes (binary _ l r) (suc free) = max (pushes l (suc free)) (pushes r (free_after l free))
+
+-- A whole function.
+abbrev pub compile : Expression → List Instruction
+compile e = code_into e X0 6 ++ [ Ret ]
+
+abbrev pub stack_slots : Expression → ℕ
+stack_slots e = pushes e 6
+
+-- The word that Rattle's assembler gives for an instruction.
+abbrev pub word_for : Instruction → ℕ
+word_for i = word_of (encode i)
+
+abbrev pub words : Expression → List ℕ
+words e = map word_for (compile e)
