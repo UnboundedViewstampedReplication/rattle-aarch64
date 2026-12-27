@@ -42,7 +42,7 @@ def contracts():
     yield "O04", "macos/tutorial/test_relay.py"
 
 
-def run(offline, checker=None, contracts_only=False):
+def run(offline, checker=None, contracts_only=False, preview=None):
     rows = {r["id"]: r for r in status.read("evidence.tsv")}
     ids = {r["id"] for r in status.read("coverage.tsv")}
     passed, failed, runs = set(), set(), []
@@ -51,6 +51,10 @@ def run(offline, checker=None, contracts_only=False):
     if checker:
         env["RATTLE_CORE"] = str(checker.absolute())
         selected.extend(contracts())
+    if preview:
+        env["RATTLE_PREVIEW"] = str(preview.resolve(strict=True))
+        selected.append(("D02 D03 D04 D07 D08 N01 P01 P02 P03 P04 P05 P07 P09",
+                         "macos/checks/preview.py"))
     for group, script in selected:
         keys = set(group.split())
         if not keys.issubset(rows) or keys.intersection(passed | failed):
@@ -59,7 +63,8 @@ def run(offline, checker=None, contracts_only=False):
         print(f"Running {group} with {script}", flush=True)
         started = time.monotonic()
         try:
-            proc = subprocess.run(command, cwd=ROOT, env=env, timeout=360,
+            limit = 1800 if script == "macos/checks/preview.py" else 360
+            proc = subprocess.run(command, cwd=ROOT, env=env, timeout=limit,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output, code = proc.stdout, proc.returncode
         except subprocess.TimeoutExpired as exc:
@@ -74,6 +79,8 @@ def run(offline, checker=None, contracts_only=False):
                         b"PASS static ABI" not in output or b"PASS dlopen ABI" not in output)
         else:
             skipped |= not re.search(rb"Ran [1-9]\d* tests? in ", output) or b"\nOK\n" not in output
+        if script == "macos/checks/preview.py":
+            skipped |= any(f"PASS {key} ".encode() not in output for key in keys)
         ok = code == 0 and not skipped
         (passed if ok else failed).update(keys)
         print(output.decode(errors="replace").strip(), flush=True)
@@ -91,13 +98,16 @@ def main():
     parser.add_argument("--offline", action="store_true", help="omit loopback networking")
     parser.add_argument("--json", type=Path, help="write a new evidence summary outside the checkout")
     parser.add_argument("--checker", type=Path, help="include the native Boolean proof checks with this antt-core")
+    parser.add_argument("--preview", type=Path, help="replay standalone builds with the pinned preview archive")
     parser.add_argument("--contracts-only", action="store_true", help="run only the five native contract checks")
     args = parser.parse_args()
+    if args.contracts_only and args.preview:
+        parser.error("--contracts-only cannot include a preview")
     if args.contracts_only and not args.checker:
         parser.error("--contracts-only requires --checker")
     if args.json and (args.json.exists() or args.json.is_symlink()):
         parser.error("choose a new JSON path")
-    report = run(args.offline, args.checker, args.contracts_only)
+    report = run(args.offline, args.checker, args.contracts_only, args.preview)
     print(f'{len(report["passed"])}/80 passed here, '
           f'{len(report["failed_or_skipped"])} selected checks failed or skipped')
     print("Other recorded checks", *report["recorded_elsewhere"])

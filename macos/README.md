@@ -210,6 +210,11 @@ Use `--checker /path/to/antt-core` to include the five [Boolean contract
 checks](tutorial/RELAY.md) or add `--contracts-only` for just those checks.
 The checker must come from a trusted native installation.
 
+Add `--preview /path/to/rattle-arm64-macos15-preview.tar.gz` for 13
+[standalone package](package/PREVIEW.md) and compiler checks. This runs
+the installed native compiler and requires rustc for the dialect comparison.
+It does not contact Homebrew or install anything globally.
+
 Choose a new report path. Use `--offline` if local socket binding is unavailable.
 The script runs the local Mac tests, prints the output and records test groups,
 return codes, timings and digests. A missing test or detected skip fails its
