@@ -4,12 +4,16 @@
 
   holds.py PREFIX SOURCE              build both with the compiler under PREFIX, then check
   holds.py PREFIX SOURCE --controls   then check that four patched copies are refused
+  holds.py PREFIX SOURCE --objects    then name the objects that were linked, and check that a changed
+                                      one doesn't pass for them
 
 SOURCE is a .rt file or a .crates list, PREFIX an installed bootstrap compiler. The comparison is the
 one that Holds.antt states (`words_hold`, `stub_holds`, the bytes of the data); this script is a second
 writing of it, not a proof of it."""
+import hashlib
 import os
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -163,10 +167,15 @@ def check(elf, data):
     return code // 4, calls, segments
 
 
-def build(prefix, source, work):
+def installed(prefix):
     sys.path.insert(0, str(prefix / "libexec/macos/bootstrap"))
     import build as bootstrap
 
+    return bootstrap
+
+
+def build(prefix, source, work):
+    bootstrap = installed(prefix)
     out = []
     for linux, name in ((True, "image.elf"), (False, "image.s")):
         folder = work / ("linux" if linux else "mac")
@@ -176,6 +185,69 @@ def build(prefix, source, work):
         out.append(folder / name)
     bootstrap.link(out[1], work / "program")
     return out[0].read_bytes(), (work / "program").read_bytes()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def link(prefix, crate, objects, image):
+    """The compiler's link step alone, as `compile_project` runs it."""
+    libraries = installed(prefix).LIBS
+    return subprocess.run([prefix / "bin/rattle-bootstrap", "link", "--library-crates", libraries,
+                           "--crate-name", crate, "--output", image, "--unproved", *objects],
+                          capture_output=True, text=True)
+
+
+def objects_of(prefix, source, work):
+    """The object files that the image is linked from: the library's and the project's."""
+    bootstrap = installed(prefix)
+    units = bootstrap.cross.project(source)
+    libraries = [prefix / "lib" / f"{name}.object" for name in bootstrap.LIBS.split(",")]
+    return units[-1][0], libraries + [work / "linux" / f"{unit[0]}.object" for unit in units]
+
+
+def check_objects(prefix, source, work, elf, data):
+    crate, objects = objects_of(prefix, source, work)
+    for path in objects:
+        print(f"object {digest(path.read_bytes())}  {path.name}")
+    print(f"image  {digest(elf)}")
+    print(f"file   {digest(data)}")
+    again = work / "again.elf"
+    result = link(prefix, crate, objects, again)
+    if result.returncode or again.read_bytes() != elf:
+        sys.exit("error: linking these objects again doesn't give the image")
+    print("linking these objects again gave the image, byte for byte")
+
+    literal = re.search(r'"([^"\\{}]{4,})"', source.read_text())
+    own = objects[-1].read_bytes()
+    at = own.find(literal.group(1).encode()) if literal else -1
+    if at < 0:
+        sys.exit("error: the control needs a string literal in the source")
+    bad = work / "changed.object"
+    bad.write_bytes(patched(own, at, own[at] ^ 1, 1))
+    result = link(prefix, crate, objects[:-1] + [bad], work / "bad.elf")
+    if result.returncode == 0 or "is damaged" not in result.stderr:
+        sys.exit("error: the linker took an object with a changed byte")
+    print("refused: an object with a changed byte (the linker: damaged object)")
+
+    # A whole other object for the same crate, which the linker takes: one string begins otherwise.
+    other = work / "other"
+    (other / "linux").mkdir(parents=True)
+    changed = other / source.name
+    changed.write_text(source.read_text().replace(literal.group(0), '"-' + literal.group(0)[1:]))
+    installed(prefix).compile_project(prefix / "bin/rattle-bootstrap", prefix / "lib", changed,
+                                      other / "linux", other / "image.elf", linux=True)
+    result = link(prefix, crate, objects[:-1] + [other / "linux" / objects[-1].name],
+                  work / "swapped.elf")
+    if result.returncode:
+        sys.exit("error: the other object doesn't link: " + result.stderr)
+    try:
+        check((work / "swapped.elf").read_bytes(), data)
+    except ValueError as error:
+        print(f"refused: the file against the image linked with another object ({error})")
+    else:
+        sys.exit("error: accepted the image of another object")
 
 
 def patched(data, at, value, width=4):
@@ -221,12 +293,15 @@ def main():
         sys.exit(__doc__)
     prefix, source = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        elf, data = build(prefix, source, Path(folder).resolve())
-    words, calls, segments = check(elf, data)
-    print(f"holds: {words} words of code, {calls} system calls through their stubs, the data and the "
-          f"entry, in {len(data)} bytes (macOS {platform.mac_ver()[0]})")
-    if sys.argv[3:] == ["--controls"]:
-        controls(elf, data, segments)
+        work = Path(folder).resolve()
+        elf, data = build(prefix, source, work)
+        words, calls, segments = check(elf, data)
+        print(f"holds: {words} words of code, {calls} system calls through their stubs, the data and "
+              f"the entry, in {len(data)} bytes (macOS {platform.mac_ver()[0]})")
+        if sys.argv[3:] == ["--controls"]:
+            controls(elf, data, segments)
+        if sys.argv[3:] == ["--objects"]:
+            check_objects(prefix, source, work, elf, data)
 
 
 if __name__ == "__main__":

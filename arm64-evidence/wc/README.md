@@ -256,8 +256,9 @@ assembly runtime in `__TEXT` and foreign objects.
 
 ## A built Mac executable holds its linked image
 
-Apple's assembler and linker make the Mac file from the linked AArch64
-image. Nothing proves what they do, so the claim is about one file at a
+By the route of `--apple-link`, Apple's assembler and linker make the Mac
+file from the linked AArch64 image. The files that `rattle-native` writes,
+the default, are not compared yet. Nothing proves what they do, so the claim is about one file at a
 time: the file they wrote holds the image. [Holds](relax/Holds.antt)
 states the comparison and proves what it gives, in the loader model of
 [WC04](macho/README.md), for any file that the model takes. No premise
@@ -295,3 +296,24 @@ from it, and the kernel doesn't run it on the file. Only the script checks
 the program's entry, the pointer `_rat_entry`, and that no `svc` is left
 in a function; dyld's rebasing of that pointer is trusted. The host's
 runtime, its stubs' three references and libSystem are outside it.
+
+### Which objects, and which bytes
+
+`holds.py PREFIX SOURCE --objects` names by SHA-256 every object that the
+image is linked from, the image and the executable, and links the objects
+again to the same image. It reads the executable back from disk, so what a
+disk write or Apple's tools did to it is inside the comparison. By `fetched`
+and `stub_at`, its code is the image's words and, at each system call, one
+branch to a stub that returns to that call. An object with a changed byte is
+refused by the linker, and the executable doesn't pass against an image
+linked with another object.
+
+Unchecked handoffs:
+
+| Handoff | What is trusted |
+| --- | --- |
+| Source to object files | The compiler, unless the build is run with its proofs. |
+| Object files to image | The linker, which this build does not prove. Linking twice shows only that it is repeatable. |
+| Image to assembly text | [macos.rt](../../rattle/compiler/cli/src/macos.rt); its result is compared, the routine is not proved. |
+| The script's reading of the files | `holds.py`, a second writing of `Holds.antt`. |
+| The file on disk to the running process | Apple's code signature check and dyld, and the host's runtime. |
