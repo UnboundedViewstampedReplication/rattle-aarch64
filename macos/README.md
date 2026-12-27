@@ -177,6 +177,10 @@ assembly fixtures and checks rejection of a single changed instruction.
 * [Rebuild the bootstrap on a Mac](rebuild/README.md) with additional generated
   source inputs from Linux. This tests the smaller baseline compiler. It does
   not build the full CLI or its proof engine.
+* [Compare full hosted generations](hosted/GENERATIONS.md) with a trusted
+  native seed, generated inputs and a Rust host library. The comparison
+  covers 214 crates, the signed CLI and a program built by each CLI.
+  [See the measured results](hosted/generation-results.json).
 
 * [Try the WebAssembly example](web/README.md) using a small pure integer
   subset of Rust-dialect source.
