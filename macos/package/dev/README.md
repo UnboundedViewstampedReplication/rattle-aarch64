@@ -13,7 +13,7 @@ The aliases in this tap are `rattle` and `rattle-macos`. Prefer the full
 name when several taps provide Rattle. Run `brew test parasxos/tap/rattle-arm64`
 to try the examples or `brew uninstall parasxos/tap/rattle-arm64` to remove it.
 
-[Install and upgrade results](INSTALL-TEST.md) cover 0.3.0 on macOS 27.3.
+[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.3.2 on macOS 27.3.
 The deployment target is 26.0. This release has not been tested on macOS 26.
 
 The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2cd668ee17446b78d2d7be0aca1e7ccfa)
@@ -30,7 +30,7 @@ For interactive operation you need a logged-in desktop session.
 
 ## Hosted compiler
 
-[Formula 0.3.1](https://github.com/parasxos/homebrew-tap/blob/55a8a43c13f2adc52806f533122101fdf3fbd65a/Formula/rattle-arm64.rb)
+[Formula 0.3.2](https://github.com/parasxos/homebrew-tap/blob/c15f8860fa5a0c0d3efc823d4cb10d2a957d8baa/Formula/rattle-arm64.rb)
 adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/394e513e02d7b049615cc5d08c476687fab1ae51)
 in the same installation. It includes the full `rattle` CLI, matching
 library sources, 42 logic libraries and the proof driver. To try Quick
@@ -43,9 +43,11 @@ rattle-mac "$project" --quick -o ./quick --run
 ```
 
 The [proof driver](host/README.md) runs only on request with `--prove`.
-Upgrade to 0.3.1 for direct baseline emission from the verified MIR. Earlier
-versions could compile a changed imported module after the verdict.
-It can take considerable time and disk space. Read the upstream exclusions
+Version 0.3.2 reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)
+from each crate. Without proof files the driver uses the automatic tactic.
+Since 0.3.1 the driver emits directly from the verified MIR. Earlier versions
+could compile a changed imported module after the verdict.
+Proof checks can take considerable time and disk space. Read the upstream exclusions
 and the [current test record](../../evidence.tsv) before using it. A Mac
 executable is outside the MIR theorem.
 

@@ -76,3 +76,19 @@ The installed emitter matched the local build and passed strict signature
 verification. The [imported module test](host/README.md#imported-module-regression-on-apple-silicon)
 ran with the installed Python and proof driver. The signed program returned
 0 after the imported function changed to return 8. This test ran on 27.3 only.
+
+## Project proof upgrade to 0.3.2
+
+An isolated Homebrew prefix on Apple Silicon running macOS 27.3 upgraded
+from 0.3.1 using [this formula](https://github.com/parasxos/homebrew-tap/blob/c15f8860fa5a0c0d3efc823d4cb10d2a957d8baa/Formula/rattle-arm64.rb).
+Homebrew fetched the [driver archive](https://github.com/parasxos/rattle-arm64/tree/ac98ec749e32a595f522115b27f6163ac27e7e6f)
+with SHA-256 `1a9073de68bdcde0284381249fd3bc441494ee7a354e00d2cf8ff46fcbb0eeb1`.
+The installed driver files matched [the source](https://github.com/parasxos/rattle-arm64/tree/a25ec3c150e03e32bba6f7774ec5f1c1d94067da/macos/package/dev/host)
+and the emitter passed strict signature verification.
+
+The [project proof test](host/README.md#test-the-installed-project-proof-driver)
+used the package's Python, compiler and driver with a minimal test prelude.
+The program with the project specification and explicit `omega` proof passed
+the MIR verdict. The signed executable exited 0. Changing the term to `8`
+produced a diagnostic at `proofs/Lib.antt:5:32` and no executable.
+This check did not rebuild the full standard library or run on macOS 26.
