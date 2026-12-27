@@ -65,6 +65,11 @@ the compiler wrote. For all arguments and load addresses, the A64 model
 returns the right result from their real `bl` instructions within 544 bytes
 of stack.
 
+The [Darwin instruction map](arm64-evidence/darwin-subset/README.md) compares
+the 26 instructions of the ARM64 model in wcygan/rattle with the A64 model.
+Both give the same words, and the same steps under stated conditions. It
+lists the widths, flags and instructions that those 26 leave out.
+
 ## Limits
 
 The optimiser writes its instructions without a proof, and the development generator has none as a whole. For one thread and one-byte accesses the memory of the Linux model is shown to serve what ARM allows; this is not yet joined to the `cat` proof. The production proof does not cover general weakly ordered multithreaded executions. The model of Linux has 4 KiB pages only. In the part about the order of memory, the fetching of instructions is assumed, not proved. Some Linux system calls that are translated, foreign code and programs over 4 GiB are outside the proofs. This is research software. Use an isolated environment and trusted inputs.
