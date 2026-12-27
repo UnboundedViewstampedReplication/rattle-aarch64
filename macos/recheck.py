@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -34,11 +35,23 @@ def checks(offline):
     yield "I04 I06 I07 I08 I09", "macos/ffi/test.py"
 
 
-def run(offline):
+def contracts():
+    yield "N02 P06 L17", ("macos/contracts/test_contracts.py Native.test_real_kernel "
+                         "Native.test_counterexample Native.test_real_receipts Native.test_live_and_stopped")
+    yield "P08", "macos/contracts/test_build_llvm.py Native.test_publication"
+    yield "O04", "macos/tutorial/test_relay.py"
+
+
+def run(offline, checker=None, contracts_only=False):
     rows = {r["id"]: r for r in status.read("evidence.tsv")}
     ids = {r["id"] for r in status.read("coverage.tsv")}
     passed, failed, runs = set(), set(), []
-    for group, script in checks(offline):
+    env = os.environ.copy()
+    selected = [] if contracts_only else list(checks(offline))
+    if checker:
+        env["RATTLE_CORE"] = str(checker.absolute())
+        selected.extend(contracts())
+    for group, script in selected:
         keys = set(group.split())
         if not keys.issubset(rows) or keys.intersection(passed | failed):
             raise ValueError(f"review ledger mapping for {group}")
@@ -46,7 +59,7 @@ def run(offline):
         print(f"Running {group} with {script}", flush=True)
         started = time.monotonic()
         try:
-            proc = subprocess.run(command, cwd=ROOT, timeout=360,
+            proc = subprocess.run(command, cwd=ROOT, env=env, timeout=360,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output, code = proc.stdout, proc.returncode
         except subprocess.TimeoutExpired as exc:
@@ -77,10 +90,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="omit loopback networking")
     parser.add_argument("--json", type=Path, help="write a new evidence summary outside the checkout")
+    parser.add_argument("--checker", type=Path, help="include the native Boolean proof checks with this antt-core")
+    parser.add_argument("--contracts-only", action="store_true", help="run only the five native contract checks")
     args = parser.parse_args()
+    if args.contracts_only and not args.checker:
+        parser.error("--contracts-only requires --checker")
     if args.json and (args.json.exists() or args.json.is_symlink()):
         parser.error("choose a new JSON path")
-    report = run(args.offline)
+    report = run(args.offline, args.checker, args.contracts_only)
     print(f'{len(report["passed"])}/80 passed here, '
           f'{len(report["failed_or_skipped"])} selected checks failed or skipped')
     print("Other recorded checks", *report["recorded_elsewhere"])

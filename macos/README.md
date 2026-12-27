@@ -191,6 +191,10 @@ not certify a Mac program.
 python3 -B macos/recheck.py --json /tmp/rattle-checks.json
 ```
 
+Use `--checker /path/to/antt-core` to include the five [Boolean contract
+checks](tutorial/RELAY.md) or add `--contracts-only` for just those checks.
+The checker must come from a trusted native installation.
+
 Choose a new report path. Use `--offline` if local socket binding is unavailable.
 The script runs the local Mac tests, prints the output and records test groups,
 return codes, timings and digests. A missing test or detected skip fails its
