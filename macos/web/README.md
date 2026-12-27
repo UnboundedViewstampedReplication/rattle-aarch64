@@ -23,3 +23,6 @@ node macos/web/test.js
 The check compares 469 results with separately compiled Rust functions,
 including the three examples, and checks ten unsupported inputs. The
 [workflow](../../.github/workflows/wasm.yml) also runs the page in Chrome.
+
+[Watch the captioned introduction](https://parasxos.github.io/rattle-arm64/bit-loom.mp4)
+or [rebuild the walkthrough](../walkthrough/README.md).
