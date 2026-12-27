@@ -32,3 +32,17 @@ caller's frame pointer and temporarily point X29 at slot 40.
 This independent experiment checks the assembler's rejection and two
 instruction sequences on one input each. It does not run Owen's compiler,
 test its generated code or establish a proof.
+
+## Try another compiler
+
+Ask your compiler for a 64-bit store at both offsets, then inspect the linked
+instructions rather than only the assembly source. [Share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
+with:
+
+- the exact compiler revision and command;
+- the instruction words emitted for −256 and −264 bytes;
+- whether −264 is rejected or expanded into more than one instruction; and
+- the precise claim or test that covers each sequence, if there is one.
+
+Keep the implementation and proof in your own repository if you prefer. A
+result that disagrees, refuses one offset or has no proof is still useful.
