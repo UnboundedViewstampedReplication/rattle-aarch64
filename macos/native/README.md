@@ -80,6 +80,25 @@ no function by the native linker. It needs a kit with the hosted compiler,
 rustc and the Xcode command line tools. The builds are unproved, and the
 inputs finite.
 
+## Builds without C
+
+```sh
+python3 -B macos/native/noc.py "$PREFIX"
+```
+
+The project builder compiles [hello.rt](../hello.rt) with the standard library
+and links it with `rattle-native --image`, in a moved kit that has no C or
+assembly source and cannot start a compiler. `--record FILE` writes the writer
+and the SHA-256 of what it was given: the compiler's executable image, which
+came from the source and seven library objects. Without the kit's linker the
+builder says that it falls back to Apple's tools.
+
+The program still needs the Darwin runtime for its system calls. It is inside
+the linker, made from `shim.c` and `gate.s` when the kit was built, so a user
+build compiles and adds neither. Object files and mixed C or Rust builds do not
+go through this path. `--quick` and `--prove` still use Apple's tools, since
+their compiler writes assembly.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's

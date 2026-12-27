@@ -3,6 +3,8 @@
 """Build a .rt program or a .crates project using the native bootstrap CLI."""
 import argparse
 import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -82,7 +84,16 @@ def publish(artifact, output):
             os.link(copy, output)
 
 
-def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False):
+FALLBACK = "note: no kit linker here, so Apple's tools compile and link the runtime's C and assembly sources"
+
+
+def describe(writer, files):
+    """What made the program: the writer, and the SHA-256 of every file that it was given."""
+    return {"writer": writer,
+            "inputs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}}
+
+
+def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None):
     require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
@@ -107,6 +118,15 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         if native:
             image = work / "image.elf"
         compile_project(compiler, library, source, work, image, linux=native, cache=cache)
+        if record:
+            files = {"compiler": compiler, "image": image}
+            files.update({"library/" + f: library / f for f in LIB_FILES if f.endswith(".object")})
+            for name, root, _ in cross.project(source):
+                files["source/" + name] = source.parent / root
+            if native:
+                files["linker"] = linker
+            writer = "rattle-native" if native else "none" if emit_asm else "apple"
+            entry = describe(writer, files)
         if emit_asm:
             cross.check_image(image)
             artifact = image
@@ -115,10 +135,16 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
             if native:
                 run(linker, "--image", image, "-o", artifact)
             else:
+                if not apple_link:
+                    print(FALLBACK, file=sys.stderr, flush=True)
                 link(image, artifact)
         if cache:
             cache.check()
         publish(artifact, output)
+        if record:
+            with record.open("x") as out:
+                json.dump(entry, out, indent=2, sort_keys=True)
+                out.write("\n")
 
 
 def main():
@@ -130,6 +156,7 @@ def main():
     parser.add_argument("--emit-asm", action="store_true", help="stop before the Apple linker")
     parser.add_argument("--apple-link", action="store_true",
                         help="link with Apple's tools, not the kit's linker")
+    parser.add_argument("--record", type=Path, help="write the writer and its inputs to a new JSON file")
     parser.add_argument("--run", action="store_true", help="execute a trusted program after linking")
     args = parser.parse_args()
     if args.run and args.emit_asm:
@@ -139,7 +166,7 @@ def main():
         if args.cache and args.source.is_symlink():
             raise ValueError("expected a regular project file")
         build(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
-              output, args.emit_asm, args.cache, args.apple_link)
+              output, args.emit_asm, args.cache, args.apple_link, args.record and args.record.absolute())
         if args.run:
             return subprocess.run([output]).returncode
     except (OSError, ValueError, subprocess.SubprocessError) as error:
