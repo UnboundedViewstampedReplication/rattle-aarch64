@@ -32,6 +32,33 @@ class Tutorial(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             lesson.prepare(self.workspace, self.tree)
 
+    def test_standalone_and_homebrew_examples(self):
+        keg = self.tree / "Cellar/rattle-arm64/0.1.0"
+        payload = keg / "libexec"
+        (payload / "bin").mkdir(parents=True)
+        (payload / "examples").mkdir()
+        example = payload / "examples/hello.rt"
+        example.write_text("fixture")
+        for name in ("rattle-mac", "rattle-bootstrap"):
+            (payload / "bin" / name).touch()
+        (keg / "bin").mkdir()
+        for name in ("rattle-mac", "rattle-bootstrap"):
+            (keg / "bin" / name).symlink_to("../libexec/bin/" + name)
+        opt = self.tree / "opt/rattle-arm64"
+        opt.parent.mkdir()
+        opt.symlink_to(keg, target_is_directory=True)
+        for prefix in (payload, keg, opt):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(lesson.installed_example(prefix / "bin/rattle-mac",
+                                                          prefix / "bin/rattle-bootstrap"), example)
+        wrong = self.tree / "rattle-bootstrap"
+        wrong.touch()
+        with self.assertRaisesRegex(ValueError, "different installations"):
+            lesson.installed_example(opt / "bin/rattle-mac", wrong)
+        example.unlink()
+        with self.assertRaisesRegex(ValueError, "missing installed example"):
+            lesson.installed_example(opt / "bin/rattle-mac", opt / "bin/rattle-bootstrap")
+
     def test_control_changes_only_contract(self):
         lesson.check_workspace(self.workspace, self.tree)
         original = (self.workspace / "src/main.rt").read_text()

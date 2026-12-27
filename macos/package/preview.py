@@ -51,6 +51,7 @@ def write_inputs(prefix, source, output):
     for path, target in ((source / "inputs.txt", "linux-inputs.txt"),
                          (source / "SHA256SUMS", "handoff.sha256"),
                          (Path(install.__file__), "install.py"),
+                         (Path(__file__).with_name("BOTTLE.md"), "BOTTLE.md"),
                          (Path(__file__).with_name("README.md"), "README.md")):
         shutil.copyfile(path, output / target)
 

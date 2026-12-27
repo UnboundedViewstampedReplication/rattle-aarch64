@@ -35,6 +35,18 @@ def run_check(program, expected):
     print(result.stdout.decode(), end="", flush=True)
 
 
+def installed_example(launcher, compiler):
+    # Homebrew links both commands into the keg's bin directory. The launcher
+    # itself lives under libexec/bin and selects its sibling compiler.
+    command = launcher.resolve(strict=True)
+    if not compiler.samefile(command.with_name(compiler.name)):
+        raise ValueError("the launcher and compiler belong to different installations")
+    example = command.parents[1] / "examples/hello.rt"
+    if not example.is_file():
+        raise ValueError(f"missing installed example {example}")
+    return example
+
+
 def native(prefix, handoff):
     sys.path.insert(0, str(MAC / "package"))
     import install
@@ -49,10 +61,11 @@ def native(prefix, handoff):
             subprocess.run([sys.executable, "-IB", MAC / "package/install.py", archive,
                             prefix, "--sha256", digest], check=True, timeout=300)
             print("PASS offline install from local archive", flush=True)
-        install.verify_binary(prefix / install.COMPILER)
-        if handoff or (prefix / install.LAUNCHER).exists():
-            command = [prefix / install.LAUNCHER]
-            hello = prefix / "examples/hello.rt"
+        compiler, launcher = prefix / install.COMPILER, prefix / install.LAUNCHER
+        install.verify_binary(compiler)
+        if handoff or launcher.exists() or launcher.is_symlink():
+            command = [launcher]
+            hello = installed_example(launcher, compiler)
         else:
             command = [sys.executable, "-B", MAC / "bootstrap/build.py", prefix]
             hello = MAC / "hello.rt"
