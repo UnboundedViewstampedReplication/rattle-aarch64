@@ -133,7 +133,7 @@ def link(work, assembly, imports, library, method):
     shim = work / "shim.o"
     macho.compile_one(table, tab, sdk)
     macho.compile_one(RUNTIME / "gate.s", gate, sdk)
-    clang = ["xcrun", "clang", "-arch", "arm64", "-isysroot", sdk, "-mmacosx-version-min=15.0"]
+    clang = ["xcrun", "clang", "-arch", "arm64", "-isysroot", sdk, "-mmacosx-version-min=" + macho.minimum()]
     run(*clang, "-c", "-I", RUNTIME, "-O1", "-Wall", HERE / "hosted.c", "-o", shim)
     specs = [("__RIMPORT", "rx", 0), ("__RRO", "r", layout.PROGRAM),
              ("__RTEXT", "rx", layout.PROGRAM+code),
@@ -158,7 +158,7 @@ def link(work, assembly, imports, library, method):
         version = json.loads((sdk / "SDKSettings.json").read_text())["Version"]
         rt = run("xcrun", "clang", "--print-resource-dir", stdout=subprocess.PIPE, text=True)
         runtime = Path(rt.stdout.strip()) / "lib/darwin/libclang_rt.osx.a"
-        run(driver, *flavor, "-arch", "arm64", "-platform_version", "macos", "15.0", version,
+        run(driver, *flavor, "-arch", "arm64", "-platform_version", "macos", macho.minimum(), version,
             "-syslibroot", sdk, "-lSystem", "-S", "-adhoc_codesign", *flags, *common, runtime)
     else:
         raise ValueError("unexpected linker")
