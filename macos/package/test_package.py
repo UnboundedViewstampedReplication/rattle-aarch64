@@ -159,6 +159,10 @@ class PackageTests(unittest.TestCase):
             # that survive bin/brew's env -i. Then run the installed driver.
             filtered = {k: v for k, v in env.items() if not k.startswith("RATTLE_")}
             filtered["SDKROOT"] = str(work / "reset SDK")
+            headers = work / "stale headers"
+            headers.mkdir()
+            (headers / "unistd.h").write_text('#error "wrong SDK header"\n')
+            filtered["CPATH"] = str(headers)
             launch = ["/usr/bin/ruby", "-e", formula.TEST_LINKER + "exec(*ARGV)",
                       "--", prefix / install.LAUNCHER]
             report = json.loads(subprocess.check_output([*launch, "--doctor"], cwd=work,

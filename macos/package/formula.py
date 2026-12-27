@@ -16,7 +16,12 @@ TEST_LINKER = """    %w[LINKER LLD TEST_SDKROOT].each do |setting|
       key = "RATTLE_#{setting}"
       ENV[key] = ENV.fetch("HOMEBREW_#{key}") if ENV.key?("HOMEBREW_#{key}")
     end
-    ENV["SDKROOT"] = ENV.fetch("RATTLE_TEST_SDKROOT") if ENV.key?("RATTLE_TEST_SDKROOT")
+    if ENV.key?("RATTLE_TEST_SDKROOT")
+      # Stdenv also prepends its own SDK headers through CPATH. Mixing
+      # those with another SDK's libSystem breaks pipe2 and dup3 on 27.
+      ENV.delete("CPATH")
+      ENV["SDKROOT"] = ENV.fetch("RATTLE_TEST_SDKROOT")
+    end
 """
 
 TEMPLATE = '''# SPDX-License-Identifier: Apache-2.0
