@@ -116,7 +116,7 @@ def archive(repo, shims, work):
                      "resolved_lock_sha256": handoff.digest(work / "Cargo.lock")}
 
 
-def link(work, assembly, imports, library, method):
+def link(work, assembly, imports, library, method, foreign=()):
     # The only change to the stock writer's output is the entry pointer.
     code, writable = macho.distances(assembly)
     text = assembly.read_text()
@@ -145,7 +145,7 @@ def link(work, assembly, imports, library, method):
             flags += [f"-Wl,-segaddr,{name},{BASE+offset:#x}", f"-Wl,-segprot,{name},{prot},{prot}"]
         else:
             flags += ["-segprot", name, prot, prot]
-    common = ["-o", out, shim, gate, tab, obj, library, "-liconv",
+    common = ["-o", out, shim, gate, tab, obj, *foreign, *([library] if library else []), "-liconv",
               "-framework", "Security", "-framework", "CoreFoundation"]
     # Rust archives can carry DWARF even for release builds. Omit the
     # linker debug map (absolute temporary paths) before signing, while

@@ -14,6 +14,7 @@ SEGMENT = struct.Struct("<IIQQQQQQ")
 MAIN = struct.pack("<6IQ", 0xd1002033, 0xd503201f, 0x10000090, 0xf9400211,
                    0x8b110210, 0xd61f0200, 0)
 GOT = struct.pack("<3I", 0x90000010, 0xf9400210, 0xd61f0200)
+EXPORT = 24
 LIBC = {"exit", "mprotect", "pthread_create", "pthread_detach", "pthread_getspecific",
         "pthread_key_create", "pthread_self", "pthread_setspecific"}
 NAME = r"rattle_shim_[A-Za-z0-9_]+_[0-9a-f]{16}"
@@ -145,7 +146,7 @@ def veneer(name, widths):
     return lines + [f"bl _{name}", "mov sp, x29", "ldp x29, x30, [sp], #16", "ret"]
 
 
-def bridge(fixed, jumps, functions):
+def bridge(fixed, jumps, functions, exports=None):
     # rat_enter has replaced SP. Supply the libc main arguments expected by
     # table::first_code. That exact code sets x19 and follows the joined delta.
     lines = [".section __RIMPORT,__text,regular,pure_instructions", ".p2align 3",
@@ -154,11 +155,20 @@ def bridge(fixed, jumps, functions):
              f".space {TABLE-20}", "L_main:", ".byte " + ",".join(map(str, fixed[:32]))]
     at = 32
     veneers = []
-    for name, pos in jumps.items():
+    exports = exports or {}
+    slots = sorted([*((pos, name) for name, pos in jumps.items()),
+                    *((pos, name) for name, pos in exports.items())])
+    for pos, name in slots:
+        if name in exports:
+            # The joined export jump is position independent. C code calls it by name.
+            lines += [f".space {pos-at}", f".globl _{name}", f"_{name}:",
+                      ".byte " + ",".join(map(str, fixed[pos:pos+EXPORT]))]
+            at = pos + EXPORT
+            continue
         dest = name
         if name == "pthread_create":
             dest = "rat_host_spawn"
-        elif name not in LIBC:
+        elif name not in LIBC and functions is not None:
             if name not in functions:
                 raise ValueError("missing generated shim " + name)
             widths = functions[name]
