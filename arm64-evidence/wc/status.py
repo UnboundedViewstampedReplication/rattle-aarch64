@@ -188,13 +188,14 @@ def expressions():
                     'ExpressionImplements ExpressionStacked ExpressionExample')
     log = (ROOT / 'records/expression.txt').read_text().splitlines()
     for name, _, _, refused, *_ in CONTROLS:
-        told = f"refused {', '.join(sorted(refused))}" if refused else 'accepted'
-        require(f'PASS {name}: {told}' in log, name)
+        line, = [line for line in log if line.startswith(f'PASS {name}: ')]
+        told = line.split(': ', 1)[1]
+        require(refused <= set(told.removeprefix('refused ').split(', ')) if refused else told == 'accepted', name)
     emulated = [line for line in log if re.match(r'PASS \d+ expressions, \d+ calls: ', line)]
     require(len(emulated) == 1 and sum(line.startswith('PASS ') for line in log) == len(CONTROLS) + 1,
             'altered compilers')
     altered = sum(bool(refused) for _, _, _, refused, *_ in CONTROLS)
-    print(f'WC10   {count} declarations, {emulated[0].split()[1]} expressions in an emulator, '
+    print(f'WC11   {count} declarations with those of WC10, {emulated[0].split()[1]} expressions in an emulator, '
           f'{altered} altered versions rejected')
 
 

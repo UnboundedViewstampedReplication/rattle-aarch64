@@ -7,6 +7,8 @@ usage: emulate.py ANTT PROJECT    PROJECT is the folder that check.sh prepares, 
 This is a test, beside the proofs: Unicorn (QEMU's ARM64 processor) shares nothing with the model that they are about.
 The words come from AnTT, which computes `words` of Expression.antt. Needs `pip install unicorn==2.1.4`.
 """
+from collections import Counter
+import operator
 from pathlib import Path
 import random
 import re
@@ -18,7 +20,10 @@ import tempfile
 import unicorn
 from unicorn import arm64_const as a64
 
-OPERATORS = {"plus": int.__add__, "minus": int.__sub__, "times": int.__mul__}
+OPERATORS = {"plus": operator.add, "minus": operator.sub, "times": operator.mul, "and_bits": operator.and_,
+             "or_bits": operator.or_, "xor_bits": operator.xor}
+COMPARISONS = {"equal": operator.eq, "unequal": operator.ne, "less": operator.lt, "at_most": operator.le,
+               "greater": operator.gt, "at_least": operator.ge}
 CORNERS = [0, 1, 2, 65535, 65536, 2**32 - 1, 2**32, 2**48, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]
 CODE, STACK, SIZE, LEAVE = 0x100000000, 0x16F000000, 0x10000, 0x200000000
 X = [getattr(a64, f"UC_ARM64_REG_X{i}") for i in range(31)]
@@ -26,7 +31,8 @@ V = [getattr(a64, f"UC_ARM64_REG_Q{i}") for i in range(32)]
 
 
 SAMPLES = """
-from Darwin.Expression use Expression, argument, binary, constant, minus, plus, stack_slots, times, words
+from Darwin.Expression use
+    Expression, NAMES, argument, binary, choose, constant, stack_slots, words
 from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 
@@ -44,9 +50,13 @@ def number(rng):
 
 
 def expression(rng, operators):
-    """An expression with this many operators, as nested tuples."""
+    """An expression with this many operators and choices, as nested tuples."""
     if operators == 0:
         return rng.randrange(8) if rng.random() < 0.7 else ("constant", number(rng))
+    if rng.random() < 0.3:
+        cuts = sorted(rng.randrange(operators) for _ in range(3))
+        sizes = [high - low for low, high in zip([0, *cuts], [*cuts, operators - 1])]
+        return "choose", rng.choice(list(COMPARISONS)), *(expression(rng, size) for size in sizes)
     left = rng.choice([0, rng.randrange(operators), operators // 2])
     return rng.choice(list(OPERATORS)), expression(rng, left), expression(rng, operators - 1 - left)
 
@@ -58,10 +68,22 @@ def full(rng, depth):
     return rng.choice(list(OPERATORS)), full(rng, depth - 1), full(rng, depth - 1)
 
 
-def nested(rng, depth):
+def nested(rng, depth, last):
     """Products on the left of each operator, so that each waits for all that follow."""
     product = ("times", rng.randrange(8), rng.randrange(8))
-    return product if depth == 0 else (rng.choice(list(OPERATORS)), product, nested(rng, depth - 1))
+    return last if depth == 0 else (rng.choice(list(OPERATORS)), product, nested(rng, depth - 1, last))
+
+
+def choice(rng, how, depth):
+    """A choice whose comparison and arms each need this many temporaries or pushes."""
+    parts = [nested(rng, depth, expression(rng, 1)) for _ in range(4)]
+    return "choose", how, *parts
+
+
+def has_choice(e):
+    if isinstance(e, int) or e[0] == "constant":
+        return False
+    return e[0] == "choose" or has_choice(e[1]) or has_choice(e[2])
 
 
 def antt_text(e):
@@ -69,15 +91,22 @@ def antt_text(e):
         return f"argument {e}"
     if e[0] == "constant":
         return f"constant {e[1]}"
+    if e[0] == "choose":
+        return f"choose {e[1]} " + " ".join(f"({antt_text(part)})" for part in e[2:])
     return f"binary {e[0]} ({antt_text(e[1])}) ({antt_text(e[2])})"
 
 
-def value(e, arguments):
+def value(e, arguments, taken):
+    """The expression's value. `taken` counts how each comparison came out."""
     if isinstance(e, int):
         return arguments[e]
     if e[0] == "constant":
         return e[1]
-    return OPERATORS[e[0]](value(e[1], arguments), value(e[2], arguments)) % 2**64
+    if e[0] == "choose":
+        holds = COMPARISONS[e[1]](value(e[2], arguments, taken), value(e[3], arguments, taken))
+        taken[e[1], holds] += 1
+        return value(e[4 if holds else 5], arguments, taken)
+    return OPERATORS[e[0]](value(e[1], arguments, taken), value(e[2], arguments, taken)) % 2**64
 
 
 def compiled(antt, project, expressions):
@@ -87,7 +116,8 @@ def compiled(antt, project, expressions):
         folder = Path(folder)
         shutil.copytree(project / "src", folder / "src")
         shutil.copy(project / "antt-project.json", folder)
-        (folder / "src/ExpressionSamples.antt").write_text(SAMPLES.replace("ITEMS", items))
+        names = ", ".join([*OPERATORS, *COMPARISONS])
+        (folder / "src/ExpressionSamples.antt").write_text(SAMPLES.replace("ITEMS", items).replace("NAMES", names))
         with open(folder / "src/Lib.antt", "a") as lib:
             lib.write("pub mod ExpressionSamples\n")
         run = subprocess.run([antt, "nf", "--step-limit", "2000000000", "src/ExpressionSamples.antt", "samples"],
@@ -139,18 +169,26 @@ def call(words, arguments, rng):
 if __name__ == "__main__":
     antt, project = (Path(arg).resolve() for arg in sys.argv[1:3])
     rng = random.Random(10)
-    expressions = [*range(8), *(("constant", n) for n in CORNERS), *(expression(rng, n % 40) for n in range(400)),
-                   *(full(rng, depth) for depth in range(1, 10)), *(nested(rng, depth) for depth in range(1, 40))]
+    expressions = [*range(8), *(("constant", n) for n in CORNERS), *(expression(rng, n % 40) for n in range(700)),
+                   *(full(rng, depth) for depth in range(1, 10)),
+                   *(nested(rng, depth, ("times", 0, 1)) for depth in range(1, 40)),
+                   *(choice(rng, how, depth) for how in COMPARISONS for depth in range(12))]
     calls = most = pushing = 0
+    taken = Counter()
     for e, (slots, words) in zip(expressions, compiled(antt, project, expressions)):
         most, pushing = max(most, slots), pushing + (slots > 0)
         for arguments in [[rng.choice(CORNERS) for _ in range(8)] for _ in range(10)] + \
                          [[rng.randrange(2**64) for _ in range(8)] for _ in range(10)]:
             result, used = call(words, arguments, rng)
-            if result != value(e, arguments):
+            if result != value(e, arguments, taken):
                 raise SystemExit(f"{antt_text(e)} of {arguments} is {result}")
-            if used != 16 * slots:
+            # A choice may go past the arm that pushes most.
+            if used > 16 * slots or used < 16 * slots and not has_choice(e):
                 raise SystemExit(f"{antt_text(e)} uses {used} bytes of stack, not 16 * {slots}")
             calls += 1
+    arms = [taken[how, holds] for how in COMPARISONS for holds in (True, False)]
+    if not all(arms):
+        raise SystemExit(f"a comparison that always came out the same way: {taken}")
     print(f"PASS {len(expressions)} expressions, {calls} calls: as Python's integers, with registers and memory kept; "
-          f"{pushing} use the stack, up to {16 * most} bytes; Unicorn {unicorn.__version__}")
+          f"{pushing} may use the stack, up to {16 * most} bytes; each of the 6 comparisons held at least "
+          f"{min(arms[::2])} times and failed at least {min(arms[1::2])} times; Unicorn {unicorn.__version__}")
