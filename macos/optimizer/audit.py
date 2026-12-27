@@ -25,7 +25,8 @@ def audit(tree):
             if name in seen:
                 raise ValueError(f"source appears in two crate roots: {name}")
             seen.add(name)
-            hashes[name] = handoff.digest(path)
+            # inputs.files has confined the resolved target to the source tree.
+            hashes[name] = handoff.digest(path.resolve(strict=True))
         if unit["source"] not in hashes:
             raise ValueError(f"missing entrypoint for {unit['name']}")
     identity = compiler_id(units, hashes)
