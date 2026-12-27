@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise a matching native prefix and Linux handoff in disposable directories."""
 import argparse
+from contextlib import contextmanager
 import os
 import platform
 from pathlib import Path
@@ -35,6 +36,42 @@ def offline(work, archive, sha):
     print("PASS offline reinstall from same archive", flush=True)
 
 
+def stage_linker(work, driver):
+    """Keep the two rustup LLVM search locations relative to rust-lld."""
+    # The driver may itself be a symlink. Resolve dependencies relative to
+    # the real executable, but preserve argv[0] for the Darwin LLD flavor.
+    binary = driver.resolve(strict=True)
+    lib = work / "linker/lib"
+    staged = lib / "rustlib/aarch64-apple-darwin/bin" / driver.name
+    staged.parent.mkdir(parents=True)
+    shutil.copyfile(binary, staged)
+    staged.chmod(0o755)
+    with binary.open("rb") as stream:
+        if stream.read(2) == b"#!":
+            return staged
+    # Some releases link LLVM statically. Other releases load libLLVM
+    # through @rpath, with either of these two executable-relative roots.
+    libraries = subprocess.check_output(["/usr/bin/otool", "-L", binary], text=True, timeout=30)
+    for line in libraries.splitlines():
+        name = line.strip().split(" (compatibility version", 1)[0]
+        if not name.startswith("@rpath/libLLVM") or not name.endswith(".dylib"):
+            continue
+        leaf = Path(name).name
+        for relative in ("../../..", "../lib"):
+            source = binary.parent / relative / leaf
+            if not source.is_file():
+                continue
+            folder = (staged.parent / relative).resolve()
+            folder.mkdir(exist_ok=True)
+            # Materialize the final bytes under the exact load name, even
+            # for absolute symlinks or chains pointing back into HOME.
+            shutil.copyfile(source.resolve(strict=True), folder / leaf)
+            break
+        else:
+            raise ValueError(f"cannot stage {name} for {driver}")
+    return staged
+
+
 def brew_environment(work, root):
     """Select the linker before replacing PATH and HOME for disposable Homebrew."""
     linker = os.environ.get("RATTLE_LINKER") or "auto"
@@ -62,11 +99,7 @@ def brew_environment(work, root):
         driver = Path(driver).absolute()
         home = Path.home().resolve()
         if home in driver.parents or home in driver.resolve(strict=True).parents:
-            staged = work / "linker" / driver.name
-            staged.parent.mkdir()
-            shutil.copyfile(driver, staged)
-            staged.chmod(0o755)
-            driver = staged
+            driver = stage_linker(work, driver)
         env["RATTLE_LLD"] = str(driver)
         # /usr/bin/python3 can set an SDK too new for the selected LLD.
         # Homebrew also resets SDKROOT before evaluating a formula's test.
@@ -87,7 +120,28 @@ def brew_environment(work, root):
     return env
 
 
-def brew_copy(work):
+def prefix_parent():
+    # The stock build sandbox permits writes to system temporary directories.
+    # Its child refuses to start if a formula could overwrite bin/brew there.
+    home = Path.home().resolve(strict=True)
+    path = Path(os.environ.get("RUNNER_TEMP") or home).resolve(strict=True)
+    for writable in (Path("/private/tmp"), Path("/private/var/tmp"),
+                     Path("/private/var/folders"), home / "Library/Developer",
+                     home / "Library/Caches/org.swift.swiftpm"):
+        if path == writable or writable in path.parents:
+            raise ValueError(f"choose a RUNNER_TEMP outside {writable} for the isolated Homebrew prefix")
+    return path
+
+
+@contextmanager
+def installation(work):
+    # Keep the engine out of writable scratch space. Only the temporary
+    # logs, cache, linker and IPC files need the short system temp path.
+    with tempfile.TemporaryDirectory(prefix=".rattle-brew-", dir=prefix_parent()) as directory:
+        yield brew_copy(work, Path(directory) / "brew")
+
+
+def brew_copy(work, root=None):
     # Keep the host Cellar, taps, cache and configuration out of the test.
     host = shutil.which("brew")
     if not host:
@@ -96,7 +150,8 @@ def brew_copy(work):
     library = Path("Library/Homebrew")
     if not (repo / library / "vendor/portable-ruby/current/bin/ruby").is_file():
         raise ValueError("portable Ruby must already be present")
-    root = work / "brew"
+    if root is None:
+        root = work / "brew"
     brew = root / "bin/brew"
     brew.parent.mkdir(parents=True)
     (root / "Library").mkdir()
@@ -118,7 +173,11 @@ def brew_copy(work):
 
 
 def brew_lifecycle(work, archive):
-    root, brew = brew_copy(work)
+    with installation(work) as (root, brew):
+        check_versions(root, brew, archive)
+
+
+def check_versions(root, brew, archive):
     output = root / "Library/Taps/parasxos/homebrew-rattle/Formula/rattle-arm64.rb"
     for action, version in (("install", "0.1.0"), ("upgrade", "0.1.1")):
         if action == "upgrade":

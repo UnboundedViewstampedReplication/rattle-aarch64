@@ -175,6 +175,54 @@ class PackageTests(unittest.TestCase):
                            cwd=work, env=filtered, check=True, timeout=120)
             self.assertEqual(subprocess.run([app, "one"], timeout=10).returncode, 2)
 
+    def test_brew_dynamic_lld(self):
+        # The fixture calls into a dynamic library before handing the
+        # requested link over to the real LLVM driver. Cover both rustup
+        # layouts and remove the entire source toolchain before --doctor.
+        real = Path(shutil.which(lifecycle.macho.find_lld())).absolute()
+        source = """
+#include <unistd.h>
+extern int check_library(void);
+int main(int argc, char **argv) {
+    if (check_library() != 42 || argc < 2) return 98;
+    execv(REAL_DRIVER, argv);
+    return 99;
+}
+""".replace("REAL_DRIVER", json.dumps(str(real)))
+        clang = ["xcrun", "clang", "-arch", "arm64", "-x", "c", "-"]
+        for relative in ("../../..", "../lib"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory(prefix="LLVM ") as tmp:
+                work = Path(tmp).resolve()
+                home = work / "toolchain"
+                driver = home / "lib/rustlib/aarch64-apple-darwin/bin" / real.name
+                driver.parent.mkdir(parents=True)
+                library = (driver.parent / relative).resolve() / "libLLVM.dylib"
+                library.parent.mkdir(exist_ok=True)
+                target = library.with_name("libLLVM-version.dylib")
+                subprocess.run([*clang, "-dynamiclib", "-install_name", "@rpath/libLLVM.dylib",
+                                "-o", target], input=b"int check_library(void) { return 42; }",
+                               check=True, timeout=60)
+                alias = library.with_name("libLLVM-current.dylib")
+                alias.symlink_to(target)
+                library.symlink_to(alias.name)
+                subprocess.run([*clang, "-x", "none", library,
+                                "-Wl,-rpath,@executable_path/../../..",
+                                "-Wl,-rpath,@executable_path/../lib", "-o", driver],
+                               input=source, text=True, check=True, timeout=60)
+                with patch.dict(os.environ, HOME=str(home), RATTLE_LINKER="lld", RATTLE_LLD=str(driver)):
+                    env = lifecycle.brew_environment(work, work / "brew")
+                staged = Path(env["RATTLE_LLD"])
+                runtime = staged.parent / relative / library.name
+                self.assertFalse(runtime.is_symlink())
+                self.assertEqual(install.digest(runtime), install.digest(target))
+                home.rename(work / "unavailable")
+                prefix = work / "package"
+                install.install(self.archive, prefix, self.sha)
+                report = json.loads(subprocess.check_output([prefix / install.LAUNCHER, "--doctor"],
+                                                            cwd=work, env=env, timeout=90))
+                self.assertEqual(report["driver"], str(staged))
+                self.assertEqual(report["runtime_probe"], "passed")
+
     def test_brew_explicit_linker(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()

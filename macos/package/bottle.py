@@ -63,16 +63,16 @@ def check_bottle(path, version, target):
 
 
 def produce(work, archive, version, sha):
-    root, brew = lifecycle.brew_copy(work)
-    target = staging_formula(root, archive, version, sha)
-    brew("install", "--build-bottle", lifecycle.TAPPED_NAME)
-    brew("test", lifecycle.TAPPED_NAME)
-    brew("bottle", "--no-rebuild", lifecycle.TAPPED_NAME)
-    matches = list(work.glob("*.bottle*.tar.gz"))
-    if len(matches) != 1:
-        raise ValueError("expected one bottle from Homebrew")
-    check_bottle(matches[0], version, target)
-    return matches[0]
+    with lifecycle.installation(work) as (root, brew):
+        target = staging_formula(root, archive, version, sha)
+        brew("install", "--build-bottle", lifecycle.TAPPED_NAME)
+        brew("test", lifecycle.TAPPED_NAME)
+        brew("bottle", "--no-rebuild", lifecycle.TAPPED_NAME)
+        matches = list(work.glob("*.bottle*.tar.gz"))
+        if len(matches) != 1:
+            raise ValueError("expected one bottle from Homebrew")
+        check_bottle(matches[0], version, target)
+        return matches[0]
 
 
 def verify_pour(root, version, original):
@@ -94,27 +94,27 @@ def verify_pour(root, version, original):
 
 def exercise(work, path, version, original):
     # This Homebrew has no source tap or cache from the producer.
-    root, brew = lifecycle.brew_copy(work)
-    copied = work / path.name
-    shutil.copyfile(path, copied)
-    if install.digest(path) != install.digest(copied):
-        raise ValueError("bottle changed in transit")
-    if (root / TAP).exists():
-        raise ValueError("consumer must start without the producer tap")
-    brew("install", "./" + path.name)
-    if (root / TAP).exists():
-        raise ValueError("bottle unexpectedly installed the source tap")
-    payload = verify_pour(root, version, original)
-    for ext in ("rt", "crates"):
-        app = work / ("hello-" + ext)
-        subprocess.run([root / install.LAUNCHER, payload / f"examples/hello.{ext}", "-o", app],
-                       cwd=work, check=True, timeout=600, stdin=subprocess.DEVNULL)
-        lifecycle.pack.handoff.check_hello(app)
-    brew("uninstall", formula.NAME)
-    for name in (install.LAUNCHER, install.COMPILER, "Cellar/" + formula.NAME):
-        if os.path.lexists(root / name):
-            raise ValueError(f"uninstall left {name}")
-    print("PASS local Homebrew bottle install, receipt, .rt, .crates and uninstall", flush=True)
+    with lifecycle.installation(work) as (root, brew):
+        copied = work / path.name
+        shutil.copyfile(path, copied)
+        if install.digest(path) != install.digest(copied):
+            raise ValueError("bottle changed in transit")
+        if (root / TAP).exists():
+            raise ValueError("consumer must start without the producer tap")
+        brew("install", "./" + path.name)
+        if (root / TAP).exists():
+            raise ValueError("bottle unexpectedly installed the source tap")
+        payload = verify_pour(root, version, original)
+        for ext in ("rt", "crates"):
+            app = work / ("hello-" + ext)
+            subprocess.run([root / install.LAUNCHER, payload / f"examples/hello.{ext}", "-o", app],
+                           cwd=work, check=True, timeout=600, stdin=subprocess.DEVNULL)
+            lifecycle.pack.handoff.check_hello(app)
+        brew("uninstall", formula.NAME)
+        for name in (install.LAUNCHER, install.COMPILER, "Cellar/" + formula.NAME):
+            if os.path.lexists(root / name):
+                raise ValueError(f"uninstall left {name}")
+        print("PASS local Homebrew bottle install, receipt, .rt, .crates and uninstall", flush=True)
 
 
 def package(archive, version, destination):

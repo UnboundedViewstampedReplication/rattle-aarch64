@@ -6,6 +6,7 @@ import platform
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bottle
 import formula
@@ -15,6 +16,14 @@ import test_package
 
 
 class Guards(unittest.TestCase):
+    def test_isolate_engine_from_writable_temp(self):
+        for path in ("/private/tmp", "/tmp", "/private/var/tmp"):
+            with self.subTest(path=path), patch.dict(os.environ, RUNNER_TEMP=path):
+                with self.assertRaisesRegex(ValueError, "RUNNER_TEMP"):
+                    lifecycle.prefix_parent()
+        with patch.dict(os.environ, RUNNER_TEMP=str(Path.home())):
+            self.assertEqual(lifecycle.prefix_parent(), Path.home().resolve())
+
     def test_require_exact_archive_and_filename(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "test.tar.gz"

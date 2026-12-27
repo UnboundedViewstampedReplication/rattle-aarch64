@@ -114,7 +114,15 @@ tap backed by the local archive, installs version 0.1.0, runs `brew test`,
 upgrades to 0.1.1 using the same bytes, reruns the tests and removes both
 versions. This tests version selection and the linked commands without
 requiring two different compiler builds. The host Homebrew installation is
-left alone. The runner must allow Homebrew to create a local Unix socket
+left alone. The private engine is removed on exit. Its temporary parent
+defaults to `RUNNER_TEMP` on GitHub Actions and the user's home otherwise.
+Use a writable directory outside system temporary directories for this
+parent. Homebrew requires that its build sandbox block modification of
+`bin/brew`. Only scratch files, logs, the selected linker and caches use
+the short system temporary path. A dynamically linked rustup LLD needs
+the matching LLVM library next to its executable in the toolchain layout.
+
+The runner must allow Homebrew to create a local Unix socket
 and run its normal build sandbox. Homebrew may download the optional
 `formula_test` Ruby dependencies for `brew test`.
 Omit `--brew` to check offline installation and formula generation only.
