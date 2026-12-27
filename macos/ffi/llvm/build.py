@@ -82,7 +82,7 @@ def compile_inputs(source, c_source, rust_source, work):
          "-Wl,-exported_symbols_list,exports.txt", *link, "-o", lib], work)
     run(["/usr/bin/codesign", "--force", "--sign", "-", lib], work)
     run(["/usr/bin/codesign", "--verify", "--strict", lib], work)
-    run(["/usr/bin/lipo", "-verify_arch", "arm64", lib], work)
+    run(["/usr/bin/lipo", lib, "-verify_arch", "arm64"], work)
     exported, _ = run(["/usr/bin/nm", "-gUj", lib], work)
     if sorted(exported.splitlines()) != exports:
         raise ValueError(f"unexpected Mach-O exports: {exported}")

@@ -167,17 +167,17 @@ _rat_entry:
 """
         with tempfile.TemporaryDirectory() as tmp:
             binaries = []
-            for n in range(2):
-                stage = Path(tmp).resolve() / str(n)
-                stage.mkdir()
-                work = stage
+            for name in ("first", "second build"):
+                work = Path(tmp).resolve() / name
+                work.mkdir()
                 library = work / "libcontrol.a"
                 assembly = work / "control.s"
                 src = work / "control.rs"
                 assembly.write_text(guest)
                 src.write_text(RUST)
-                # Use the same relative source name in panic messages in both builds.
-                native.run("rustc", "--edition=2024", "--crate-type=staticlib",
+                # Exercise the Darwin debug map even when rustc ships a stripped
+                # standard library. Panic messages still use the same relative name.
+                native.run("rustc", "--edition=2024", "--crate-type=staticlib", "-Cdebuginfo=1",
                            src.name, "-o", library, cwd=work)
                 method = "lld" if platform.mac_ver()[0].startswith("15.") else "apple"
                 app = native.link(work, assembly, imports, library, method)
@@ -188,6 +188,10 @@ _rat_entry:
                 binaries.append(app)
             self.assertFalse(binaries[0].samefile(binaries[1]))
             self.assertEqual(native.handoff.digest(binaries[0]), native.handoff.digest(binaries[1]))
+            self.assertTrue(binaries[0].read_bytes() == binaries[1].read_bytes(),
+                            "signed files differ")
+            for app in binaries:
+                self.assertFalse(bytes(app.parent) in app.read_bytes(), "build path in signed Mach-O")
 
 
 if __name__ == "__main__":

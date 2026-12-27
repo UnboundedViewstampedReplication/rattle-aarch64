@@ -147,8 +147,11 @@ def link(work, assembly, imports, library, method):
             flags += ["-segprot", name, prot, prot]
     common = ["-o", out, shim, gate, tab, obj, library, "-liconv",
               "-framework", "Security", "-framework", "CoreFoundation"]
+    # Rust archives can carry DWARF even for release builds. Omit the
+    # linker debug map (absolute temporary paths) before signing, while
+    # keeping ordinary symbols and the complete signed output comparison.
     if method == "apple":
-        run(*clang, *flags, "-Wl,-no_compact_unwind", "-Wl,-adhoc_codesign", *common)
+        run(*clang, *flags, "-Wl,-S", "-Wl,-no_compact_unwind", "-Wl,-adhoc_codesign", *common)
     elif method == "lld":
         driver = macho.find_lld()
         flavor = ["-flavor", "darwin"] if Path(driver).name in ("rust-lld", "lld") else []
@@ -156,7 +159,7 @@ def link(work, assembly, imports, library, method):
         rt = run("xcrun", "clang", "--print-resource-dir", stdout=subprocess.PIPE, text=True)
         runtime = Path(rt.stdout.strip()) / "lib/darwin/libclang_rt.osx.a"
         run(driver, *flavor, "-arch", "arm64", "-platform_version", "macos", "15.0", version,
-            "-syslibroot", sdk, "-lSystem", "-adhoc_codesign", *flags, *common, runtime)
+            "-syslibroot", sdk, "-lSystem", "-S", "-adhoc_codesign", *flags, *common, runtime)
     else:
         raise ValueError("unexpected linker")
     segments, sections = macho.layout(out, 2)

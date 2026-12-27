@@ -89,16 +89,26 @@ br x17""")
         macho.build(self.image, self.exe)
         self.verify(self.exe)
         segments, sections = macho.layout(self.exe, 2)
-        # No mapped segment, including the linker metadata, may intersect
-        # macOS 26's ARM64 shared-cache range. Do not disable ASLR to fit.
+        # Neither the guard nor any mapped segment can intersect the
+        # ARM64 dyld region or GPU carveout on macOS 26 and 27.
+        self.assertEqual(segments["__PAGEZERO"], (0, 4 << 30, 0))
         for name, (start, size, _) in segments.items():
             if name != "__PAGEZERO":
-                self.assertGreaterEqual(start, 12 << 30, name)
+                self.assertGreaterEqual(start, 448 << 30, name)
         with self.exe.open("rb") as f:
             self.assertTrue(int.from_bytes(f.read(28)[24:28], "little") & 0x200000)  # MH_PIE
         self.assertEqual(sections["__RDATA", "__bss"][1], 0x7fff0000)
         self.assertGreater(segments["__RDATA"][1], 0x7fff0000)
         self.assertLess(self.exe.stat().st_size, 1024*1024)
+
+    def test_wrong_guard(self):
+        # Even a valid small PIE must never be treated as an unsigned
+        # large image. Reject it before changing a byte.
+        macho.build(self.image, self.exe)
+        before = self.exe.read_bytes()
+        with self.assertRaisesRegex(ValueError, "executable base"):
+            macho.sign_large(self.exe)
+        self.assertEqual(self.exe.read_bytes(), before)
 
     def test_oversized(self):
         self.image.write_text(large(1 << 31))
