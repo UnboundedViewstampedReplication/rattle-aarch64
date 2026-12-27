@@ -24,7 +24,7 @@ python3 -B words.py "$out"
 (cd "$out" && sh run.sh)
 ```
 
-[Fresh check](check.txt) covers 84 declarations with zero holes.
+[Fresh check](check.txt) covers 169 declarations with zero holes.
 [Four negative checks](negative.txt) take away either barrier or the guard,
 or switch the register controlling the guard. Each must fail type checking
 at the corresponding emitted-word equality. These are mutation checks of
@@ -50,8 +50,13 @@ The tests cannot establish that an allowed execution is impossible.
   If even one touched byte is public, legal lowering must select LDAR or
   STLR, with natural alignment and nonwrapping bounds. The
   [instruction lemmas](../atomic/README.md) cover execution and alignment
-  faults. This result needs an ownership certificate at each access. It
-  does not derive certificates for all reached states of the Linux process.
+  faults. [Schedule.safe and Schedule.ordered](src/Schedule.antt) lift
+  these facts to arbitrary finite typed interleavings within a single
+  ownership epoch. If two threads touch even one common byte, both
+  actions must emit an aligned ordered instruction, guarded comparison
+  or fenced wait. A private access or loaned buffer cannot participate.
+  This result needs an ownership certificate at each access. It does
+  not derive certificates for all reached states of the Linux process.
 * **OW29.** [Lower](src/Lower.antt) and [Bridge](src/Bridge.antt) place a
   CBZ of the expected operand immediately before CASAL. Both branches
   preserve that word and reach the comparison. Success and failure use
@@ -81,12 +86,37 @@ The tests cannot establish that an allowed execution is impossible.
   send and receive. [Example](src/Example.antt) supplies a nonempty
   witness with every premise proved.
 
-The simulation starts with a ranked finite execution satisfying those
-edge and source conditions. Natural cell numbers stand for disjoint
-whole cells. The proof assumes an indivisible projection for each public
-action and contracts a fenced service to a boundary. It does not derive
-that projection or a ranking from all executions admitted by
-`aarch64.cat`, or link it to all MIR traces. The strong acquire here is
-LDAR. RCpc loads, mixed-size overlap, unaligned fallbacks and escaped
-private frame addresses are outside this model. There is no fairness,
-termination or progress conclusion.
+## Constructing the replay without ranks
+
+The stronger result [Linear.simulate](src/Linear.antt) starts with
+an unordered list of distinct events and a decidable local edge relation.
+It ignores the rank fields used by the earlier proof.
+
+1. [DAG.sort](src/DAG.antt) takes a uniform bound on the length of a walk
+   in that finite graph. This is the acyclicity premise. It follows
+   outgoing edges until finding a sink, removes that occurrence, and
+   recurses on a strictly shorter list. The result is a permutation,
+   with every edge pointing from an earlier to a later event.
+2. [Replay.construct](src/Replay.antt) uses the local reads-from,
+   coherence and from-read relations. An initial read must precede every
+   other write to that cell. Otherwise a matching writer precedes the
+   reader and all competing writes precede that writer or follow the
+   reader. An RMW's own write is exempt. Removing a sink preserves every
+   predecessor the remaining reads need. Induction proves that replay
+   of this permutation returns each claimed value.
+3. [Linear](src/Linear.antt) derives positions in the output order.
+   Adjacent visible instructions have edges for the stated architectural
+   reasons. Chains of such steps preserve all program-order pairs.
+   The same argument excludes stale message passing without preassigned
+   ranks. [Unranked.certified](src/Unranked.antt) supplies a nonempty
+   example. Both input rank fields are zero and the replay must reorder
+   a producer and its consumer.
+
+The local graph and its edge and acyclicity premises are still inputs.
+Cell numbers denote disjoint whole cells. The proof assumes an indivisible
+projection for each public action and contracts a fenced service to a
+boundary. It does not derive that projection or acyclicity for every
+execution admitted by `aarch64.cat`, or link it to all MIR traces. The
+strong acquire here is LDAR. RCpc loads, mixed-size overlap, unaligned
+fallbacks and escaped private frame addresses are outside this model.
+There is no fairness, termination or progress conclusion.

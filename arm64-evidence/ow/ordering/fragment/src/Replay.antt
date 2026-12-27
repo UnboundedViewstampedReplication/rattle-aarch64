@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A rank-free reads-from and coherence certificate. The input list can
+-- be in any order. Acyclicity, expressed as a bound on path length,
+-- suffices to construct an order and derive every observed value.
+from OrderedFragment.DAG use
+    Arrow, Bounded, Graph, Included, Reorder, Sink, Sorted, Unique, backward,
+    count, forward, sort, unique
+from OrderedFragment.History use
+    Action, Event, In, Observes, Sequential, acquire, atomic, fence, memory,
+    missed, receive, release, send, wait_word, writes
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌, ◌∙◌
+
+abbrev pub Later : Graph → Event → Event → Type 0
+Later g reader w = (w ≡ reader) ⊎ Arrow g reader w
+
+abbrev pub Latest : Graph → Event → Event → Type 0
+Latest g src w = (w ≡ src) ⊎ Arrow g w src
+
+-- Initial reads have a from-read edge to every distinct write.
+-- Otherwise rf points from src to reader, and each other write either
+-- precedes src in coherence or follows reader. Ignore a read's own
+-- contribution to memory (successful RMW).
+abbrev pub Source : (ℕ → ℕ) → Graph → List Event → Event → ℕ → ℕ → Type 0
+Source initial g xs reader p v =
+    ((initial p ≡ v)
+      × ((w : Event) (u : ℕ) → In w xs → writes w.action p ≡ some u → Later g reader w))
+    ⊎ ((src : Event) × In src xs × (writes src.action p ≡ some v) × Arrow g src reader
+       × ((w : Event) (u : ℕ) → In w xs → writes w.action p ≡ some u
+            → Later g reader w ⊎ Latest g src w))
+
+abbrev pub Sources : (ℕ → ℕ) → Graph → List Event → Type 0
+Sources initial g xs = (e : Event) → In e xs → Observes (Source initial g xs e) e.action
+
+pub change : (a : Action) (P Q : ℕ → ℕ → Type 0)
+    → ((p v : ℕ) → P p v → Q p v) → Observes P a → Observes Q a
+change (acquire p v) _ _ translate = translate p v
+change (atomic p v _) _ _ translate = translate p v
+change (missed p v) _ _ translate = translate p v
+change (send p v) _ _ translate = translate p v
+change (wait_word p v) _ _ translate = translate p v
+change (release _ _) _ _ _ = λ _. tt
+change (receive _ _) _ _ _ = λ _. tt
+change fence _ _ _ = λ _. tt
+
+-- Dropping a sink retains every predecessor of every remaining action.
+abbrev pub Closed : Graph → List Event → List Event → Type 0
+Closed g xs ys = (e f : Event) → In e ys → In f xs → Arrow g f e → In f ys
+
+pub restrict : (initial : ℕ → ℕ) (g : Graph) (xs ys : List Event) (e : Event)
+    → Included ys xs → Closed g xs ys → In e ys
+    → (p v : ℕ) → Source initial g xs e p v → Source initial g ys e p v
+restrict initial g xs ys e sub closed node p v (inl init) =
+    inl (init.0, λ w u occ. init.1 w u (sub w occ))
+restrict initial g xs ys e sub closed node p v (inr choice) =
+    inr (choice.0, closed e choice.0 node choice.1 choice.3, choice.2, choice.3,
+         λ w u occ. choice.4 w u (sub w occ))
+
+pub transport : (initial : ℕ → ℕ) (g : Graph) (xs ys : List Event)
+    → Included ys xs → Closed g xs ys → Sources initial g xs → Sources initial g ys
+transport initial g xs ys sub closed sources e member =
+    change e.action (Source initial g xs e) (Source initial g ys e)
+      (restrict initial g xs ys e sub closed member) (sources e (sub e member))
+
+pub tail_closed : (g : Graph) (x : Event) (rest : List Event)
+    → Sink g (x ∷ rest) x → Closed g (x ∷ rest) rest
+tail_closed g x rest last e f remains (inr earlier) edge = earlier
+tail_closed g x rest last e f remains (inl same) edge =
+    absurd (last e (inr remains) (rw (← same) edge))
+
+pub unchanged : (initial : ℕ → ℕ) (past : List Event) (p : ℕ)
+    → ((w : Event) (u : ℕ) → In w past → writes w.action p ≡ some u → ⊥)
+    → memory initial past p ≡ initial p
+unchanged initial [] p no_write = refl
+unchanged initial (w ∷ rest) p no_write =
+    by_effect (writes w.action p) refl
+      (unchanged initial rest p (λ e u member. no_write e u (inr member)))
+  where
+    by_effect : (out : Option ℕ) → writes w.action p ≡ out
+        → memory initial rest p ≡ initial p → memory initial (w ∷ rest) p ≡ initial p
+    by_effect none absent ih = rw absent ih
+    by_effect (some u) wrote _ = absurd (no_write w u (inl refl) wrote)
+
+pub chosen : (initial : ℕ → ℕ) (g : Graph) (past : List Event) (p v : ℕ) (src : Event)
+    → Sorted g past → In src past → writes src.action p ≡ some v
+    → ((w : Event) (u : ℕ) → In w past → writes w.action p ≡ some u → Latest g src w)
+    → memory initial past p ≡ v
+chosen initial g [] p v src sorted missing wrote latest = absurd missing
+chosen initial g (w ∷ rest) p v src sorted member wrote latest =
+    by_effect (writes w.action p) refl (chosen initial g rest p v src sorted.1)
+  where
+    by_effect : (out : Option ℕ) → writes w.action p ≡ out
+        → (In src rest → writes src.action p ≡ some v
+            → ((e : Event) (u : ℕ) → In e rest → writes e.action p ≡ some u → Latest g src e)
+            → memory initial rest p ≡ v)
+        → memory initial (w ∷ rest) p ≡ v
+    by_effect none absent ih =
+        let later : In src rest = elim member [
+            | inl same ↦ absurd (cc only (same, wrote, absent))
+            | inr found ↦ found
+          ] in
+        rw absent (ih later wrote (λ e u found. latest e u (inr found)))
+    by_effect (some u) present _ =
+        let value : u ≡ v = elim (latest w u (inl refl) present) [
+            | inl same ↦ cc only (same, present, wrote)
+            | inr edge ↦ absurd (sorted.0 src member edge)
+          ] in rw present value
+
+pub not_later : (g : Graph) (e : Event) (past : List Event)
+    → Sink g (e ∷ past) e → (In e past → ⊥)
+    → (w : Event) → In w past → Later g e w → ⊥
+not_later g e past sink fresh w member (inl same) = fresh (rw (← same) member)
+not_later g e past sink fresh w member (inr edge) = sink w (inr member) edge
+
+pub before : (g : Graph) (e : Event) (past : List Event) (src : Event)
+    → Sink g (e ∷ past) e → In src (e ∷ past) → Arrow g src e → In src past
+before g e past src sink (inl same) arrow =
+    absurd (sink e (inl refl) (rw same at arrow))
+before g e past src sink (inr member) arrow = member
+
+pub read : (initial : ℕ → ℕ) (g : Graph) (e : Event) (past : List Event)
+    → Sorted g (e ∷ past) → Unique (e ∷ past)
+    → (p v : ℕ) → Source initial g (e ∷ past) e p v → memory initial past p ≡ v
+read initial g e past order uniq p v (inl init) =
+    unchanged initial past p
+      (λ w u member wrote. not_later g e past order.0 uniq.0 w member
+        (init.1 w u (inr member) wrote)) ∙ init.0
+read initial g e past order uniq p v (inr selected) =
+    chosen initial g past p v selected.0 order.1
+      (before g e past selected.0 order.0 selected.1 selected.3) selected.2
+      (λ w u member wrote. elim (selected.4 w u (inr member) wrote) [
+        | inl later ↦ absurd (not_later g e past order.0 uniq.0 w member later)
+        | inr latest ↦ latest
+      ])
+
+pub replay : (initial : ℕ → ℕ) (g : Graph) (ys : List Event)
+    → Sorted g ys → Unique ys → Sources initial g ys → Sequential initial ys
+replay initial g [] sorted uniq sources = tt
+replay initial g (e ∷ past) sorted uniq sources =
+    (change e.action (Source initial g (e ∷ past) e) (λ p v. memory initial past p ≡ v)
+        (read initial g e past sorted uniq) (sources e (inl refl)),
+     replay initial g past sorted.1 uniq.1
+        (transport initial g (e ∷ past) past (λ _ found. inr found)
+            (tail_closed g e past sorted.0) sources))
+
+pub construct : (initial : ℕ → ℕ) (g : Graph) (xs : List Event) (n : ℕ)
+    → Unique xs → Bounded g xs n → Sources initial g xs
+    → (ys : List Event) × Reorder xs ys × Sorted g ys × Sequential initial ys
+construct initial g xs n uniq acyclic sources =
+    let order = sort g n (count xs) xs omega acyclic in
+    let ys = order.0 in
+    let facts = transport initial g xs ys (backward xs ys order.1)
+          (λ e f member earlier edge. forward xs ys order.1 f earlier) sources in
+    (ys, order.1, order.2, replay initial g ys order.2 (unique xs ys order.1 uniq) facts)
