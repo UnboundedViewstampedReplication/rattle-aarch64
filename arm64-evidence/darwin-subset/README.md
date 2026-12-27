@@ -29,13 +29,17 @@ constructor lacks an encoder, a decoder or a step rule, in either model.
 | --- | --- |
 | [`same_word`](src/Words.antt) | For all operands in range, the Darwin encoder and the encoder of `A64` give the same word. |
 | [`same_step`](src/Steps.antt) | From the same state, the two step rules give the same registers, stack pointer, `pc`, flags and memory, if `Safe` holds. |
-| [`Examples`](src/Examples.antt) | The Darwin decoder gives back one instance of each constructor, whose fields all differ. |
+| [`darwin_round_trip`](src/RoundTrip.antt) | For all operands in range, the Darwin decoder gives the instruction back from its word. |
+| [`a64_round_trip`](src/RoundTrip.antt) | For all operands in range, so does the decoder of `A64` from the word of `A64`. |
+| [`altered`](src/RoundTrip.antt) | A 32-bit word that differs from the instruction's word in any bit does not decode to it in the Darwin model. |
 
-Both theorems cover the 26 constructors, but for `b.al`, which `A64` does not
-have. The registers have to hold numbers below 2⁶⁴ (`Words`). `Safe` asks
-nothing of 20 instructions. A load or store must not run past address
-2⁶⁴ − 1, and needs `sp` to be a multiple of 16 if that is its base. `Ldp64`
-also needs two different registers.
+`darwin_round_trip` and `altered` cover the 26 constructors. The other three
+leave out `b.al`, which `A64` does not have.
+
+For `same_step`, the registers have to hold numbers below 2⁶⁴ (`Words`).
+`Safe` asks nothing of 20 instructions. A load or store must not run past
+address 2⁶⁴ − 1, and needs `sp` to be a multiple of 16 if that is its base.
+`Ldp64` also needs two different registers.
 
 [samples.tsv](samples.tsv) runs the Darwin model on the 365 instructions that
 an Apple processor ran under Linux, recorded for the A64 model. Each
@@ -48,6 +52,31 @@ state.
 | 6 | goes on where the processor faulted on the address of a load or store |
 | 1 | keeps the top byte of the address in `x30` in `pc` after `ret`, which the processor drops. `A64` keeps it too. |
 | 322 | does not decode the word |
+
+### Round trips
+
+The word of `A64` is the one that the assembler emits: the contract of
+[`encode`](../../rattle/compiler/backend/aarch64/assembler/src/encode.rt) is
+that its bytes are those of the specification used here.
+
+- **`mul`.** `A64` decodes `mul` as `madd` with the zero register, which is
+  the same word. `mul_step` proves that both do the same. The other
+  instructions come back as they were.
+- **Across.** The Darwin decoder gives the instruction back from the word of
+  `A64`, and `A64` from the word of the Darwin encoder (`darwin_reads_ours`,
+  `ours_reads_darwin`). On every word that the Darwin model decodes, but for
+  `b.al`, `A64` gives the same instruction (`same_decoder`).
+- **One altered bit.** `movz x0, #0x1234, lsl #16` is `d2a24680`. With bit 0
+  altered, both models decode a `movz` to `x1`. With bit 30 altered, the
+  Darwin model decodes nothing and `A64` a `movn`.
+- **Altered encoders and decoders.** With `ldrb` given another opcode in the
+  Darwin encoder, the kernel refuses `darwin_round_trip`. With `movz` given
+  the opcode of `movn` in the encoder of `A64`, it refuses `a64_round_trip`.
+  [controls.py](controls.py) has these and five more.
+
+The proof of `darwin_round_trip` is that repository's own, and is checked
+again here. That of `a64_round_trip` rests on the
+[round trip of `A64`](../../rattle/compiler/backend/aarch64/model/a64/src/Proofs/RoundTrip.antt).
 
 ## What is missing
 
@@ -103,8 +132,9 @@ Neither model has access rights: memory is one flat function.
 
 ## What this does not say
 
-- That decoding undoes encoding for all operands. `Examples` has one instance
-  of each constructor.
+- That `A64` decodes no altered word to the same instruction. `altered` is
+  about the Darwin decoder, and `same_decoder` only about words that it
+  decodes.
 - That a macOS processor in macOS does the same. The samples were recorded
   under Linux.
 - Anything about the Lean model or the compiler of that repository, or about
@@ -116,13 +146,13 @@ with its own.
 ## Run it
 
 This takes a built `antt`, and GitHub for the first run, which also generates
-the model's mounts. After that it takes half a minute.
+the model's mounts. After that it takes four minutes on four cores.
 
 ```sh
 ANTT=/path/to/antt arm64-evidence/darwin-subset/check.sh
 ```
 
-[check.txt](check.txt) is its output: 130 declarations admitted and none
-refused, with no cache and no axiom, and 14 altered copies refused. `nat`,
-`char` and `string` are computed by AnTT's native extensions, as in the other
-checks here.
+[check.txt](check.txt) is its output: 159 declarations admitted and none
+refused, from an empty cache and with no axiom, and 17 altered copies
+refused. `nat`, `char` and `string` are computed by AnTT's native extensions,
+as in the other checks here.

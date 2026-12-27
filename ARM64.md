@@ -67,8 +67,10 @@ of stack.
 
 The [Darwin instruction map](arm64-evidence/darwin-subset/README.md) compares
 the 26 instructions of the ARM64 model in wcygan/rattle with the A64 model.
-Both give the same words, and the same steps under stated conditions. It
-lists the widths, flags and instructions that those 26 leave out.
+Both give the same words, and the same steps under stated conditions. In
+both, decoding an instruction's word gives the instruction back, for all
+operands. The map lists the widths, flags and instructions that those 26
+leave out.
 
 ## Limits
 
