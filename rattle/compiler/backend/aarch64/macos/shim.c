@@ -1,8 +1,9 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified for the ARM64 port to translate additional Darwin calls and errors.
 
-/* Answers the Linux system calls of one program with libSystem's. A prototype: it holds only what a
-   few test programs need, and stops with a message at any other call. No theorem covers it. */
+/* Answers the Linux system calls of one program with libSystem's. An experimental subset.
+   Other calls stop with a diagnostic. No theorem covers it. */
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -26,20 +28,11 @@ extern void rat_enter(void *sp, uint64_t entry) __attribute__((noreturn));
 #define STACK_LIMIT (64ull << 20)
 static char *stack_low;
 
-/* macOS's errno to Linux's, for the errors these calls can give. */
-static int64_t fail(void) {
-    int e = errno, l;
-    switch (e) {
-    case EPERM: case ENOENT: case EINTR: case EIO: case ENXIO: case EBADF: case ENOMEM: case EACCES:
-    case EFAULT: case EINVAL: case ENOTDIR: case EISDIR: case EFBIG: case ENOSPC: case EPIPE:
-        l = e; break;
-    case EAGAIN: l = 11; break;
-    case EDQUOT: l = 122; break;
-    case ECONNRESET: l = 104; break;
-    default: fprintf(stderr, "shim: no Linux number for errno %d\n", e); exit(125);
-    }
-    return -l;
-}
+#include "linux-error.h"
+#include "fs.h"
+#include "io.h"
+#include "net.h"
+#include "signals.h"
 
 /* What gate.s keeps of one thread. The offsets are fixed there. */
 struct frame {
@@ -149,7 +142,32 @@ void rat_linux_call(struct frame *f) {
     uint64_t *x = f->x;
     int64_t r;
     switch (x[8]) {
-    case 63: r = result(read((int)x[0], (void *)x[1], x[2])); break;
+    case 17: case 32: case 34: case 35: case 36: case 37: case 38: case 45:
+    case 46: case 48: case 49: case 50: case 52: case 53: case 56: case 57:
+    case 61: case 62: case 67: case 68: case 78: case 79: case 80: case 82:
+    case 83: case 88: case 166: case 276: case 285: case 291: case 439:
+        r = rat_fs_call(x); break;
+    case 23: case 24: case 25: case 29: case 59: case 65: case 66: case 69:
+    case 70: case 72: case 73: case 286: case 287:
+        r = rat_io_call(x); break;
+    case 198: case 199: case 200: case 201: case 202: case 203: case 204: case 205:
+    case 206: case 207: case 208: case 209: case 210: case 211: case 212: case 242:
+        r = rat_net_call(x); break;
+    case 63: r = rat_read((int)x[0], (void *)x[1], x[2]); break;
+    case 74: r = rat_signal_call(x); break;
+    case 101: r = result(nanosleep((void *)x[0], (void *)x[1])); break;
+    case 172: r = getpid(); break;
+    case 173: r = getppid(); break;
+    case 174: r = getuid(); break;
+    case 175: r = geteuid(); break;
+    case 176: r = getgid(); break;
+    case 177: r = getegid(); break;
+    case 278: { /* getrandom, including std's hash seeds */
+        if (x[2] & ~3ull) { r = -22; break; }
+        size_t n = x[1] < 256 ? x[1] : 256;
+        r = getentropy((void *)x[0], n) == 0 ? (int64_t)n : fail();
+        break;
+    }
     case 64: {
         size_t n = x[2];
 #ifdef PLANT_WRITE
@@ -173,7 +191,7 @@ void rat_linux_call(struct frame *f) {
         if (x[0] != 13) goto unknown;
         signal(SIGPIPE, SIG_IGN); r = 0; break;
     case 135: /* rt_sigprocmask with no such operation: the start code's probe of its stack */
-        if (x[0] != 3) goto unknown;
+        if (x[0] != 3) { r = rat_signal_call(x); break; }
         r = (char *)x[1] >= stack_low && (char *)x[1] < stack_low + STACK_REGION ? -22 : -14;
         break;
     case 163: /* getrlimit(RLIMIT_STACK) */
@@ -202,9 +220,6 @@ void rat_linux_call(struct frame *f) {
         if (x[2] == 4) memset((void *)x[0], 0, x[1]);
         else if (x[2] != 14 && x[2] != 15) goto unknown;
         r = 0; break;
-    case 287: /* pwritev2 at offset -1 with no flags: the report of a panic */
-        if ((int64_t)x[3] != -1 || x[5] != 0) goto unknown;
-        r = result(writev((int)x[0], (struct iovec *)x[1], (int)x[2])); break;
     default:
     unknown:
         fprintf(stderr, "shim: Linux system call %llu is not answered yet\n", x[8]);
@@ -233,9 +248,10 @@ int main(int argc, char **argv, char **envp) {
     for (int i = 0; i < envc; i++) { *w++ = (uint64_t)s; s = stpcpy(s, envp[i]) + 1; }
     *w++ = 0; *w++ = 0; *w++ = 0;
     stpcpy(s, argv[0]);
-    static struct frame first;
+    struct frame *first = calloc(1, sizeof *first);
+    if (!first) return 125;
     if (pthread_key_create(&key, free) != 0) return 125;
     rat_key_offset = 8 * (uint64_t)key;
-    adopt(&first);
+    adopt(first);
     rat_enter(sp, rat_entry);
 }

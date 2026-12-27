@@ -17,11 +17,37 @@ nothing at any `svc`.
 
 ## What runs
 
-The shim answers `read`, `write`, `pwritev2` as a report uses it, `mmap`, `mremap` (a copy), `munmap`, `madvise`, `sysinfo`,
-`getrlimit`, the start code's two signal calls, `clone` as `spawn` makes it, `futex` wait and wake, `sched_yield`,
-`clock_gettime` (real and monotonic), `exit` and `exit_group`. At any other call the program stops with its
-number and status 125. So files, processes, signals and C code don't work, nor does the compiler itself.
-`munmap` gives back only whole pages of 16 KiB, so a few KiB stay mapped at the edges of a thread's stack.
+The shim translates calls from the Linux ARM64 runtime. Supported operations include
+
+- File and directory access, metadata, links, offsets, locks and timestamps
+- Pipes, descriptor flags, vectored I/O, poll and select
+- TCP, UDP, Unix sockets and a subset of socket options
+- Signal subscriptions for the seven signals exposed by the standard library
+- Thread creation, futex wait and wake, clocks, random bytes and basic memory management
+
+Run the runtime checks from this directory on an Apple Silicon Mac with macOS 15 or
+newer, Python 3 and Xcode command line tools.
+
+```sh
+python3 test-runtime.py
+```
+
+The tests call the translation functions with Linux register values. A separate
+assembly program exercises the actual thread and synchronization gate. The network
+tests need local socket binding. Use `--offline` to skip that suite explicitly.
+Changing the deployment target tests the executable header. It does not emulate
+a different operating system.
+
+## Limits
+
+Only use trusted programs. The shim trusts guest pointers. Unknown system calls stop
+with status 125. Unsupported options can return errors. Unknown Darwin errors map
+to Linux EIO. Directory enumeration supports rewinding but no arbitrary seeks.
+Do not replace an actively enumerated descriptor with dup3. A signal subscription
+uses a kqueue and reports the signal number. It does not reproduce Linux pending
+signal or thread-directed delivery semantics. Abstract socket names and arbitrary
+ioctls are unsupported. Some descriptor flags require multiple calls on older Macs.
+Only complete 16 KiB pages are unmapped. This path does not yet host the compiler.
 
 `compare.sh` compares a program with its Linux run on 20 inputs and checks that it catches a planted fault.
 `tool.rt` is `macos.rt` as a program of its own, for that script: copy the two files into one folder and build
