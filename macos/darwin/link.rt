@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A separate Mac-only link command. Add precisely two named runtime definitions
+//! after dead code removal. No Linux call table or compiler source is changed.
+
+#![targets("aarch64-linux")]
+
+use a64_assembler::Assembler;
+use a64_assembler::Instruction::{Mov, MovZero, Ret, Syscall};
+use a64_assembler::Register::{X0, X8, X9};
+use base::{ItemId, Name};
+use cli::{disk, macos, steps};
+use limits::CompilationConfig;
+use object::{Contents, Declaration, Definition, Object, Runtime, Symbol};
+use pool::Pool;
+use std::process::ExitCode;
+
+fn routine(name: &str, operation: u16) -> Result<Definition, String> {
+    let mut asm = Assembler::new();
+    asm.emit(MovZero(X8, operation, 0));
+    // macos::assembly turns this instruction into a branch to the gate.
+    asm.emit(Syscall);
+    asm.emit(Mov(X9, X0));
+    asm.emit(Ret);
+    let code = asm.finish().map_err(|_| String::from("invalid gate stub"))?;
+    let symbol = Symbol::Runtime(Runtime::SystemCall(ItemId::root(name)));
+    let declaration = Declaration::new(symbol, Name::new(name), Vec::new());
+    Ok(Definition::new(declaration, Contents::Code(code)))
+}
+
+#[unconfined]
+fn link() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let output = args.next().ok_or_else(|| String::from("missing output"))?;
+    let limits = CompilationConfig::default();
+    let pool = Pool::new(1);
+    let mut objects = Vec::new();
+    let mut versions = Vec::new();
+    for path in args {
+        let (version, object) = disk::read_object(path.as_str(), limits, &pool)?;
+        objects.push(object);
+        versions.push(version);
+    }
+    steps::check_versions(&versions)?;
+    steps::check_needs_no_image(&objects)?;
+    let root = ItemId::root("app").child("main");
+    let kept = link_prune::prune(&objects, vec![root], &pool);
+    let mut reached = link_prune::without_pointees(&kept, &pool);
+    let definitions = vec![
+        routine("darwin_spawn", 0xf001)?,
+        routine("darwin_wait", 0xf002)?,
+    ];
+    reached.push(Object::new(definitions, Vec::new()));
+    let image = codegen::link_program(reached, "app", limits, codegen::runtime_config(), &pool)
+        .map_err(|_| String::from("Darwin program did not link"))?;
+    // The guest ELF exists only in memory. Never emit a Linux executable
+    // containing these Darwin operations.
+    let source = macos::assembly(&image.to_vec())?;
+    disk::write(output.as_str(), source.as_bytes())
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    cli::finish(link())
+}

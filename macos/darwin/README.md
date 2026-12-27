@@ -2,8 +2,9 @@
 
 The [Mac shim](../../rattle/compiler/backend/aarch64/macos/process.h) can
 start a local executable and wait for its exact process ID. This is a gate
-extension for trusted native guests on Apple Silicon. The current Rattle
-compiler cannot request it from a `.rt` file. No theorem covers these calls.
+extension for trusted native guests on Apple Silicon. The default library lacks these calls. The
+[experimental bindings](BINDINGS.md) use a separate Mac linker and a
+private standard library copy. No theorem covers these calls.
 
 ## Guest interface
 
@@ -49,7 +50,7 @@ The C test starts two copies of itself, waits in reverse order, checks exit
 guest runs `/bin/test a = b` through the gate. It succeeds only if the child
 exits 1 and a second wait returns ECHILD.
 
-## What a Rattle binding would need
+## How the stock compiler handles calls
 
 [std::process](../../rattle/library/std/src/process.rt) has no child API.
 The [Linux library](../../rattle/library/std/src/os/linux.rt) declares named
@@ -61,7 +62,5 @@ The [emitter](../../rattle/compiler/backend/aarch64/runtime/src/linux.rt) puts a
 Rattle caller. The [Mac writer](../../rattle/compiler/cli/src/macos.rt)
 replaces each `svc` with a branch through the gate.
 
-A future Darwin library needs a Mac-specific compiler binding for both
-operations, argument storage with checked lifetimes, and a child handle
-that distinguishes exit codes from signals. This experiment leaves the
-Linux call table and standard library unchanged.
+The [experimental bindings](BINDINGS.md) add two Mac routines to a separate
+link. They leave the Linux call table and the original standard library unchanged.
