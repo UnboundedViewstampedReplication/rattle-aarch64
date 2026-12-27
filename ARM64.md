@@ -6,7 +6,7 @@ This independent source preview adds a native Linux AArch64 compiler and target 
 
 There is a machine-checked proof that one ARM64 program, a copy of Unix `cat` written in Rattle, keeps its specification: whatever it writes is what it read, and it reports success only after copying everything. Apart from the tools and tables that are trusted ([below](#trusted)), it holds on two conditions: that the descriptions of the ARM64 processor and of Linux are right, and that memory is ordered as on x86-64, which is stricter than what ARM promises. The stricter of the checker's two cores has a soundness proof of its own, which is not published and which we have not checked.
 
-It does **not** say that `cat` finishes or copies anything, that it cannot crash, or that the compiler is correct: the compiler only makes `cat`'s intermediate program, and a small code generator written for this proof, computed inside the checker, writes the executable. **Nothing is proved about what `rattle build` writes.**
+It does **not** say that `cat` finishes or copies anything, that it cannot crash, or that the compiler is correct: the compiler only makes `cat`'s intermediate program, and a small code generator written for this proof, computed inside the checker, writes the executable. **Nothing is proved about what `rattle build` writes**, but for one run of [four small functions](arm64-evidence/calls/README.md).
 
 A second theorem, by [another route](rattle/compiler/backend/aarch64/proofs/cat/README.md), says more about crashes and less about the file. `meets_when_built`, applied to `cat`: any bytes for which `IsBuiltFrom` holds of `cat`'s 14 crates meet `cat`'s claim on the modelled Linux, so such a file does not panic or fault; it may stop with `SIGTRAP` for lack of stack or memory. No proof shows that a given file satisfies `IsBuiltFrom`: `proofs/cat/verify.sh` writes the file that the unproved driver computes and compares bytes.
 
@@ -54,6 +54,11 @@ to check the recorded evidence offline.
 The [launch check](arm64-evidence/launch/README.md) stops the archived
 `cat` at its first instruction on a real kernel and proves that this state
 meets the launch condition of the process theorem.
+
+The [nested calls](arm64-evidence/calls/README.md) are four functions that
+the compiler wrote. For all arguments and load addresses, the A64 model
+returns the right result from their real `bl` instructions within 544 bytes
+of stack.
 
 ## Limits
 

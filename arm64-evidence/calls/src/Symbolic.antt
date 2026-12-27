@@ -1,0 +1,306 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A symbolic run of machine code. A register or a word of the stack holds a number that is given, or
+-- an address in the stack or in the image, whose distance from the start of it is given. So one run
+-- stands for the runs from every load address and every place of the stack.
+--
+-- The run asks a list of answers how each unsigned comparison ends, and gives back what has to be
+-- true for them to be right (`Need`). Nothing here is trusted: `Runs` proves that a run of the model
+-- follows.
+
+from A64.Base use bit, wrap
+from A64.Step use decode
+from ARMCalls.Machine use Block, code_end
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Add, Address, Alu, AluImm, AluOp, Below, BitfieldInsert, Bits64, Bits8, Branch, BranchIf, BranchIfNonzero,
+    BranchLink, Condition, Divide, GreaterOrEqual, Instruction, Load, LoadPage, LoadPair, MovZero, Mul, MulOp, MulSub,
+    NotEqual, Or, PairMode, PostIndex, PreIndex, Register, Relative, RelativeOp, Ret, Set, Store, StorePair, Sub,
+    SubFlags, Width, X30, ZeroExtend
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- What is known of a word.
+pub data Val : Type 0 where
+  word : ℕ → Val   -- this number
+  stack : ℕ → Val  -- the address this far above the lowest address of the piece of the stack
+  code : ℕ → Val   -- the address this far above the load address
+  limit : Val      -- the stack's limit, which x27 holds
+  byte : ℕ → Val   -- a number whose low byte is this
+  any : Val
+
+pub data Flags : Type 0 where
+  unknown : Flags
+  compared : Val → Val → Flags  -- those of the first minus the second
+
+pub record Sym : Type 0 where
+  pub pc : ℕ  -- from the load address
+  pub sp : ℕ  -- from the lowest address of the piece of the stack
+  pub x : ℕ → Val
+  pub slot : ℕ → Val  -- the word at 8 times this from the lowest address
+  pub flags : Flags
+
+-- What has to be true of the numbers.
+pub data Need : Type 0 where
+  below : (a b : ℕ) → Bool → Need  -- whether a < b
+  at_most : (a b : ℕ) → Need       -- a ≤ b
+
+pub record Move : Type 0 where
+  pub after : Sym
+  pub needs : List Need
+  pub answers : List Bool  -- those that are left
+
+abbrev pub bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+bind none f = none
+bind (some a) f = f a
+
+-- ## Registers
+
+abbrev pub put : Register → Val → Sym → Sym
+put r v σ = record σ { x = λ other. cond (eqb other (reg_field r)) v (σ.x other) }
+
+abbrev pub look : Register → Sym → Val
+look r σ = cond (eqb (reg_field r) 31) (word 0) (σ.x (reg_field r))
+
+abbrev pub look_sp : Register → Sym → Val
+look_sp r σ = cond (eqb (reg_field r) 31) (stack σ.sp) (σ.x (reg_field r))
+
+abbrev pub set_sp : (room : ℕ) → Val → Sym → Option Sym
+set_sp room (stack k) σ = cond (leb k room) (some (record σ { sp = k })) none
+set_sp room _ σ = none
+
+abbrev pub put_sp : (room : ℕ) → Register → Val → Sym → Option Sym
+put_sp room r v σ = cond (eqb (reg_field r) 31) (set_sp room v σ) (some (put r v σ))
+
+-- ## Going on
+
+abbrev pub go : ℕ → Sym → List Need → List Bool → Option Move
+go k σ needs answers =
+    cond (ltb k code_end && eqb (k % 4) 0)
+      (some (record { after = record σ { pc = k }; needs = needs; answers = answers }))
+      none
+
+abbrev pub next : Sym → List Need → List Bool → Option Move
+next σ = go (σ.pc + 4) σ
+
+-- Where a distance from here goes.
+abbrev pub far : ℕ → Sym → ℕ
+far d σ = cond (ltb d (2 ^ 31)) (σ.pc + d) (σ.pc - (2 ^ 32 - d))
+
+-- A distance back that starts at this address or above.
+abbrev pub is_near : ℕ → Sym → Bool
+is_near d σ = ltb d (2 ^ 31) || (leb (2 ^ 32 - d) σ.pc && ltb d (2 ^ 32))
+
+abbrev pub jump_by : ℕ → Sym → List Need → List Bool → Option Move
+jump_by d σ needs answers = cond (is_near d σ) (go (far d σ) σ needs answers) none
+
+abbrev pub branch : Bool → ℕ → Sym → List Bool → Option Move
+branch taken d σ answers = cond taken (jump_by d σ [] answers) (next σ [] answers)
+
+-- ## Arithmetic
+
+abbrev pub plus : (room : ℕ) → Val → ℕ → Option Val
+plus room (stack k) n = cond (leb (k + n) room) (some (stack (k + n))) none
+plus room any n = some any
+plus room _ n = none
+
+abbrev pub minus : (room : ℕ) → Val → ℕ → Option Val
+minus room (stack k) n = cond (leb n k && leb k room) (some (stack (k - n))) none
+minus room _ n = none
+
+abbrev pub compare : Val → Val → Sym → Sym
+compare a b σ = record σ { flags = compared a b }
+
+abbrev pub take : Register → (a b : Val) → Sym → List Bool → Option Move
+take d (word a) (word b) σ answers =
+    next (put d (word (a - b)) (compare (word a) (word b) σ)) [ at_most b a ] answers
+take d _ _ σ answers = none
+
+abbrev pub alu : AluOp → (d n m : Register) → Sym → List Bool → Option Move
+alu Or d n m σ answers = cond (eqb (reg_field n) 31) (next (put d (look m σ) σ) [] answers) none
+alu SubFlags d n m σ answers =
+    cond (eqb (reg_field d) 31)
+      (next (compare (look n σ) (look m σ) σ) [] answers)
+      (take d (look n σ) (look m σ) σ answers)
+alu _ _ _ _ σ answers = none
+
+abbrev pub alu_imm : (room : ℕ) → AluOp → (d n : Register) → ℕ → Sym → List Bool → Option Move
+alu_imm room Add d n k σ answers =
+    bind (plus room (look_sp n σ) k) λ v. bind (put_sp room d v σ) λ to. next to [] answers
+alu_imm room Sub d n k σ answers =
+    bind (minus room (look_sp n σ) k) λ v. bind (put_sp room d v σ) λ to. next to [] answers
+alu_imm room SubFlags d n k σ answers =
+    cond (eqb (reg_field d) 31) (next (compare (look_sp n σ) (word k) σ) [] answers) none
+alu_imm _ _ _ _ _ σ answers = none
+
+abbrev pub divide : Register → (a b : Val) → Sym → List Bool → Option Move
+divide d (word a) (word b) σ answers = next (put d (word (a / b)) σ) [] answers
+divide d _ _ σ answers = none
+
+abbrev pub mul : MulOp → (d n m : Register) → Sym → List Bool → Option Move
+mul Divide d n m σ answers = divide d (look n σ) (look m σ) σ answers
+mul _ _ _ _ σ answers = none
+
+-- ## Conditions
+
+-- `cset` after a comparison of two numbers, with the answer.
+abbrev pub answer : Register → Flags → Sym → List Bool → Option Move
+answer d (compared (word a) (word b)) σ (c ∷ answers) = next (put d (word (bit c)) σ) [ below a b c ] answers
+answer d _ σ _ = none
+
+abbrev pub set : Condition → Register → Sym → List Bool → Option Move
+set Below d σ answers = answer d σ.flags σ answers
+set _ _ σ answers = none
+
+-- The stack pointer against the limit, which is at the piece's lowest address or below.
+abbrev pub roomy : (room : ℕ) → Flags → Bool
+roomy room (compared (stack k) limit) = leb k room
+roomy room _ = false
+
+abbrev pub unequal : ℕ → Flags → Sym → List Bool → Option Move
+unequal d (compared (word a) (word b)) σ answers =
+    cond (ltb a (2 ^ 64) && ltb b (2 ^ 64)) (branch (not (eqb a b)) d σ answers) none
+unequal d _ σ answers = none
+
+abbrev pub branch_on : (room : ℕ) → Condition → ℕ → Sym → List Bool → Option Move
+branch_on room GreaterOrEqual d σ answers = cond (roomy room σ.flags) (branch true d σ answers) none
+branch_on room NotEqual d σ answers = unequal d σ.flags σ answers
+branch_on _ _ _ σ answers = none
+
+abbrev pub nonzero : ℕ → Val → Sym → List Bool → Option Move
+nonzero d (word a) σ answers = branch (cond (eqb a 0) false true) d σ answers
+nonzero d _ σ answers = none
+
+abbrev pub relative : (room : ℕ) → RelativeOp → ℕ → Sym → List Bool → Option Move
+relative room Branch d σ answers = jump_by d σ [] answers
+relative room BranchLink d σ answers = jump_by d (put X30 (code (σ.pc + 4)) σ) [] answers
+relative room (BranchIf c) d σ answers = branch_on room c d σ answers
+relative room (BranchIfNonzero r) d σ answers = nonzero d (look r σ) σ answers
+relative room (LoadPage r) d σ answers = next (put r any σ) [] answers
+relative _ _ _ σ answers = none
+
+abbrev pub back : Val → Sym → List Bool → Option Move
+back (code k) σ answers = go k σ [] answers
+back _ σ answers = none
+
+-- ## Bits
+
+abbrev pub insert : Register → Val → Sym → List Bool → Option Move
+insert d (word b) σ answers = cond (ltb b 256) (next (put d (byte b) σ) [] answers) none
+insert d _ σ answers = none
+
+abbrev pub low_byte : Register → Val → Sym → List Bool → Option Move
+low_byte d (byte b) σ answers = next (put d (word b) σ) [] answers
+low_byte d _ σ answers = none
+
+abbrev pub extend : Width → Register → Val → Sym → List Bool → Option Move
+extend Bits8 d v σ answers = low_byte d v σ answers
+extend _ _ _ σ answers = none
+
+-- ## The stack
+
+-- An address in the stack at an offset from another, if `size` bytes from it are in the piece.
+abbrev pub offset_from : ℕ → ℤ → Option ℕ
+offset_from k (pos n) = some (k + n)
+offset_from k (negsuc n) = cond (leb (n + 1) k) (some (k - (n + 1))) none
+
+abbrev pub place : (room size : ℕ) → Val → ℤ → Option ℕ
+place room size (stack k) o =
+    bind (offset_from k o) λ at. cond (leb (at + size) room && eqb (at % 8) 0) (some at) none
+place room size _ o = none
+
+abbrev pub keep : ℕ → Val → Sym → Sym
+keep at v σ = record σ { slot = λ other. cond (eqb other (at / 8)) v (σ.slot other) }
+
+abbrev pub store : (room : ℕ) → Width → Address → Register → Sym → List Bool → Option Move
+store room Bits64 a t σ answers =
+    cond (eqb (reg_field a.base) 31) none
+      (bind (place room 8 (σ.x (reg_field a.base)) a.offset) λ at. next (keep at (look t σ) σ) [] answers)
+store _ _ _ _ σ answers = none
+
+abbrev pub load_from : (room : ℕ) → Width → Register → Address → Sym → List Bool → Option Move
+load_from room Bits64 t a σ answers =
+    cond (eqb (reg_field a.base) 31) none
+      (bind (place room 8 (σ.x (reg_field a.base)) a.offset) λ at. next (put t (σ.slot (at / 8)) σ) [] answers)
+load_from _ _ _ _ σ answers = none
+
+-- `stp t, t2, [sp, #-16]!`
+abbrev pub push : (room : ℕ) (t t2 : Register) → Sym → List Bool → Option Move
+push room t t2 σ answers =
+    cond (leb 16 σ.sp && leb σ.sp room && eqb (σ.sp % 16) 0)
+      (next (record (keep (σ.sp - 8) (look t2 σ) (keep (σ.sp - 16) (look t σ) σ)) { sp = σ.sp - 16 }) [] answers)
+      none
+
+-- `ldp t, t2, [sp], #16`
+abbrev pub pop : (room : ℕ) (t t2 : Register) → Sym → List Bool → Option Move
+pop room t t2 σ answers =
+    cond (leb (σ.sp + 16) room && eqb (σ.sp % 16) 0 && not (eqb (number t) (number t2)))
+      (next
+        (record (put t2 (σ.slot (σ.sp / 8 + 1)) (put t (σ.slot (σ.sp / 8)) σ)) { sp = σ.sp + 16 })
+        [] answers)
+      none
+
+abbrev pub is_minus_16 : ℤ → Bool
+is_minus_16 (negsuc n) = eqb n 15
+is_minus_16 (pos _) = false
+
+abbrev pub is_16 : ℤ → Bool
+is_16 (pos n) = eqb n 16
+is_16 (negsuc _) = false
+
+abbrev pub is_push : PairMode → Address → Bool
+is_push PreIndex a = eqb (number a.base) 31 && is_minus_16 a.offset
+is_push _ _ = false
+
+abbrev pub is_pop : PairMode → Address → Bool
+is_pop PostIndex a = eqb (number a.base) 31 && is_16 a.offset
+is_pop _ _ = false
+
+-- ## One instruction, and a run
+
+abbrev pub move : (room : ℕ) → Instruction → Sym → List Bool → Option Move
+move room (MovZero d n shift) σ answers =
+    cond (ltb n 65536 && ltb shift 4) (next (put d (word (wrap (n * 2 ^ (16 * shift)))) σ) [] answers) none
+move room (Alu op d n m) σ answers = alu op d n m σ answers
+move room (AluImm op d n k false) σ answers = cond (ltb k 4096) (alu_imm room op d n k σ answers) none
+move room (Mul op d n m) σ answers = mul op d n m σ answers
+move room (MulSub d n m a) σ answers = next (put d any σ) [] answers
+move room (Set c d) σ answers = set c d σ answers
+move room (BitfieldInsert d n lsb width) σ answers =
+    cond (eqb lsb 0 && eqb width 8) (insert d (look n σ) σ answers) none
+move room (ZeroExtend d n w) σ answers = extend w d (look n σ) σ answers
+move room (Store w a t) σ answers = store room w a t σ answers
+move room (Load w t a) σ answers = load_from room w t a σ answers
+move room (StorePair mode t t2 a) σ answers = cond (is_push mode a) (push room t t2 σ answers) none
+move room (LoadPair mode t t2 a) σ answers = cond (is_pop mode a) (pop room t t2 σ answers) none
+move room (Relative op d) σ answers = relative room op d σ answers
+move room Ret σ answers = back (look X30 σ) σ answers
+move _ _ σ answers = none
+
+-- The word at an address that counts from the load address.
+abbrev pub word_at : List Block → ℕ → Option ℕ
+word_at [] at = none
+word_at (block ∷ blocks) at =
+    cond (leb block.start at && eqb ((at - block.start) % 4) 0)
+      (elim (get_elem? block.words ((at - block.start) / 4)) [
+        | some w ↦ some w
+        | none ↦ word_at blocks at
+      ])
+      (word_at blocks at)
+
+abbrev pub one : (room : ℕ) → List Block → Sym → List Bool → Option Move
+one room blocks σ answers =
+    bind (word_at blocks σ.pc) λ w. bind (decode w) λ i. move room i σ answers
+
+-- This many instructions.
+abbrev pub run : (room count : ℕ) → List Block → Sym → List Bool → Option Move
+run room zero blocks σ answers = some (record { after = σ; needs = []; answers = answers })
+run room (suc count) blocks σ answers =
+    bind (one room blocks σ answers) λ m.
+    bind (run room count blocks m.after m.answers) λ rest.
+    some (record { after = rest.after; needs = m.needs ++ rest.needs; answers = rest.answers })
