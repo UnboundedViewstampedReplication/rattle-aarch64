@@ -25,7 +25,7 @@ static char *string(size_t n) {
     return start;
 }
 
-static int launch(unsigned ac, unsigned ec, size_t alen, size_t elen, int random) {
+static int launch(unsigned ac, unsigned ec, size_t alen, size_t elen, int random, int execute) {
     used = 0;
     for (unsigned i = 0; i < ac; ++i)
         args[i] = string(random ? draw(241) : alen);
@@ -37,6 +37,7 @@ static int launch(unsigned ac, unsigned ec, size_t alen, size_t elen, int random
         if (n && i % 4) v[n/2] = '=';
     }
     vars[ec] = NULL;
+    if (!execute) return 0; // Consume the same random draws in every shard.
     int fd[2];
     if (pipe(fd)) { perror("pipe"); return 1; }
     pid_t pid = fork();
@@ -76,7 +77,11 @@ static int launch(unsigned ac, unsigned ec, size_t alen, size_t elen, int random
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 4) return 2;
+    unsigned shard = argc == 4 ? strtoul(argv[2], NULL, 10) : 0;
+    unsigned shards = argc == 4 ? strtoul(argv[3], NULL, 10) : 1;
+    if (shards > 64 || shard >= shards) return 2;
+    if (shards > 1) printf("shard=%u/%u\n", shard, shards);
     unsigned runs = strtoul(argv[1], NULL, 10);
     if (!runs || runs > 100000) return 2;
     struct utsname kernel;
@@ -90,16 +95,22 @@ int main(int argc, char **argv) {
     };
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; ++i) {
         const unsigned *a = fixed[i];
-        if (launch(a[0], a[1], a[2], a[3], 0)) return 1;
+        if (launch(a[0], a[1], a[2], a[3], 0, shard == 0)) return 1;
+        if (shard) continue;
         printf("PASS argv=%u env=%u arg_len=%u env_len=%u bytes=%zu\n", a[0],a[1],a[2],a[3],used);
     }
     unsigned long long bytes = 0;
+    unsigned completed = 0;
     for (unsigned i = 0; i < runs; ++i) {
         unsigned ac = draw(64);
         unsigned ec = draw(64);
-        if (launch(ac, ec, 0, 0, 1)) { fprintf(stderr, "index=%u\n", i); return 1; }
-        bytes += used;
+        int execute = i % shards == shard;
+        if (launch(ac, ec, 0, 0, 1, execute)) { fprintf(stderr, "index=%u\n", i); return 1; }
+        if (execute) {
+            ++completed;
+            bytes += used;
+        }
     }
-    printf("PASS random_starts=%u bytes=%llu registers=x0..x30 zero aligned_sp stack_bounds auxv\n", runs, bytes);
+    printf("PASS random_starts=%u bytes=%llu registers=x0..x30 zero aligned_sp stack_bounds auxv\n", completed, bytes);
     return 0;
 }

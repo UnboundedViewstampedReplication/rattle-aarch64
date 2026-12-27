@@ -12,7 +12,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$root"
 git rev-parse HEAD | tee "$out/revision"
-git archive HEAD rattle antt/lib antt/port antt/third_party x86-model arm64-evidence/ow/theory |
+git archive HEAD rattle antt/lib antt/port antt/third_party x86-model arm64-evidence/ow/theory \
+    arm64-evidence/ow/ordering/fragment/src/{History,Order}.antt |
     tar -xf - -C "$work"
 here=$work/arm64-evidence/ow/theory
 cd "$work/rattle"
@@ -21,13 +22,14 @@ mkdir "$ANTT_CACHE_DIR"
 bash bootstrap/mounts/generate.sh >"$out/generate.log" 2>&1
 python3 compiler/backend/aarch64/model/a64-linux/generate.py ../model >>"$out/generate.log" 2>&1
 bash "$here/view.sh" >"$out/view.log" 2>&1
+bash "$here/finite.sh"
 cp "$here"/{Construct,Events}.antt bootstrap/proof/src/
 printf 'pub mod Construct\npub mod Events\n' >>bootstrap/proof/src/Lib.antt
 python3 -I bootstrap/aarch64/mini/onelib.py >>"$out/view.log" 2>&1
 args=(check --step-limit 400000000000 --memory-limit 11GiB -j "${JOBS:-7}")
 "$antt" --version | tee "$out/check.log"
-sha256sum "$antt" bootstrap/proof/src/{Construct,Events}.antt | tee -a "$out/check.log"
-for file in Construct Events; do
+sha256sum "$antt" bootstrap/proof/src/{Construct,Events,Finite,OWHistory,OWOrder}.antt | tee -a "$out/check.log"
+for file in Construct Finite Events; do
     "$antt" "${args[@]}" --no-cache "bootstrap/proof/src/$file.antt" 2>&1 | tee -a "$out/check.log"
     grep -Eq "$file.antt: [1-9][0-9]* declaration.* 0 rejected, 0 with holes" "$out/check.log"
 done

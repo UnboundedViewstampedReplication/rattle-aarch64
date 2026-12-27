@@ -75,6 +75,31 @@ bytes of strings. The seed is 20261227 on both kernels.
 * [Ubuntu 6.8.0-163, 64 KiB](results/linux65536.txt) under QEMU system
   emulation passed the first 500 randomized starts and 3,617,969 bytes.
 
+The [four-worker test](stress.sh) ran the same first 15,000 random inputs
+on both kernels with the same two static executables. Each worker advanced
+the same random stream and executed its own residue class modulo four.
+Both runs checked 114,387,410 bytes. The eleven fixed cases and all
+four groups of 3,750 had identical counts and outcomes. These launches
+overlap with the earlier runs and do not increase the unique input count.
+
+| Machine | Kernel | Pages | Receipt |
+|---|---|---:|---|
+| Apple M2 Max, hardware VM, 12 virtual CPUs | LinuxKit 7.0.14 | 4 KiB | [15,000 starts](results/stress4096.txt) |
+| QEMU 8.2.2 TCG, max profile, 4 emulated CPUs | Ubuntu 6.8.0-163 | 64 KiB | [15,000 starts](results/stress65536.txt) |
+
+For the longer test, copy `stress.sh` as `run.sh` into the output directory.
+Use a writable working directory. To repeat the comparison, set `kernel`
+to a gzip-compressed 64 KiB AArch64 Linux kernel image compatible with
+the guest runner and use an AArch64 Linux host with static BusyBox,
+QEMU system emulation and cpio.
+
+```sh
+cp arm64-evidence/ow/cases/stress.sh "$out/run.sh"
+(cd "$out" && sh ./run.sh) > native.txt
+OW_TIMEOUT=480 bash arm64-evidence/ow/guest/boot.sh "$out" "$kernel" > guest.txt
+diff -u <(grep -E '^(PASS|shard=)' native.txt) <(grep -E '^(PASS|shard=)' guest.txt)
+```
+
 The two machine classes requested for OW26 remain open. There was no
 M5 or DGX Spark run. The kernel selected placement for each stack.
 
