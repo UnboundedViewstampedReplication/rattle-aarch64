@@ -122,3 +122,39 @@ work=$(mktemp -d)/replay
 bash arm64-evidence/ow/cases/model.sh "$work"
 python3 arm64-evidence/ow/cases/summarize.py "$work/recording" "$work/n1"
 ```
+
+## Matched category sizes (OW21)
+
+The independent [generator](matched.py) also exercises 6,458 instructions
+at seed 20261227. It uses our existing register, operand and instruction
+generators and GNU as. The category sizes follow the published comparison
+test, with independently selected inputs. The 600 random cases draw 120
+from each of the five groups.
+
+| Category | Executed |
+|---|---:|
+| Condition codes and branches in both directions | 702 |
+| Integer operations, shifts and extensions | 780 |
+| Float operations, comparisons, conversions and moves | 3,992 |
+| Random instructions | 600 |
+| Aligned atomic and ordered accesses at four widths | 384 |
+| Total | 6,458 |
+
+[The recording and kernel check](results/matched.txt) cover 6,458 matching
+outcomes on the Apple M2 Max Linux VM and QEMU user mode with the Neoverse
+N1 profile. Every instruction ran. The verifier checks the complete
+observations for equality, then submits one exact AnTT lemma per shared
+observation. It uses the normal A64 model for 6,394. A separate AnTT
+project checks 64 LDAPR cases with [a test-only step](rcpc.antt) on
+naturally aligned private memory. It decodes the observed opcodes and
+checks the zero-extended value, registers, PC and memory. This says
+nothing about interthread ordering, and adds no LDAPR support to the
+compiler. There is no claim of historical operand identity.
+
+Run from a disposable repository root on AArch64 Linux with LSE and RCpc,
+Python 3, GCC, GNU binutils, static libc, AnTT and QEMU user mode. Pass
+absolute executable paths if the tools are outside PATH.
+
+```sh
+bash arm64-evidence/ow/cases/matched.sh "$(mktemp -d)/run"
+```
