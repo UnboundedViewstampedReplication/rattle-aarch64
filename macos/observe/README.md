@@ -46,3 +46,19 @@ zero, which also traps with `brk #0`, is refused as not being the overflow.
 Limits: baseline builds, one thread, the main thread's stack. The address of `_overflow` is read
 from the linked ARM64 image that the same compiler and objects give, since the Mac file has no
 symbols for the program. It says nothing about a signal that another process sends.
+
+## errors
+
+Darwin and Linux number many errors differently, and a Rattle program on a Mac sees Linux's. This
+check makes 15 calls fail in [errors.rt](errors.rt) and the same calls with `libSystem` in
+[errors.c](errors.c): paths that are missing, taken, too long or looping, empty non-blocking
+sockets, positioned reads and writes of a pipe, a port in use and a refused connection. Each
+Rattle number has to be Linux's for the error that C got, with the library's kind for it. All 15
+agreed, 8 of them under another number than Darwin's. A C program with one call that fails for
+another reason is refused.
+
+A symbolic link that loops has no kind that a program can name, so the library says
+`Uncategorized`.
+
+Limits: these calls only, on the baseline compiler. Sockets and pipes go through `std::os::linux`,
+and the kind is what `io::Error` gives the number.
