@@ -14,9 +14,11 @@ import bundle
 HERE = Path(__file__).resolve().parent
 
 
-def driver(target):
+def driver(emitter, target):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", emitter], check=True)
+        shutil.copy(emitter, folder / "rattle-emit")
         for name in ("build.py", "proof.py", "Lib.antt"):
             shutil.copyfile(HERE / "host" / name, folder / name)
         bundle.archive(folder, target)
@@ -43,7 +45,9 @@ def hosted(source, notices, target):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output", type=Path)
-    cli.add_argument("--assets", type=Path, help="host binaries and compiler inputs")
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--assets", type=Path, help="host binaries and compiler inputs")
+    mode.add_argument("--emitter", type=Path, help="native rattle-emit for the proof driver")
     cli.add_argument("--notices", type=Path, help="extra dependency notices for the host")
     args = cli.parse_args()
     if bool(args.assets) != bool(args.notices):
@@ -51,4 +55,4 @@ if __name__ == "__main__":
     if args.assets:
         hosted(args.assets, args.notices, args.output)
     else:
-        driver(args.output)
+        driver(args.emitter, args.output)

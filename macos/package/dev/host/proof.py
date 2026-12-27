@@ -101,5 +101,10 @@ def verify(compiler, share, crates, work, *, fixture=False):
                  *options, *pairs("--contracts", contracts), *(["--sliced"] if standard else []))
         linked.append(name + (".typing" if shared and not standard else ".theorem"))
     step("verdict", main, "program.mir", *options, "--mir", *linked)
-    if not (work / "program.mir").stat().st_size:
+    path = work / "program.mir"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("the proof verdict wrote no regular MIR file")
+    mir = path.read_bytes()
+    if not mir:
         raise ValueError("the proof verdict wrote no MIR")
+    return mir

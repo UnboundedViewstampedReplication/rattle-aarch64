@@ -17,6 +17,7 @@ import cross
 
 COMPILER = PREFIX / "bin/rattle-host"
 LIBRARY = SHARE / "library"
+EMITTER = HERE / "rattle-emit"
 
 
 def roots(source):
@@ -34,11 +35,41 @@ def roots(source):
     return crates
 
 
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
 def inputs(source, crates):
     # The compiler tracks proof inputs internally. Also catch edits to the
-    # manifest or crate roots across the two separate compiler invocations.
-    return {f: hashlib.sha256(f.read_bytes()).digest() for f in
-            [source] + [path for _, path, _ in crates]}
+    # manifest or crate roots while the proof and linker run.
+    return {f: digest(f) for f in [source] + [path for _, path, _ in crates]}
+
+
+def require_unchanged(checked, stage):
+    for path, expected in checked.items():
+        if digest(path) != expected:
+            raise ValueError(f"{path.name} changed {stage}")
+
+
+def emit_mir(work, image, mir, checked):
+    # The emitter takes only the immutable bytes read at verdict time. Never
+    # feed it a filename, a source graph or a request to rebuild the program.
+    checked[work / "program.mir"] = hashlib.sha256(mir).digest()
+    require_unchanged(checked, "during proof check")
+    print("Program MIR checked. The Mac executable and runtime remain unproved.",
+          file=sys.stderr, flush=True)
+    with image.open("xb") as assembly:
+        subprocess.run([EMITTER], input=mir, stdout=assembly, cwd=work, check=True)
+
+
+def emit_quick(work, image, crates):
+    args = [COMPILER, "build", "--unproved", "--threads", "4", "--target",
+            "aarch64-macos", "--library-crates", ",".join(n for n, _, _ in crates if n in cross.LIBRARY),
+            "--crate-name", crates[-1][0], "--output", image]
+    for name, path, deps in crates:
+        args.append(name + "=" + ",".join([str(path), *deps]))
+    subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
 
 
 def build(source, output, prove):
@@ -54,22 +85,18 @@ def compile_graph(source, output, crates, prove, *, fixture=False):
         checked = inputs(source, crates)
         if prove:
             from proof import verify
-            verify(COMPILER, SHARE, crates, work, fixture=fixture)
-            if checked != inputs(source, crates):
-                raise ValueError("source changed during proof check")
-            print("Program MIR checked. The Mac executable and runtime remain unproved.",
-                  file=sys.stderr, flush=True)
-        args = [COMPILER, "build", "--unproved", "--threads", "4", "--target",
-                "aarch64-macos", "--library-crates", ",".join(n for n, _, _ in crates if n in cross.LIBRARY),
-                "--crate-name", crates[-1][0], "--output", image]
-        for name, path, deps in crates:
-            args.append(name + "=" + ",".join([str(path), *deps]))
-        subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
+            checked[EMITTER] = digest(EMITTER)
+            mir = verify(COMPILER, SHARE, crates, work, fixture=fixture)
+            emit_mir(work, image, mir, checked)
+            checked[image] = digest(image)
+        else:
+            emit_quick(work, image, crates)
         cross.check_image(image)
+        if prove:
+            require_unchanged(checked, "before linking")
         subprocess.run(["/bin/sh", cross.LINK, image, program], cwd=work, check=True,
                        stdin=subprocess.DEVNULL)
-        if checked != inputs(source, crates):
-            raise ValueError("source changed during compilation")
+        require_unchanged(checked, "during compilation")
         os.link(program, output)
 
 
@@ -90,7 +117,8 @@ def main(argv):
         if args.run:
             os.execv(output, [str(output), *argv[at + 1:]])
     except subprocess.CalledProcessError as error:
-        parser.exit(1, f"rattle-mac: {error.cmd[1]} failed with status {error.returncode}\n")
+        step = error.cmd[1] if len(error.cmd) > 1 else error.cmd[0]
+        parser.exit(1, f"rattle-mac: {step} failed with status {error.returncode}\n")
     except (ValueError, OSError) as error:
         parser.exit(1, f"rattle-mac: {error}\n")
 

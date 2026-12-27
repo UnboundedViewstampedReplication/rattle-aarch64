@@ -92,10 +92,27 @@ def check_paths(path, work, repo, vendor):
              f"local path in {path.name}")
 
 
+def build_emitter(chain, generation, report, host):
+    """Reuse the pinned CLI's interfaces and baseline objects, without the prover."""
+    compiler, objects = generation / "rattle", generation / "objects"
+    deps = ("core", "std", "cli", "backend", "codegen", "encoding", "limits", "pool")
+    units = chain.capture.closure(report["units"], deps)
+    shared = sorted(objects / (unit["name"] + ".object") for unit in units)
+    target = host / "rattle-emit"
+    with tempfile.TemporaryDirectory(dir=host) as tmp:
+        work = Path(tmp).resolve()
+        show = chain.native.show
+        extra = show.compile_one(compiler, objects, "emit", HERE / "emit.rt", deps, work)
+        binary = show.link(compiler, [*shared, extra], "emit", work)
+        chain.executable(binary, {chain.SYSTEM})
+        required(chain.read(generation) == report, "generation changed during emitter build")
+        os.link(binary, target)
+    print(target.name, chain.checksum(target))
+
+
 def assemble(args):
     repo = args.repository.resolve(strict=True)
     generation = args.generation.resolve(strict=True)
-    vendor = args.vendor.resolve(strict=True)
     sys.path.insert(0, str(repo / "macos/hosted"))
     import generations as chain
     receipt = generation / "generation.json"
@@ -103,6 +120,18 @@ def assemble(args):
     report = chain.read(generation)
     os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0")
     prefix = args.prefix.absolute()
+    host = prefix / "share/rattle/host"
+    host.mkdir(parents=True, exist_ok=False)
+    if not args.emitter_only:
+        build_host(args, chain, repo, generation, report, prefix)
+    build_emitter(chain, generation, report, host)
+    for file in ("build.py", "proof.py", "Lib.antt"):
+        shutil.copyfile(HERE / file, host / file)
+
+
+def build_host(args, chain, repo, generation, report, prefix):
+    vendor = args.vendor.resolve(strict=True)
+    receipt = generation / "generation.json"
     out = prefix / "bin"
     out.mkdir(exist_ok=True, parents=True)
     for name in ("rattle-host", "antt-core"):
@@ -139,10 +168,6 @@ def assemble(args):
         for binary, name in ((cli, "rattle-host"), (checker, "antt-core")):
             os.link(binary, out / name)
             print(name, chain.checksum(binary))
-    host = prefix / "share/rattle/host"
-    host.mkdir(parents=True, exist_ok=False)
-    for file in ("build.py", "proof.py", "Lib.antt"):
-        shutil.copyfile(HERE / file, host / file)
 
 
 if __name__ == "__main__":
@@ -150,6 +175,9 @@ if __name__ == "__main__":
     parser.add_argument("prefix", type=Path)
     parser.add_argument("--repository", type=Path, default=HERE.parents[3])
     parser.add_argument("--generation", type=Path, required=True)
-    parser.add_argument("--vendor", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--vendor", type=Path)
+    mode.add_argument("--emitter-only", action="store_true",
+                      help="build only the proof driver and its native MIR emitter")
     parser.add_argument("--receipt-sha256", required=True)
     assemble(parser.parse_args())

@@ -7,19 +7,56 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 
-def run(prefix, work, negative):
+def check_import_edit(build, source, output, crates):
+    """Replace an imported body after the real verdict and before emission."""
+    import proof
+
+    verify = proof.verify
+    accepted = None
+
+    def verify_then_edit(compiler, share, graph, work, **kwargs):
+        nonlocal accepted
+        mir = verify(compiler, share, graph, work, **kwargs)
+        accepted = (work / "program.mir").read_bytes()
+        if not accepted or mir != accepted:
+            raise ValueError("the verifier did not return the verdict MIR")
+        replacement = source.parent / "later.txt"
+        replacement.write_text("pub fn choice() -> u8 ensures { result ≡ 0 } { 8 }\n")
+        replacement.replace(source.parent / "result.rt")
+        return mir
+
+    with patch.object(proof, "verify", verify_then_edit), \
+            patch.object(subprocess, "run", wraps=subprocess.run) as commands:
+        build.compile_graph(source, output, crates, True, fixture=True)
+    emitted = []
+    for call in commands.call_args_list:
+        argv = call.args[0]
+        if len(argv) > 1 and argv[1] == "build":
+            raise ValueError("the proof path recompiled source")
+        if Path(argv[0]).name == "rattle-emit":
+            emitted.append(call.kwargs.get("input"))
+    if not accepted or emitted != [accepted]:
+        raise ValueError("the emitter did not receive the exact verified MIR once")
+
+
+def run(prefix, work, negative=False, *, edit=False):
+    work = work.resolve(strict=True)
     sys.path.insert(0, str(prefix / "share/rattle/host"))
     import build
 
     # Minimal language fixture from rattle/tests/prover/files/trial.sh.
     (work / "core.rt").write_text('#[lang = "prelude"] pub mod prelude {}\n')
     body = 8 if negative else 0
-    (work / "helper.rt").write_text(
+    if edit:
+        (work / "helper.rt").write_text("pub mod result;\n")
+    (work / ("result.rt" if edit else "helper.rt")).write_text(
         f"pub fn choice() -> u8 ensures {{ result ≡ 0 }} {{ {body} }}\n")
+    helper = "helper::result" if edit else "helper"
     (work / "app.rt").write_text(
-        "fn main() -> u8 ensures { result ≡ 0 } { helper::choice() }\n")
+        f"fn main() -> u8 ensures {{ result ≡ 0 }} {{ {helper}::choice() }}\n")
     source = work / "app.crates"
     source.write_text("helper helper.rt\napp app.rt helper\n")
     crates = build.roots(source)
@@ -27,14 +64,20 @@ def run(prefix, work, negative):
         raise ValueError("unexpected control graph")
     crates[0] = ("core", work / "core.rt", ())
     output = work / "checked"
-    build.compile_graph(source, output, crates, True, fixture=True)
+    if edit:
+        check_import_edit(build, source, output, crates)
+    else:
+        build.compile_graph(source, output, crates, True, fixture=True)
     subprocess.run([output], check=True)
 
 
 def check(prefix):
     os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0")
     with tempfile.TemporaryDirectory() as tmp:
-        run(prefix, Path(tmp), False)
+        run(prefix, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        run(prefix, Path(tmp), edit=True)
+    print("PASS imported body changed from 0 to 8 after verdict, exact MIR emitted, program returned 0")
     with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([sys.executable, "-IB", Path(__file__).resolve(),
                                  prefix, "--negative", tmp], text=True, capture_output=True)

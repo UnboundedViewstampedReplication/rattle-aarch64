@@ -8,9 +8,11 @@ Command Line Tools or Xcode supplies the SDK, assembler and program linker.
 `rattle-mac app.crates --prove -o checked` requires a successful Rattle
 verdict on the program MIR. Add `--run` to run a successful build. Use a
 fresh output name, trusted sources and an unchanged project while building.
-The compiler checks proof inputs. The driver additionally checks the manifest
-and crate root bytes across the proof and compilation invocations. It does
-not snapshot every imported module or external input.
+The compiler checks proof inputs. Starting with 0.3.1, the driver passes
+the bytes accepted by the MIR verdict straight to the baseline generator.
+Edits to imported modules after that verdict cannot enter the output.
+Build again to pick up such edits. The driver still rejects changes to the
+manifest or crate roots and assumes trusted tools and a private work area.
 
 ## What the proof checks
 
@@ -34,13 +36,17 @@ Unsolved goals stop the build. Projects with custom specifications or
 tactics need the compiler's lower level commands. No trial, axiom override,
 untracked output or additional unproved module is selected by this driver.
 
-A verdict concerns the ARM64 Linux model used by Rattle. Its Mac target uses
-that model and emits assembly separately. Once a verdict succeeds the driver
-builds the same sources with `build --unproved --target aarch64-macos`.
-The compiler, code generator, assembly, Darwin runtime, linker and resulting
-executable remain outside the program MIR theorem. This does not establish
-that code generation preserved the verified MIR. The final executable is
-published only after the compiler, linker and signature check succeed.
+A verdict concerns the ARM64 Linux model used by Rattle. The driver keeps
+the exact whole-program MIR in memory and sends it on standard input to
+[`rattle-emit`](emit.rt). The emitter decodes that program, uses the baseline
+generator and translates its ARM64 image to Mac assembly. It has no project
+path or source fallback. Only the separate Quick path calls `build --unproved`.
+
+Before linking and again before publishing the signed executable, the
+driver checks SHA-256 digests of the verdict file, emitter, manifest,
+crate roots and emitted assembly. A mismatch stops the build. These checks
+do not establish a theorem about code generation, the compiler, assembly,
+Darwin runtime, linker or executable.
 
 Each normal run uses fresh temporary files. Library proofs can take many
 minutes and several GB. There is no shared user cache or downloaded verdict.
@@ -81,6 +87,17 @@ Inputs and toolchain details including Rust flags can change the output hash
 between rebuilds. This recipe makes no binary identity claim for a rebuild
 with a different toolchain or paths.
 
+To rebuild only the proof driver from the same trusted generation, use an
+empty staging directory. The emitter links the transitive closure of eight
+direct dependencies from the checked generation inventory.
+
+```sh
+python3 -IB "$HOST/compile.py" "$STAGE" --emitter-only \
+    --generation "$GENERATION" --receipt-sha256 "$RECEIPT_SHA256"
+python3 -B macos/package/dev/resources.py rattle-driver-0.3.1.tar.gz \
+    --emitter "$STAGE/share/rattle/host/rattle-emit"
+```
+
 Use the developer package's resource builder to stage the binaries,
 library, logic and launcher scripts alongside the regular kit. Run the
 following against the resulting complete prefix.
@@ -97,7 +114,21 @@ checks the crate returning zero and a main that calls it, runs the signed
 result, then separately rejects a function that promises zero but returns
 eight. The final command is the full standard library check.
 
-## Result on Apple Silicon
+## Imported module regression on Apple Silicon
+
+On macOS 27.3, `control.py` changed an imported function from returning 0
+to returning 8 immediately after the verdict. The 0.3.0 source rebuild
+had returned 8. The 0.3.1 emitter received the exact accepted bytes once
+and the executable returned 0. Run `python3 -IB "$HOST/test_mir.py"` for
+the separate failure tests. These inject changes to the MIR, a crate root
+and the assembly and simulate a failed emitter. No output may be published.
+
+The new emitter also consumed the 130,269-byte standard-library MIR with
+the SHA-256 in [the original receipt](verified.json). The signed executable
+printed `Hello from ARM64`. This reused the original verdict. The fresh
+three-crate controls above use the minimal prelude.
+
+## Historical 0.3.0 result on Apple Silicon
 
 [The 31-stage receipt](verified.json) records the checked program and
 library inputs, linked MIR and negative control for the 0.3.0 compiler.
