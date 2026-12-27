@@ -1,0 +1,176 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Project the actual ordered run produced by Joined, with an optional
+-- completed transfer. Relate its events to pending Linux requests without
+-- assuming a sequential cell history for buffered memory.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Path use ◌≡◌
+from Rattle.a64_linux_chip.specs.Isa use a64Isa
+use Rattle.a64_linux_chip.specs.Base.Lts as Lts
+from Rattle.a64_linux_chip.specs.Base.Bits use toNat
+from Rattle.a64_linux_chip.specs.Machine.Request use Req, Req-Ans
+from Rattle.a64_linux_chip.specs.Std.List use length
+from Rattle.a64_linux_user.specs.Abi.Elf use File
+from Rattle.a64_linux_user.specs.Linux.Execve.Loaded use Launch
+from Rattle.a64_linux_user.specs.Linux.Host use Host
+from Rattle.a64_linux_user.specs.Linux.Interface use interface
+from Rattle.a64_linux_user.specs.Linux.State use State
+from Rattle.a64_linux_user.specs.Linux.Mm.Allocator use Allocator
+from Rattle.a64_linux_user.specs.Machine.AddressSpace use AddressSpace
+use Rattle.a64_linux_user.specs.Machine.Closed as Machine
+from Rattle.a64_linux_user.specs.Machine.KernelProg use KernelReq, KernelReq-Ans
+from Rattle.a64_linux_user.specs.Machine.Properties use Reachable
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig
+from Rattle.linux.specs.Executable use IsHost, IsStart, MayShow, Process, is_open, linux_with, outside, snapshot
+from Rattle.linux.specs.Claim use KeepsClaim, MeetsClaim, source_of
+from Rattle.linux.specs.Rights use HasRights
+from Rattle.linux.specs.Settings use inputs_of, launched
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleDenotation.Platform use requested, replied
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Guarantee use Claim
+from RattleLinuxInputs.Inputs use Inputs
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMiniProof.OWHistory use Event, Action, In
+from RattleMiniProof.WordBridge use Trace, Plan, program
+from RattleMiniProof.Service use read_call, write_call
+use RattleThreads.Machine as T
+use RattleMiniProof.Joined as J
+use RattleMiniProof.CallEvent as C
+use RattleMiniProof.RunEvents as R
+use RattleMiniProof.FiniteProcess as F
+use RattleMiniProof.Execution as E
+use RattleMiniProof.UserTurn as CPU
+use RattleMiniProof.KernelTurn as OS
+use RattleMiniProof.Samples as S
+
+-- The two indices after the prefix keep the service event and *all*
+-- payload bytes. Equality of packed numbers would lose trailing zeros.
+mod _ (tr : Trace) (start : ℕ → ℕ) (code : Plan) where
+  pub data Projects : J.Prefix tr start code → List Event → List ℕ → Type 1 where
+    instructions : (run : J.Prefix tr start code) → Projects run [] []
+    reading : {cpu : Processor} (h : T.Host cpu) (s : T.Process cpu)
+        (id : ℕ) (r : cpu.Registers) (fd x n used : ℕ) (chunk : List ℕ)
+        (join : J.Joined tr start code h s id r (read_call fd x n) [ chunk ] used)
+        → Projects join.words [ C.incoming id (join.words.config.done id) 0 x chunk ] chunk
+    writing : {cpu : Processor} (h : T.Host cpu) (s : T.Process cpu)
+        (id : ℕ) (r : cpu.Registers) (fd x n used : ℕ)
+        (join : J.Joined tr start code h s id r (write_call fd x n) [] used)
+        → Projects join.words [ C.outgoing id (join.words.config.done id) 0 x (C.sent tr start x n) ]
+            (C.sent tr start x n)
+
+  abbrev pub ExchangeTrace : {w : J.Prefix tr start code} {es : List Event} {bs : List ℕ}
+      → Projects w es bs → Type 0
+  ExchangeTrace (instructions _) = Unit
+  ExchangeTrace (reading _ s id _ fd _ n used chunk join) =
+      let event = C.reading fd n used chunk in
+      join.service.last.trace ≡ (s.trace ++ [ requested id event.request ]) ++ [ replied id event ]
+  ExchangeTrace (writing _ s id _ fd x n used join) =
+      let event = C.writing fd n used (C.sent tr start x n) in
+      join.service.last.trace ≡ (s.trace ++ [ requested id event.request ]) ++ [ replied id event ]
+
+  pub trace : {w : J.Prefix tr start code} {es : List Event} {bs : List ℕ}
+      → (selection : Projects w es bs) → ExchangeTrace selection
+  trace (instructions _) = tt
+  trace (reading h s id r fd x n used chunk join) =
+      C.read_trace tr start code h s id r fd x n used chunk join
+  trace (writing h s id r fd x n used join) =
+      C.write_trace tr start code h s id r fd x n used join
+
+abbrev pub One : {space : AddressSpace} {a : Action} {q : Req} {v : Req-Ans q}
+    → F.CPU space a q v → Type 0
+One (F.loaded _ loc _ _) = length loc ≡ 1
+One (F.stored _ loc _ _) = length loc ≡ 1
+One (F.changed _ loc _ _ _) = length loc ≡ 1
+One (F.unchanged _ loc _ _ _ _) = length loc ≡ 1
+One F.drained = Unit
+
+abbrev pub Payload : {a : Action} {q : KernelReq interface State} {v : KernelReq-Ans q}
+    → F.Service a q v → List ℕ → Type 0
+Payload (F.sent _ bytes) data_bytes = map (λ b. toNat b) bytes ≡ data_bytes
+Payload (F.received _ bytes) data_bytes = map (λ b. toNat b) bytes ≡ data_bytes
+Payload (F.waiting _ _ _) _ = ⊥
+
+mod _ (config : UserConfig) (allocator : Allocator) (hang : HangingCalls)
+    (boot : Process) (start : ℕ → ℕ) (payload : List ℕ) where
+  abbrev transition : Process → Machine.Label → Process → Type 0
+  transition = Machine.Step a64Isa config (linux_with allocator) (outside hang)
+
+  abbrev pub Width : (e : Event) (s : Process) → F.Turn config allocator hang e s → Type 0
+  Width e s (F.user t) = One t.matches
+  Width e s (F.kernel t) = Payload t.matches payload
+
+  fulfill : (e : Event) (s : Process) (t : F.Turn config allocator hang e s)
+      → E.Served config allocator hang e s t → F.Answer config allocator hang e s t
+  fulfill e s (F.user t) = CPU.answer config allocator hang e s t
+  fulfill e s (F.kernel t) = OS.answer config allocator hang e s t
+
+  abbrev script : List Event → Type 0
+  script = F.Script config allocator hang boot start
+  abbrev end_at : (xs : List Event) → script xs → Process
+  end_at = F.endpoint config allocator hang boot start
+
+  -- A gap may contain fetch, address translation, buffer landing or
+  -- kernel/world steps. Its endpoints are fixed by the neighboring turns.
+  abbrev pub Covers : (xs : List Event) → script xs → Type 0
+  Covers [] _ = Unit
+  Covers (e ∷ past) turn =
+      Covers past turn.0
+      × (ls : List Machine.Label)
+      × Lts.Steps transition (end_at past turn.0) ls turn.1
+      × Width e turn.1 turn.2
+      × E.Served config allocator hang e turn.1 turn.2
+
+  pub follow : (xs : List Event) (turn : script xs) → Covers xs turn
+      → Lts.Reachable transition boot (end_at xs turn)
+  follow [] _ _ = Lts.start
+  follow (e ∷ past) turn ev =
+      let earlier = follow past turn.0 ev.0 in
+      let here = S.append config allocator hang boot earlier ev.2 in
+      let answer = fulfill e turn.1 turn.2 ev.4 in
+      Lts.step here (F.step config allocator hang e turn.1 turn.2 answer)
+
+mod _ {κ μ} (defaults : RuntimeConfig) (prog : Program) (main : ℕ)
+    (claim : Inputs → Claim {κ, μ}) (file : File)
+    (certificate : MeetsClaim defaults prog main claim file)
+    (host : Host) (launch : Launch) (hang : HangingCalls) (boot : Process)
+    (allocator : Allocator) where
+  abbrev source : Source
+  source = launched launch certificate.locals_size (source_of defaults prog main)
+
+  mod _ (machine : IsHost source host launch) (began : IsStart host hang file launch boot)
+      (tr : Trace) (start : ℕ → ℕ) (code : Plan) (words : J.Prefix tr start code)
+      (service : List Event) (payload : List ℕ) where
+    abbrev pub requests : List Event
+    requests = service ++ R.events (program code) start words.ordered.run
+
+    mod _ (turn : F.Script host.config allocator hang boot start requests) where
+      abbrev current : Process
+      current = F.endpoint host.config allocator hang boot start requests turn
+
+      -- The projected requests are computed from this very ordered run.
+      -- Their realization in the closed Linux process is a premise.
+      pub safe : (selection : Projects tr start code words service payload)
+          → Covers host.config allocator hang boot start payload requests turn
+          → (last : Process) (suffix : List Machine.Label)
+          → Lts.Steps (Machine.Step a64Isa host.config (linux_with allocator) (outside hang))
+              current suffix last
+          → R.Valid (program code) start words.ordered.run
+            × ((e : Event) → In e (R.events (program code) start words.ordered.run)
+                → R.Issued (program code) start e)
+            × ExchangeTrace tr start code selection
+            × Reachable a64Isa host.config (linux_with allocator) (outside hang) boot last
+            × HasRights (linux_with allocator) last.machine
+            × IsRunFrom (is_open boot.machine.kernel) (snapshot last).trace
+            × KeepsClaim (claim (inputs_of launch)) (snapshot last)
+            × MayShow source (snapshot last)
+      safe selection covered last suffix rest =
+          let before = follow host.config allocator hang boot start payload requests turn covered in
+          let here = S.append host.config allocator hang boot before rest in
+          let well = certificate.runs host launch hang boot machine began allocator in
+          (R.valid (program code) start words.ordered.run,
+           R.issued (program code) start words.ordered.run, trace tr start code selection,
+           here, well.has_rights last here, well.follows_table last here,
+           well.keeps last here, well.is_explained last here)

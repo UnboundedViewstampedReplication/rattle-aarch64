@@ -147,6 +147,12 @@ receipts supply them. Use the complete Bazel bootstrap for this step.
 
 ## OW17, OW18 and OW35. From typed samples to snapshots
 
+The [finite execution result](Execution.md) now constructs the path
+through genuine CPU and kernel answers from local observations. It
+includes the final machine steps and a second result consuming OW35's
+actual ordered replay. The earlier conditional statement below remains
+the one checked with an empty cache.
+
 Run this second check in the same Linux environment as above.
 
 ```sh

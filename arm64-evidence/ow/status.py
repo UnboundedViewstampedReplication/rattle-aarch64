@@ -122,7 +122,7 @@ def service_ordering():
     base = HERE / "services/proof"
     checked_module(base / "cas/checked.txt", "Lib", 20)
     checked_module(base / "fences/checked.txt", "Lib", 27)
-    bridge_receipt("service.txt", "Service", 35)
+    proof_receipt("bridge/service.txt", "Service", 35)
     emit = base / "cas/emission"
     expected = (emit / "expected").read_text().splitlines()
     result = (emit / "result.txt").read_text().splitlines()
@@ -138,8 +138,8 @@ def service_ordering():
     ], "runtime profiles")
 
 
-def bridge_receipt(name, module, count, *imports):
-    path = HERE / "theory/bridge" / name
+def proof_receipt(name, module, count, *imports):
+    path = HERE / "theory" / name
     checked_module(path, module, count)
     log = path.read_text().splitlines()
     for source in (module + ".antt", *imports):
@@ -149,9 +149,9 @@ def bridge_receipt(name, module, count, *imports):
 
 
 def simulation():
-    bridge_receipt("word.txt", "WordBridge", 35, "../Allowed.antt")
-    bridge_receipt("emitted.txt", "Emitted", 11, "WordBridge.antt")
-    bridge_receipt("joined.txt", "Joined", 21, "WordBridge.antt", "Emitted.antt",
+    proof_receipt("bridge/word.txt", "WordBridge", 35, "../Allowed.antt")
+    proof_receipt("bridge/emitted.txt", "Emitted", 11, "WordBridge.antt")
+    proof_receipt("bridge/joined.txt", "Joined", 21, "WordBridge.antt", "Emitted.antt",
                    "Service.antt", "../Allowed.antt")
     log = (HERE / "theory/bridge/emitted.txt").read_text()
     require(log.startswith("PASS receipt words ldarb=08dffc01 stlrb=089ffc01 "
@@ -161,6 +161,17 @@ def simulation():
         digest = sha256((HERE / result).read_bytes()).hexdigest()
         require(any(row.startswith(digest + "  ") and row.endswith("/" + result)
                     for row in log.splitlines()), result)
+
+
+def process_safety():
+    proof_receipt("finite-process.txt", "FiniteProcess", 23)
+    proof_receipt("user-turn.txt", "UserTurn", 11, "FiniteProcess.antt")
+    proof_receipt("kernel-turn.txt", "KernelTurn", 18, "FiniteProcess.antt")
+    requests = ("FiniteProcess.antt", "KernelTurn.antt", "UserTurn.antt")
+    proof_receipt("execution.txt", "Execution", 21, *requests)
+    proof_receipt("arm-process.txt", "ArmProcess", 16, *requests, "Execution.antt",
+                  "RunEvents.antt", "CallEvent.antt", "Allowed.antt", "bridge/WordBridge.antt",
+                  "bridge/Service.antt", "bridge/Emitted.antt", "bridge/Joined.antt")
 
 
 def ledger():
@@ -199,6 +210,7 @@ def main():
     scalar_ordering()
     service_ordering()
     simulation()
+    process_safety()
     variant()
     cat = (HERE / "program/result.txt").read_text()
     require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and

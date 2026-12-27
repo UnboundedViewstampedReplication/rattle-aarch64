@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A finite Linux execution from typed events, concrete memory witnesses
+-- and paths between pending requests. Include a final suffix, so the
+-- verdict can refer to an exit rather than the last memory operation.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use true
+from std.Option use none
+from std.Path use ◌≡◌
+from Rattle.a64_linux_chip.specs.Isa use a64Isa
+use Rattle.a64_linux_chip.specs.Base.Lts as Lts
+from Rattle.a64_linux_user.specs.Abi.Elf use File
+from Rattle.a64_linux_user.specs.Linux.Execve.Loaded use Launch
+from Rattle.a64_linux_user.specs.Linux.Host use Host
+from Rattle.a64_linux_user.specs.Linux.Mm.Allocator use Allocator
+use Rattle.a64_linux_user.specs.Machine.Closed as Machine
+from Rattle.a64_linux_user.specs.Machine.Properties use Reachable
+use Rattle.a64_linux_user.specs.Machine.Step as User
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig
+from Rattle.linux.specs.Executable use IsHost, IsStart, MayShow, Process, is_open, linux_with, outside, snapshot
+from Rattle.linux.specs.Claim use KeepsClaim, MeetsClaim, source_of
+from Rattle.linux.specs.Rights use HasRights
+from Rattle.linux.specs.Settings use inputs_of, launched
+from RattleBehavior.Behavior use HangingCalls, Source, crashed, exited, panicked
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim
+from RattleLinuxInputs.Inputs use Inputs
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMiniProof.OWHistory use Event, Observes, Sequential, memory
+from RattleMiniProof.OWOrder use Complete
+from RattleMiniProof.OWDAG use Graph, Bounded, Unique, Reorder, Sorted
+from RattleMiniProof.OWReplay use Sources
+from RattleMiniProof.OWLinear use LocalOrder, Preserves
+from RattleMiniProof.OWProject use Sample, events
+from RattleMiniProof.OWRegions use Map
+from RattleMiniProof.OWSchedule use Typed, NoConflict
+from RattleMiniProof.OWTyped use run, Cell, steps, Layout, Overlap, Explained
+use RattleMiniProof.FiniteProcess as F
+use RattleMiniProof.UserTurn as CPU
+use RattleMiniProof.KernelTurn as OS
+
+mod _ (config : UserConfig) (allocator : Allocator) (hang : HangingCalls) where
+  abbrev action : Process → Machine.Label → Process → Type 0
+  action = Machine.Step a64Isa config (linux_with allocator) (outside hang)
+
+  abbrev pub Served : (e : Event) (s : Process) → F.Turn config allocator hang e s → Type 0
+  Served e s (F.user t) = CPU.Realized config allocator hang e s t
+  Served e s (F.kernel t) = OS.Realized config allocator hang e s t
+
+  answer : (e : Event) (s : Process) (t : F.Turn config allocator hang e s)
+      → Served e s t → F.Answer config allocator hang e s t
+  answer e s (F.user t) = CPU.answer config allocator hang e s t
+  answer e s (F.kernel t) = OS.answer config allocator hang e s t
+
+  -- Keep the exact CPU observation or the full kernel byte projection
+  -- at each answered request, in addition to the resulting machine step.
+  abbrev pub Exact : (e : Event) (s : Process) → F.Turn config allocator hang e s → Type 0
+  Exact e s (F.user t) = CPU.Observed config allocator hang e s t.matches t.mem
+  Exact e s (F.kernel t) = OS.Exact config allocator hang e s t.matches
+
+  exact : (e : Event) (s : Process) (t : F.Turn config allocator hang e s)
+      → Served e s t → Exact e s t
+  exact e s (F.user _) actual = actual.1
+  exact e s (F.kernel t) actual = OS.exact config allocator hang e s t actual
+
+  join : {a b c : Process} {ls rs : List Machine.Label}
+      → Lts.Steps action a ls b → Lts.Steps action b rs c → Lts.Steps action a (ls ++ rs) c
+  join Lts.nil rest = rest
+  join (Lts.cons step more) rest = Lts.cons step (join more rest)
+
+  mod _ (boot : Process) (initial : ℕ → ℕ) where
+    abbrev script : List Event → Type 0
+    script = F.Script config allocator hang boot initial
+
+    abbrev end_at : (xs : List Event) → script xs → Process
+    end_at = F.endpoint config allocator hang boot initial
+
+    -- Each gap is a real machine path. The local memory obligation is
+    -- required only for values justified by the preceding event history.
+    abbrev pub Evidence : (xs : List Event) → script xs → Type 0
+    Evidence [] _ = Unit
+    Evidence (e ∷ past) turn =
+        Evidence past turn.0
+        × (labels : List Machine.Label)
+        × Lts.Steps action (end_at past turn.0) labels turn.1
+        × (Observes (λ p v. memory initial past p ≡ v) e.action → Served e turn.1 turn.2)
+
+    abbrev pub Bytes : (xs : List Event) → script xs → Type 0
+    Bytes [] _ = Unit
+    Bytes (e ∷ past) turn = Bytes past turn.0 × Exact e turn.1 turn.2
+
+    bytes : (xs : List Event) (turn : script xs) → Evidence xs turn
+        → Sequential initial xs → Bytes xs turn
+    bytes [] _ _ _ = tt
+    bytes (e ∷ past) turn ev seq =
+        (bytes past turn.0 ev.0 seq.1, exact e turn.1 turn.2 (ev.3 seq.0))
+
+    abbrev pub labels : (xs : List Event) (turn : script xs) → Evidence xs turn → List Machine.Label
+    labels [] _ _ = []
+    labels (e ∷ past) turn ev =
+        labels past turn.0 ev.0 ++ (ev.1 ++ [ record { activity = User.Activity.progress e.tid; task = none } ])
+
+    pub path : (xs : List Event) (turn : script xs) (ev : Evidence xs turn)
+        → Sequential initial xs → Lts.Steps action boot (labels xs turn ev) (end_at xs turn)
+    path [] _ _ _ = Lts.nil
+    path (e ∷ past) turn ev seq =
+        let local = answer e turn.1 turn.2 (ev.3 seq.0) in
+        let now = F.step config allocator hang e turn.1 turn.2 local in
+        join (path past turn.0 ev.0 seq.1) (join ev.2 (Lts.cons now Lts.nil))
+
+    reaches : {s t : Process} {ls : List Machine.Label}
+        → Lts.Reachable action boot s → Lts.Steps action s ls t → Lts.Reachable action boot t
+    reaches prev Lts.nil = prev
+    reaches prev (Lts.cons step rest) = reaches (Lts.step prev step) rest
+
+mod _ {κ μ} (defaults : RuntimeConfig) (program : Program) (main : ℕ)
+    (claim : Inputs → Claim {κ, μ}) (file : File)
+    (certificate : MeetsClaim defaults program main claim file)
+    (host : Host) (launch : Launch) (hang : HangingCalls) (boot : Process)
+    (allocator : Allocator) where
+  abbrev source : Source
+  source = launched launch certificate.locals_size (source_of defaults program main)
+
+  mod _ (machine : IsHost source host launch) (began : IsStart host hang file launch boot)
+      (owners : Map) (cells : ℕ → Cell) (samples : List Sample)
+      (initial : ℕ → ℕ) (g : Graph) (n : ℕ)
+      (typed : Typed owners (steps samples)) (layout : Layout cells samples)
+      (uniq : Unique (events samples)) (bounded : Bounded g (events samples) n)
+      (reads : Sources initial g (events samples)) (complete : Complete (events samples))
+      (edges : LocalOrder g (events samples)) where
+    abbrev pub replay : List Event
+    replay = (run owners cells samples initial g n typed layout uniq bounded reads complete edges).0
+
+    mod _ (turn : F.Script host.config allocator hang boot initial replay)
+        (ev : Evidence host.config allocator hang boot initial replay turn) where
+      abbrev current : Process
+      current = F.endpoint host.config allocator hang boot initial replay turn
+      abbrev events_so_far : List Machine.Label
+      events_so_far = labels host.config allocator hang boot initial replay turn ev
+      abbrev next : Process → Machine.Label → Process → Type 0
+      next = Machine.Step a64Isa host.config (linux_with allocator) (outside hang)
+
+      -- A nonempty suffix can include world transitions, a panic or an
+      -- exit. The empty suffix gives the immediate endpoint. No fair
+      -- scheduling or eventual exit assumption enters this result.
+      pub record Verdict (last : Process) (suffix : List Machine.Label) : Type (κ ⊔ μ) where
+        pub order : Reorder (events samples) replay
+        pub sorted : Sorted g replay
+        pub threads : Preserves (events samples) replay
+        pub values : Sequential initial replay
+        pub observations : Bytes host.config allocator hang boot initial replay turn
+        pub explains : Explained samples
+        pub separate : NoConflict (steps samples)
+        pub overlap : Overlap (steps samples)
+        pub execution : Lts.Steps next boot (events_so_far ++ suffix) last
+        pub reachable : Reachable a64Isa host.config (linux_with allocator) (outside hang) boot last
+        pub rights : HasRights (linux_with allocator) last.machine
+        pub trace : IsRunFrom (is_open boot.machine.kernel) (snapshot last).trace
+        pub keeps : KeepsClaim (claim (inputs_of launch)) (snapshot last)
+        pub possible : MayShow source (snapshot last)
+        pub no_crash : ¬ ((snapshot last).status ≡ crashed)
+        pub panic : (snapshot last).status ≡ panicked → (claim (inputs_of launch)).may_panic ≡ true
+        pub exit : (code : ℕ) → (snapshot last).status ≡ exited code
+            → ∥ (claim (inputs_of launch)).ensures code (snapshot last).trace ∥₁
+
+      pub finite : (last : Process) (suffix : List Machine.Label) → Lts.Steps next current suffix last
+          → Verdict last suffix
+      finite last suffix rest =
+          let proof = run owners cells samples initial g n typed layout uniq bounded reads complete edges in
+          let first = path host.config allocator hang boot initial replay turn ev proof.3 in
+          let full = join host.config allocator hang first rest in
+          let here = reaches host.config allocator hang boot initial Lts.start full in
+          let well = certificate.runs host launch hang boot machine began allocator in
+          let keeps = well.keeps last here in
+          record {
+            order = proof.1; sorted = proof.2; threads = proof.4; values = proof.3;
+            observations = bytes host.config allocator hang boot initial replay turn ev proof.3;
+            explains = proof.5; separate = proof.6; overlap = proof.7;
+            execution = full; reachable = here; rights = well.has_rights last here;
+            trace = well.follows_table last here; keeps = keeps;
+            possible = well.is_explained last here;
+            no_crash = keeps.has_not_crashed; panic = keeps.may_panic; exit = keeps.ensures;
+          }

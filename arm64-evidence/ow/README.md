@@ -1,6 +1,6 @@
 # AArch64 Linux verification and experiments
 
-**34 of 37 criteria have evidence at their stated scope.** Three have
+**35 of 37 criteria have evidence at their stated scope.** Two have
 partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
@@ -25,12 +25,13 @@ one-buffer handoffs. The unproved Linux and libc objects both fence all
 to ordered replay followed by one read or write. The simulation derives
 the memory at the boundary. The host supplies the control state.
 
+[OW18](theory/Execution.md) proves finite Linux safety for a matching
+request sequence. Both the whole-cell and byte results retain the
+compiler certificate and concrete machine premises. Neither claims
+termination or covers every weak execution of an ELF.
+
 ## What remains open
 
-* **OW18.** The [Linux pin and snapshot proofs](theory/README.md)
-  apply to reachable ordered states and certified finite samples.
-  Extending the result to all weak executions needs a connection from
-  actual instructions to process steps and observations.
 * **OW19.** The [proof command](theory/program.py) checks for overflow
   stubs and refuses a missing or changed result. The [fresh build](program/README.md)
   matched the archived cat ELF starting at the committed linked MIR.
@@ -98,7 +99,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW15 | antt | [Compose the ordered-memory process theorem](theory/README.md) | Ordered theorem for the supported plain-call fragment on 4 KiB TSO. |
 | OW16 | antt | [Prove the ARM atomic instruction cases](ordering/atomic/check.txt) | Single-instruction semantics including both CAS outcomes and alignment faults. |
 | OW17 | antt | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Verified process prefixes, ordinary actions and waits. ARM transfer order for observed release/acquire chains. |
-| OW18 | partial | [Prove finite execution safety under ARM ordering](theory/Samples.antt) | Finite safety for certified samples. The step relation and observation map remain caller obligations. |
+| OW18 | antt | [Prove finite execution safety under ARM ordering](theory/Execution.md) | Finite typed and ordered byte replays with matching Linux requests, local memory facts and a compiler certificate. No termination claim. |
 | OW19 | partial | [Connect proof replay to source programs](program/README.md) | Fresh ELF from committed linked MIR. Seven missing library theorems prevent a fresh source verdict. |
 | OW20 | test | [Check environment and startup edge cases](cases/README.md) | Raw argv, env, initial registers, auxiliary vector and SP at both page sizes. |
 | OW21 | test | [Run the instruction model against a processor](cases/results/public.txt) | Public 6458-case generator at recorded seed. 82 observations use isolated model extensions. |
