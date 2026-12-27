@@ -64,3 +64,12 @@ Set `archive` to the downloaded file's full path. The preview test also
 checks an incorrect digest, all 21 library files, the signed output of
 both installs and clean versus incremental builds. Check for an actual
 test pass. Missing prerequisites produce a skip.
+
+## Homebrew formula check
+
+The [ordinary Homebrew lifecycle step](https://github.com/parasxos/rattle-arm64/actions/runs/52104016943/job/161122785677)
+installed version 0.1.0, ran `brew test`, upgraded to 0.1.1, ran the tests
+again and uninstalled both versions. Each test compiled and ran the two
+examples. The tap used one pinned package with two formula versions to
+exercise version selection. No public tap or automatic upgrade is implied.
+A separate step for the local bottle failed in that run.
