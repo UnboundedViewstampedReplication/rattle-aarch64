@@ -24,7 +24,7 @@ python3 -B words.py "$out"
 (cd "$out" && sh run.sh)
 ```
 
-[Fresh check](check.txt) covers 169 declarations with zero holes.
+[Fresh check](check.txt) covers 214 declarations with zero holes.
 [Four negative checks](negative.txt) take away either barrier or the guard,
 or switch the register controlling the guard. Each must fail type checking
 at the corresponding emitted-word equality. These are mutation checks of
@@ -112,11 +112,36 @@ It ignores the rank fields used by the earlier proof.
    example. Both input rank fields are zero and the replay must reorder
    a producer and its consumer.
 
-The local graph and its edge and acyclicity premises are still inputs.
-Cell numbers denote disjoint whole cells. The proof assumes an indivisible
-projection for each public action and contracts a fenced service to a
-boundary. It does not derive that projection or acyclicity for every
-execution admitted by `aarch64.cat`, or link it to all MIR traces. The
+## From typed instructions to cell events
+
+[Project.sound](src/Project.antt) projects the actual machine samples
+into graph nodes. It checks ordinary, acquire and release steps against
+the memory instruction semantics. For guarded CAS it uses the operand
+comparison to choose a read plus write on success or a read alone on a
+miss. For services it checks the surrounding fences and trap, then uses
+the supplied kernel outcome. A failed transfer projects a boundary, and
+a completed transfer projects one word from the corresponding state.
+Private operations stay out of the public history.
+
+[Typed.run](src/Typed.antt) obtains the event list by that projection.
+For arbitrary legal samples it proves the instruction explanations,
+bytewise non-conflict and ordered lowering for overlapping operations,
+then constructs the permutation and sequential replay of that very
+event list. [Shared.certified](src/Shared.antt) supplies every premise
+for two different threads. One stores 17 at address 65536 through X1.
+The other loads the same eight bytes into X2. The only required graph
+edge is the read's source. Both initial rank fields are zero.
+
+The result needs a fixed byte partition, an ownership certificate for
+each instruction, register operands fitting the written lanes, and the
+machine snapshots, service results, positions and local graph facts.
+A projected service covers one whole cell. Silent private storage cannot
+alias even a same-thread projected service within an epoch. Snapshots
+are inputs to the instruction proofs. Proving that every reached process
+supplies them in succession is a separate obligation.
+
+The proof does not derive these certificates or acyclicity for every
+execution admitted by `aarch64.cat`, or link them to all MIR traces. The
 strong acquire here is LDAR. RCpc loads, mixed-size overlap, unaligned
 fallbacks and escaped private frame addresses are outside this model.
 There is no fairness, termination or progress conclusion.

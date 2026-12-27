@@ -1,0 +1,145 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Project actual pre-state operands to cell actions. Private accesses
+-- remain invisible. No observation on a miss publishes a write.
+use A64.Insn.Branch as Jump
+use A64.Insn.Atomic as Rmw
+use A64.Insn.Mem as Mem
+from A64.Registers use effective, read_zr, write_zr
+from A64.State use State, advance, load_bytes, stepped, store_bytes, syscall, trapped
+from OrderedAtoms use at, old, low, ldar, stlr, count
+from OrderedFragment.Bridge use guarded_failure, guarded_success, Bracket, fenced
+from OrderedFragment.History use
+    Action, Event, acquire, atomic, fence, missed, receive, release, send, wait_word
+from OrderedFragment.Lower use home, visible, memory, read, write, service
+from OrderedFragment.Regions use Map
+from OrderedFragment.Schedule use Allowed, Operation, Step, access, buffer, cas, wait
+from Prim.Native.Nat use ℕ, ◌<◌, ◌*◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Atomic, Barrier, BranchIfZero, CompareSwap, Relative, Syscall
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+
+pub data Result : Type 0 where
+    sent received refused : Result
+
+-- State fields begin and returned are used only for kernel actions.
+-- Position counts visible actions within this thread.
+pub record Sample : Type 0 where
+    pub actor : Step
+    pub position : ℕ
+    pub result : Result
+    pub begin : State
+    pub returned : State
+
+abbrev pub project : Operation → Result → State → State → Option Action
+project (access home _ _ _ _ _) _ _ _ = none
+project (access visible read w b _ s) _ _ _ =
+    some (acquire (effective (at b) s) (load_bytes (Mem.bytes_of w) (effective (at b) s) s))
+project (access visible write _ b r s) _ _ _ = some (release (effective (at b) s) (read_zr r s))
+project (cas w b r t s) _ _ _ =
+    let p = effective (at b) s in
+    let seen = old w b s in
+    some (cond (eqb seen (low w (read_zr r s))) (atomic p seen (read_zr t s)) (missed p seen))
+project (wait _) refused _ _ = some fence
+project (wait p) _ s _ = some (wait_word p (load_bytes 4 p s))
+project (buffer _ _) refused _ _ = some fence
+project (buffer p n) sent s _ = some (send p (load_bytes n p s))
+project (buffer p n) received _ t = some (receive p (load_bytes n p t))
+
+abbrev pub action : Sample → Option Action
+action sample = project sample.actor.operation sample.result sample.begin sample.returned
+
+abbrev pub prepend : Sample → Option Action → List Event → List Event
+prepend sample none rest = rest
+prepend sample (some a) rest =
+    record { tid = sample.actor.thread; position = sample.position; rank = 0; action = a } ∷ rest
+
+abbrev pub events : List Sample → List Event
+events [] = []
+events (s ∷ rest) = prepend s (action s) (events rest)
+
+-- No high bits are significant in this fragment's stored values.
+abbrev pub Fits : Operation → Type 0
+Fits (access visible write w b r s) = read_zr r s < 2 ^ (8 * Mem.bytes_of w)
+Fits (cas w b r t s) = read_zr t s < 2 ^ (8 * Rmw.width_bytes w)
+Fits _ = Unit
+
+abbrev pub Trap : State → State → Type 0
+Trap s t = Bracket service
+    × (Rmw.exec Barrier s ≡ some (stepped (advance s)))
+    × (Jump.exec Syscall (advance s) ≡ some (trapped syscall (advance (advance s))))
+    × (Rmw.exec Barrier t ≡ some (stepped (advance t)))
+
+pub crosses : (s t : State) → Trap s t
+crosses s t = (fenced, refl, refl, refl)
+
+-- This relation checks the projected values against instruction transitions,
+-- independently of the read source chosen later by graph replay.
+abbrev pub Explains : Operation → Result → State → State → Option Action → Type 0
+Explains (access home read w b r s) _ _ _ none =
+    Mem.exec (memory home read w b r) s
+      ≡ some (stepped (advance (Mem.load_into r (Mem.bytes_of w) (effective (at b) s) s)))
+Explains (access home write w b r s) _ _ _ none =
+    Mem.exec (memory home write w b r) s
+      ≡ some (stepped (advance (Mem.store_from r (Mem.bytes_of w) (effective (at b) s) s)))
+Explains (access visible read w b r s) _ _ _ (some (acquire p v)) =
+    (p ≡ effective (at b) s)
+      × (v ≡ load_bytes (Mem.bytes_of w) p s)
+      × (Mem.exec (memory visible read w b r) s ≡ some (stepped (advance (write_zr r v s))))
+Explains (access visible write w b r s) _ _ _ (some (release p v)) =
+    (p ≡ effective (at b) s)
+      × (v ≡ read_zr r s)
+      × (Mem.exec (memory visible write w b r) s ≡ some (stepped (advance (store_bytes (Mem.bytes_of w) p v s))))
+Explains (cas w b r t s) _ _ _ (some (atomic p v new)) =
+    (p ≡ effective (at b) s) × (v ≡ old w b s) × (new ≡ read_zr t s)
+      × (eqb v (low w (read_zr r s)) ≡ true)
+      × (Jump.exec (Relative (BranchIfZero r) 4) s ≡ some (stepped (advance s)))
+      × (Rmw.exec (Atomic CompareSwap w r t (at b)) (advance s)
+          ≡ some (stepped (advance (write_zr r v (store_bytes (Rmw.width_bytes w) p new (advance s))))))
+Explains (cas w b r t s) _ _ _ (some (missed p v)) =
+    (p ≡ effective (at b) s) × (v ≡ old w b s)
+      × (eqb v (low w (read_zr r s)) ≡ false)
+      × (Jump.exec (Relative (BranchIfZero r) 4) s ≡ some (stepped (advance s)))
+      × (Rmw.exec (Atomic CompareSwap w r t (at b)) (advance s)
+          ≡ some (stepped (advance (write_zr r v (advance s)))))
+Explains (wait _) refused s t (some fence) = Trap s t
+Explains (wait p) _ s t (some (wait_word address v)) =
+    Trap s t × (p ≡ address) × (v ≡ load_bytes 4 p s)
+Explains (buffer _ _) refused s t (some fence) = Trap s t
+Explains (buffer p n) sent s t (some (send address v)) =
+    Trap s t × (p ≡ address) × (v ≡ load_bytes n p s)
+Explains (buffer p n) received s t (some (receive address v)) =
+    Trap s t × (p ≡ address) × (v ≡ load_bytes n p t)
+Explains _ _ _ _ _ = ⊥
+
+pub sound : (owners : Map) (i : ℕ) (op : Operation) (k : Result) (s t : State)
+    → Allowed owners i op → Explains op k s t (project op k s t)
+sound owners i (access home read w b r state) _ _ _ ok = rw ok.stack refl
+sound owners i (access home write w b r state) _ _ _ ok = rw ok.stack refl
+sound owners i (access visible read w b r state) _ _ _ ok =
+    (refl, refl, (ldar w b r state ok.stack ok.aligned).0)
+sound owners i (access visible write w b r state) _ _ _ ok =
+    (refl, refl, (stlr w b r state ok.stack ok.aligned).0)
+sound owners i (cas w b r desired state) k s t ok =
+    decide (eqb (old w b state) (low w (read_zr r state))) refl (rw (← count w) ok.0.aligned)
+  where
+    decide : (hit : Bool) → eqb (old w b state) (low w (read_zr r state)) ≡ hit
+        → Mem.aligned (effective (at b) state) (Rmw.width_bytes w) ≡ true
+        → Explains (cas w b r desired state) k s t
+            (some (cond hit (atomic (effective (at b) state) (old w b state) (read_zr desired state))
+                            (missed (effective (at b) state) (old w b state))))
+    decide true equal aligned =
+        let done = guarded_success w b r desired state ok.1 ok.2 aligned equal in
+        (refl, refl, refl, equal, done.0, done.1)
+    decide false different aligned =
+        let done = guarded_failure w b r desired state ok.1 aligned different in
+        (refl, refl, different, done.0, done.1)
+sound owners i (wait p) refused s t ok = crosses s t
+sound owners i (wait p) sent s t ok = (crosses s t, refl, refl)
+sound owners i (wait p) received s t ok = (crosses s t, refl, refl)
+sound owners i (buffer p n) refused s t ok = crosses s t
+sound owners i (buffer p n) sent s t ok = (crosses s t, refl, refl)
+sound owners i (buffer p n) received s t ok = (crosses s t, refl, refl)
