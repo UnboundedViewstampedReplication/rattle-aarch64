@@ -26,3 +26,9 @@ including the three examples, and checks ten unsupported inputs. The
 
 [Watch the captioned introduction](https://parasxos.github.io/rattle-arm64/bit-loom.mp4)
 or [rebuild the walkthrough](../walkthrough/README.md).
+
+Click a row or choose **Show source** to select the expression that produced
+the output. The compiler records the first and last tokens of the expression,
+including line numbers. Editing clears the selection report and invalidates the
+compiled module until the next successful build. This language subset has one
+expression, so all rows trace back to the same source span.

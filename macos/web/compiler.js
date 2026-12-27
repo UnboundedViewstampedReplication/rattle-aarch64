@@ -24,8 +24,9 @@ function signed(n) {
 function section(id, body) { return [id, ...unsigned(body.length), ...body]; }
 function compile(source) {
   if (typeof source !== "string" || source.length > 4096) throw Error("Use up to 4096 characters.");
-  const tokens = source.match(/\/\/[^\n]*|0x[\da-fA-F]+|[0-9]+|[A-Za-z_][A-Za-z_0-9]*|->|<<|>>|\S/g);
-  const words = (tokens || []).filter(t => !t.startsWith("//"));
+  const tokens = [...source.matchAll(/\/\/[^\n]*|0x[\da-fA-F]+|[0-9]+|[A-Za-z_][A-Za-z_0-9]*|->|<<|>>|\S/g)]
+    .filter(m => !m[0].startsWith("//"));
+  const words = tokens.map(m => m[0]);
   let cursor = 0;
   const peek = () => words[cursor];
   function take(t) {
@@ -67,7 +68,12 @@ function compile(source) {
       body.push(op);
     }
   }
+  const first = tokens[cursor];
   expr(1, 0);
+  const last = tokens[cursor-1];
+  const span = {start:first.index, end:last.index + last[0].length};
+  span.line = source.slice(0, span.start).split("\n").length;
+  span.lastLine = source.slice(0, span.end).split("\n").length;
   take("}");
   if (cursor !== words.length) throw Error("Only one function can be exported.");
   body.push(0x0b);
@@ -77,7 +83,7 @@ function compile(source) {
     ...section(7, [1, 7, ...new TextEncoder().encode("pattern"), 0, 0]),
     ...section(10, [1, ...unsigned(body.length), ...body])]);
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
-  return {bytes, run: x => instance.exports.pattern(x) >>> 0};
+  return {bytes, span, run: x => instance.exports.pattern(x) >>> 0};
 }
 root.rattleWasm = {compile};
 })(globalThis);

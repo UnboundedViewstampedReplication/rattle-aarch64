@@ -18,6 +18,10 @@ const sources = [src, ...[
   "x.rotate_right(0).wrapping_add(127)",
   "x << 31"
 ].map(pattern)];
+const marked = "// example\n" + src.replace("    (x", "    // input\n    (x");
+const {span} = rattleWasm.compile(marked);
+assert.equal(marked.slice(span.start, span.end), "(x ^ (x >> 1))\n        .wrapping_mul(65537)");
+assert.deepEqual([span.line, span.lastLine], [6, 7]);
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), "rattle-wasm-"));
 try {
   for (const program of sources) {

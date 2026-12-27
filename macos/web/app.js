@@ -33,6 +33,8 @@ function reset() {
   url = null;
   byId("download").removeAttribute("href");
   byId("result").textContent = "";
+  byId("trace").disabled = true;
+  byId("location").textContent = "";
   slider.disabled = true;
   draw();
 }
@@ -42,6 +44,7 @@ function run() {
     active = rattleWasm.compile(source.value);
     url = URL.createObjectURL(new Blob([active.bytes], {type:"application/wasm"}));
     byId("download").href = url;
+    byId("trace").disabled = false;
     slider.disabled = false;
     draw();
     report("WebAssembly ran 64 inputs. Module size " + active.bytes.length + " bytes.");
@@ -58,11 +61,24 @@ source.addEventListener("keydown", event => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") run();
 });
 byId("compile").onclick = run;
-slider.oninput = draw;
+slider.oninput = () => {
+  byId("location").textContent = "";
+  draw();
+};
+function showSource() {
+  if (!active) return;
+  const {start, end, line, lastLine} = active.span;
+  source.focus();
+  source.setSelectionRange(start, end);
+  byId("location").textContent = "pattern.rt line " + line +
+    (line === lastLine ? "" : " to " + lastLine) + " for x = " + slider.value;
+}
+byId("trace").onclick = showSource;
 canvas.onclick = event => {
   if (!active) return;
   slider.value = Math.floor(event.offsetY * 64 / canvas.clientHeight);
   draw();
+  showSource();
 };
 document.querySelectorAll("#examples button").forEach((button, i) => {
   button.onclick = () => { source.value = presets[i]; run(); };
