@@ -119,12 +119,35 @@ def maximum():
     print(f'WC07   {count} declarations, {altered} altered branches rejected')
 
 
+def two_words():
+    sys.path.insert(0, str(ROOT / 'exit'))
+    from altered import CONTROLS
+    from native import checked_words
+
+    count = receipt('exit.txt', 'OneWrite Implementing Constant Addition Exit42 TwoWordsExample')
+    log = (ROOT / 'records/exit.txt').read_text().splitlines()
+    for name, _, _, refused in CONTROLS:
+        told = f"refused {', '.join(sorted(refused))}" if refused else 'accepted'
+        require(f'PASS {name}: {told}' in log, name)
+    require(sum(line.startswith('PASS ') for line in log) == len(CONTROLS), 'altered versions')
+    native = (ROOT / 'records/native.txt').read_text()
+    hashed(native, ['src/Constant.antt', 'src/Addition.antt'])
+    constant, addition = (' '.join(f'{word:08x}' for word in checked_words(name))
+                          for name in ('Constant.antt', 'Addition.antt'))
+    require(f'PASS main {constant}: status 42' in native.splitlines(), 'native status')
+    require(f'PASS sum {addition}: ' in native and native.count('PASS ') == 3 and 'FAIL' not in native,
+            'native sums')
+    altered = sum(bool(refused) for *_, refused in CONTROLS)
+    print(f'WC06   {count} declarations, exit 42 on Apple Silicon, {altered} altered versions rejected')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
     print(f'WC03   {abi} declarations and two Mach-O prologues')
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
+    two_words()
     maximum()
     spill = receipt('spill.txt', 'Spill SpillCases')
     print(f'WC08   {spill} declarations for a 16-byte frame, six altered programs')
