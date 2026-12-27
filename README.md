@@ -1,4 +1,17 @@
-# Rattle for ARM64 Linux and Apple Silicon
+# Rattle ARM64
+
+An independent community for native Rattle compilers and verification on
+**Linux and Apple Silicon**. [Paris Moschovakos](https://github.com/parasxos)
+is the founder and technical lead of the ARM64 community.
+
+[Get involved](CONTRIBUTING.md) · [Compare 35 ARM64 cases](community/README.md) · [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
+
+**First shared experiment.** Do different processors and instruction models
+agree on the same 35 inputs? [Try the comparison](community/README.md#try-it)
+with Python alone, or submit a recording from your own machine. Independent
+projects can take part from their own repositories.
+
+## Linux and Apple Silicon
 
 Both the Linux and Apple Silicon ports use [`main`](https://github.com/parasxos/rattle-arm64/tree/main). The [integration notes](INTEGRATION.md) cover existing checkouts, deployment and archived releases.
 
@@ -40,7 +53,7 @@ These examples use an independent LLVM backend for a limited `u32` subset.
 [replay the code generators from archived MIR](macos/optimizer/README.md#backend-replay-from-mir).
 The replay requires four pinned files from the original build archive.
 
-[Build a Mac program](macos/README.md) with the ARM64 Linux compiler and the experimental [Darwin runtime](rattle/compiler/backend/aarch64/macos/). No theorem covers the Mac executable.
+[Build a Mac program](macos/README.md) with the ARM64 Linux compiler and the experimental [Darwin runtime](rattle/compiler/backend/aarch64/macos/). The [Darwin checks](arm64-evidence/wc/README.md) cover specific programs and a modeled Mach-O loader. They do not establish correctness for arbitrary Mac executables.
 
 [Try the browser demo](https://parasxos.github.io/rattle-arm64/) to compile a small integer function to WebAssembly without installing anything. The [52-second walkthrough](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) introduces the [limited expression language](macos/web/README.md). [See the Mac acceptance checks](macos/coverage.tsv) and [recorded evidence](macos/evidence.tsv).
 
@@ -48,7 +61,9 @@ The replay requires four pinned files from the original build archive.
 
 Modified by parasxos for the independent ARM64 port. The text below describes the [upstream x86-64 release](https://github.com/anthropics/rattle). Its performance and verification claims apply to that release.
 
-Research preview. Not maintained and not accepting contributions.
+The original release carried this notice. The independent ARM64 project [welcomes contributions](CONTRIBUTING.md).
+
+> Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.

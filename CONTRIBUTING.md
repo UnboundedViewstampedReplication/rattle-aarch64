@@ -1,0 +1,45 @@
+# Contributing to Rattle ARM64
+
+You can contribute a measurement, a counterexample, a proof or a change to
+the compiler. A result from another implementation is welcome. Keep the
+code in your own repository if you prefer.
+
+## Choose a first contribution
+
+| If you have | Try | What to share |
+| --- | --- | --- |
+| Python and a model or emulator | [Compare a prediction](community/README.md#compare-another-model) | How many cases ran, which were skipped and the first difference |
+| A Linux ARM64 machine | [Record 35 instructions twice](community/README.md#record-on-linux-arm64) | CPU, kernel, both recordings and whether they agree |
+| An Apple Silicon Mac | [Repeat the Mac experiment](community/README.md#apple-silicon) | Chip, macOS version, observed outputs and any discrepancy |
+| A benchmark or a proof | [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml) | Inputs, assumptions, what counts as success and a way to reproduce it |
+
+[Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
+even if your run failed. A single reproducible disagreement is useful.
+Include a public link to the exact revision and commands. Remove credentials,
+machine names and private paths from logs before posting.
+
+For code changes, link a focused commit or patch from
+[an issue](https://github.com/parasxos/rattle-arm64/issues/new/choose).
+Describe the behavior before and after the change and include the smallest
+check that distinguishes them. Keep third party notices and identify any
+new dependencies. See the [license](LICENSE) and [notices](NOTICE).
+Maintainers integrate directly on [main](INTEGRATION.md).
+
+## How decisions and credit work
+
+[Paris Moschovakos](https://github.com/parasxos) founded the Rattle ARM64
+community and leads technical decisions for this repository. Technical
+leadership of the Apple Silicon and formal verification efforts is open
+to collaborators. Anyone interested can start with one reproducible result
+and [propose the work they want to lead](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml).
+
+Propose shared tests in public. State the question, fix the inputs and
+agree on what to measure before comparing results. Each project controls
+its implementation and releases. A shared specification changes by agreement
+of its participating maintainers. If implementations need different rules,
+publish the differences and give each variant its own version.
+
+Link the original work and credit the people who designed the cases, ran
+the experiment and checked the result using their preferred public names.
+Distinguish a proposal from an agreed role. Publishing a result here does
+not imply affiliation or endorsement.

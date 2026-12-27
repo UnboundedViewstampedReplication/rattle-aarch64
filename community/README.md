@@ -1,0 +1,102 @@
+# Rattle ARM64 community
+
+We compare what compilers emit, what processors do and what formal models
+predict. Projects can share tests and publish comparable results while
+keeping their own implementations, release schedules and maintainers.
+
+[Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml) · [Contributing and leadership](../CONTRIBUTING.md)
+
+## First experiment
+
+Do different processors and models agree on **35 AArch64 cases**?
+There are 22 integer cases, 5 control flow cases and 8 memory cases.
+For each one, compare the state after one instruction against the same
+archived observation. A single disagreement is worth reporting.
+
+| Existing evidence | What it checks |
+| --- | --- |
+| [Linux ARM64 recording](https://github.com/parasxos/rattle-arm64/actions/runs/51326237169) | Two runs of the instructions against the archived outputs |
+| [Original 35 rows in Open Rattle](https://github.com/openrattleorg/rattle/blob/82c072b70c3a7b26b077e7c1910bddd1f765c112/arm64-model/test/hardware/cases.tsv) | The same data shared across projects |
+| [Lean and AnTT replay](https://github.com/openrattleorg/rattle/blob/main/arm64-model/test/hardware/README.md#replay-the-original-35-cases-in-lean-and-antt) | Two models checked against those observations |
+
+These examples cover only the recorded inputs and observed state. Agreement
+on all 35 does not prove that the models are equivalent or a compiler is correct.
+
+## Try it
+
+From the [repository](https://github.com/parasxos/rattle-arm64) root with
+Python 3.7 or newer, on any architecture, run
+
+```sh
+python3 community/compare.py --export > reference.tsv
+python3 community/compare.py reference.tsv
+```
+
+Expect `35/35 recordings match`. This round trip checks the format only.
+To see a failure, change `bc04000000000000` to `bc05000000000000` in the
+first row's `out` field and repeat the second command. The first difference
+should be `integer-00000`, field `out`.
+
+## Record on Linux ARM64
+
+Use an AArch64 Linux checkout with Git, Bash, Python 3, GNU coreutils,
+binutils, native GCC at `/usr/bin/gcc` and the static C library. Choose
+a new directory for the evidence.
+
+```sh
+bash community/record-linux.sh ./my-run
+(cd my-run && sha256sum -c SHA256SUMS)
+```
+
+The [recorder script](record-linux.sh) checks the source, reference and
+input hashes against the [pinned workflow](../.github/workflows/github-hardware.yml)
+before running the instructions. It compares both recordings to the reference
+and to each other. Share `device.txt`, `first.tsv`, `second.tsv` and
+`SHA256SUMS` along with the command output. State whether the machine
+was physical, virtualized or emulated.
+
+## Compare another model
+
+Export the reference as above. Give your implementation only the first
+seven fields. Append its three predicted fields for every case, then run
+the comparator on that file.
+
+```sh
+cut -f1-7 reference.tsv > input.cases
+# Run your implementation on input.cases to produce predictions.tsv.
+python3 community/compare.py predictions.tsv
+```
+
+The [selection](../arm64-evidence/replay35.py) takes the first ten fields
+of each [sample row](../rattle/compiler/backend/aarch64/model/tests/vectors/README.md#what-a-vector-is).
+Use tabs, no header or comments, and omit the sample's final note.
+
+| Fields | Contents |
+| --- | --- |
+| 1 to 5 | `id`, `class`, `inst`, `asm`, `word` |
+| 6 and 7 | Initial registers and memory, `in` and `memin` |
+| 8 to 10 | Final registers, memory and termination, `out`, `memout`, `end` |
+
+Rows can arrive in any order. Each ID must occur exactly once. Field
+contents must match byte for byte, including the input fields. If your
+model omits a case, report it as skipped. The comparator stops at the
+first discrepancy, so its partial count gives only the rows checked so far.
+
+## Apple Silicon
+
+The [Mac experiment](../arm64-evidence/wc/oracle/README.md) has its own
+inputs. It checks 26 encodings and 34 executions. On an Apple Silicon Mac
+with macOS 26 or newer, Python 3 and the Xcode command line tools, use the archived compiler
+output to record fresh states.
+
+```sh
+out=$(mktemp -d)
+cp arm64-evidence/wc/records/encoded.txt "$out/"
+python3 -IB arm64-evidence/wc/oracle/hardware.py "$out/encoded.txt" "$out"
+echo "$out"
+```
+
+Share the chip model, macOS version and the new `before.txt` and `after.txt`.
+Addresses can change between runs. Follow the [model replay instructions](../arm64-evidence/wc/oracle/README.md#replay)
+using your own input states to compare results. Report hardware and model
+checks separately. The Linux comparator expects a different format.
