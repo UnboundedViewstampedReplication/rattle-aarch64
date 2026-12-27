@@ -6,7 +6,7 @@ build a small unproved CLI on Apple Silicon using the compiler's own
 one import from the verdict writer. The driver accepts interfaces, bodies,
 optimized objects and unproved links. It has no proof commands.
 
-Rattle Quick and Rattle O3 both generate ARM64 code. LLVM O3 remains open.
+Rattle Quick and Rattle O3 both generate ARM64 code. The [direct LLVM tool](../llvm/README.md) handles a separate subset.
 Clang assembles the Mac image. It does not optimize the Rattle program.
 The regular hosted CLI needs additional Rust/AnTT integration.
 
@@ -113,3 +113,37 @@ the optimized libraries and two compiled hello programs. Any mismatch stops
 publication. The second build and the two inventories in `stages.json` are
 retained. A matching inventory does not imply a theorem or a linked hosted
 CLI with AnTT. The native optimizer executable uses 195 of the 214 crates.
+
+## Backend replay from MIR
+
+`mir_replay.py` tests the code generators separately from the source compiler.
+It requires four trusted files from the original ARM64 build archive. Those
+files are neither distributed here nor required for the source build above.
+The [script](mir_replay.py) lists the exact digests. The directory must contain
+`baseline-builder` (ARM64 ELF), `baseline-builder.mir`, `o3-builder.mir`
+and the [pinned cat.mir](../../rattle/compiler/backend/aarch64/proofs/cat/verify.sh).
+Use Apple Silicon, Python 3, Rust, the Xcode tools and Darwin LLD.
+
+```sh
+python3 -B macos/optimizer/test_translator.py -v
+python3 -B macos/optimizer/mir_replay.py "$ARCHIVE" results.json
+```
+
+The first command uses a tiny synthetic file. It checks ordinary and named
+system calls, literal words inside the executable section, and malformed
+symbol tables. The second runs the archived workload.
+
+1. Compile the Mac assembly writer with rustc after removing its Rattle
+   annotations and replacing its outer file reader and writer.
+2. Convert the trusted baseline compiler to a signed Mac executable. Run
+   this compiler on its own MIR. Require exact agreement on both the ELF
+   and the linked Mach-O before continuing.
+3. Build the optimizer with that baseline compiler. Use the resulting
+   Mac program to compile its own MIR. Check against the original O3 ELF
+   digest, then translate, link and execute this second optimizer.
+4. Compile cat with all three backends, compare the two optimizer outputs
+   and check three binary copies with each program. Save a new JSON report.
+
+This experiment runs code from local inputs with the user's permissions.
+It checks neither the source front end nor an AnTT proof. An ELF match
+does not extend any Linux theorem to the Mac.

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified for the independent Apple Silicon port, 2026-12-27.
 
 //! `--target aarch64-macos`: the text that a Mac assembles and links into an executable, made of the
 //! AArch64 Linux executable. The code, the read-only data and the variables are that file's, at the same
@@ -75,22 +76,50 @@ fn segments(elf: &[u8]) -> Result<Vec<Segment>, String> {
     Ok(loaded)
 }
 
-/// The size of `.text`, which starts its segment.
+/// The linker emits a symbol for each function. Recipes and descriptors in the
+/// same section carry data, and the symbols deliberately leave them out.
 #[unconfined]
-fn text_bytes(elf: &[u8], text_address: u64) -> Result<u64, String> {
+fn sections(elf: &[u8], execute: &Segment) -> Result<(u64, u64, u64, u64), String> {
     let table = number(elf, 40, 8)?;
-    let size = number(elf, 58, 2)?;
+    let stride = number(elf, 58, 2)?;
     let count = number(elf, 60, 2)?;
-    let mut index = 0;
+    if stride != 64 {
+        return Err(String::from("error: invalid section headers"));
+    }
+    let headers = part(elf, table, count.wrapping_mul(stride))?;
+    let mut text = 0u64;
+    let mut length = 0u64;
+    let mut symbols = 0u64;
+    let mut bytes = 0u64;
+    let mut index = 1u64;
     while index < count {
-        let at = table.wrapping_add(index.wrapping_mul(size));
-        let is_code = number(elf, at.wrapping_add(8), 8)? & 4 != 0;
-        if is_code && number(elf, at.wrapping_add(16), 8)? == text_address {
-            return number(elf, at.wrapping_add(32), 8);
+        let header = part(headers, index.wrapping_mul(stride), stride)?;
+        let kind = number(header, 4, 4)?;
+        if kind == 1 && number(header, 8, 8)? & 4 != 0 {
+            if text != 0 || number(header, 16, 8)? != execute.address
+                || number(header, 24, 8)? != execute.offset
+            {
+                return Err(String::from("error: unexpected executable section"));
+            }
+            text = index;
+            length = number(header, 32, 8)?;
+        }
+        if kind == 2 {
+            if symbols != 0 || number(header, 56, 8)? != 24 {
+                return Err(String::from("error: invalid symbols"));
+            }
+            symbols = number(header, 24, 8)?;
+            bytes = number(header, 32, 8)?;
         }
         index += 1;
     }
-    Err(String::from("error: the executable has no section of code"))
+    if text == 0 || length == 0 || length % 4 != 0 || length > execute.file_bytes {
+        return Err(String::from("error: no valid executable section"));
+    }
+    if symbols == 0 || bytes == 0 || bytes % 24 != 0 {
+        return Err(String::from("error: missing or invalid symbol table"));
+    }
+    Ok((text, length, symbols, bytes))
 }
 
 #[unconfined]
@@ -104,14 +133,18 @@ fn put_bytes(out: &mut String, bytes: &[u8]) {
     out.push_str("\n");
 }
 
-/// The code, with each `svc` turned into a branch to its stub. Returns the number of them.
+/// Redirect each function's calls and keep the numbering of their stubs across functions.
 #[unconfined]
-fn put_code(out: &mut String, code: &[u8]) -> Result<u64, String> {
-    let mut sites = 0u64;
+fn put_code(
+    out: &mut String,
+    code: &[u8],
+    mut sites: u64,
+    in_function: bool,
+) -> Result<u64, String> {
     let mut at = 0u64;
     while at < code.len() as u64 {
         let word = (number(code, at, 4)? % (1 << 32)) as u32;
-        if word & SVC_MASK == SVC {
+        if in_function && word & SVC_MASK == SVC {
             out.push_str(&format!("b L_stub{sites}\nL_back{sites}:\n"));
             sites = sites.wrapping_add(1);
         } else {
@@ -120,6 +153,49 @@ fn put_code(out: &mut String, code: &[u8]) -> Result<u64, String> {
         at = at.wrapping_add(4);
     }
     Ok(sites)
+}
+
+/// Rattle lists functions in address order. Process the data in the gaps verbatim.
+#[unconfined]
+fn put_text(
+    out: &mut String,
+    code: &[u8],
+    symbols: &[u8],
+    base: u64,
+    section: u64,
+    entry: u64,
+) -> Result<u64, String> {
+    let mut sites = 0u64;
+    let mut cursor = 0u64;
+    let mut at = 0u64;
+    let mut has_entry = false;
+    while at < symbols.len() as u64 {
+        let symbol = part(symbols, at, 24)?;
+        if number(symbol, 4, 1)? & 15 == 2 {
+            let address = number(symbol, 8, 8)?;
+            let length = number(symbol, 16, 8)?;
+            let start = address.wrapping_sub(base);
+            if number(symbol, 6, 2)? != section || address < base || start < cursor
+                || start % 4 != 0 || length == 0 || length % 4 != 0
+            {
+                return Err(String::from("error: invalid executable function"));
+            }
+            if entry == address {
+                has_entry = true;
+            }
+            let function = part(code, start, length)?;
+            let gap = part(code, cursor, start.wrapping_sub(cursor))?;
+            sites = put_code(out, gap, sites, false)?;
+            sites = put_code(out, function, sites, true)?;
+            cursor = start.wrapping_add(length);
+        }
+        at = at.wrapping_add(24);
+    }
+    if !has_entry {
+        return Err(String::from("error: missing entry function"));
+    }
+    let rest = part(code, cursor, (code.len() as u64).wrapping_sub(cursor))?;
+    put_code(out, rest, sites, false)
 }
 
 /// A stub puts its thread's frame in `x16`, saves `x0` and where to go on there, and goes to the gate.
@@ -163,7 +239,7 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
         return Err(String::from("error: the segments aren't the linker's"));
     }
     let entry = number(elf, 24, 8)?;
-    let code_bytes = text_bytes(elf, execute.address)?;
+    let (section, code_bytes, symbols, bytes) = sections(elf, execute)?;
 
     let mut out = String::from("// No theorem covers this file, nor what is made of it.\n");
     let mut flags = String::new();
@@ -183,7 +259,14 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
     out.push_str(".section __RRO,__const\n.globl _rat_image\n_rat_image:");
     put_bytes(&mut out, part(elf, read.offset, read.file_bytes)?);
     out.push_str(".section __RTEXT,__text,regular,pure_instructions\n.p2align 2\n");
-    let sites = put_code(&mut out, part(elf, execute.offset, code_bytes)?)?;
+    let sites = put_text(
+        &mut out,
+        part(elf, execute.offset, code_bytes)?,
+        part(elf, symbols, bytes)?,
+        execute.address,
+        section,
+        entry,
+    )?;
     let stubs = sites.wrapping_mul(STUB_INSTRUCTIONS).wrapping_mul(4);
     if execute.address.wrapping_add(code_bytes).wrapping_add(stubs) > write.address {
         return Err(String::from("error: no room for the stubs after the code"));

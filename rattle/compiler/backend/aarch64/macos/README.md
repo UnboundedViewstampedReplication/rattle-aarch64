@@ -6,8 +6,11 @@ it with Apple's assembler and linker:
     rattle build --unproved --target aarch64-macos ... --output cat.s ...
     compiler/backend/aarch64/macos/link.sh cat.s cat
 
-The assembly is the `aarch64-linux` executable's image, with each `svc` turned into a branch to a stub
-(`compiler/cli/src/macos.rt`). `gate.s` keeps the registers as Linux does, and `shim.c` answers the calls with
+The translator in `compiler/cli/src/macos.rt` reads the program's unstripped
+ARM64 ELF. It uses the linker's function symbols to turn `svc` instructions into
+branches to stubs. The gaps between functions can contain recipe data with
+the same bit pattern, so those bytes must stay intact. The translator relies
+on complete function symbols in address order from this linker. `gate.s` keeps the registers as Linux does, and `shim.c` answers the calls with
 `libSystem`'s. The code generators, the linker and the output for Linux and x86-64 are as they were.
 
 **No theorem covers the Mac file.** The final theorem speaks of a Linux executable and a Linux process.
@@ -51,7 +54,9 @@ private descriptor that dup3 cannot replace. A signal subscription
 uses a kqueue and reports the signal number. It does not reproduce Linux pending
 signal or thread-directed delivery semantics. Abstract socket names and arbitrary
 ioctls are unsupported. Some descriptor flags require multiple calls on older Macs.
-Only complete 16 KiB pages are unmapped. This path does not yet host the compiler.
+Only complete 16 KiB pages are unmapped. Discard requires one tracked,
+writable private anonymous range. See the [backend replay](../../../../../macos/optimizer/README.md#backend-replay-from-mir)
+for a native compiler experiment using archived intermediate files.
 
 `compare.sh` compares a program with its Linux run on 20 inputs and checks that it catches a planted fault.
 `tool.rt` is `macos.rt` as a program of its own, for that script: copy the two files into one folder and build
