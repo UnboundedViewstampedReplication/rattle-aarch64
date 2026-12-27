@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import common  # noqa: E402
 
-CHECKS = ("symbols", "syscalls")
+CHECKS = ("symbols", "syscalls", "overflow")
 
 
 def main():

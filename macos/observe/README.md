@@ -34,3 +34,15 @@ constant, and tells the two apart.
 
 Limits: the four files examined, not other programs or `libSystem` itself. A constant inside a code
 section, where Rattle keeps some of its data, would be reported as an instruction.
+
+## overflow
+
+The model of the processor relies on a stack overflow ending the process. This check runs a
+program that recurses without end on a stack of 1 MiB, in a child that reports the address of the
+trap. The child dies by `SIGTRAP` at the `brk #0` that the linker names `_overflow`, and at none of
+the program's other `brk #0`. The same program 100 calls deep ends normally, and a division by
+zero, which also traps with `brk #0`, is refused as not being the overflow.
+
+Limits: baseline builds, one thread, the main thread's stack. The address of `_overflow` is read
+from the linked ARM64 image that the same compiler and objects give, since the Mac file has no
+symbols for the program. It says nothing about a signal that another process sends.
