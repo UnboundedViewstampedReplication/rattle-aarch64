@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// What the tests here share: a native build of a fixture, and a page in a
+// headless Chrome with a fresh profile of its own.
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, extname, join, normalize, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { kit } from './build.mjs';
+
+export const here = dirname(fileURLToPath(import.meta.url));
+export const scratch = () => mkdtempSync(join(tmpdir(), 'rattle-test-'));
+
+export function check(name, condition, detail = '') {
+  if (!condition) { console.error(`FAIL ${name}${detail ? `: ${detail}` : ''}`); process.exit(1); }
+  console.log(`ok   ${name}`);
+}
+
+// Builds with the installed Mac command and runs the executable.
+export function native(source, { input, args = [] } = {}) {
+  const dir = scratch();
+  try {
+    const app = join(dir, 'app');
+    execFileSync(join(kit(), 'bin/rattle-mac'), [resolve(source), '-o', app], { cwd: dir, stdio: 'pipe' });
+    const ran = spawnSync(app, args, { input: input ?? '', cwd: dir, maxBuffer: 1 << 28 });
+    return { status: ran.status ?? 'trap', stdout: String(ran.stdout), stderr: String(ran.stderr) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const MIME = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.html': 'text/html', '.wasm': 'application/wasm', '.json': 'application/json', '.css': 'text/css' };
+
+// Serves this folder, plus `pages` (path to bytes) in memory. Calls `drive`
+// with the page's address and a promise for what the page posts to /result.
+export async function serve(pages, drive) {
+  const log = [];
+  let report;
+  const result = new Promise((done) => { report = done; });
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent(new URL(request.url, 'http://x').pathname).slice(1);
+    if (request.method === 'POST') {
+      const parts = [];
+      request.on('data', (d) => parts.push(d));
+      request.on('end', () => { response.end(); report(JSON.parse(Buffer.concat(parts))); });
+      return;
+    }
+    log.push(path);
+    let body = pages[path];
+    const file = join(here, normalize(path));
+    if (body === undefined && file.startsWith(here) && existsSync(file)) body = readFileSync(file);
+    if (body === undefined) { response.writeHead(404); response.end(); return; }
+    response.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+    response.end(body);
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  try {
+    return await drive(`http://127.0.0.1:${server.address().port}/`, result, log);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+export async function chrome(url, work) {
+  if (!existsSync(CHROME)) throw new Error('set CHROME to a Chrome or Chromium executable');
+  const profile = scratch();
+  const browser = spawn(CHROME, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-background-networking', '--remote-debugging-port=0', url], { stdio: 'ignore', detached: true });
+  const closed = new Promise((done) => browser.on('exit', done));
+  try {
+    return await work(profile);
+  } finally {
+    // The whole group, as Chrome's helpers write to the profile too.
+    try { process.kill(-browser.pid, 'SIGKILL'); } catch {}
+    await closed;
+    for (let tries = 0; ; tries++) {
+      try { rmSync(profile, { recursive: true, force: true }); break; }
+      catch (error) { if (tries > 50) throw error; await new Promise((done) => setTimeout(done, 100)); }
+    }
+  }
+}
+
+export const within = (milliseconds, promise, what) => {
+  let timer;
+  return Promise.race([promise, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(`${what} took over ${milliseconds} ms`)), milliseconds); })]).finally(() => clearTimeout(timer));
+};
+
+// Opens a page that posts its result, and returns it.
+export function inBrowser(pages, start, timeout = 60000) {
+  return serve(pages, (base, result) => chrome(base + start, () => within(timeout, result, `the page ${start}`)));
+}
