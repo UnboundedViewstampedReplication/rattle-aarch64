@@ -35,6 +35,8 @@ repeat a four-way test, or inspect the [three-language sieve
 measurements](bench/README.md#baseline-measurement-on-apple-m2-max).
 The [mixed object check](hosted/MIXED.md) links one O3 dependency under
 baseline and O3 callers and tests which old objects are refused.
+The [mode check](hosted/MODES.md) runs every approved combination of steps
+and optimization options and refuses all others.
 The [smoke probes](smoke/README.md) are another port's 35 test sources, compiled
 and run at three levels, with a search for the reserved register X18.
 All Mac outputs remain unproved. See [the acceptance list](coverage.tsv)

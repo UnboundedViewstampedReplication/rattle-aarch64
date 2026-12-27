@@ -87,5 +87,5 @@ hosted macOS 26 runner. It has no result yet, since no runner was available.
   agree byte for byte.
 * Exported bodies hold the absolute path of their source. The same source in
   another folder counts as another version.
-* The inputs and the example are finite. No theorem covers these programs, and
-  Quick callers and other option combinations are not part of this check.
+* The inputs and the example are finite. No theorem covers these programs. Quick
+  callers and other option combinations are in the [mode check](MODES.md).
