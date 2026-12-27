@@ -23,7 +23,7 @@ def ceil(value, alignment=PAGE):
     return (value + alignment - 1) & -alignment
 
 
-def layout(image, kind):
+def layout(image, kind, *, file_ranges=None):
     """Read just the load commands, even when the data segment spans gigabytes."""
     segments, sections = {}, {}
     with image.open("rb") as f:
@@ -46,10 +46,12 @@ def layout(image, kind):
             if command == 0x19:
                 if length < 72:
                     raise ValueError("invalid segment")
-                name, vm, span, _, _, _, prot, n, _ = struct.unpack_from("<16s4Q4I", data, at+8)
+                name, vm, span, offset, length_on_disk, _, prot, n, _ = struct.unpack_from("<16s4Q4I", data, at+8)
                 if length != 72 + 80*n:
                     raise ValueError("invalid section count")
                 segments[name.rstrip(b"\0").decode()] = (vm, span, prot)
+                if file_ranges is not None:
+                    file_ranges[name.rstrip(b"\0").decode()] = (offset, length_on_disk)
                 for i in range(n):
                     sec, seg, addr, size, _, align = struct.unpack_from(
                         "<16s16sQQII", data, at + 72 + i*80)

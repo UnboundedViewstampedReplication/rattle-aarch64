@@ -114,3 +114,32 @@ program was killed at launch on a 15.8.3 runner. Other versions default to
 Apple's linker. Set `RATTLE_LINKER=lld` or `RATTLE_LINKER=apple` to select
 one explicitly. This applies to programs built from source or from emitted
 assembly and to the offline package.
+
+## Compare linked functions
+
+Link the same object files twice, first for Linux ARM64 and then with
+`--target aarch64-macos`. Assemble the second output into a Mac executable.
+List the ELF symbols first, then choose exact names to compare.
+
+```sh
+python3 -B macos/validate.py program.elf
+python3 -B macos/validate.py program.elf program selected_function
+python3 -B macos/test_validate.py
+```
+
+The check uses the actual `__RRO` anchor of the Mac image, which can move.
+Names must resolve uniquely and the entire body must match. A function
+containing an intentional system call rewrite is rejected as incomparable.
+This checks selected instruction bytes only. It proves neither compiler
+correctness nor equality of program behavior. The test links two ARM64
+assembly fixtures and checks rejection of a single changed instruction.
+
+## Further checks
+
+* [Install the Python integration](python/README.md) to load scalar functions
+  or package a prelinked program in a self-contained wheel. Run
+  `python3 -B macos/python/test_python.py -v` for install and isolation tests.
+  Set `RATTLE_PY_NATIVE` to include real Rattle compilation.
+* [Rebuild the bootstrap on a Mac](rebuild/README.md) with additional generated
+  source inputs from Linux. This tests the smaller baseline compiler. It does
+  not build the full CLI or its proof engine.
