@@ -54,7 +54,8 @@ private descriptor that dup3 cannot replace. A signal subscription
 uses a kqueue and reports the signal number. It does not reproduce Linux pending
 signal or thread-directed delivery semantics. Abstract socket names and arbitrary
 ioctls are unsupported. Some descriptor flags require multiple calls on older Macs.
-Only complete 16 KiB pages are unmapped. Discard requires one tracked,
+A 16 KiB page is unmapped with the last guest page of 4 KiB in it. For shared
+and file mappings only complete pages are. Discard requires one tracked,
 writable private anonymous range. See the [backend replay](../../../../../macos/optimizer/README.md#backend-replay-from-mir)
 for a native compiler experiment using archived intermediate files.
 

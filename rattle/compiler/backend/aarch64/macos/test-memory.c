@@ -91,6 +91,61 @@ static void ownership(size_t page) {
     RELEASE(p, 2 * page);
 }
 
+static int mapped(const void *p) {
+    mach_vm_address_t at = (mach_vm_address_t)p;
+    mach_vm_size_t size;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object;
+    return mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                          &count, &object) == KERN_SUCCESS && at <= (mach_vm_address_t)p;
+}
+
+/* A host page goes with the last guest page in it, and not before. */
+static void partial_pages(size_t page) {
+    /* A thread's stack: whole host pages and one guest page more. */
+    size_t n = (64u << 20) + 4096;
+    unsigned char *p = reserve(n, RW);
+    p[0] = p[n - 1] = 1;
+    RELEASE(p, n);
+    CHECK(!mapped(p) && !mapped(p + n - 1));
+
+    p = reserve(3 * page, RW);
+    memset(p, 0x4d, 3 * page);
+    RELEASE(p + 4096, 2 * page);
+    CHECK(mapped(p) && !mapped(p + page) && mapped(p + 2 * page));
+    for (size_t i = 0; i < 4096; ++i) CHECK(p[i] == 0x4d);
+    for (size_t i = 2 * page + 4096; i < 3 * page; ++i) CHECK(p[i] == 0x4d);
+    RELEASE(p + 4096, 4096); /* again, which changes nothing */
+    CHECK(mapped(p));
+    RELEASE(p, 4096);
+    CHECK(!mapped(p) && mapped(p + 2 * page));
+    for (size_t at = 3 * page - 4096; at > 2 * page + 4096; at -= 4096) {
+        RELEASE(p + at, 4096);
+        CHECK(mapped(p + 2 * page) && p[2 * page + 4096] == 0x4d);
+    }
+    RELEASE(p + 2 * page + 4096, 1);
+    CHECK(!mapped(p + 2 * page));
+
+    /* Two mappings side by side, given up from the middle of one to the middle of the other. */
+    p = reserve(2 * page, RW);
+    CHECK(CALL(222, (uint64_t)(p + page), page, RW, 0x32, UINT64_MAX) == (int64_t)(p + page));
+    memset(p, 0x4d, 2 * page);
+    RELEASE(p + 4096, 2 * page - 8192);
+    CHECK(p[0] == 0x4d && p[2 * page - 1] == 0x4d);
+    RELEASE(p, 2 * page);
+    CHECK(!mapped(p) && !mapped(p + page));
+
+    /* Part of a page that the guest doesn't own stays. */
+    unsigned char *host = mmap(NULL, page, RW, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(host != MAP_FAILED);
+    host[0] = 71;
+    RELEASE(host, 4096);
+    RELEASE(host + 4096, page - 4096);
+    CHECK(mapped(host) && host[0] == 71 && munmap(host, page) == 0);
+    CHECK(CALL(215, -(uint64_t)page, 4096) == -22);
+}
+
 static long peak(void) {
     struct rusage usage;
     CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
@@ -118,6 +173,7 @@ int main(void) {
     size_t page = getpagesize();
     edges(page);
     ownership(page);
+    partial_pages(page);
     sparse();
 #ifdef MADV_ZERO
     reject_advice = EINVAL;

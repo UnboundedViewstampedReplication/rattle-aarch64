@@ -209,6 +209,8 @@ assembly fixtures and checks rejection of a single changed instruction.
   and every byte written with Linux's.
 * [Contend for a locked file](locking/README.md) with two compiled processes,
   on the Mac and on ARM64 Linux.
+* [Use files, threads and memory](workload/README.md) in one process, once or
+  for a longer time.
 * [Render small pictures](raytracer/README.md) with the native ray tracer
   example, and compare them with an independent build's.
 * [Try the WebAssembly example](web/README.md) using a small pure integer

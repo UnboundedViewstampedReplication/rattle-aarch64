@@ -25,6 +25,7 @@ for script in \
     macos/bootstrap/test_cache.py \
     macos/test_live.py \
     macos/locking/test_check.py \
+    macos/workload/test_check.py \
     macos/replies/test_replies.py \
     macos/raytracer/test_check.py \
     macos/live/test_mcp.py \

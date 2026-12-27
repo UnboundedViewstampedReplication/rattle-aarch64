@@ -196,11 +196,26 @@ static int64_t map(uint64_t *x) {
     return (int64_t)p;
 }
 
-/* Linux's pages have 4 KiB and this machine's 16. Only whole host pages inside the range go. */
+static int tracked(uint64_t low, uint64_t high) {
+    struct guest_range *r = ranges;
+    while (r && (low >= r->high || r->low >= high)) r = r->next;
+    return low < high && r != NULL;
+}
+
+/* Whether the host page holds tracked guest pages inside the range and none outside it. */
+static int emptied(uint64_t host, uint64_t page, uint64_t at, uint64_t end) {
+    return tracked(at > host ? at : host, end < host + page ? end : host + page)
+        && !tracked(host, at) && !tracked(end, host + page);
+}
+
+/* Linux's pages have 4 KiB and this machine's 16. A host page that is only partly inside the range
+   goes with the last guest page in it, or each thread's stack would leave one behind. */
 static int64_t unmap(uint64_t at, uint64_t length) {
-    uint64_t end;
-    if (!length || !guest_end(at, length, &end)) return -22;
-    uint64_t page = getpagesize(), low = (at + page - 1) & -page, high = end & -page;
+    uint64_t end, page = getpagesize();
+    if (!length || !guest_end(at, length, &end) || end > UINT64_MAX - page) return -22;
+    uint64_t low = at & -page, high = (end + page - 1) & -page;
+    if (low < at && !emptied(low, page, at, end)) low += page;
+    if (low < high && end < high && !emptied(high - page, page, at, end)) high -= page;
     if (low < high && munmap((void *)low, high - low) != 0) return fail();
     forget(at, end);
     return 0;

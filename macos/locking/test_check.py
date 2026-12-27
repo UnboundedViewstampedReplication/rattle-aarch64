@@ -100,7 +100,7 @@ class CheckTests(unittest.TestCase):
 class BuildTests(unittest.TestCase):
     def test_command(self):
         for target, name in build.TARGETS.items():
-            command = build.command("rattle", target, "o3", "out")
+            command = build.command("rattle", build.HERE / "guest.rs", target, "o3", "out")
             self.assertEqual(command[command.index("--target") + 1], name)
             self.assertEqual(command[-1], f"guest={build.HERE / 'guest.rs'},core,std")
 

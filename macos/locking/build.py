@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build guest.rs for macOS and ARM64 Linux with a native hosted compiler. No theorem covers the programs."""
+"""Build a guest for macOS and ARM64 Linux with a native hosted compiler. No theorem covers the programs."""
 import argparse
 import hashlib
 import json
@@ -21,9 +21,9 @@ MODES = {"o3": ("-O3", "--whole-program", "--no-fallback"), "quick": (), "baseli
 TARGETS = {"macos": "aarch64-macos", "linux": "aarch64-linux"}
 
 
-def command(compiler, target, mode, output):
+def command(compiler, source, target, mode, output):
     crates = [(name, LIBRARY / name / "src/lib.rt", deps) for name, deps in cross.LIBRARY.items()]
-    crates.append(("guest", HERE / "guest.rs", ("core", "std")))
+    crates.append(("guest", source, ("core", "std")))
     return [compiler, "build", "--unproved", "--target", TARGETS[target],
             "--library-crates", ",".join(cross.LIBRARY), "--crate-name", "guest", *MODES[mode],
             "--output", output, *(f"{name}=" + ",".join([str(path), *deps]) for name, path, deps in crates)]
@@ -39,26 +39,26 @@ def is_arm64_elf(path):
     return start[:6] == b"\x7fELF\2\1" and start[18:] == b"\xb7\0"
 
 
-def build(compiler, destination):
+def build(compiler, source, targets, destination):
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("use an Apple Silicon Mac")
     if destination.exists() or destination.is_symlink():
         raise ValueError("choose a new output folder")
-    if "," in str(HERE):
-        raise ValueError("the checkout's path cannot contain a comma")
+    if "," in f"{HERE}{source}":
+        raise ValueError("the paths of the checkout and the source cannot contain a comma")
     macho.layout(compiler, 2)
-    report = {"compiler_sha256": digest(compiler), "guest_sha256": digest(HERE / "guest.rs"),
+    report = {"compiler_sha256": digest(compiler), "guest_sha256": digest(source),
               "proved": False, "programs": {}}
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         work = Path(tmp).resolve()
         made = work / "programs"
-        for target in TARGETS:
+        for target in targets:
             (made / target).mkdir(parents=True)
             for mode in MODES:
                 print(f"Building for {target} with {mode}", flush=True)
                 program = made / target / mode
                 output = work / "image.s" if target == "macos" else program
-                subprocess.run(command(compiler, target, mode, output), check=True,
+                subprocess.run(command(compiler, source, target, mode, output), check=True,
                                stdin=subprocess.DEVNULL, timeout=3600)
                 if target == "macos":
                     cross.check_image(output)
@@ -78,9 +78,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path, help="trusted native hosted rattle executable")
     parser.add_argument("output", type=Path, help="new folder for the programs")
+    parser.add_argument("--source", type=Path, default=HERE / "guest.rs", help="another guest of one file")
+    parser.add_argument("--target", choices=TARGETS, help="build for this system only")
     args = parser.parse_args()
     try:
-        build(args.compiler.resolve(strict=True), args.output.absolute())
+        build(args.compiler.resolve(strict=True), args.source.resolve(strict=True),
+              [args.target] if args.target else TARGETS, args.output.absolute())
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native build: {error}\n")
 
