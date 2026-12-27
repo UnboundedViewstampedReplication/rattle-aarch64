@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import formula
 import install
@@ -126,6 +127,39 @@ class PackageTests(unittest.TestCase):
             result = subprocess.run([app, "one", "two"], timeout=10)
             self.assertEqual(result.returncode, 3)
         self.assertFalse(list(dst.rglob("__pycache__")))
+
+    def test_brew_linker_with_isolated_home(self):
+        # Exercise the macOS 15 branch even when this test runs on a newer Mac.
+        with tempfile.TemporaryDirectory(prefix="brew linker ") as tmp:
+            work = Path(tmp).resolve()
+            with patch.dict(os.environ, RATTLE_LINKER="auto"), patch.object(
+                    lifecycle.platform, "mac_ver", return_value=("15.7", (), "arm64")):
+                env = lifecycle.brew_environment(work, work / "brew")
+            self.assertEqual(env["RATTLE_LINKER"], "lld")
+            self.assertTrue(Path(env["RATTLE_LLD"]).is_absolute())
+            self.assertEqual(env["RATTLE_TEST_SDKROOT"], env["SDKROOT"])
+            self.assertTrue((Path(env["SDKROOT"]) / "usr/lib/libSystem.tbd").is_file())
+            self.assertEqual(env["HOME"], str(work / "home"))
+            self.assertIsNone(shutil.which("rustup", path=env["PATH"]))
+            prefix = work / "package"
+            install.install(self.archive, prefix, self.sha)
+            app = work / "app"
+            subprocess.run([prefix / install.LAUNCHER, prefix / "examples/hello.rt", "-o", app],
+                           cwd=work, env=env, check=True, timeout=120)
+            self.assertEqual(subprocess.run([app, "one"], timeout=10).returncode, 2)
+
+    def test_brew_explicit_linker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            with patch.dict(os.environ, RATTLE_LINKER="apple", RATTLE_LLD="missing"):
+                env = lifecycle.brew_environment(work, work / "brew")
+            self.assertEqual(env["RATTLE_LINKER"], "apple")
+            self.assertNotIn("RATTLE_LLD", env)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            with patch.dict(os.environ, RATTLE_LINKER="lld", RATTLE_LLD=str(work / "missing")):
+                with self.assertRaisesRegex(ValueError, "executable RATTLE_LLD"):
+                    lifecycle.brew_environment(work, work / "brew")
 
     def test_formula(self):
         target = self.work / "Formula/rattle-arm64.rb"

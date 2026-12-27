@@ -44,7 +44,7 @@ def verify_stage(prefix, root, names):
     return hashes
 
 
-def check(prefix, folder, dest):
+def check(prefix, folder, dest, keep_first=False):
     build.require_mac()
     if os.path.lexists(dest):
         raise ValueError("choose a new destination")
@@ -67,9 +67,12 @@ def check(prefix, folder, dest):
         compare(s1, s2)
         result = {"scope": "all release crate outputs, signed baseline and Quick/O3 compilers",
                   "hosted_cli": False, "proved": False, "names": names, "source_id": a[-1],
+                  "kept_first": keep_first,
                   "bootstrap_report_sha256": handoff.digest(prefix / "comparison.json"),
                   "stage1": s1, "stage2": s2}
         (two / "stages.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        if keep_first:
+            one.rename(two / "first")
         two.rename(dest)
     print("PASS 214 release crates, imports, shims and both signed Mac compiler variants "
           "matched across native stages. Hosted CLI not linked.")
@@ -80,6 +83,8 @@ if __name__ == "__main__":
     cli.add_argument("rebuilt", type=Path)
     cli.add_argument("handoff", type=Path)
     cli.add_argument("destination", type=Path)
+    cli.add_argument("--keep-first", action="store_true",
+                     help="retain the independent first optimizer and 214-crate inputs in first/")
     opts = cli.parse_args()
     check(opts.rebuilt.resolve(strict=True), opts.handoff.resolve(strict=True),
-          opts.destination.absolute())
+          opts.destination.absolute(), opts.keep_first)

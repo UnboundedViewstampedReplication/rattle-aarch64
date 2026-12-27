@@ -20,8 +20,10 @@ these requirements.
 ## Native experiment
 
 Use a trusted checkout, Python 3.11+, Apple Silicon, Xcode command line
-tools, Rust with edition 2024 and cached copies of the dependencies locked in
-`antt/Cargo.lock`. Use the same checkout and revision for all inputs. On macOS
+tools, rustup with the dated nightly in [AnTT's toolchain file](../../antt/rust-toolchain.toml)
+already installed, and cached copies of the dependencies locked in
+`antt/Cargo.lock`. The driver uses `rustup run` without installation and refuses
+a floating toolchain channel. Use the same checkout and revision for all inputs. On macOS
 15 install LLVM's Darwin linker and set `RATTLE_LLD` as in
 [the Mach-O driver](../macho.py). Build the
 [bootstrap](../rebuild/README.md) and [full object set](../optimizer/README.md)
@@ -63,6 +65,40 @@ Only use trusted manifests, code and executables.
    executable. Even a successful run would leave proof checking, optimizer
    behavior and reproducibility of the full hosted executable untested.
 
+## Compare two signed hosted CLIs
+
+Start from an existing native prefix and trusted Linux handoff with the
+optimizer sources. Use three new destinations. The first two commands can
+also run independently of the hosted toolchain.
+
+```sh
+python3 -B macos/rebuild/native.py "$NATIVE_PREFIX" "$HANDOFF" "$REBUILT_PREFIX" --keep-first
+python3 -B macos/optimizer/stages.py "$REBUILT_PREFIX" "$HANDOFF" "$OPT_PREFIX" --keep-first
+python3 -B macos/hosted/reproduce.py "$REBUILT_PREFIX" "$OPT_PREFIX" "$HOSTED_PREFIX"
+```
+
+The two `--keep-first` options save each independent first build under
+`first/`. The third command checks the 644 inputs of each full build against
+`stages.json` and rejects file aliases between builds. Each stage uses its
+own signed bootstrap, full objects, Rust workspace, Cargo target directory
+and generated bindings. Cargo applies the release's `trim-paths = "all"`
+at compile time. The comparison reads every byte of both signed files,
+including UUIDs and signatures, without filtering. It also checks the
+toolchain, help output and generated hello assembly and binary digests.
+
+Only `hosted.json` with `status` equal to `passed` records a successful
+hosted comparison. The script saves each successful smoke-tested CLI under
+`stage1/rattle` or `stage2/rattle`. A failure leaves earlier outputs in place,
+records the failed step and returns an error. An interrupted attempt can
+leave an incomplete report. A failure during input checks creates no hosted
+directory. Start the next attempt in another new directory. The earlier
+bootstrap and optimizer reports remain independent of this experiment.
+
+A match covers the two hosted outputs built by the two **bootstrap**
+compilers on that host. It cannot establish that the full CLI builds
+itself, that its proof checker works or that different hosts agree. Rust
+archive digests are recorded for diagnosis only.
+
 ## Independent tests
 
 `python3 -B macos/hosted/test_hosted.py -v` checks malformed inputs and
@@ -70,4 +106,10 @@ the import layout. On Apple Silicon the test also compiles a Rust function,
 assembles an independent arm64 guest, links and verifies a signed Mach-O,
 passes two boolean arguments on the stack, starts a worker, issues a call
 through the gate there and checks both success and failure statuses.
-The fixture uses no Rattle compiler or AnTT. It needs no external crates.
+The fixture repeats the complete build and compares the two signed files.
+It uses no Rattle compiler, AnTT or external crates. Its direct Rust build
+uses the installed default `rustc`, independent of the hosted toolchain.
+
+`python3 -B macos/hosted/test_reproduce.py -v` checks the driver with
+substitute files. It exercises missing smoke evidence, a one-byte mismatch,
+a failed second stage and the pinned offline Cargo command.

@@ -31,6 +31,7 @@ class RattleArm64 < Formula
   end
 
   test do
+    ENV["SDKROOT"] = ENV.fetch("RATTLE_TEST_SDKROOT") if ENV.key?("RATTLE_TEST_SDKROOT")
     %w[rt crates].each do |extension|
       program = testpath/"hello-#{extension}"
       system bin/"rattle-mac", libexec/"examples/hello.#{extension}", "-o", program

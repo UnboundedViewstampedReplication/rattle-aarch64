@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental Darwin link for the unproved, hosted Rattle CLI."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,7 @@ def cargo_setup(repo, shims, work):
     (work / "antt").symlink_to(repo / "antt", target_is_directory=True)
     (work / "facade").symlink_to(repo / "rattle/compiler/antt-facade", target_is_directory=True)
     (work / "Cargo.toml").write_text("""
+cargo-features = ["trim-paths"]
 [package]
 name = "antt-facade"
 edition = "2024"
@@ -50,6 +52,7 @@ path = "facade/src/lib.rs"
 members = ["host"]
 exclude = ["antt"]
 [profile.release]
+trim-paths = "all"
 overflow-checks = true
 package.antt-appendvec.debug-assertions = true
 [dependencies]
@@ -76,17 +79,41 @@ def registry(lock):
             for dep in tomllib.loads(lock.read_text())["package"] if "source" in dep}
 
 
+def toolchain(repo):
+    import tomllib
+    pin = repo / "antt/rust-toolchain.toml"
+    name = tomllib.loads(pin.read_text())["toolchain"]["channel"]
+    if not re.fullmatch(r"nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}", name):
+        raise ValueError("AnTT requires a dated Rust nightly")
+    return name
+
+
 def archive(repo, shims, work):
     cargo_setup(repo, shims, work)
-    # Pin every external crate to AnTT's checked-in version and checksum.
-    args = ("cargo", "build", "--release", "--offline", "--target-dir", work / "target",
-            "--target", "aarch64-apple-darwin", "-p", "rattle-host")
-    run("cargo", "metadata", "--offline", "--format-version", "1",
-        cwd=work, stdout=subprocess.DEVNULL)
+    # rustup run without --install fails if this exact toolchain is missing.
+    # Do not let a compiler override select a different rustc. AnTT's build
+    # fingerprint includes CARGO_ENCODED_RUSTFLAGS, so avoid per-build paths.
+    pin = toolchain(repo)
+    rust = ("rustup", "run", pin)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "RUSTC"))
+           and k not in ("RUSTFLAGS", "RUSTUP_TOOLCHAIN", "CARGO_ENCODED_RUSTFLAGS", "RUSTDOC")}
+    env.update(CARGO_NET_OFFLINE="true", CARGO_ENCODED_RUSTFLAGS="", RUSTUP_TOOLCHAIN=pin)
+    versions = {name: run(*rust, name, "-Vv", cwd=work, stdout=subprocess.PIPE,
+                          text=True, env=env).stdout.strip() for name in ("cargo", "rustc")}
+    cargo = (*rust, "cargo")
+    # Cargo adds the local facade and host to the copied lockfile. Check the
+    # entire external set against the original before allowing compilation.
+    run(*cargo, "metadata", "--offline", "--format-version", "1",
+        cwd=work, stdout=subprocess.DEVNULL, env=env)
     if not registry(work / "Cargo.lock") <= registry(repo / "antt/Cargo.lock"):
         raise ValueError("dependencies differ from AnTT Cargo.lock")
-    run(*args, "--locked", cwd=work)
-    return work / "target/aarch64-apple-darwin/release/librattle_host.a"
+    run(*cargo, "build", "--release", "--offline", "--locked", "--target-dir", work / "target",
+        "--target", "aarch64-apple-darwin", "-p", "rattle-host", cwd=work, env=env)
+    archive = work / "target/aarch64-apple-darwin/release/librattle_host.a"
+    return archive, {"channel": pin, "versions": versions,
+                     "lock_sha256": handoff.digest(repo / "antt/Cargo.lock"),
+                     "resolved_lock_sha256": handoff.digest(work / "Cargo.lock")}
 
 
 def link(work, assembly, imports, library, method):
@@ -189,7 +216,7 @@ def assemble(prefix, objects, dest, method):
         writer = show.link(compiler, [*linked, extra], "rewrite", work)
         run(writer, assembly, cwd=work)
         imports = layout.bridge(fixed, jumps, functions)
-        library = archive(MAC.parent, shims, work)
+        library, rust = archive(MAC.parent, shims, work)
         cli = link(work, assembly, imports, library, method)
         help_text = run(cli, "--help", stdout=subprocess.PIPE, timeout=60).stdout
         if not all(word in help_text for word in (b"theorem ROOT", b"logic ", b"contracts ROOT")):
@@ -200,9 +227,18 @@ def assemble(prefix, objects, dest, method):
         handoff.check_hello(work / "hello")
         if state != verify(prefix, objects):
             raise ValueError("hosted inputs changed during link")
+        evidence = {"compiler_id": report["compiler_id"], "linker": method,
+                    "bootstrap_sha256": report["inputs"]["bootstrap"], "rust": rust,
+                    "library_sha256": handoff.digest(library),
+                    "cli_sha256": handoff.digest(cli), "codesign_verified": True,
+                    "help_sha256": hashlib.sha256(help_text).hexdigest(),
+                    "hello_assembly_sha256": handoff.digest(work / "hello.s"),
+                    "hello_mach_o_sha256": handoff.digest(work / "hello"),
+                    "hello_ran": True}
         os.link(cli, dest)
     print("Signed full CLI launched, compiled and ran hello, SHA256", handoff.digest(dest))
     print("Compiler ID", report["compiler_id"], "No proof run or reproducibility claim.")
+    return evidence
 
 
 if __name__ == "__main__":

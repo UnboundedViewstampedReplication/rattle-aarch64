@@ -3,6 +3,7 @@
 """Exercise a matching native prefix and Linux handoff in disposable directories."""
 import argparse
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import formula
 import install
 import pack
+import macho
 
 TAPPED_NAME = "parasxos/rattle/" + formula.NAME
 
@@ -33,6 +35,37 @@ def offline(work, archive, sha):
     print("PASS offline reinstall from same archive", flush=True)
 
 
+def brew_environment(work, root):
+    """Select the linker before replacing PATH and HOME for disposable Homebrew."""
+    linker = os.environ.get("RATTLE_LINKER") or "auto"
+    if linker == "auto":
+        linker = "lld" if platform.mac_ver()[0].split(".")[0] == "15" else "apple"
+    if linker not in ("apple", "lld"):
+        raise ValueError("RATTLE_LINKER must be auto, lld or apple")
+    env = {k: os.environ[k] for k in ("USER", "LOGNAME") if k in os.environ}
+    env.update(PATH=f"{root}/bin:/usr/bin:/bin:/usr/sbin:/sbin", GIT_ALLOW_PROTOCOL="file",
+               HOMEBREW_NO_ANALYTICS="1", HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_DEVELOPER="1",
+               HOMEBREW_NO_BOOTSNAP="1", HOMEBREW_NO_INSTALL_FROM_API="1",
+               HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
+               HOMEBREW_NO_ENV_HINTS="1")
+    env["RATTLE_LINKER"] = linker
+    if linker == "lld":
+        driver = shutil.which(macho.find_lld())
+        if not driver:
+            raise ValueError("expected an executable RATTLE_LLD for Homebrew tests")
+        # Preserve the driver name. A symlink can select LLD's Darwin flavor.
+        env["RATTLE_LLD"] = str(Path(driver).absolute())
+        # /usr/bin/python3 can set an SDK too new for the selected LLD.
+        # Homebrew also resets SDKROOT before evaluating a formula's test.
+        env["SDKROOT"] = env["RATTLE_TEST_SDKROOT"] = str(macho.sdk())
+    for key in ("HOME", "HOMEBREW_CACHE", "HOMEBREW_LOGS", "HOMEBREW_TEMP", "TMPDIR"):
+        directory = work / key.lower()
+        directory.mkdir()
+        env[key] = str(directory)
+
+    return env
+
+
 def brew_copy(work):
     # Keep the host Cellar, taps, cache and configuration out of the test.
     host = shutil.which("brew")
@@ -49,16 +82,7 @@ def brew_copy(work):
     shutil.copyfile(repo / "bin/brew", brew)
     brew.chmod(0o755)
     subprocess.run(["/bin/cp", "-R", repo / library, root / library], check=True, timeout=120)
-    env = {k: os.environ[k] for k in ("USER", "LOGNAME") if k in os.environ}
-    env.update(PATH=f"{root}/bin:/usr/bin:/bin:/usr/sbin:/sbin", GIT_ALLOW_PROTOCOL="file",
-               HOMEBREW_NO_ANALYTICS="1", HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_DEVELOPER="1",
-               HOMEBREW_NO_BOOTSNAP="1", HOMEBREW_NO_INSTALL_FROM_API="1",
-               HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
-               HOMEBREW_NO_ENV_HINTS="1")
-    for key in ("HOME", "HOMEBREW_CACHE", "HOMEBREW_LOGS", "HOMEBREW_TEMP", "TMPDIR"):
-        directory = work / key.lower()
-        directory.mkdir()
-        env[key] = str(directory)
+    env = brew_environment(work, root)
 
     def invoke(*args, capture=False):
         result = subprocess.run([brew, *args], cwd=work, env=env, stdin=subprocess.DEVNULL,

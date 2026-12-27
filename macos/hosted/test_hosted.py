@@ -166,19 +166,28 @@ _rat_entry:
 .quad _rat_image + 65536
 """
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp).resolve()
-            library = work / "libcontrol.a"
-            assembly = work / "control.s"
-            src = work / "control.rs"
-            assembly.write_text(guest)
-            src.write_text(RUST)
-            native.run("rustc", "--edition=2024", "--crate-type=staticlib", src, "-o", library)
-            method = "lld" if platform.mac_ver()[0].startswith("15.") else "apple"
-            app = native.link(work, assembly, imports, library, method)
-            native.run(app, "A", timeout=10)
-            with self.assertRaises(subprocess.CalledProcessError) as failure:
-                native.run(app, "B", timeout=10)
-            self.assertEqual(failure.exception.returncode, 13)
+            binaries = []
+            for n in range(2):
+                stage = Path(tmp).resolve() / str(n)
+                stage.mkdir()
+                work = stage
+                library = work / "libcontrol.a"
+                assembly = work / "control.s"
+                src = work / "control.rs"
+                assembly.write_text(guest)
+                src.write_text(RUST)
+                # Use the same relative source name in panic messages in both builds.
+                native.run("rustc", "--edition=2024", "--crate-type=staticlib",
+                           src.name, "-o", library, cwd=work)
+                method = "lld" if platform.mac_ver()[0].startswith("15.") else "apple"
+                app = native.link(work, assembly, imports, library, method)
+                native.run(app, "A", timeout=10)
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    native.run(app, "B", timeout=10)
+                self.assertEqual(failure.exception.returncode, 13)
+                binaries.append(app)
+            self.assertFalse(binaries[0].samefile(binaries[1]))
+            self.assertEqual(native.handoff.digest(binaries[0]), native.handoff.digest(binaries[1]))
 
 
 if __name__ == "__main__":
