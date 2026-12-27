@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Serve a running Rattle program as a page on 127.0.0.1 and swap in saved edits.
+
+  python3 macos/page/serve.py --native PREFIX path/to/main.rt
+
+The program follows macos/live.py's protocol (action in argv, JSON state on
+stdin, next state on stdout). Its "view" action prints the page as JSON:
+{"elements":[{"kind":"text","text":..},{"kind":"button","label":..,"action":..}]}.
+The printed URL carries this run's owner token. Trusted programs only.
+"""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import json
+from pathlib import Path
+import secrets
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.dont_write_bytecode = True
+import live  # noqa: E402
+
+LIMIT = 64 * 1024
+
+
+class App:
+    """The live database of macos/live.py plus the watcher that fills it."""
+
+    def __init__(self, source, database, native, timeout=5):
+        self.source, self.database, self.timeout = Path(source).resolve(), Path(database), timeout
+        self.native, self.problem, self.stop = str(native), None, threading.Event()
+
+    def arguments(self, mode, **extra):
+        values = dict(db=self.database, session="main", editor=None, mode=mode,
+                      timeout=self.timeout, show_state=False, source=self.source, llvm=False,
+                      native=self.native, image=None, compiler=None, library=None, cache=None,
+                      build_timeout=600)
+        values.update(extra)
+        return argparse.Namespace(**values)
+
+    def watch(self):
+        seen, attempted = None, None
+        while not self.stop.is_set():
+            try:
+                digest = live.fingerprint(self.source)
+                if digest == seen and digest != attempted:
+                    attempted = digest
+                    live.build(self.arguments("build"), digest)
+                    self.problem = None
+                seen = digest
+            except live.ERRORS as error:
+                self.problem = str(error)
+            self.stop.wait(0.3)
+
+    def snapshot(self):
+        """The active version, its state and the view it draws of that state."""
+        status = live.operate(self.arguments("status", show_state=True))
+        code = self.program(status["version"])
+        view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout))
+        return {"version": status["version"], "source": status["source"],
+                "state": status["state"], "view": view, "problem": self.problem}
+
+    def program(self, version):
+        with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db:
+            row = db.execute("SELECT program FROM versions WHERE id=?", (version,)).fetchone()
+        if row is None:
+            raise ValueError("that version is gone, reload")
+        return row[0]
+
+    def action(self, name):
+        if not isinstance(name, str) or not name.isidentifier() or name in ("view", "migrate"):
+            raise ValueError("not an application action")
+        live.operate(self.arguments("send", action=name, words=[]))
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, app, port=0):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.app, self.token = app, secrets.token_urlsafe(32)
+        self.host = f"127.0.0.1:{self.server_address[1]}"
+        self.origin = f"http://{self.host}"
+        self.url = f"{self.origin}/#{self.token}"
+        self.refused = []
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, kind="application/json"):
+        data = body.encode() if isinstance(body, str) else live.encode(body).encode()
+        self.send_response(status)
+        for name, value in (
+                ("Content-Type", kind + "; charset=utf-8"), ("Content-Length", str(len(data))),
+                ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                 "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refusal(self):
+        """Why this request is not the owner's own page, or None."""
+        # An exact Host stops a foreign name that was rebound to 127.0.0.1.
+        if self.headers.get_all("Host") != [self.server.host]:
+            return "host"
+        origin = self.headers.get("Origin")
+        if origin != self.server.origin and (origin is not None or self.command != "GET"):
+            return "origin"
+        if self.path.startswith("/api/"):
+            given = self.headers.get("X-Rattle-Token", "")
+            if not hmac.compare_digest(given.encode(), self.server.token.encode()):
+                return "token"
+        return None
+
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def handle_request(self):
+        reason = self.refusal()
+        if reason:
+            self.server.refused.append(reason)
+            return self.reply(403, {"refused": reason})
+        try:
+            body = {}
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= LIMIT:
+                    return self.reply(413, {"error": "request too large"})
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("expected an object")
+            self.route(body)
+        except live.ERRORS + (KeyError, TypeError) as error:
+            self.reply(409, {"error": str(error)})
+
+    def route(self, body):
+        app = self.server.app
+        if (self.command, self.path) == ("GET", "/"):
+            return self.reply(200, (HERE / "page.html").read_text(), "text/html")
+        if (self.command, self.path) == ("GET", "/api/state"):
+            return self.reply(200, app.snapshot())
+        if (self.command, self.path) == ("POST", "/api/action"):
+            app.action(body["action"])
+            return self.reply(200, app.snapshot())
+        self.reply(404, {"error": "no such page"})
+
+
+def start(source, database, native, port=0):
+    """Serve in background threads. Return the server, whose app watches the source."""
+    app = App(source, database, native)
+    server = Server(app, port)
+    threading.Thread(target=app.watch, daemon=True).start()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def stop(server):
+    server.app.stop.set()
+    server.shutdown()
+    server.server_close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("source", type=Path, help="main.rt or a .crates manifest")
+    parser.add_argument("--native", required=True, help="Rattle installation or bootstrap prefix")
+    parser.add_argument("--db", type=Path, help="default .rattle-live.sqlite beside the source")
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+    database = args.db or args.source.parent / ".rattle-live.sqlite"
+    server = start(args.source, database, args.native, args.port)
+    print(server.url, flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        stop(server)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
