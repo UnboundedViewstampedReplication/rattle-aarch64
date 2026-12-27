@@ -103,3 +103,15 @@ It lowers `mix` of [fixtures/arithmetic.rt](fixtures/arithmetic.rt), lets LLVM
 parse, check and print the IR again, and compares the result type, the
 parameters and each block's successors with the MIR's. A type that is missing
 from the MIR files is refused.
+
+### Branches and direct calls
+
+```sh
+node macos/mir/test-llvm-calls.mjs
+```
+
+[fixtures/branches.rt](fixtures/branches.rt) has a function with a conditional
+that calls another. On 49 pairs of inputs the LLVM build prints what the native
+compiler's does. A changed condition prints something else, and a call of a C
+function, of `spawn` or of a socket is refused by name. This is a test of these
+inputs, not a proof.
