@@ -41,3 +41,26 @@ and `SHA256SUMS` inside the package for provenance and individual file hashes.
 The earlier [local build report](native-build.json) records the first
 stage and its native examples. Its archive used the host OS deployment
 target. Its checksum differs from this preview.
+
+## Compatibility check
+
+The [macOS 15.8.3 job](https://github.com/parasxos/rattle-arm64/actions/runs/52101189010/job/161109340295)
+identified its CPU as Apple M1 (Virtual). The step named “Check host and
+verify the compiler before use” verified the archive and installed compiler
+hashes above, ran the runtime probe, and compiled and ran both examples.
+This step passed. Separate Homebrew and package tests failed in that job.
+
+An Apple M2 Max running macOS 27.3 used the same compiler and archive,
+including both examples, in two fresh installations. The Mach-O load
+command specifies a minimum system of 15.0. No other chip models were
+measured here. With the downloaded archive, Xcode tools, rustc and Darwin
+LLD available, repeat the local check from the source checkout.
+
+```sh
+RATTLE_PREVIEW="$archive" RATTLE_LINKER=lld python3 -B macos/checks/preview.py -v
+```
+
+Set `archive` to the downloaded file's full path. The preview test also
+checks an incorrect digest, all 21 library files, the signed output of
+both installs and clean versus incremental builds. Check for an actual
+test pass. Missing prerequisites produce a skip.
