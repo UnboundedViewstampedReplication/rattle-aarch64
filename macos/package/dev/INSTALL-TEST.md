@@ -18,7 +18,7 @@ the test PATH.
 
 ## Upgrade
 
-The four [workflow steps](../../../.github/workflows/mac-tap.yml) can be
+The four [workflow steps](https://github.com/parasxos/rattle-arm64/blob/99a2f2c9a02abaae010c5a1ea82e9bf0c3568fb6/.github/workflows/mac-tap.yml) can be
 replayed on a disposable Mac. Set the workflow environment variables and
 point `RUNNER_TEMP` at an empty directory. Use a disposable tap because
 the test switches between [0.1.1](https://github.com/parasxos/homebrew-tap/tree/9d021915c1ebfc92e3a370d91f1e727aa1a40873)
@@ -65,3 +65,14 @@ All four commands resolved after installation. After uninstall, the same
 Bash session still returned the cached path for `rattle`, failing the
 initial removal check. A new shell with the same PATH found none of the
 commands. The four links and the Rattle Cellar directory were absent.
+
+## Proof driver upgrade to 0.3.1
+
+On macOS 27.3 the isolated Homebrew prefix upgraded from 0.3.0 using
+[the 0.3.1 formula](https://github.com/parasxos/homebrew-tap/blob/55a8a43c13f2adc52806f533122101fdf3fbd65a/Formula/rattle-arm64.rb).
+The [driver archive](https://github.com/parasxos/rattle-arm64/tree/e9ae9efde6a5931ffd6ae56ec56da95292c933c9)
+had SHA-256 `47bbfc0e0bac0e8b2644d4613240dc878f862361d7009b4ff4970543e280ae15`.
+The installed emitter matched the local build and passed strict signature
+verification. The [imported module test](host/README.md#imported-module-regression-on-apple-silicon)
+ran with the installed Python and proof driver. The signed program returned
+0 after the imported function changed to return 8. This test ran on 27.3 only.

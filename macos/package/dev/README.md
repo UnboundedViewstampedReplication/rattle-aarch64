@@ -30,7 +30,7 @@ For interactive operation you need a logged-in desktop session.
 
 ## Hosted compiler
 
-[Formula 0.3.0](https://github.com/parasxos/homebrew-tap/blob/10ed8c1defd70b559f06392a8242af630c7caa22/Formula/rattle-arm64.rb)
+[Formula 0.3.1](https://github.com/parasxos/homebrew-tap/blob/55a8a43c13f2adc52806f533122101fdf3fbd65a/Formula/rattle-arm64.rb)
 adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/394e513e02d7b049615cc5d08c476687fab1ae51)
 in the same installation. It includes the full `rattle` CLI, matching
 library sources, 42 logic libraries and the proof driver. To try Quick
@@ -43,6 +43,8 @@ rattle-mac "$project" --quick -o ./quick --run
 ```
 
 The [proof driver](host/README.md) runs only on request with `--prove`.
+Upgrade to 0.3.1 for direct baseline emission from the verified MIR. Earlier
+versions could compile a changed imported module after the verdict.
 It can take considerable time and disk space. Read the upstream exclusions
 and the [current test record](../../evidence.tsv) before using it. A Mac
 executable is outside the MIR theorem.
