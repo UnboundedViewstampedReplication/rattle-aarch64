@@ -250,7 +250,7 @@ export class Host {
     } catch (error) {
       if (error instanceof Exit) return { status: error.status };
       if (error instanceof Trap) return { status: 'trap', reason: error.reason };
-      if (error instanceof RangeError) return { status: 'trap', reason: 'stack overflow' };
+      if (error instanceof RangeError) return { status: 'trap', reason: /call stack/.test(error.message) ? 'stack overflow' : 'memory fault' };
       if (error instanceof WebAssembly.RuntimeError) return { status: 'trap', reason: error.message };
       throw error;
     }
