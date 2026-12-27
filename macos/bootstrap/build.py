@@ -82,7 +82,7 @@ def publish(artifact, output):
             os.link(copy, output)
 
 
-def build(prefix, source, output, emit_asm=False, cache_dir=None):
+def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False):
     require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
@@ -101,13 +101,21 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None):
             source = work / "src" / source.name
             if cross.project(source) != units:
                 raise ValueError("manifest changed during snapshot")
-        compile_project(compiler, library, source, work, image, cache=cache)
+        # The kit's own linker takes the compiler's executable, so no Apple tool runs.
+        linker = prefix / "bin/rattle-native"
+        native = not (emit_asm or apple_link) and linker.is_file()
+        if native:
+            image = work / "image.elf"
+        compile_project(compiler, library, source, work, image, linux=native, cache=cache)
         if emit_asm:
             cross.check_image(image)
             artifact = image
         else:
             artifact = work / "program"
-            link(image, artifact)
+            if native:
+                run(linker, "--image", image, "-o", artifact)
+            else:
+                link(image, artifact)
         if cache:
             cache.check()
         publish(artifact, output)
@@ -120,6 +128,8 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, help="trusted private cache outside the source tree")
     parser.add_argument("--emit-asm", action="store_true", help="stop before the Apple linker")
+    parser.add_argument("--apple-link", action="store_true",
+                        help="link with Apple's tools, not the kit's linker")
     parser.add_argument("--run", action="store_true", help="execute a trusted program after linking")
     args = parser.parse_args()
     if args.run and args.emit_asm:
@@ -129,7 +139,7 @@ def main():
         if args.cache and args.source.is_symlink():
             raise ValueError("expected a regular project file")
         build(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
-              output, args.emit_asm, args.cache)
+              output, args.emit_asm, args.cache, args.apple_link)
         if args.run:
             return subprocess.run([output]).returncode
     except (OSError, ValueError, subprocess.SubprocessError) as error:

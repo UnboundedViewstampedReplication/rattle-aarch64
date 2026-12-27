@@ -50,6 +50,21 @@ report: the main thread's copy is part of the image's writable segment, and
 the runtime maps each other thread's with its stack. This is a run of unproved
 baseline builds, and no theorem covers either writer.
 
+## Projects
+
+A `.crates` project also links without Apple's tools, at the baseline level.
+Python drives it, the compiler writes its executable and `rattle-native
+--image` makes the Mac program. `--apple-link` selects the earlier path.
+
+```sh
+python3 -B macos/native/project.py "$PREFIX"
+```
+
+This builds the [two crates](project/app.crates) with a renamed kit inside a
+sandbox that starts only the kit's programs and Python, verifies the signature
+and runs the program. A dependency that the manifest lacks is refused. Needs
+`sandbox-exec`.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
@@ -70,9 +85,8 @@ This path supports the kit's Rattle layout only. A source or intermediate
 can be at most 64 MiB, the initialized guest must fit in 64 MiB and the
 guest including static data must occupy less than 1 GiB. Unsupported image
 layouts and code that reaches into the writable segment fail before publication.
-The output filesystem must support hard links. For nearby modules,
-`.crates` projects or alternate backends use the corresponding project
-builder. No theorem covers this translation, runtime or final executable.
+The output filesystem must support hard links. For nearby modules or
+`.crates` projects use the project builder, which calls this linker. No theorem covers this translation, runtime or final executable.
 
 ## Kit producer and replay
 

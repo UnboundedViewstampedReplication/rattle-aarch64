@@ -20,8 +20,8 @@ The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2c
 contains a bootstrap compiler, its 21 library files and a
 [native single-file linker](../../native/README.md). A normal
 `rattle-mac file.rt -o app` build needs neither Python nor external linking
-tools. Use a .crates manifest for projects. Project builds use Python
-and the Apple toolchain. All native code is experimental and unproved.
+tools. Use a .crates manifest for projects. Project builds use Python and
+the same linker. `--quick` and `--prove` use the Apple toolchain. All native code is experimental and unproved.
 Use trusted code only. The binaries are ad hoc signed, without notarization.
 
 [Start a live app and click through to source](live/README.md) with
