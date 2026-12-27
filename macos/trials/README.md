@@ -42,8 +42,11 @@ A completed comparison exits 0 even when the flag is false. No migration
 or activation occurs. A program that needs an omitted field may refuse.
 
 The profile defaults to denial. It permits the selected image, system
-libraries and a small set of system queries. It grants no network or private
-file access. There is a per-process timeout and a 1 MiB output limit. This
+libraries and named startup queries for memory, CPU and OS version. The
+dynamic loader can open the root directory and inspect metadata for the
+system library mount points. This grants no access to the contents of
+private directories. Network access stays denied. There is a per-process
+timeout and a 1 MiB output limit. This
 is a local developer check. It has no memory quota, side-channel protection,
 or guarantee against malicious code. Use trusted candidates. Do not first
 stage a candidate with the ordinary live editor workflow if a restricted

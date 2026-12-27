@@ -48,8 +48,12 @@ def probe():
         raise Unavailable("sandbox probe could not start") from exc
     if result.returncode:
         # Only the constant /usr/bin/true probe can expose its startup diagnostic.
-        detail = result.stderr[:1024].decode("utf-8", "replace")
-        raise Unavailable(f"sandbox probe failed with status {result.returncode}: {detail}")
+        detail = result.stderr[:1024].decode("utf-8", "replace").strip()
+        status = str(result.returncode)
+        if result.returncode < 0:
+            with suppress(ValueError):
+                status += f" ({signal.Signals(-result.returncode).name})"
+        raise Unavailable(f"sandbox probe failed with status {status}: {detail or 'no diagnostic'}")
 
 
 def public_input(encoded, keys, scalar):

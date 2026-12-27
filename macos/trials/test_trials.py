@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -212,6 +213,20 @@ class TrialTests(TempCase):
         self.assertIn(result.returncode, (0,) if REQUIRE_SANDBOX else (0, 2))
         expected = "unavailable" if result.returncode else "probe"
         self.assertEqual(json.loads(result.stdout)["event"], expected)
+
+    def test_aborted_probe_stops_before_snapshot(self):
+        aborted = subprocess.CompletedProcess([], -signal.SIGABRT, stderr=b"")
+        with patch.object(platform, "system", return_value="Darwin"), \
+                patch.object(platform, "machine", return_value="arm64"), \
+                patch.object(os, "access", return_value=True), \
+                patch.object(subprocess, "run", return_value=aborted) as run, \
+                patch.object(trial, "snapshot") as read, patch.object(trial, "isolated") as start:
+            with self.assertRaisesRegex(trial.Unavailable, "SIGABRT.*no diagnostic"):
+                trial.compare(self.root / "db", "main", self.root / "app", ["play"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], trial.invocation("/usr/bin/true", []))
+            read.assert_not_called()
+            start.assert_not_called()
 
     def test_private_snapshot(self):
         database = self.root / "private.sqlite"

@@ -70,6 +70,14 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "snapshot changed"):
                 bench.verify_snapshot(sources, manifest)
 
+    def test_blood_package_entry(self):
+        manifest = (bench.HERE / "blood/package.blood").read_text()
+        source = (bench.HERE / "blood/main.blood").read_text()
+        self.assertRegex(manifest, r'(?m)^\s*name:\s*"sieve"\s*$')
+        self.assertRegex(manifest, r'(?m)^\s*src:\s*"\."\s*$')
+        self.assertRegex(manifest, r'(?m)^\s*entry:\s*"sieve\.main"\s*$')
+        self.assertRegex(source, r"(?m)^namespace sieve\s+pub fn main\(\)")
+
     def test_invalid_archive_never_unpacked(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
