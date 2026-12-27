@@ -1,7 +1,7 @@
 # AArch64 Linux verification and experiments
 
-**33 of 37 criteria have evidence at their stated scope.** One more
-has a partial simulation. Three have partial evidence.
+**34 of 37 criteria have evidence at their stated scope.** Three have
+partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
 The count measures distinct tasks. A test, a comparison and a machine
@@ -21,6 +21,10 @@ scalar integer loads and stores. Eight emitted cases match the expected
 one-buffer handoffs. The unproved Linux and libc objects both fence all
 93 service wrappers. The proof-producing Linux layout is unchanged.
 
+[OW35](theory/bridge/README.md) connects finite allowed byte executions
+to ordered replay followed by one read or write. The simulation derives
+the memory at the boundary. The host supplies the control state.
+
 ## What remains open
 
 * **OW18.** The [Linux pin and snapshot proofs](theory/README.md)
@@ -35,9 +39,6 @@ one-buffer handoffs. The unproved Linux and libc objects both fence all
   covered 114,387,410 input bytes per kernel. The machines were an
   Apple M2 Max hosting LinuxKit and QEMU TCG running a 64 KiB Linux kernel.
   M5 and DGX Spark measurements are outstanding.
-* **OW35.** The [store-buffer proof](theory/README.md) covers
-  multithreaded programs with strong byte operations. Connecting the
-  instruction replay and runtime service steps remains open.
 
 ## How to read the results
 
@@ -114,6 +115,6 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW32 | test | [Exercise refused thread creation and reclamation](ordering/THREADS.md) | Refused starts and memory reuse after reclamation at a 64 MiB limit. |
 | OW33 | test | [Compare large batches of real program inputs](cases/results/compare.txt) | Independent equivalent program, 900 vectors and 16 argument and panic cases. |
 | OW34 | antt | [Relate observations to finite ARM executions](ordering/fragment/README.md) | Finite reads-from and ordering constraints exclude stale message passing. |
-| OW35 | fragment | [Connect allowed ARM executions to the ordered model](theory/README.md) | Strong byte programs under IsAllowed. Typed whole-cell services need additional hypotheses. |
+| OW35 | antt | [Connect allowed ARM executions to the ordered model](theory/bridge/README.md) | Selected strong byte instructions under IsAllowed and one uninterrupted read or write. Host supplies ready registers. No fairness premise. |
 | OW36 | antt | [Connect entry code to a running verified main](theory/README.md) | Startup and first call under the existing loader and resource assumptions. |
 | OW37 | antt | [Transfer each process observation to MIR](theory/Events.antt) | Every reachable ordered prefix. Reply from idle rejected. |

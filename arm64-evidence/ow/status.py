@@ -122,7 +122,7 @@ def service_ordering():
     base = HERE / "services/proof"
     checked_module(base / "cas/checked.txt", "Lib", 20)
     checked_module(base / "fences/checked.txt", "Lib", 27)
-    checked_module("theory/bridge/service.txt", "Service", 35)
+    bridge_receipt("service.txt", "Service", 35)
     emit = base / "cas/emission"
     expected = (emit / "expected").read_text().splitlines()
     result = (emit / "result.txt").read_text().splitlines()
@@ -150,6 +150,17 @@ def bridge_receipt(name, module, count, *imports):
 
 def simulation():
     bridge_receipt("word.txt", "WordBridge", 35, "../Allowed.antt")
+    bridge_receipt("emitted.txt", "Emitted", 11, "WordBridge.antt")
+    bridge_receipt("joined.txt", "Joined", 21, "WordBridge.antt", "Emitted.antt",
+                   "Service.antt", "../Allowed.antt")
+    log = (HERE / "theory/bridge/emitted.txt").read_text()
+    require(log.startswith("PASS receipt words ldarb=08dffc01 stlrb=089ffc01 "
+                           "quick_cas=08f0fc02 indexed_cas=08e9fe22 dmb=d5033bbf\n"),
+            "instruction forms")
+    for result in ("ordering/emission/result.txt", "services/proof/cas/emission/result.txt"):
+        digest = sha256((HERE / result).read_bytes()).hexdigest()
+        require(any(row.startswith(digest + "  ") and row.endswith("/" + result)
+                    for row in log.splitlines()), result)
 
 
 def ledger():
