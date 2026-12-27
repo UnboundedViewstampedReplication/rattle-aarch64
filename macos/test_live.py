@@ -259,32 +259,64 @@ class LiveTests(unittest.TestCase):
                         watch.kill()
                         watch.wait()
 
+    def evolution(self, install):
+        self.cli("new", "game")
+        path = self.work / "game/main.rt"
+        original = path.read_text()
+        revised = original.replace("u64 = 10;", "u64 = 20;").replace(
+            'println!("{next}");', 'println!("[{next}]");')
+        self.assertNotEqual(original, revised)
+        self.assertEqual(self.state_after(install()), 0)
+        self.assertEqual(self.state_after(self.cli("send", "win")), 10)
+        self.cli("fork", "review")
+        other = ["--session", "review"]
+        path.write_text(revised)
+        change = install(*other, "--editor", "writer")
+        ticket = change["ticket"]
+        self.assertEqual(self.state_after(change), 10)
+        trial = self.cli(*other, "--editor", "writer", "trial", ticket, "win")
+        self.assertTrue(trial["identical_input"])
+        self.assertFalse(trial["match"])
+        self.cli(*other, "--editor", "writer", "approve", ticket, status=1)
+        self.assertEqual(self.state_after(self.cli(*other, "approve", ticket)), [10])
+        self.assertEqual(self.state_after(self.cli(*other, "send", "win")), [30])
+        self.assertEqual(self.state_after(self.cli("status")), 10)
+        before = self.cli(*other, "status", "--show-state")
+        code = ("import os,sys; sys.path.insert(0,sys.argv.pop(1)); import live; "
+                "live.transition=lambda *args: os._exit(79); live.main()")
+        failed_undo = subprocess.run([sys.executable, "-B", "-c", code, str(HERE),
+                                      *other, "undo"], cwd=self.work, timeout=10)
+        self.assertEqual(failed_undo.returncode, 79)
+        self.assertEqual(self.cli(*other, "status", "--show-state"), before)
+        self.assertEqual(self.state_after(self.cli(*other, "undo")), 30)
+        self.assertEqual(self.state_after(self.cli(*other, "send", "win")), 40)
+        self.assertEqual(self.state_after(self.cli("send", "lose")), 0)
+        events = self.cli(*other, "trace")["events"]
+        self.assertTrue({"staged", "trial", "approved", "undone"} <= {e["event"] for e in events})
+        self.assertTrue(all("state" not in e and e["session"] == "review" for e in events))
+
     @unittest.skipUnless(RUSTC, "rustc unavailable")
     def test_scaffold_logic_with_rustc(self):
-        # Check the Rust-dialect logic independently. Rust requires a different
-        # entry point for byte exit codes. This does not exercise Rattle.
-        self.cli("new", "game")
-        src = (self.work / "game/main.rt").read_text().replace("#![dialect(Rust)]", "")
-        src = src.replace("fn main()", "fn score()")
-        src += "\nfn main() { std::process::exit(i32::from(score())); }\n"
-        program = self.work / "score"
-        subprocess.run([RUSTC, "--edition", "2021", "-", "-o", str(program)],
-                       input=src, text=True, check=True, timeout=60)
-        self.assertEqual(self.state_after(self.cli("load", str(program))), 0)
-        self.assertEqual(self.state_after(self.cli("send", "win")), 10)
-        self.assertEqual(self.state_after(self.cli("send", "lose")), 0)
-        self.assertEqual(self.state_after(self.cli("send", "lose")), 0)
+        def install(*options):
+            src = (self.work / "game/main.rt").read_text().replace("#![dialect(Rust)]", "")
+            src = src.replace("fn main()", "fn score()")
+            src += "\nfn main() { std::process::exit(i32::from(score())); }\n"
+            program = self.work / "score"
+            subprocess.run([RUSTC, "--edition", "2021", "-", "-o", str(program)],
+                           input=src, text=True, check=True, timeout=60)
+            return self.cli(*options, "load", str(program))
+        self.evolution(install)
 
     @unittest.skipUnless(MAC and (os.getenv("RATTLE_LIVE_IMAGE") or os.getenv("RATTLE_LIVE_NATIVE")),
                          "set RATTLE_LIVE_IMAGE or RATTLE_LIVE_NATIVE for an actual Rattle build")
     def test_rattle_project(self):
-        self.cli("new", "game")
         target = (["--native", str(Path(os.environ["RATTLE_LIVE_NATIVE"]).resolve())]
                   if os.getenv("RATTLE_LIVE_NATIVE") else ["--image", os.environ["RATTLE_LIVE_IMAGE"]])
-        result = self.cli("build", *target, "game/main.rt", timeout=660)
-        self.assertEqual(self.state_after(result), 0)
-        self.assertEqual(self.state_after(self.cli("send", "win")), 10)
-        self.assertEqual(self.state_after(self.cli("send", "lose")), 0)
+        self.evolution(lambda *opts: self.cli(*opts, "build", *target, "game/main.rt", timeout=660))
+        before = self.cli("status", "--show-state")
+        (self.work / "game/main.rt").write_text("fn broken(")
+        self.cli("build", *target, "game/main.rt", timeout=660, status=1)
+        self.assertEqual(self.cli("status", "--show-state"), before)
 
 
 if __name__ == "__main__":
