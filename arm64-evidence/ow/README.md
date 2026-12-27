@@ -88,7 +88,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW14 | antt | [Derive executable construction from compiled MIR](theory/Construct.antt) | Computes pieces from MIR. Changing executable text rights from 5 to 7 fails. |
 | OW15 | antt | [Compose the ordered-memory process theorem](theory/README.md) | Ordered theorem for the supported plain-call fragment on 4 KiB TSO. |
 | OW16 | antt | [Prove the ARM atomic instruction cases](ordering/atomic/check.txt) | Single-instruction semantics including both CAS outcomes and alignment faults. |
-| OW17 | partial | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Ordinary and final actions, wait bytes and finite prefix invariants. Ownership across weak reorderings remains open. |
+| OW17 | partial | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Production ordinary next actions and waits at every live process prefix. ARM handoff order proved for observed release/acquire chains. |
 | OW18 | partial | [Prove finite execution safety under ARM ordering](theory/Samples.antt) | Finite safety for certified samples. The step relation and observation map remain caller obligations. |
 | OW19 | partial | [Connect proof replay to source programs](program/README.md) | Fresh ELF from committed linked MIR. Seven missing library theorems prevent a fresh source verdict. |
 | OW20 | test | [Check environment and startup edge cases](cases/README.md) | Raw argv, env, initial registers, auxiliary vector and SP at both page sizes. |

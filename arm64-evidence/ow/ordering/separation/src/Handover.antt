@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A byte at a production region release or subsequent reuse operation.
+from Prim.Native.Nat use ℕ
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Action, Permits, Store, read_by, written_by
+from RattleThreads.Build use Build, Region
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Present
+from RattleThreads.Proofs.Sharing.Regions use Handover, core_handed_over, handed_to, uses_region
+from RattleThreads.Proofs.Sharing.Rights use
+    MayLoad, from_constant, from_held, from_outside, from_private, may_load, may_store, storer_may_load
+from RattleThreads.Proofs.Sharing.Space use
+    Owner, byte_is_seen, executable, is_unseen, region_of, stack_owner
+from RattleThreads.Proofs.SharingLaws use Local, rights_of
+from RattleThreads.Runs use is_buffered
+from std.Bool use Bool, false≢true, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) where
+  -- A permitted plain action actually touching the chosen byte. Both
+  -- the local view and the permission belong to the same global state.
+  abbrev pub PlainByte : Global processor → ThreadId → ℕ → Type 0
+  PlainByte g id a =
+      (own : Local processor) × (action : Action) × Present build g id own
+      × Permits (rights_of build id own) action
+      × ((is_some (read_by action a) ≡ true) ⊎ (is_some (written_by action a) ≡ true))
+
+  mod _ (g : Global processor) (core : Core build g) where
+    abbrev EmptyAt : ℕ → Type 0
+    EmptyAt a = (block : BlockId) → ¬ (has_byte a (block_at g.memory block) ≡ true)
+
+    unseen_empty : (a : ℕ) → is_unseen (g.chart.owner a) ≡ true → EmptyAt a
+    unseen_empty a hidden block has =
+        false≢true (sym (byte_is_seen core.space block a has) ∙ hidden)
+
+    -- Without a MIR block, a read must be private or executable.
+    -- A permitted store implies a permitted load by this same thread.
+    plain_source : (id : ThreadId) (a : ℕ) → EmptyAt a → PlainByte g id a
+        → (g.chart.owner a ≡ region_of id) ⊎ (g.chart.owner a ≡ executable)
+    plain_source id a empty (own, act, present, permitted, hit) =
+        explain (elim hit [
+          | inl read ↦ (may_load build g core id own present a (permitted.0 a read)).0
+          | inr write ↦ storer_may_load build g core a id
+              (may_store build g core id own present a (permitted.1 a write))
+        ])
+      where
+        explain : MayLoad build g id a
+            → (g.chart.owner a ≡ region_of id) ⊎ (g.chart.owner a ≡ executable)
+        explain (from_private it) =
+            inl (stack_owner core.space id it.region a it.has_region it.on_stack)
+        explain (from_held block has _) = absurd (empty block has)
+        explain (from_constant block has _) = absurd (empty block has)
+        explain (from_outside outside) = inr (core.space.regions.has_image a outside)
+
+    pub inaccessible : (a : ℕ) → is_unseen (g.chart.owner a) ≡ true
+        → (id : ThreadId) → PlainByte g id a → ⊥
+    inaccessible a hidden id hit = elim (plain_source id a (unseen_empty a hidden) hit) [
+      | inl stack ↦ false≢true (sym (ap is_unseen stack) ∙ hidden)
+      | inr image ↦ false≢true (sym (ap is_unseen image) ∙ hidden)
+    ]
+
+    exclusive : (a : ℕ) (holder : ThreadId)
+        → g.chart.owner a ≡ region_of holder → EmptyAt a
+        → (id : ThreadId) → PlainByte g id a → id ≡ holder
+    exclusive a holder owns empty id hit = elim (plain_source id a empty hit) [
+      | inl stack ↦ cc only (stack, owns)
+      | inr image ↦ absurd (cc only (image, owns))
+    ]
+
+  mod _ (g : Global processor) (core : Core build g) where
+    mod _ (area : ℕ → Bool) (giver heir : Owner)
+        (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve)
+        (mapped : ℕ → Bool) (count : ℕ)
+        (change : Handover build g area giver heir regions spares mapped count) where
+      abbrev pub after : Global processor
+      after = record g {
+          chart = record { owner = handed_to heir area g.chart.owner;
+                           regions = regions; spares = spares; kept = g.chart.kept };
+          mapped = mapped; count = count
+      }
+
+      pub next : Core build after
+      next = core_handed_over build g core area giver heir regions spares mapped count change
+
+      assigned : (a : ℕ) → area a ≡ true → after.chart.owner a ≡ heir
+      assigned a hit = rw hit refl
+
+      -- In particular, a stale local view is not Present in the new state.
+      pub retired : (old : ThreadId) (region : Region)
+          → giver ≡ region_of old → giver ≢ heir → g.chart.regions old ≡ some region
+          → (g.real.buffers old ≡ [])
+            × ((block : BlockId) → ¬ (uses_region build old region (block_at g.memory block) ≡ true))
+            × ((own : Local processor) → Present build after old own → ⊥)
+      retired old region was changed had =
+          let gone : (r : Region) → regions old ≡ some r → ⊥ =
+              λ r found. elim (change.each_region old r found) [
+                | inl (_, different) ↦ different was
+                | inr (_, _, now, _) ↦ changed (was ∙ sym now)
+              ] in
+          elim (change.keeps_region old region had) [
+            | inl kept ↦ absurd (gone region kept)
+            | inr (drained, vacant) ↦
+                (drained, vacant, λ own present. gone own.region present.settled.has_region)
+          ]
+
+      -- A buffered write could belong to a live block, a thread's stack,
+      -- or a spare. The last two cases use the two distinct release rules.
+      flushed : (a : ℕ) → area a ≡ true → giver ≢ heir → EmptyAt g core a
+          → (id : ThreadId) → is_buffered g.real id a ≡ true → ⊥
+      flushed a hit changed empty id pending =
+          let not_empty : g.real.buffers id ≡ [] → ⊥ =
+              λ drained. false≢true
+                (sym (ap (any λ (entry : Store). is_some (entry.patch a)) drained) ∙ pending) in
+          let before = change.was_owned a hit in
+          elim (core.buffered id a pending) [
+            | inl (block, has, _) ↦ empty block has
+            | inr (region, had, inl stack) ↦
+                let was = sym before ∙ stack_owner core.space id region a had stack in
+                not_empty (retired id region was changed had).0
+            | inr (region, had, inr spare) ↦
+                not_empty (change.spare_is_drained id region had (sym before ∙ spare))
+          ]
+
+      -- Handoff to a spare or to nobody. At every affected byte the only
+      -- possible ordinary actor before the change was the retiring thread.
+      pub released : (old : ThreadId) → giver ≡ region_of old → is_unseen heir ≡ true
+          → (a : ℕ) → area a ≡ true
+          → ((id : ThreadId) → PlainByte g id a → id ≡ old)
+            × ((id : ThreadId) → PlainByte after id a → ⊥)
+            × ((id : ThreadId) → is_buffered g.real id a ≡ true → ⊥)
+      released old was hidden a hit =
+          let unseen = ap is_unseen (assigned a hit) ∙ hidden in
+          let empty = unseen_empty after next a unseen in
+          let changed : giver ≢ heir =
+              λ same. false≢true (sym (ap is_unseen was) ∙ ap is_unseen same ∙ hidden) in
+          (exclusive g core a old (change.was_owned a hit ∙ was) empty,
+           inaccessible after next a unseen, flushed a hit changed empty)
+
+      -- Reuse is checked against the new owner, without assuming that
+      -- the old thread's local rights remain true in the post-state.
+      pub reused : (fresh : ThreadId) → is_unseen giver ≡ true → heir ≡ region_of fresh
+          → (a : ℕ) → area a ≡ true
+          → ((id : ThreadId) → PlainByte g id a → ⊥)
+            × ((id : ThreadId) → PlainByte after id a → id ≡ fresh)
+            × ((id : ThreadId) → is_buffered g.real id a ≡ true → ⊥)
+      reused fresh hidden now a hit =
+          let unseen = ap is_unseen (change.was_owned a hit) ∙ hidden in
+          let empty = unseen_empty g core a unseen in
+          let changed : giver ≢ heir =
+              λ same. false≢true (sym (ap is_unseen (same ∙ now)) ∙ hidden) in
+          (inaccessible g core a unseen,
+           exclusive after next a fresh (assigned a hit ∙ now) empty,
+           flushed a hit changed empty)

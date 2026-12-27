@@ -1,0 +1,172 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A finite nonempty chain of ownership publications in the Arm byte model.
+-- Data accesses need no strength annotation, dependency or supplied ob rank.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleMiniProof.ARMSuffices use
+    At, Before, Coherent1, Effect, Execution, Exists, InOrder, IsAllowed, IsBefore, ReadsFrom,
+    a_read, a_write, acquired, at_once, by_memory, is_acquire, is_release, more, number,
+    older, one, own, read, reads, released, seen_by, through, write, written
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+compare : (m n : ℕ) → (m < n) ⊎ (m ≡ n) ⊎ (n < m)
+compare m n = by_eq (eqb m n) refl (ltb m n) refl
+  where
+    by_eq : (b : Bool) → eqb m n ≡ b → (c : Bool) → ltb m n ≡ c
+        → (m < n) ⊎ (m ≡ n) ⊎ (n < m)
+    by_eq true same _ _ = inr (inl (grind_qf only same))
+    by_eq false _ true low = inl (grind_qf only low)
+    by_eq false diff false high = inr (inr (grind_qf only (diff, high)))
+
+mod _ (start : ℕ → ℕ) (x : Execution) where
+  -- The publishing write's existence and value follow from gives.
+  pub record Signal (w r : ℕ) : Type 0 where
+    pub cell : ℕ
+    pub present : r < x.count
+    pub reads_cell : reads (x.does r) ≡ some cell
+    pub source : x.source r ≡ some w
+    pub external : x.thread w ≢ x.thread r
+    pub release : is_release start x (write w) ≡ true
+    pub acquire : is_acquire start x (read r) ≡ true
+
+  -- A relay only requires the next publish to be later in this
+  -- receiver's program. No relation between the two data effects is input.
+  pub data Chain : Effect → Effect → Type 0 where
+    last : {a b : Effect} (w r : ℕ) → Signal w r
+        → InOrder start x a (write w) → InOrder start x (read r) b → Chain a b
+    relay : {a b : Effect} (w r : ℕ) → Signal w r
+        → InOrder start x a (write w) → Chain (read r) b → Chain a b
+
+  join : {a b c : Effect} → Before start x a b → Before start x b c → Before start x a c
+  join (at_once first _ edge) rest = through first edge rest
+  join (through first edge middle) rest = through first edge (join middle rest)
+
+  mod _ (allowed : IsAllowed start x) where
+    pub gives : (r cell w : ℕ) → r < x.count → reads (x.does r) ≡ some cell
+        → x.source r ≡ some w → (w < x.count) × (written x w ≡ some (cell, x.got r))
+    gives r cell w present here source =
+        subst (λ (s : Option ℕ). elim s [
+          | none ↦ x.got r ≡ start cell
+          | some v ↦ (v < x.count) × (written x v ≡ some (cell, x.got r))
+        ]) source (allowed.gives r cell present here)
+
+    pub crossing : (w r : ℕ) → Signal w r → Before start x (write w) (read r)
+    crossing w r s =
+        let fact = gives r s.cell w s.present s.reads_cell s.source in
+        at_once (a_write w s.cell (x.got r) fact.0 fact.1) (a_read r s.cell s.present s.reads_cell)
+          (by_memory s.external (inl s.source))
+
+    -- Keep both ends of the signal path to handle an owner who later
+    -- reacquires the same storage. External ordering alone is insufficient
+    -- for a same-thread co or fr edge.
+    record Span (a b : Effect) : Type 0 where
+      first : ℕ
+      final : ℕ
+      left : InOrder start x a (write first)
+      right : InOrder start x (read final) b
+      release : is_release start x (write first) ≡ true
+      acquire : is_acquire start x (read final) ≡ true
+      exists : Exists start x (read final)
+      inside : Before start x (write first) (read final)
+
+    span : {a b : Effect} → Chain a b → Span a b
+    span (last w r s left right) = record {
+      first = w; final = r; left = left; right = right;
+      release = s.release; acquire = s.acquire;
+      exists = a_read r s.cell s.present s.reads_cell; inside = crossing w r s
+    }
+    span (relay w r s left rest) =
+        let tail = span rest in
+        record {
+          first = w; final = tail.final; left = left; right = tail.right;
+          release = s.release; acquire = tail.acquire; exists = tail.exists;
+          inside = join (crossing w r s)
+            (through (a_read r s.cell s.present s.reads_cell)
+              (released tail.left tail.release) tail.inside)
+        }
+
+    pub ordered : {a b : Effect} → Exists start x a → Exists start x b
+        → Chain a b → Before start x a b
+    ordered old new path =
+        let cut = span path in
+        through old (released cut.left cut.release)
+          (join cut.inside (at_once cut.exists new (acquired cut.right cut.acquire)))
+
+    pub irreversible : {a b : Effect} → Exists start x a → Exists start x b
+        → Chain a b → Before start x b a → ⊥
+    irreversible {a} old new path reverse =
+        allowed.external a (join (ordered old new path) reverse)
+
+    pub returning : {a b : Effect} → Chain a b
+        → x.thread (number a) ≡ x.thread (number b) → InOrder start x a b
+    returning {a} {b} path same =
+        let cut = span path in
+        let together = cut.right.0 ∙ sym same ∙ cut.left.0 in
+        let impossible : cut.final < cut.first → ⊥ =
+              λ lt. allowed.external (read cut.final)
+                (through cut.exists (acquired (together, lt) cut.acquire) cut.inside) in
+        (same, omega only (cut.right.1, cut.left.1, impossible))
+
+    pub no_back_edge : {a b : Effect} (cell : ℕ) → Exists start x a → Exists start x b
+        → At start x a cell → At start x b cell → Chain a b
+        → ReadsFrom start x b a ⊎ IsBefore start x b a → ⊥
+    no_back_edge {a} {b} cell old new first final path reversed =
+        by_thread (eqb (x.thread (number b)) (x.thread (number a))) refl
+      where
+        by_thread : (v : Bool) → eqb (x.thread (number b)) (x.thread (number a)) ≡ v → ⊥
+        by_thread false apart =
+            irreversible old new path (at_once new old (by_memory (grind_qf only apart) reversed))
+        by_thread true same =
+            let back : Coherent1 start x b a =
+                  elim reversed [ inl rf ↦ seen_by rf | inr co ↦ older co ] in
+            allowed.internal a (more old
+              (own cell (returning path (grind_qf only same)) first final)
+              (one new old back))
+
+    -- A new owner's write cannot be overtaken by an old buffered write.
+    pub write_order : (m n cell u v : ℕ) → m < x.count → n < x.count
+        → written x m ≡ some (cell, u) → written x n ≡ some (cell, v)
+        → Chain (write m) (write n) → x.place m < x.place n
+    write_order m n cell u v pm pn wm wn path =
+        let old = a_write m cell u pm wm in
+        let new = a_write n cell v pn wn in
+        elim (compare (x.place m) (x.place n)) [
+          | inl earlier ↦ earlier
+          | inr (inl equal) ↦
+              let same = allowed.one_by_one m n cell u v pm pn wm wn equal in
+              absurd (allowed.external (write m)
+                (subst (λ j. Before start x (write m) (write j)) (sym same) (ordered old new path)))
+          | inr (inr late) ↦ absurd (no_back_edge cell old new (u, wm) (v, wn) path
+              (inr (cell, (v, wn), (u, wm), late)))
+        ]
+
+    -- Source identity is stronger than comparing byte values. A later
+    -- store may legitimately write the same bits as an older store.
+    pub fresh : (m r cell u : ℕ) → m < x.count → r < x.count
+        → written x m ≡ some (cell, u) → reads (x.does r) ≡ some cell
+        → Chain (write m) (read r)
+        → (k : ℕ) × (x.source r ≡ some k) × (k < x.count)
+          × (written x k ≡ some (cell, x.got r))
+          × (((m ≡ k) × (x.got r ≡ u)) ⊎ (x.place m < x.place k))
+    fresh m r cell u pm pr wm rr path = identify (x.source r) refl
+      where
+        no_stale : elim (x.source r) [ none ↦ Unit | some k ↦ x.place k < x.place m ] → ⊥
+        no_stale stale = no_back_edge cell (a_write m cell u pm wm) (a_read r cell pr rr)
+            (u, wm) rr path (inr (cell, rr, (u, wm), stale))
+        identify : (s : Option ℕ) → x.source r ≡ s
+            → (k : ℕ) × (x.source r ≡ some k) × (k < x.count)
+              × (written x k ≡ some (cell, x.got r))
+              × (((m ≡ k) × (x.got r ≡ u)) ⊎ (x.place m < x.place k))
+        identify none is = absurd (no_stale (rw is tt))
+        identify (some k) is =
+            let got = gives r cell k pr rr is in
+            (k, is, got.0, got.1, elim (compare (x.place m) (x.place k)) [
+               | inl later ↦ inr later
+               | inr (inl same) ↦
+                   let eq = allowed.one_by_one m k cell u (x.got r) pm got.0 wm got.1 same in
+                   inl (eq, cc only (got.1, ap (written x) eq, wm))
+               | inr (inr earlier) ↦ absurd (no_stale (rw is earlier))
+            ])

@@ -35,3 +35,13 @@ It trusted 170 of 185 imported modules from the regular cache. For this
 run the generated AArch64 assembler mount was copied from the existing
 mounts directory to the isolated mounts-proofs path. The checker reported
 two notes or warnings in imported modules.
+
+## Deriving local write authority
+
+The [additional check](gate.txt) accepted 18 declarations, including
+the ten above. The new `weak_at` test requires a present local and a
+successful home selection. For every byte of this operation, `private_at`
+recovers local privacy from the global memory view. Then `exclusive_at`
+gives the local write authority used by [StaysApart](../apart/README.md).
+Missing locals and nonprivate bytes cannot pass. This fallback does not
+grant a mapping or access right.

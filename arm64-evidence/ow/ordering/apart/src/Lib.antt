@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exclusive bytes against all next accesses, including final atomic actions.
+from ARMSeparation.Ordinary use Access, write_reads
+from ARMSeparation.Enabled use from_acts, from_retires
+from ARMSeparation.Retire use Final
+from ARMSeparation.Reach use reached
+from ARMSeparation.Waiting use Protected, from_access
+from Prim.Native.Nat use ℕ
+from Rattle.apart.specs.Apart use
+    Clash, Mark, NextAccess, StaysApart, both_strong, strong, touches
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use
+    Processor, Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State as ThreadState
+from RattleInstances.Behavior use IsSafe
+from RattleLanguage.Options use is_some
+from RattleMachine.Proofs.Progress use by_option
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use
+    Action, IsPlain, Permits, loads, locks, read_by, stores, written_by
+from RattleThreads.Build use Region, setting_of, source_in
+from RattleThreads.Machine use Label, Process
+from RattleThreads.Proofs.Foresight use Foresight
+from RattleThreads.Proofs.SharingLaws use Local
+from RattleThreads.Proofs.Steps.Forward use Delays, IsFirst
+from RattleThreads.Proofs.Steps.Invariant use Ghost, Premises, scene_of, whole_of
+from RattleThreads.Proofs.Steps.Outcomes use is_also_readable, or_left
+from RattleThreads.Proofs.Steps.Tidied use HasCore
+from RattleThreads.Proofs.Steps.Tidy use tidied
+from RattleThreads.Runs use ProcessSteps, is_update
+from std.Bool use false≢true, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- An unchanged update still reads the byte it attempted to modify.
+update_touch : (rights : Rights) (x : Action) (a : ℕ)
+    → Permits rights x → is_update rights ≡ true
+    → is_some (written_by x a) ≡ true → is_some (read_by x a) ≡ true
+update_touch (atomic (updates _)) (locks _ _) a permitted _ hit =
+    permitted.0 a ∙ sym (permitted.1 a) ∙ hit
+update_touch (atomic (updates _)) (loads _) _ never _ _ = absurd never
+update_touch (atomic (updates _)) (stores _) _ never _ _ = absurd never
+update_touch (atomic (reads _)) _ _ _ never _ = absurd (false≢true never)
+update_touch (atomic (writes _)) _ _ _ never _ = absurd (false≢true never)
+update_touch (plain _ _) _ _ _ never _ = absurd (false≢true never)
+
+mod _ {processor : Processor} (given : Premises processor) (now : Process processor)
+    (old : Foresight) (delays : Delays given) (ghost : Ghost processor)
+    (has : HasCore given now old delays ghost) where
+  abbrev clean : Process processor
+  clean = tidied now old.will_retry has.clean
+
+  -- This byte can be owned by a stack, or by the thread with MIR write
+  -- authority. No permission is inferred from the physical address alone.
+  abbrev pub Exclusive : ThreadId → ℕ → Type 0
+  Exclusive i a = (own : Local processor) × (ghost.locals i ≡ some own)
+      × (is_writable (setting_of given.build own.region) own.memory own.touched a ≡ true)
+
+  mod _ (i j : ThreadId) (x : Action) (a : ℕ) (mine : Exclusive i a) where
+    ordinary : Access given clean old.tags delays ghost has.core j x
+        → touches x a ≡ true → i ≡ j
+    ordinary other hit =
+        by_test (is_some (read_by x a))
+          (λ read. other.reads a read i mine.0 mine.1 mine.2)
+          λ no_read.
+            let (own, here, may) = other.writes a (grind_qf only (hit, no_read)) in
+            let laws = given.laws.plain_laws (whole_of (scene_of clean old.tags) ghost)
+              j own has.core.shared here in
+            (laws.has_rights.0 a (write_reads given.build j own a may)).1 i mine.0 mine.1 mine.2
+
+    final : Final given clean old.tags delays ghost has.core j x
+        → touches x a ≡ true → i ≡ j
+    final other hit =
+        by_test (is_some (read_by x a))
+          (λ read. other.reads a read i mine.0 mine.1 mine.2)
+          λ no_read.
+            let writing : is_some (written_by x a) ≡ true = grind_qf only (hit, no_read) in
+            by_option (written_by x a)
+              (λ absent. absurd (false≢true (sym (ap is_some absent) ∙ writing)))
+              λ n found.
+                elim (other.writes a n found) [
+                  | inl unread ↦ unread i mine.0 mine.1
+                      (is_also_readable (setting_of given.build mine.0.region) mine.0.memory
+                        mine.0.touched a (or_left _ mine.2))
+                  | inr same ↦ other.reads a
+                      (update_touch other.rights x a other.permits same.0 writing)
+                      i mine.0 mine.1 mine.2
+                ]
+
+    pub separated : {marked : processor.Registers → Action → Mark → Type 0} {m : Mark}
+        → NextAccess given.build.host marked now j x m → touches x a ≡ true → i ≡ j
+    separated next hit = elim next.allowed [
+      | inl step ↦ ordinary
+          (from_acts given has j next.start next.log x next.runs next.can step).1 hit
+      | inr (registers, retire) ↦ final
+          (from_retires given has j next.start next.log x registers next.runs next.can retire).1 hit
+    ]
+
+  mod _ (marked : processor.Registers → Action → Mark → Type 0) where
+    -- A local condition on the compiler's marks. No condition on the
+    -- actions of other threads, the memory schedule or a pair of events.
+    abbrev pub Marked : Type 0
+    Marked = (i : ThreadId) (x : Action) (m : Mark)
+        → NextAccess given.build.host marked now i x m
+        → (a : ℕ) → touches x a ≡ true → (m ≡ strong) ⊎ Exclusive i a
+
+    pub stays_apart : Marked → StaysApart (NextAccess given.build.host marked) now
+    stays_apart rule i j x y m n diff left right clash =
+        let a = clash.address in
+        elim (rule i x m left a clash.first) [
+          | inr own ↦ absurd (diff (separated i j y a own right clash.second))
+          | inl first ↦ elim (rule j y n right a clash.second) [
+            | inr own ↦ absurd (diff (sym (separated j i x a own left clash.first)))
+            | inl second ↦ rw (first, second) both_strong
+          ]
+        ]
+
+    abbrev Next : ThreadId → Action → Mark → Type 0
+    Next = NextAccess given.build.host marked now
+
+    -- The proposition is computed from the actual step. It is Unit for
+    -- an intermediate access and tests the recovered rights on retirement.
+    pub record Classification (i : ThreadId) (x : Action) : Type 1 where
+      pub ordinary_case : Type 0
+      pub authorized : ordinary_case → Access given clean old.tags delays ghost has.core i x
+
+    pub classify : (i : ThreadId) (x : Action) (m : Mark) → Next i x m → Classification i x
+    classify i x m step = elim step.allowed [
+      | inl permitted ↦ record {
+          ordinary_case = Unit;
+          authorized = λ _. (from_acts given has i step.start step.log x
+            step.runs step.can permitted).1;
+        }
+      | inr (registers, retire) ↦
+          let it = (from_retires given has i step.start step.log x registers
+            step.runs step.can retire).1 in
+          record { ordinary_case = IsPlain it.rights; authorized = it.ordinary }
+    ]
+
+    abbrev pub Ordinary : (i : ThreadId) (x : Action) (m : Mark) → Next i x m → Type 0
+    Ordinary i x m step = (classify i x m step).ordinary_case
+
+    pub record Safe : Type 0 where
+      pub waits : (i : ThreadId) (x : Action) (m : Mark) (step : Next i x m)
+          → Ordinary i x m step → Protected now x
+      pub writes : (i j : ThreadId) (x y : Action) (m n : Mark)
+          (left : Next i x m) (right : Next j y n)
+          → Ordinary i x m left → (a : ℕ)
+          → is_some (written_by x a) ≡ true → touches y a ≡ true → i ≡ j
+      pub clashes : (i j : ThreadId) (x y : Action) (m n : Mark)
+          (left : Next i x m) (right : Next j y n)
+          → Ordinary i x m left → Ordinary j y n right → Clash x y → i ≡ j
+      pub marked_apart : Marked → StaysApart (NextAccess given.build.host marked) now
+
+    pub safe : Safe
+    safe = record {
+      waits = λ i x m step plain_action.
+          from_access given has i step.start step.log x step.runs
+            ((classify i x m step).authorized plain_action);
+      writes = exclusive_write;
+      clashes = λ i j x y m n left right p q clash.
+          by_test (is_some (written_by x clash.address))
+            (λ hits. exclusive_write i j x y m n left right p clash.address hits clash.second)
+            (λ misses. sym (exclusive_write j i y x n m right left q clash.address
+              (grind_qf only (misses, clash.written)) clash.first));
+      marked_apart = stays_apart;
+    }
+      where
+        exclusive_write : (i j : ThreadId) (x y : Action) (m n : Mark)
+            (left : Next i x m) (right : Next j y n)
+            → Ordinary i x m left → (a : ℕ)
+            → is_some (written_by x a) ≡ true → touches y a ≡ true → i ≡ j
+        exclusive_write i j x y m n left right p a written hit =
+            let mine = ((classify i x m left).authorized p).writes a written in
+            separated i j y a mine right hit
+
+-- The witnesses and the action classifier are constructed once per
+-- process prefix and shared by every pair of threads, under any marking.
+pub at_prefix : {processor : Processor} (given : Premises processor)
+    (first : Process processor) (region : Region) (statics : Memory) (tables : processor.Tables)
+    → IsSafe (source_in given.build)
+    → (main : ThreadState processor) → IsFirst given first region statics tables main
+    → ((i : ThreadId) → first.memory.buffers i ≡ [])
+    → {labels : List Label} {now : Process processor}
+    → ProcessSteps given.build.host first labels now → now.ended ≡ none
+    → (old : Foresight) × (delays : Delays given) × (ghost : Ghost processor)
+      × (has : HasCore given now old delays ghost)
+      × ((marked : processor.Registers → Action → Mark → Type 0)
+          → Safe given now old delays ghost has marked)
+at_prefix given first region statics tables verified main prepared drained {now = now} path live =
+    let (old, delays, ghost, has) =
+      reached given first region statics tables verified main prepared drained path live in
+    (old, delays, ghost, has, safe given now old delays ghost has)
