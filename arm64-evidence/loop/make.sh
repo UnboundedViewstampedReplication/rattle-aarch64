@@ -4,6 +4,7 @@
 # that view.sh made, and OUT/work.tgz, which literal.py turns into the hints and pieces. It takes a minute. The files in
 # theory/ are from `make.sh TREE 18446744073709551615 OUT` and `literal.py OUT/loop OUT/work.tgz theory Longest`.
 # Do not run that file: it is made to outlast the machine. A count of 1000 ends at once, with status 232.
+# With PROJECT=FOLDER, the program is the `value` of the module `Whole` of the project TREE/rattle/FOLDER, and COUNT is ignored.
 set -euo pipefail
 root=$(realpath "$1/rattle") count=$2
 mkdir "$3"
@@ -14,15 +15,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir src
-python3 -I - "$root/loop" <<'P'
+python3 -I - "$root/${PROJECT:-loop}" <<'P'
 import json, os, sys
-loop = sys.argv[1]
-project = json.load(open(loop + '/antt-project.json'))
-mounts = {name: os.path.normpath(os.path.join(loop, to)) for name, to in project['mounts'].items()}
-json.dump(dict(project, name='Build', mounts=dict(mounts, RattleLoop=loop)), open('antt-project.json', 'w'))
+folder = sys.argv[1]
+project = json.load(open(folder + '/antt-project.json'))
+mounts = {name: os.path.normpath(os.path.join(folder, to)) for name, to in project['mounts'].items()}
+json.dump(dict(project, name='Build', mounts={**mounts, project['name']: folder}), open('antt-project.json', 'w'))
 P
 printf 'pub mod Whole\n' >src/Lib.antt
-cat >src/Whole.antt <<A
+[ -z "${PROJECT:-}" ] || cp "$root/$PROJECT/src/Whole.antt" src/
+[ -n "${PROJECT:-}" ] || cat >src/Whole.antt <<A
 from RattleLoop.Countdown use crates
 from RattleMachineTests.Build use usual_limits
 from RattleMini.Source use Source

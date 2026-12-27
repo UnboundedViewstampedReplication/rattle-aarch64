@@ -97,6 +97,11 @@ that comes before them:
 None of the seven is proved here. All of them speak of every state that the
 process can reach, and DR03 ends at the first instruction.
 
+## What builds on it
+
+[DR06](contract/README.md) joins the postcondition in a source file to such a
+file, and uses `always_exact` for the entry.
+
 ## What stays open
 
 - **Later states.** The rights and the fetches are proved for the pages as

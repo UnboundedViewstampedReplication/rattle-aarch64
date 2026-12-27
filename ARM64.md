@@ -60,6 +60,11 @@ of a file with the compiler's ELF header, that the process first runs the
 instruction at the file's entry, with the file's bytes and rights in memory
 and a stack that can't be run.
 
+The [contract check](arm64-evidence/dr/contract/README.md) joins the
+postcondition of a source file's entry function to the bytes of its ARM64
+file in one theorem. It covers programs that take no input and store no
+variables.
+
 The [long loop](arm64-evidence/loop/README.md) counts 2⁶⁴ − 1 rounds. Its
 termination argument and the process theorem show, without running it, that
 no fair run of its ARM64 file goes on forever, and that it exits with 255,
