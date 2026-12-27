@@ -136,11 +136,10 @@ def find_lld():
 
 
 def minimum():
-    # Keep the original baseline preview reproducible. The full Mac
-    # package uses Ventura as its deployment target.
+    # Keep baseline 0.1.1 reproducible. The developer package targets Tahoe.
     value = os.environ.get("RATTLE_MACOS_MIN", "15.0")
-    if value not in ("13.0", "14.0", "15.0"):
-        raise ValueError("RATTLE_MACOS_MIN must be 13.0, 14.0 or 15.0")
+    if value not in ("15.0", "26.0"):
+        raise ValueError("RATTLE_MACOS_MIN must be 15.0 or 26.0")
     return value
 
 

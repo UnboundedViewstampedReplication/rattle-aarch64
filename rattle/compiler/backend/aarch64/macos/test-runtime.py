@@ -61,9 +61,9 @@ def main():
         print("PASS N08 direct libSystem identity calls and preserved guest registers")
         # This tests the minos field. Execution is on this host's actual OS.
         host = int(platform.mac_ver()[0].split(".")[0])
-        if host < 13:
-            raise SystemExit("The runtime requires macOS 13 or newer")
-        for target in ("13.0", "15.0", "26.0" if host >= 26 else "15.1"):
+        if host < 15:
+            raise SystemExit("The runtime requires macOS 15 or newer")
+        for target in ("15.0", "26.0" if host >= 26 else "15.1"):
             run("sh", "link.sh", "test-thread.s", exe,
                 env=dict(os.environ, MACOSX_DEPLOYMENT_TARGET=target))
             info = run("xcrun", "vtool", "-show-build", exe, stdout=subprocess.PIPE, text=True)
