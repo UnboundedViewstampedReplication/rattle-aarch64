@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Check published records without running the proof kernel."""
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
 from pathlib import Path
 import re
 import sys
@@ -62,6 +64,47 @@ def oracle():
     print('WC12   26 forms, 34 steps, 442 fields per model')
 
 
+def generated(log, name, count, emit, *args):
+    source = StringIO()
+    with redirect_stdout(source):
+        emit(*args)
+    digest = hashlib.sha256(source.getvalue().encode()).hexdigest()
+    filename = f'src/{name}.antt'
+    require(f'{digest}  {filename}' in log.splitlines(), filename)
+    rejected = int(name == 'Mutated')
+    summary = f'{filename}: {count} declaration(s) admitted, {rejected} rejected, 0 with holes'
+    require(sum(line.startswith(summary) for line in log.splitlines()) == 1, name)
+
+
+def matrix():
+    sys.path.insert(0, str(ROOT / 'matrix'))
+    from proofs import generate, vectors
+    from steps import main as emit_steps
+    from vectors import matrix as inputs
+
+    compiler = (ROOT / 'records/compiler.txt').read_text()
+    log = (ROOT / 'records/matrix.txt').read_text()
+    steps = (ROOT / 'records/steps.txt').read_text()
+    hashed(compiler, ['matrix/vectors.py', 'matrix/compiler.sh', 'oracle/encode.rt',
+                      'records/vectors.tsv', 'records/encoded.txt'])
+    hashed(log, ['matrix/proofs.py', 'matrix/check.sh', 'matrix/Readback.antt',
+                 'records/vectors.tsv'])
+    hashed(steps, ['matrix/steps.py', 'matrix/steps.sh', 'oracle/Model.antt',
+                   'oracle/model.py', 'records/before.txt', 'records/after.txt'])
+    rows = vectors(ROOT / 'records/vectors.tsv')
+    require([(n, term) for n, _, term in rows] == [(n, term) for n, _, term in inputs()],
+            'compiler cases')
+    original = dict(line.split() for line in (ROOT / 'records/encoded.txt').read_text().splitlines())
+    require({n[:-3]: f'{word:08x}' for n, word, _ in rows if n.endswith('001')} == original,
+            'WC12 reference words')
+    for mode in ('Encode', 'Roundtrip', 'Mutated'):
+        generated(log, mode, 0 if mode == 'Mutated' else 250, generate, rows, mode)
+    generated(steps, 'Steps', 35, emit_steps)
+    require('TypeMismatch: in `check_movz001`' in log and
+            'PASS one-bit encoding mutation rejected' in log.splitlines(), 'negative control')
+    print('WC14   250 encodings, 250 round trips, 35 steps, one-bit mutation rejected')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
@@ -69,3 +112,4 @@ if __name__ == '__main__':
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
     oracle()
+    matrix()

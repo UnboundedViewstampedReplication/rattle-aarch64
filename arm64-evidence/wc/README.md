@@ -1,5 +1,17 @@
 # Darwin ARM64 checks
 
+**4 of 4 requested checks passed.** Run `python3 -IB arm64-evidence/wc/status.py`
+from the repository root to verify the recorded results and input hashes.
+This command also regenerates the WC14 declarations in memory and checks
+their hashes. The sections below explain how to rerun the actual checks.
+
+| Item | Result |
+| --- | --- |
+| [WC03](#wc03-reserved-register-and-stack) | 56 checked declarations including two generated Mach-O prologues |
+| [WC05](#wc05-darwin-processor) | 48 checked declarations for fixed integer calls |
+| [WC12](#wc12-four-way-instruction-comparison) | 34 hardware steps, 442 matching fields per model |
+| [WC14](#wc14-kernel-checks) | 535 successful checks and one expected rejection |
+
 These checks use this tree's A64 decoder, instruction semantics and
 assembler. The AnTT checks use the ordinary cache and native extensions.
 Each record identifies the checker and module hashes and reports cache
@@ -78,3 +90,48 @@ Rattle's actual assembler, Lean, AnTT and native execution on an
 Apple M2 Max. Both models agree on all 442 recorded state fields
 across 34 steps. See [the input rows](records/before.txt) and
 [hardware outputs](records/after.txt).
+
+## WC14. Kernel checks
+
+| Operation | Checked result |
+| --- | --- |
+| [Encode](records/matrix.txt) | AnTT's encoder produced the same four bytes as the Rattle assembler for all [250 distinct words](records/vectors.tsv). |
+| [Round trip](matrix/Readback.antt) | Reading those bytes in little-endian order and applying the production decoder recovered all 250 canonical instructions. |
+| [Step](records/steps.txt) | The kernel checked 35 equalities over 13 fields each. The first 34 reuse WC12 hardware observations. A hand-derived SUB case wraps zero to 2^64 minus 37 and preserves NZCV. |
+| [One-bit control](records/matrix.txt) | Changing only the expected MOVZ word from `d2a24680` to `d2a24681` made AnTT reject the equality. The low byte was 128 and the altered expectation was 129. |
+
+The [inputs](matrix/vectors.py) cover 26 forms. The first word in each
+family must agree with WC12. The other cases vary registers, shifts,
+immediates and nonnegative offsets, including unscaled accesses and
+maximum forward branch distances. MUL uses the decoder's canonical
+MADD with a zero addend. These are concrete checks, with no universal
+claim about other operand combinations.
+
+### Replay WC14
+
+1. On AArch64 Linux use the same staged compiler, native harness crates
+   and environment as [WC12](oracle/README.md#replay). The probe uses
+   the harness object crate and links with `--unproved`. See the
+   [compiler and input hashes](records/compiler.txt). From the repository
+   root run the following to produce fresh words.
+
+   ```sh
+   words=$(mktemp)
+   bash arm64-evidence/wc/matrix/compiler.sh > "$words"
+   cmp "$words" arm64-evidence/wc/records/vectors.tsv
+   ```
+
+2. From the disposable Linux `rattle/` proof view used for WC03, with
+   `arm64-evidence/wc` available alongside `arm64-evidence/ow`, run
+   the two checks below. Set `ANTT` to the absolute checker path.
+   Omitting the argument to `check.sh` uses the recorded words.
+
+   ```sh
+   bash ../arm64-evidence/wc/matrix/check.sh "$words"
+   bash ../arm64-evidence/wc/matrix/steps.sh
+   ```
+
+The [runner](matrix/check.sh) requires zero holes, all 500 positive
+encoding and round trip checks, and a type mismatch for the changed
+word. The [step runner](matrix/steps.sh) checks 35 more declarations.
+The negative control is separate from the 535 passing checks.
