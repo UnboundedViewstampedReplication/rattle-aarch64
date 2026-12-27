@@ -67,7 +67,7 @@ def permitted(name):
             and path.parts[1] in ("rattle", "antt", "x86-model")
             and path.as_posix() == name and ".." not in path.parts
             and re.fullmatch(r"[a-zA-Z0-9._+/@-]+", name)
-            and path.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING",
+            and path.name.upper().startswith(("LICENSE", "LICENCE", "UNLICENSE", "NOTICE", "COPYING",
                                               "COPYRIGHT", "AUTHORS")))
 
 

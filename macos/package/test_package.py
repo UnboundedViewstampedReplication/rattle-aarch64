@@ -46,6 +46,8 @@ int main(int argc, char **argv) {
 
 class ArchiveTests(unittest.TestCase):
     def test_paths(self):
+        self.assertTrue(install.permitted("notices/rattle/third_party/fst/UNLICENSE"))
+        self.assertFalse(install.permitted("notices/rattle/../../UNLICENSE"))
         for name in ("notices/../LICENSE", "notices/rattle/a/../../NOTICE",
                      "bin/extra", "notices/antt/a.py", "/etc/passwd"):
             self.assertFalse(install.permitted(name))
@@ -176,6 +178,7 @@ class PackageTests(unittest.TestCase):
         text = target.read_text()
         self.assertIn(f'url "{url}"', text)
         self.assertIn(f'sha256 "{self.sha}"', text)
+        self.assertIn(r'assert_equal "Hello from ARM64\n", shell_output(program)', text)
         self.assertNotIn(str(self.work), text)
         with self.assertRaises(FileExistsError):
             formula.generate(self.archive, "1.2.4", target)

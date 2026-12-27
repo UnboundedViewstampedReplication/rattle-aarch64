@@ -83,7 +83,7 @@ def notices(root):
         for p in (REPO / project).rglob("*"):
             dest = root / "notices" / p.relative_to(REPO)
             if ("build" not in p.relative_to(REPO).parts and p.is_file() and not p.is_symlink()
-                    and p.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING",
+                    and p.name.upper().startswith(("LICENSE", "LICENCE", "UNLICENSE", "NOTICE", "COPYING",
                                                   "COPYRIGHT", "AUTHORS"))):
                 dest.parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(p, dest)

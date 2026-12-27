@@ -35,7 +35,7 @@ class RattleArm64 < Formula
     %w[rt crates].each do |extension|
       program = testpath/"hello-#{extension}"
       system bin/"rattle-mac", libexec/"examples/hello.#{extension}", "-o", program
-      assert_equal "Hello from ARM64", shell_output(program.to_s).strip
+      assert_equal "Hello from ARM64\\n", shell_output(program)
     end
   end
 end
