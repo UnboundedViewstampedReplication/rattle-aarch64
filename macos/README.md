@@ -33,6 +33,8 @@ bridge](hosted/ARCHIVE.md) can build a signed Mac compiler and check real
 source projects. Use the [Quick and O3 comparison](hosted/QUICK.md) to
 repeat a four-way test, or inspect the [three-language sieve
 measurements](bench/README.md#baseline-measurement-on-apple-m2-max).
+The [mixed object check](hosted/MIXED.md) links one O3 dependency under
+baseline and O3 callers and tests which old objects are refused.
 All Mac outputs remain unproved. See [the acceptance list](coverage.tsv)
 and [scoped test evidence](evidence.tsv) for current coverage.
 
