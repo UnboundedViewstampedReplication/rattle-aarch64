@@ -205,6 +205,8 @@ assembly fixtures and checks rejection of a single changed instruction.
   covers 214 crates, the signed CLI and a program built by each CLI.
   [See the measured results](hosted/generation-results.json).
 
+* [Registers and stack of each call](frames/README.md) for 86 calls of the Mac
+  runtime, with the depth of the host stack.
 * [Exchange zlib streams with zlib 1.4](compression/README.md) at every level
   with the native programs of the zlib example.
 * [Force four system calls to fail](replies/README.md) and compare each answer

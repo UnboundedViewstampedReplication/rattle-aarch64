@@ -47,6 +47,8 @@ Changing the deployment target tests the executable header. It does not emulate
 a different operating system.
 [The declarations](../../../../../macos/declarations/README.md) that this layer relies on are compared with the
 installed SDK while compiling. Add a row there for a new Darwin function, field or constant.
+[What each call does to registers and stacks](../../../../../macos/frames/README.md) is measured
+separately. All are kept, except that a new thread doesn't get its parent's vector registers.
 
 ## Limits
 
