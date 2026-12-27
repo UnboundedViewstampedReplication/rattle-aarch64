@@ -1,0 +1,67 @@
+# Homebrew install and upgrade on Apple Silicon
+
+The public formula targets macOS 26 and later. **The 0.3.0 test ran on
+macOS 27.3 only.** A minimum version in a Mach-O header does not show
+that a program ran on that version. The [macOS 26 archive
+run](https://github.com/parasxos/rattle-arm64/actions/runs/52117911165)
+used the earlier 0.1.1 package.
+
+## Local setup
+
+On December 27, 2026, the test used an Apple M2 Max with macOS 27.3
+(26C62), the Apple command line tools and a private copy of
+[Homebrew](https://github.com/Homebrew/brew/tree/6f60cd8822c523e746e8e21eb2dfb6f9e6df287c)
+on a disposable APFS volume. The prefix started with an empty Cellar,
+no taps and a separate home and cache. The test used the published tap
+and Homebrew packages. The machine's normal Homebrew prefix was outside
+the test PATH.
+
+## Upgrade
+
+The four [workflow steps](../../../.github/workflows/mac-tap.yml) can be
+replayed on a disposable Mac. Set the workflow environment variables and
+point `RUNNER_TEMP` at an empty directory. Use a disposable tap because
+the test switches between [0.1.1](https://github.com/parasxos/homebrew-tap/tree/9d021915c1ebfc92e3a370d91f1e727aa1a40873)
+and [0.3.0](https://github.com/parasxos/homebrew-tap/tree/10ed8c1defd70b559f06392a8242af630c7caa22).
+
+Homebrew installed 0.1.1 and upgraded it to 0.3.0 without a manual link.
+The tap aliases `rattle` and `rattle-macos` resolved to the same prefix as
+`rattle-arm64`. The shell found `rattle`, `rattle-mac`, `rattle-live` and
+`rattle-trace`. The installed tools used Bash 5.3.20 and Python 3.13.18.
+`xcrun vtool -show-build` reported `minos 26.0` for `rattle-host`,
+`rattle-bootstrap` and `rattle-native`.
+
+`brew test parasxos/tap/rattle-arm64` passed, including Quick and the single
+file and project examples. With an empty PATH, the installed native linker
+produced a program that passed strict signature verification and printed
+`Hello from ARM64`. A counter edit changed the click result from 20 to 40.
+Both clicks selected the expected action on line 30.
+
+Uninstalling 0.3.0 removed all four commands from PATH. With automatic
+install cleanup disabled for this test, Homebrew retained 0.1.1. The test
+removed that older version and untapped the repository before testing the
+fresh install.
+
+An earlier interrupted upgrade left the package unlinked on retry. Only the
+uninterrupted run above counts as a pass. While relocating dependencies to
+the temporary prefix, Homebrew also logged signing errors for static libraries
+from OpenSSL, gettext and ncurses and for ncurses terminal data. These files
+are not Mach-O executables. The Rattle signature checks passed.
+
+## Fresh install
+
+With no Rattle installation or tap, the following commands installed
+0.3.0 directly from tap commit `10ed8c1d` and printed `Hello from ARM64`.
+The Homebrew download cache from the upgrade was available.
+
+```sh
+brew install parasxos/tap/rattle-arm64
+rattle --help
+rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --run
+brew uninstall parasxos/tap/rattle-arm64
+```
+
+All four commands resolved after installation. After uninstall, the same
+Bash session still returned the cached path for `rattle`, failing the
+initial removal check. A new shell with the same PATH found none of the
+commands. The four links and the Rattle Cellar directory were absent.
