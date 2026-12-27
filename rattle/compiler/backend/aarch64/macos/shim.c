@@ -5,6 +5,8 @@
 /* Answers the Linux system calls of one program with libSystem's. An experimental subset.
    Other calls stop with a diagnostic. No theorem covers it. */
 #include <errno.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <sched.h>
@@ -122,6 +124,50 @@ static int64_t futex(const uint64_t *x) {
 
 static int64_t result(int64_t r) { return r < 0 ? fail() : r; }
 
+/* Only private anonymous guest memory may be discarded. Serialize address
+   changes with the ownership check. A guest page is always 4 KiB, even if it
+   shares a host page with bytes outside the request. */
+static pthread_mutex_t memory_lock = PTHREAD_MUTEX_INITIALIZER;
+struct guest_range {
+    uint64_t low, high;
+    int prot;
+    struct guest_range *next;
+};
+static struct guest_range *ranges;
+
+static int guest_end(uint64_t at, uint64_t length, uint64_t *end) {
+    if ((at & 4095) || length > UINT64_MAX - at || at + length > UINT64_MAX - 4095) return 0;
+    *end = (at + length + 4095) & ~4095ull;
+    return 1;
+}
+
+static void forget(uint64_t low, uint64_t high) {
+    struct guest_range **link = &ranges;
+    while (*link) {
+        struct guest_range *r = *link;
+        if (r->low < high && low < r->high) {
+            if (r->low < low) {
+                if (high < r->high) {
+                    /* On allocation failure, deny future discards of the tail. */
+                    struct guest_range *tail = malloc(sizeof *tail);
+                    if (tail) {
+                        *tail = (struct guest_range){high, r->high, r->prot, r->next};
+                        r->next = tail;
+                    }
+                }
+                r->high = low;
+            } else if (high < r->high) {
+                r->low = high;
+            } else {
+                *link = r->next;
+                free(r);
+                continue;
+            }
+        }
+        link = &r->next;
+    }
+}
+
 static int64_t map(uint64_t *x) {
     int linux = (int)x[3], flags = 0;
     if (linux & 0x01) flags |= MAP_SHARED;
@@ -129,14 +175,79 @@ static int64_t map(uint64_t *x) {
     if (linux & 0x10) flags |= MAP_FIXED;
     if (linux & 0x20) flags |= MAP_ANON;
     if (linux & 0x4000) flags |= MAP_NORESERVE;
+    uint64_t page = getpagesize();
+    if (!x[1] || x[1] > UINT64_MAX - page ||
+        ((flags & MAP_FIXED) && ((x[0] & (page - 1)) || x[0] > UINT64_MAX - x[1] - page)))
+        return -22;
     void *p = mmap((void *)x[0], x[1], (int)x[2], flags, (int)x[4], (off_t)x[5]);
-    return p == MAP_FAILED ? fail() : (int64_t)p;
+    if (p == MAP_FAILED) return fail();
+    uint64_t low = (uint64_t)p, high;
+    if (flags & MAP_FIXED) forget(low, (low + x[1] + page - 1) & -page);
+    if ((flags & MAP_PRIVATE) && (flags & MAP_ANON)) {
+        struct guest_range *r = malloc(sizeof *r);
+        if (!r || !guest_end(low, x[1], &high)) {
+            free(r);
+            munmap(p, x[1]);
+            return -12;
+        }
+        *r = (struct guest_range){low, high, (int)x[2], ranges};
+        ranges = r;
+    }
+    return (int64_t)p;
 }
 
-/* Linux's pages have 4 KiB and this machine's 16. Only whole pages of 16 inside the range go. */
+/* Linux's pages have 4 KiB and this machine's 16. Only whole host pages inside the range go. */
 static int64_t unmap(uint64_t at, uint64_t length) {
-    uint64_t page = getpagesize(), low = (at + page - 1) & -page, high = (at + length) & -page;
-    return low < high ? result(munmap((void *)low, high - low)) : 0;
+    uint64_t end;
+    if (!length || !guest_end(at, length, &end)) return -22;
+    uint64_t page = getpagesize(), low = (at + page - 1) & -page, high = end & -page;
+    if (low < high && munmap((void *)low, high - low) != 0) return fail();
+    forget(at, end);
+    return 0;
+}
+
+/* On older kernels and for 4 KiB edges, copy from untouched zero pages. Mach
+   checks write access and can copy whole pages lazily. Never replace the
+   destination mapping or raise its protections to implement advice. */
+static int64_t copy_zeros(uint64_t low, uint64_t high) {
+    if (low >= high) return 0;
+    size_t chunk = high - low;
+    if (chunk > (64u << 20)) chunk = 64u << 20;
+    void *zeros = mmap(NULL, chunk, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (zeros == MAP_FAILED) return fail();
+    kern_return_t rc = KERN_SUCCESS;
+    while (low < high) {
+        size_t n = high - low < chunk ? high - low : chunk;
+        rc = mach_vm_copy(mach_task_self(), (mach_vm_address_t)zeros, n, low);
+        if (rc != KERN_SUCCESS) break;
+        low += n;
+    }
+    munmap(zeros, chunk);
+    if (rc == KERN_PROTECTION_FAILURE) return -13;
+    return rc == KERN_SUCCESS ? 0 : -12;
+}
+
+static int64_t discard(uint64_t at, uint64_t length) {
+    uint64_t end;
+    if (!guest_end(at, length, &end)) return -22;
+    if (!length) return 0;
+    struct guest_range *r = ranges;
+    while (r && (at < r->low || end > r->high)) r = r->next;
+    if (!r) return -12;
+    if (!(r->prot & PROT_WRITE)) return -13;
+    uint64_t page = getpagesize(), low = (at + page - 1) & -page, high = end & -page;
+    if (low >= high) return copy_zeros(at, end);
+    int64_t status = 0;
+#ifdef MADV_ZERO
+    if (madvise((void *)low, high - low, MADV_ZERO) != 0) {
+        if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS) return fail();
+        status = copy_zeros(low, high);
+    }
+#else
+    status = copy_zeros(low, high);
+#endif
+    if (!status) status = copy_zeros(at, low);
+    return status ? status : copy_zeros(high, end);
 }
 
 void rat_linux_call(struct frame *f) {
@@ -202,21 +313,23 @@ void rat_linux_call(struct frame *f) {
         *(uint32_t *)(x[0] + 104) = 1;
         r = 0; break;
     }
-    case 215: r = unmap(x[0], x[1]); break;
-    case 216: { /* mremap, which may move: macOS has none, so a new mapping and a copy */
-        if (x[3] != 1) goto unknown;
-        void *p = mmap(NULL, x[2], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) { r = fail(); break; }
-        memcpy(p, (void *)x[0], x[1] < x[2] ? x[1] : x[2]);
-        unmap(x[0], x[1]);
-        r = (int64_t)p;
+    case 215: case 216: case 222: case 233: {
+        if (x[8] == 216 && x[3] != 1) goto unknown;
+        if (x[8] == 233 && x[2] != 4 && x[2] != 14 && x[2] != 15) goto unknown;
+        pthread_mutex_lock(&memory_lock);
+        if (x[8] == 215) r = unmap(x[0], x[1]);
+        else if (x[8] == 222) r = map(x);
+        else if (x[8] == 233) r = x[2] == 4 ? discard(x[0], x[1]) : 0;
+        else { /* mremap, which may move: a new mapping and a copy */
+            r = map((uint64_t[]){0, x[2], PROT_READ | PROT_WRITE, 0x22, UINT64_MAX, 0});
+            if (r >= 0) {
+                memcpy((void *)r, (void *)x[0], x[1] < x[2] ? x[1] : x[2]);
+                unmap(x[0], x[1]);
+            }
+        }
+        pthread_mutex_unlock(&memory_lock);
         break;
     }
-    case 222: r = map(x); break;
-    case 233: /* madvise: the huge page hints mean nothing here; DONTNEED must leave zeros */
-        if (x[2] == 4) memset((void *)x[0], 0, x[1]);
-        else if (x[2] != 14 && x[2] != 15) goto unknown;
-        r = 0; break;
     default:
     unknown:
         fprintf(stderr, "shim: Linux system call %llu is not answered yet\n", x[8]);

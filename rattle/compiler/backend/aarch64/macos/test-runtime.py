@@ -26,14 +26,20 @@ def main():
         raise SystemExit("These checks require an Apple Silicon Mac.")
     with tempfile.TemporaryDirectory(prefix="rattle mac ") as tmp:
         exe = Path(tmp) / "guest"
-        for name in ("fs", "io", "signals", "process", "net"):
+        for name in ("fs", "io", "signals", "process", "memory", "net"):
             if name == "net" and opts.offline:
                 print("SKIP N11 network suite disabled")
                 continue
             run("xcrun", "clang", "-arch", "arm64", "-O2", "-std=gnu11",
                 "-Wall", "-Wextra", "-Werror", f"test-{name}.c", "-o", exe)
             run(exe, cwd=tmp)
-            if name == "fs":
+            if name == "memory":
+                run("xcrun", "clang", "-arch", "arm64", "-O2", "-std=gnu11",
+                    "-Wall", "-Wextra", "-Werror", "-DTEST_OLD_SDK",
+                    "test-memory.c", "-o", exe)
+                run(exe, cwd=tmp)
+                print("PASS guest page discard and compatibility fallback")
+            elif name == "fs":
                 print("PASS N09 N14 filesystem, metadata and errors")
             elif name == "signals":
                 print("PASS N12 pipes and signal delivery")
