@@ -39,6 +39,9 @@ The [mode check](hosted/MODES.md) runs every approved combination of steps
 and optimization options and refuses all others.
 The [smoke probes](smoke/README.md) are another port's 35 test sources, compiled
 and run at three levels, with a search for the reserved register X18.
+The [feature checks](features/README.md) compare dispatch, generics, arithmetic and
+other language features with rustc in baseline and O3, and keep the reasons that
+both give for unsupported programs.
 All Mac outputs remain unproved. See [the acceptance list](coverage.tsv)
 and [scoped test evidence](evidence.tsv) for current coverage.
 
