@@ -65,3 +65,42 @@ python3 macos/status.py
 The last command summarizes [recorded results](evidence.tsv). It does not execute
 the tests. The cross-build tests check command construction and link an assembly
 fixture, without claiming a fresh compiler bootstrap.
+
+## Mach-O objects and LLVM linking
+
+Starting with trusted assembly from `--target aarch64-macos`, these commands
+use Clang's integrated assembler and LLVM's Darwin LLD. Apple's linker is not
+called. You need the command line tools, a macOS SDK and either `ld64.lld`
+on PATH or the stable Rust toolchain installed with rustup.
+
+```sh
+python3 -B macos/macho.py -c hello.s -o hello.o
+python3 -B macos/macho.py hello.o -o hello
+./hello
+python3 -B macos/test_macho.py -v
+```
+
+Set `RATTLE_LLD` to an explicit path to ld64.lld or rust-lld. Set `SDKROOT`
+to a macOS SDK if your LLD cannot parse the default SDK's libSystem.tbd.
+With SDK 27's arm64e.x1 targets the driver prefers an installed 26 SDK from
+Command Line Tools. The minimum system is macOS 15. LLD signs ad hoc and
+codesign verifies the result. This does not confer a Developer ID signature.
+
+The object contains one complete guest image. The driver preserves relative
+segment offsets with zero padding, checks page protections and caps the guest
+at 2 GiB including rounded data and BSS. It rejects over 16 MiB of padding
+between segments. The large-image test touches the last byte of a static
+zero-initialized array, without allocating a multi-gigabyte file.
+
+## Local development
+
+[Create a stateful example](live/README.md), replace the program on save,
+try an edit against the same input and approve or undo it. Run the tests with
+`python3 -B macos/test_live.py -v`. To compile the actual .rt example, set
+`RATTLE_LIVE_NATIVE` to the bootstrap prefix. The
+[build cache](bootstrap/README.md) is optional. It caches unproved baseline
+artifacts only. Use `python3 -B macos/bootstrap/test_cache.py` for driver tests.
+
+See also the [local MCP service](live/MCP.md) for comparing already staged
+edits, and the [Darwin spawn and wait interface](darwin/README.md) for
+assembly guests.

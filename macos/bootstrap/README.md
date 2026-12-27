@@ -70,6 +70,39 @@ single-step `build` command. The sample comparison checks one program.
 It proves neither compiler correctness nor general reproducibility.
 There is no theorem about the native compiler, shim or Mac executables.
 
+## 4. Reuse unchanged crates
+
+Pass `--cache DIR` to keep intermediate files in a private directory outside the
+project and compiler installation. Use a separate output directory so new
+executables do not become inputs to the next build.
+
+```sh
+python3 -B macos/bootstrap/build.py "$HOME/rattle-native" macos/hello.crates \
+  --cache "$HOME/Library/Caches/rattle" -o first
+python3 -B macos/bootstrap/build.py "$HOME/rattle-native" macos/hello.crates \
+  --cache "$HOME/Library/Caches/rattle" -o second
+```
+
+A cached build copies the compiler, its 21 library files and the source tree
+of each crate into private working storage. Each crate key includes its name,
+root path, compiler and library content, compilation options and dependency
+keys. Files under a crate root can be read by `include_str!`, so even changes
+to a neighboring text file invalidate that crate and its dependents. Place
+independent crates in separate directories for finer reuse. Source trees must
+contain regular files and directories. Symlinks are rejected.
+
+The interface, codegen interface and baseline object share one cache entry.
+Its checksum is checked before reuse. Parallel builds can repeat work and
+publish each complete entry by atomic rename. Interrupted builds can leave
+unused work directories. The driver always links again and rejects changed
+inputs before publishing the requested output. The cache has no eviction.
+Remove it between builds to reclaim space. Use only a trusted cache because
+someone able to replace a file can also replace its checksum.
+
+Run `python3 -B macos/bootstrap/test_cache.py` to compare incremental and clean
+driver outputs and test races, interruption and recovery with a deterministic
+substitute compiler. This test exercises no actual Rattle code.
+
 Run `python3 -B macos/bootstrap/test_bootstrap.py` for the fast orchestration
 tests. These tests substitute the compiler and linker. Only the two-host build
 above tests a real native bootstrap compiler.

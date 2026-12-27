@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.dont_write_bytecode = True
+from cache import Cache, location
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import cross
@@ -22,25 +25,31 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, timeout=1800, **kwargs)
 
 
-def compile_project(compiler, library, source, work, image, *, linux=False):
+def compile_project(compiler, library, source, work, image, *, linux=False, cache=None):
     """Use the exact library objects belonging to this compiler generation."""
     units = cross.project(source)
     files = {name: library / name for name in LIBS.split(",")}
     common = ("--library-crates", LIBS)
+    stages = [(kind, ["--baseline"] if kind == "object" else []) for kind in KINDS]
     for name, root, deps in units:
         prefix = work / name
+        files[name] = prefix
+        outputs = [prefix.with_suffix("." + kind) for kind in KINDS]
+        if cache:
+            key = cache.key(name, root, deps, (common, stages))
+            if cache.restore(key, outputs):
+                continue
         inputs = []
         for dep in deps:
             inputs += ["--interface", files[dep].with_suffix(".interface"),
                        "--codegen-interface", files[dep].with_suffix(".codegen-interface")]
-        for kind in KINDS:
-            output = prefix.with_suffix("." + kind)
-            options = ["--baseline"] if kind == "object" else []
+        for (kind, options), output in zip(stages, outputs):
             run(compiler, kind, *common, "--crate-name", name, "--output", output,
                 *options, *inputs, root, cwd=source.parent)
-            if not output.is_file() or output.stat().st_size == 0:
+            if output.is_symlink() or not output.is_file() or output.stat().st_size == 0:
                 raise ValueError(f"{kind} did not write {output}")
-        files[name] = prefix
+        if cache:
+            cache.publish(key, outputs)
     target = [] if linux else ["--target", "aarch64-macos"]
     run(compiler, "link", *common, "--crate-name", units[-1][0], "--output", image,
         "--unproved", *target, *(p.with_suffix(".object") for p in files.values()),
@@ -57,22 +66,34 @@ def require_mac():
         raise ValueError("the native bootstrap requires Apple Silicon")
 
 
-def build(prefix, source, output, emit_asm=False):
+def build(prefix, source, output, emit_asm=False, cache_dir=None):
     require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
     if source.suffix not in (".rt", ".crates"):
         raise ValueError("expected a .rt or .crates source")
-    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+    directory = location(cache_dir, source, prefix) if cache_dir else None
+    with tempfile.TemporaryDirectory(dir=directory or output.parent) as tmp:
         work = Path(tmp).resolve()
         image = work / "image.s"
-        compile_project(prefix / "bin/rattle-bootstrap", prefix / "lib", source, work, image)
+        compiler, library = prefix / "bin/rattle-bootstrap", prefix / "lib"
+        cache = None
+        if directory:
+            units = cross.project(source)
+            cache = Cache(directory, source, units, compiler, library, LIB_FILES, work)
+            compiler, library = work / "bin/rattle-bootstrap", work / "lib"
+            source = work / "src" / source.name
+            if cross.project(source) != units:
+                raise ValueError("manifest changed during snapshot")
+        compile_project(compiler, library, source, work, image, cache=cache)
         if emit_asm:
             cross.check_image(image)
             artifact = image
         else:
             artifact = work / "program"
             link(image, artifact)
+        if cache:
+            cache.check()
         os.link(artifact, output)
 
 
@@ -81,6 +102,7 @@ def main():
     parser.add_argument("prefix", type=Path, help="directory created by mac.py")
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, help="trusted private cache outside the source tree")
     parser.add_argument("--emit-asm", action="store_true", help="stop before the Apple linker")
     parser.add_argument("--run", action="store_true", help="execute a trusted program after linking")
     args = parser.parse_args()
@@ -88,7 +110,10 @@ def main():
         parser.error("--run requires an executable")
     try:
         output = args.output.absolute()
-        build(args.prefix.resolve(strict=True), args.source.resolve(strict=True), output, args.emit_asm)
+        if args.cache and args.source.is_symlink():
+            raise ValueError("expected a regular project file")
+        build(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
+              output, args.emit_asm, args.cache)
         if args.run:
             return subprocess.run([output]).returncode
     except (OSError, ValueError, subprocess.SubprocessError) as error:

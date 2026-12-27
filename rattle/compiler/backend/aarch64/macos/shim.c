@@ -33,6 +33,7 @@ static char *stack_low;
 #include "io.h"
 #include "net.h"
 #include "signals.h"
+#include "process.h"
 
 /* What gate.s keeps of one thread. The offsets are fixed there. */
 struct frame {
@@ -142,6 +143,8 @@ void rat_linux_call(struct frame *f) {
     uint64_t *x = f->x;
     int64_t r;
     switch (x[8]) {
+    case RAT_MAC_SPAWN: r = rat_mac_spawn((const char *)x[0], (char *const *)x[1]); break;
+    case RAT_MAC_WAIT: r = rat_mac_wait(x[0]); break;
     case 17: case 32: case 34: case 35: case 36: case 37: case 38: case 45:
     case 46: case 48: case 49: case 50: case 52: case 53: case 56: case 57:
     case 61: case 62: case 67: case 68: case 78: case 79: case 80: case 82:

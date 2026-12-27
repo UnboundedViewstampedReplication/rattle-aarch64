@@ -25,7 +25,7 @@ def main():
         raise SystemExit("These checks require an Apple Silicon Mac.")
     with tempfile.TemporaryDirectory(prefix="rattle mac ") as tmp:
         exe = Path(tmp) / "guest"
-        for name in ("fs", "io", "signals", "net"):
+        for name in ("fs", "io", "signals", "process", "net"):
             if name == "net" and opts.offline:
                 print("SKIP N11 network suite disabled")
                 continue
@@ -38,6 +38,9 @@ def main():
                 print("PASS N12 pipes and signal delivery")
             elif name == "net":
                 print("PASS N11 local socket suite")
+        run("sh", "link.sh", "test-process.s", exe)
+        run(exe)
+        print("PASS N10 spawn and wait through the Darwin gate")
         # This tests the minos field. Execution is on this host's actual OS.
         host = int(platform.mac_ver()[0].split(".")[0])
         if host < 15:
