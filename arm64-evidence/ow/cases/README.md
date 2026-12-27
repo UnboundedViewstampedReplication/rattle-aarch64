@@ -158,3 +158,45 @@ absolute executable paths if the tools are outside PATH.
 ```sh
 bash arm64-evidence/ow/cases/matched.sh "$(mktemp -d)/run"
 ```
+
+## Supplemental replay of published generator inputs (OW21)
+
+The [public-data run](results/public.txt) used the exact 6,458 test
+inputs produced by the [pinned comparison generator](https://github.com/christopherowen/rattle-arm64/blob/b5b494aace4729ab09e4bdb8322d1c697b31651f/rattle/ports/arm64/tests/compare_with_arm.py)
+with random count 600 and our explicit seed 20261227. The historical
+seed is unknown. The independent workload above needs no external data.
+
+We exported only the assembly text and numeric inputs. Our assembler
+resolved branch labels at the specified distances, our recorder used
+its own instruction slot, and each memory operand kept its specified
+address and the byte pattern in the 256-byte block it touches. All
+6,458 hardware observations matched QEMU user mode with the N1 profile.
+AnTT checked each common result in one of three fresh projects.
+
+| Inputs | Step checked |
+|---:|---|
+| 6,376 | The compiler model's `A64.Step.run_word` |
+| 64 | The private, aligned [LDAPR step](rcpc.antt) |
+| 18 | [Float operations naming V8 through V15](extra.antt), using the existing FloatLib arithmetic |
+
+The original checker rejected those 18 cases because its
+[register type](../../../rattle/compiler/backend/aarch64/model/a64/src/Registers.antt)
+omits those registers. The two test extensions take the actual instruction
+word and initial state. They leave the compiler model unchanged.
+The replay covers the instruction observations only. It excludes the
+peer's separate encoding-only and memory-permission checks.
+
+For this optional comparison, review the linked pinned generator, save it
+as `compare_with_arm.py` and use the read-only, networkless container
+below. The exporter checks the generator SHA-256 before running its
+input generation, then exits at the case list. The adapter checks the
+export SHA-256 before assembling anything. No external model or compiler
+is loaded.
+
+```sh
+c="$PWD/arm64-evidence/ow/cases"
+docker run --network none --read-only --memory 512m --pids-limit 10 \
+    --rm -i --user 65534:65534 -v "$c/export_inputs.py:/input.py:ro" \
+    python:3.12-slim python3 -IB /input.py < compare_with_arm.py > inputs.jsonl
+bash "$c/matched.sh" "$(mktemp -d)/run" "$PWD/inputs.jsonl"
+```

@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Spatial invariant of the checked fragment. The owner map is bytewise:
+-- hence partial overlaps, including the last byte of a wait word, count.
+use A64.Insn.Mem as Mem
+from A64.Registers use effective
+from A64.State use State, acquire, reads, release, writes
+from OrderedAtoms use at
+from OrderedFragment.Lower use Place, home, memory, read, visible, write
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use Register, Width
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+from std.Logic use ◌≢◌
+
+pub data Domain : Type 0 where
+    frame : ℕ → Domain
+    loan : ℕ → Domain
+    public_word : Domain
+
+abbrev pub Map : Type 0
+Map = ℕ → Domain
+
+abbrev pub Inside : (base size p : ℕ) → Type 0
+Inside base size p = (base ≤ p) × (p < base + size)
+
+abbrev pub Own : Map → Domain → (base size : ℕ) → Type 0
+Own owners d base size = (p : ℕ) → Inside base size p → owners p ≡ d
+
+-- Distinct threads cannot even partially overlap private accesses.
+pub independent : (owners : Map) (i j x n y m p : ℕ)
+    → i ≢ j → Own owners (frame i) x n → Own owners (frame j) y m
+    → Inside x n p → Inside y m p → ⊥
+independent owners i j x n y m p apart a b left right =
+    apart (cc only (a p left, b p right))
+
+-- Futex words reside in an aligned public region and may be shared atomically.
+-- Even a one-byte overlap with escaped frame storage is excluded.
+pub waiting : (owners : Map) (i x n y p : ℕ)
+    → Own owners (frame i) x n → Own owners public_word y 4
+    → Inside x n p → Inside y 4 p → ⊥
+waiting owners i x n y p a b left right = cc only (a p left, b p right)
+
+abbrev pub target : ℕ → Place → Domain
+target i home = frame i
+target i visible = public_word
+
+pub record Legal (owners : Map) (i : ℕ) (place : Place) (w : Width) (base : Register) (s : State) : Type 0 where
+    pub owned : Own owners (target i place) (effective (at base) s) (Mem.bytes_of w)
+    pub stack : Mem.stack_ok base s ≡ true
+    pub aligned : Mem.aligned (effective (at base) s) (Mem.bytes_of w) ≡ true
+    pub fits : effective (at base) s + Mem.bytes_of w ≤ 2 ^ 64
+
+-- If even one byte is public the access cannot have been lowered as a
+-- plain frame access. Both directions use the same address and size.
+pub shared : (owners : Map) (i : ℕ) (place : Place) (w : Width) (base reg : Register)
+    (s : State) (p : ℕ)
+    → Legal owners i place w base s
+    → Inside (effective (at base) s) (Mem.bytes_of w) p
+    → owners p ≡ public_word
+    → (Mem.access_of (memory place read w base reg) s
+        ≡ some (reads acquire (effective (at base) s) (Mem.bytes_of w)))
+      × (Mem.access_of (memory place write w base reg) s
+        ≡ some (writes release (effective (at base) s) (Mem.bytes_of w)))
+      × (Mem.aligned (effective (at base) s) (Mem.bytes_of w) ≡ true)
+shared owners i home w base reg s p ok here pubbyte = absurd (cc only (ok.owned p here, pubbyte))
+shared owners i visible w base reg s p ok here pubbyte = (refl, refl, ok.aligned)
+
+-- A bounded kernel handoff reserves exactly the bytes in the half-open
+-- range. The kernel may return arbitrary contents within it.
+abbrev pub inside : (base size p : ℕ) → Bool
+inside base size p = leb base p && ltb p (base + size)
+
+abbrev pub lease : Map → (i base size : ℕ) → Map
+lease owners i x n p = cond (inside x n p) (loan i) (owners p)
+
+abbrev pub give_back : Map → (i base size : ℕ) → Map
+give_back owners i x n p = cond (inside x n p) (frame i) (owners p)
+
+pub exclusive : (owners : Map) (i x n : ℕ)
+    → Own (lease owners i x n) (loan i) x n
+exclusive owners i x n p here =
+    let yes : inside x n p ≡ true = grind (here.0, here.1) in rw yes refl
+
+pub no_alias : (owners : Map) (i x n j y m p : ℕ)
+    → Own (lease owners i x n) (frame j) y m → Inside x n p → Inside y m p → ⊥
+no_alias owners i x n j y m p local touched occupied =
+    cc only (exclusive owners i x n p touched, local p occupied)
+
+pub restored : (owners : Map) (i x n : ℕ) → Own owners (frame i) x n
+    → (p : ℕ) → give_back (lease owners i x n) i x n p ≡ owners p
+restored owners i x n own p = by_case (inside x n p) refl
+  where
+    by_case : (b : Bool) → inside x n p ≡ b
+        → give_back (lease owners i x n) i x n p ≡ owners p
+    by_case false outside = rw outside refl
+    by_case true within =
+        let in_bounds : Inside x n p = grind within in
+        rw within (std.Path.sym (own p in_bounds))
+
+abbrev pub received : (ℕ → ℕ) → (ℕ → ℕ) → (x used p : ℕ) → ℕ
+received before response x used p = cond (inside x used p) (response p) (before p)
+
+-- A service may overwrite the prefix of a borrowed buffer. Even when
+-- the transfer is partial (or zero) every other byte is preserved.
+pub outside : (before response : ℕ → ℕ) (x size used p : ℕ)
+    → used ≤ size → (Inside x size p → ⊥)
+    → received before response x used p ≡ before p
+outside before response x size used p bound excluded =
+    let absent : inside x used p ≡ false = grind (bound, excluded) in rw absent refl
+
+pub delivered : (before response : ℕ → ℕ) (x used p : ℕ)
+    → Inside x used p → received before response x used p ≡ response p
+delivered before response x used p included =
+    let here : inside x used p ≡ true = grind (included.0, included.1) in rw here refl
+
+pub wait_disjoint : (owners : Map) (i x n y p : ℕ)
+    → Own (lease owners i x n) public_word y 4
+    → Inside x n p → Inside y 4 p → ⊥
+wait_disjoint owners i x n y p futex touched word =
+    cc only (exclusive owners i x n p touched, futex p word)

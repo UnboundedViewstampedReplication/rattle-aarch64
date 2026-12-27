@@ -18,8 +18,19 @@ uname -srm
 getconf PAGESIZE
 "$QEMU" --version | head -1
 sha256sum "$(command -v "$ANTT")"
-gcc -O2 -static -fno-stack-protector -Wall -Wextra -o "$out/record" "$vectors/record.c"
-python3 -B "$here/matched.py" "$out/inputs"
+source_file="$vectors/record.c"
+if [[ $# == 2 ]]; then
+    python3 -B "$here/public_inputs.py" "$out/inputs" "$2"
+    touch "$out/public"
+    # Preserve the input addresses. Change only the scratch arena of a
+    # private build of our own recorder, leaving all source files intact.
+    sed 's/^#define ARENA .*/#define ARENA 0x10000000ULL/; s/^#define ARENA_SIZE .*/#define ARENA_SIZE 0x8000ULL/' \
+        "$source_file" > "$out/record.c"
+    source_file="$out/record.c"
+else
+    python3 -B "$here/matched.py" "$out/inputs"
+fi
+gcc -O2 -static -fno-stack-protector -Wall -Wextra -o "$out/record" "$source_file"
 for file in "$out"/inputs/*.cases; do
     group=$(basename "$file" .cases)
     "$out/record" "$file" "$out/m-native/$group.tsv"
