@@ -113,3 +113,22 @@ python3 -B macos/observe/run.py explain --kit PREFIX
 
 It needs a kit with `rattle-host`. Limits: the choice is what the compiler reports, not something
 read from the instructions. A function that was inlined everywhere has no symbol and no row.
+
+## paths
+
+A program's calls leave through stubs that jump to what the loader put in a slot. This check reads
+each stub of a built program and requires `adrp`, `ldr`, `br` through `x16`, a slot that the file
+tells the loader to bind to that stub's own name, and no slot used twice. The stub changes no other
+register, so the arguments arrive as they were. It reads that the runtime's gate sends the six
+identity calls to their functions. Then it runs [paths.rt](paths.rt) with [record.c](record.c)
+inserted, and requires that `write`, the mapping, the new thread, the sleep, the wait, the wake and
+the exit ask `libSystem` for what the program asks. It refuses a stub of `write` that loads another
+slot, and a gate that sends `getpid` to `getppid`.
+
+It assumes that the loader binds each slot to the function of that name, at load or at first use,
+that nothing writes the slots later, and that no library is inserted in normal runs. The program
+can't be assumed to leave the slots alone by this check: they are in writable memory where the
+linker binds on first use.
+
+Limits: one program on one Mac, and it is a test. It doesn't cover the other calls of the
+runtime's switch, or what `libSystem` and the kernel then do.
