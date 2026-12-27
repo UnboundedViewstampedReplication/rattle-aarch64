@@ -138,6 +138,13 @@ form one word further.
 python3 -B macos/test_reach.py -v
 ```
 
+[Zero-length statics](checks/SECTIONS.md) have a check that each one keeps its
+section in the object file and in the program of either linker.
+
+```sh
+python3 -B macos/test_sections.py -v
+```
+
 ## Local development
 
 [Create a stateful example](live/README.md), replace the program on save,

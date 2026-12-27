@@ -20,6 +20,7 @@ for script in \
     macos/optimizer/test_translator.py \
     macos/test_macho.py \
     macos/test_reach.py \
+    macos/test_sections.py \
     macos/bootstrap/test_bootstrap.py \
     macos/bootstrap/test_cache.py \
     macos/test_live.py \
