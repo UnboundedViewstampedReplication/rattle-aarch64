@@ -69,15 +69,36 @@ program.
 [broken.py](broken.py) also changes the writer, the loader and the
 modules in nine ways. The checker rejects each.
 
+## On Apple Silicon
+
+`image.py run` runs the small program and the 14 changed ones, each with a new
+signature. The [record](../records/image.txt) is from an Apple M2 Max with
+macOS 27.3, where two runs gave the same.
+
+| File | macOS |
+| --- | --- |
+| The small program | status 42 |
+| `#43` for `#42` | status 43 |
+| Entry one word later | status 1, the argument count that `ret` leaves in `x0` |
+| Words high byte first | illegal instruction at the entry, on the word `400580d2` that the model fetches |
+| The 11 that the model refuses | none ends normally |
+
+Of those 11, macOS does not start the one with the magic number high byte
+first, and seven end with SIGKILL, which does not say why. The other three
+do start, so the model is stricter there than macOS. The crash reports say
+how they end:
+
+- **Code also writable:** the dynamic linker stops it before its code runs,
+  with "`__TEXT` segment permissions is not 'r-x'".
+- **Entry in the middle of a word:** the dynamic linker jumps to it, and the
+  processor raises an alignment fault for the program counter.
+- **x86-64:** Rosetta runs the bytes as x86-64 code, up to an illegal
+  instruction.
+
 ## What stays open
 
 - **macOS.** The rules are this model's. They were not taken from Apple's
-  source or proved of it.
-- **On Apple Silicon.** `image.py run` runs the small file and the 14
-  changed ones, with new signatures, and compares them with the table. The
-  [workflow](../../../.github/workflows/mac-image.yml) does that on a GitHub
-  machine. No result is recorded yet. WC06 ran the same two words on an M2
-  Max, in a file that Apple's tools made.
+  source or proved of it. The runs above are 15 examples on one Mac.
 - **The dynamic linker** and the signature are not modelled. The loader
   passes over their commands.
 - **The Rattle compiler's own writer.** Its Mac files are assembled and
@@ -102,3 +123,8 @@ has the hashes of the two real files. From the repository root:
 bash arm64-evidence/wc/macho/link.sh /tmp/answer
 python3 -IB arm64-evidence/wc/macho/image.py linked /tmp/answer
 ```
+
+On Apple Silicon, also from there, run
+`python3 -IB arm64-evidence/wc/macho/image.py run`. The
+[workflow](../../../.github/workflows/mac-image.yml) does that on a GitHub
+machine.

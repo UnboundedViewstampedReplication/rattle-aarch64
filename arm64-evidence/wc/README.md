@@ -8,7 +8,7 @@ their hashes. The sections below explain how to rerun the actual checks.
 | Item | Result |
 | --- | --- |
 | [WC03](#wc03-reserved-register-and-stack) | 56 checked declarations including two generated Mach-O prologues |
-| [WC04](macho/README.md) | 199 checked declarations for a Mach-O writer and loader and the fetch of each word, on a signed file from LLD and a program that Rattle compiled, with 11 changed files refused |
+| [WC04](macho/README.md) | 199 checked declarations for a Mach-O writer and loader and the fetch of each word, on a signed file from LLD, which exits with 42 on Apple Silicon, and a program that Rattle compiled, with 11 changed files refused |
 | [WC05](#wc05-darwin-processor) | 48 checked declarations for fixed integer calls |
 | [WC06](exit/README.md) | 97 checked declarations for exit status 42 and the sum of all pairs, with 11 altered versions rejected and the words run on Apple Silicon |
 | [WC07](max/README.md) | 89 checked declarations for the unsigned maximum of all pairs, with 15 altered branches rejected |
