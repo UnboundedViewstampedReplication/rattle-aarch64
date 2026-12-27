@@ -162,6 +162,24 @@ def two_words():
     print(f'WC06   {count} declarations, exit 42 on Apple Silicon, {altered} altered versions rejected')
 
 
+def composed():
+    sys.path.insert(0, str(ROOT / 'compose'))
+    from wrong import CONTROLS
+
+    count = receipt('compose.txt', 'Addition Following Stacked AddThree AddThreeCall AddThreeRun '
+                    'AddThreeSource AddThreeCaller Leaf Linked LinkedExample')
+    log = (ROOT / 'records/compose.txt').read_text()
+    added = int(re.search(r'^src/Addition\.antt: (\d+) ', log, re.M)[1])
+    for name, _, _, refused in CONTROLS:
+        line, = [line for line in log.splitlines() if line.startswith(f'PASS {name}: ')]
+        told = line.split(': ', 1)[1]
+        require(refused <= set(told.removeprefix('refused ').split(', ')) if refused else told == 'accepted', name)
+    require(sum(line.startswith('PASS ') for line in log.splitlines()) == len(CONTROLS), 'altered callers')
+    altered = sum(bool(refused) for *_, refused in CONTROLS)
+    print(f'WC09   {count - added} declarations for two functions in one simulation, '
+          f'{altered} altered versions rejected')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
@@ -173,5 +191,6 @@ if __name__ == '__main__':
     maximum()
     spill = receipt('spill.txt', 'Spill SpillCases')
     print(f'WC08   {spill} declarations for a 16-byte frame, six altered programs')
+    composed()
     oracle()
     matrix()

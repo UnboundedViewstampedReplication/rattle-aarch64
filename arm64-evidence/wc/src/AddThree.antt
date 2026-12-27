@@ -1,0 +1,590 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A caller of `add`, around whatever `add` does:
+--
+--    0  stp x29, x30, [sp, #-32]!
+--    4  mov x29, sp
+--    8  str x19, [sp, #16]
+--   12  mov x19, x0
+--   16  mov x0, x1
+--   20  mov x1, x2
+--   24  bl add
+--   28  add x0, x0, x19
+--   32  ldr x19, [sp, #16]
+--   36  ldp x29, x30, [sp], #32
+--   40  ret
+--
+-- Its own first argument waits in X19 during the call, and the caller's
+-- X19, X29 and X30 wait in a 32-byte frame.
+from A64.Base use load, stored, update, wrap
+use A64.Insn.Atomic as Atomic
+use A64.Insn.Branch as Branch
+from A64.Insn.Branch use distance_of, target_of
+from A64.Proofs.Frame use load_same, stored_outside
+from A64.Proofs.RoundTrip.Classes use atomic_none_branch, int_none_branch, mem_none_branch
+use A64.State as A
+from A64.State use stepped
+from A64.Step use decode
+from Darwin.Always use Always, here
+use Darwin.Arithmetic as I
+use Darwin.Control as J
+use Darwin.DarwinStep as D
+from Darwin.DarwinStep use state_of
+from Darwin.Following use by_known
+use Darwin.Memory as M
+use Darwin.Sequence as S
+from Darwin.Spill use load_stored
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use
+    Add, Alu, AluImm, Bits64, BranchLink, Load, LoadPair, Or, PostIndex, PreIndex, Relative, Ret,
+    Sp, Store, StorePair, X0, X1, X19, X2, X29, X30, Zr
+from Rattle.a64_native.specs.Chip64 use AllPass
+from Rattle.a64_processor.specs.Fetch use Fetches
+from Rattle.a64_processor.specs.Registers use Registers
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, end_of, range
+from native.Bits use zero-bit_or
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The call instruction
+
+-- `bl` holds a distance in words, in 26 bits of two's complement.
+abbrev pub call_word : (field : ℕ) → ℕ
+call_word field = 0x94000000 + field
+
+-- Where `bl` goes from an address.
+abbrev pub call_target : (at field : ℕ) → ℕ
+call_target at field =
+    wrap (at + cond (ltb field (2 ^ 25)) (4 * field) (2 ^ 64 - 2 ^ 28 + 4 * field))
+
+-- The image has the eleven words at an address, inside 64 bits, and the
+-- call among them goes to `to`.
+pub record Code (image : Image) (at to : ℕ) : Type 0 where
+  pub push : Fetches image at 0xA9BE7BFD
+  pub mark : Fetches image (at + 4) 0x910003FD
+  pub save : Fetches image (at + 8) 0xF9000BF3
+  pub hold : Fetches image (at + 12) 0xAA0003F3
+  pub first : Fetches image (at + 16) 0xAA0103E0
+  pub second : Fetches image (at + 20) 0xAA0203E1
+  pub distance : ℕ
+  pub in_field : distance < 2 ^ 26
+  pub enter : Fetches image (at + 24) (call_word distance)
+  pub lands : call_target (at + 24) distance ≡ to
+  pub sum : Fetches image (at + 28) 0x8B130000
+  pub restore : Fetches image (at + 32) 0xF9400BF3
+  pub pop : Fetches image (at + 36) 0xA8C27BFD
+  pub leave : Fetches image (at + 40) 0xD65F03C0
+  pub fits : at + 44 ≤ 2 ^ 64
+
+calls : (field : ℕ)
+    → field < 2 ^ 26
+    → decode (call_word field) ≡ some (Relative BranchLink (distance_of 26 field))
+calls field fits =
+    let number = call_word field in
+    let by_group : Branch.decode number ≡ some (Relative BranchLink (distance_of 26 field)) =
+      grind_qf only fits in
+    rw (int_none_branch number (omega only fits), mem_none_branch number (omega only fits),
+        atomic_none_branch number (omega only fits) λ same. absurd (omega only (same, fits)),
+        by_group)
+      refl
+
+goes_to : (at field : ℕ)
+    → field < 2 ^ 26
+    → (s : A.State) → s.pc ≡ at
+    → target_of (distance_of 26 field) s ≡ call_target at field
+goes_to at field fits s same = grind only (fits, same)
+
+-- ## The states on the way to `add`
+
+pub small_after : (x : ℕ → ℕ) (index value : ℕ)
+    → ((i : ℕ) → x i < 2 ^ 64)
+    → value < 2 ^ 64
+    → (i : ℕ) → update x index value i < 2 ^ 64
+small_after x index value small fits i = split (eqb i index)
+  where
+    split : (b : Bool) → cond b value (x i) < 2 ^ 64
+    split true = fits
+    split false = small i
+
+abbrev pub frame : Cpu Registers → Range
+frame s = range (s.registers.sp - 32) 32
+
+mod _ (s : Cpu Registers) where
+  abbrev x : ℕ → ℕ
+  x = s.registers.x
+
+  abbrev pub low : ℕ
+  low = s.registers.sp - 32
+
+  abbrev pushed : Cpu Registers
+  pushed = record s {
+    registers.sp = low;
+    registers.sp_small = omega only s.registers.sp_small;
+    registers.pc = s.registers.pc + 4;
+    bytes = stored 8 (low + 8) (x 30) (stored 8 low (x 29) s.bytes);
+  }
+
+  abbrev marked : Cpu Registers
+  marked = record pushed {
+    registers.x = update x 29 low;
+    registers.x_small = small_after x 29 low s.registers.x_small (omega only s.registers.sp_small);
+    registers.pc = s.registers.pc + 8;
+  }
+
+  abbrev saved : Cpu Registers
+  saved = record marked {
+    registers.pc = s.registers.pc + 12;
+    bytes = stored 8 (low + 16) (x 19) pushed.bytes;
+  }
+
+  abbrev held : Cpu Registers
+  held = record saved {
+    registers.x = update saved.registers.x 19 (x 0);
+    registers.x_small =
+        small_after saved.registers.x 19 (x 0) saved.registers.x_small (s.registers.x_small 0);
+    registers.pc = s.registers.pc + 16;
+  }
+
+  abbrev one_ready : Cpu Registers
+  one_ready = record held {
+    registers.x = update held.registers.x 0 (x 1);
+    registers.x_small =
+        small_after held.registers.x 0 (x 1) held.registers.x_small (s.registers.x_small 1);
+    registers.pc = s.registers.pc + 20;
+  }
+
+  abbrev both_ready : Cpu Registers
+  both_ready = record one_ready {
+    registers.x = update one_ready.registers.x 1 (x 2);
+    registers.x_small =
+        small_after one_ready.registers.x 1 (x 2) one_ready.registers.x_small
+          (s.registers.x_small 2);
+    registers.pc = s.registers.pc + 24;
+  }
+
+  -- At the first instruction of `add`.
+  abbrev pub calling : (to : ℕ) → s.registers.pc + 44 ≤ 2 ^ 64 → Cpu Registers
+  calling to fits = record both_ready {
+    registers.x = update both_ready.registers.x 30 (s.registers.pc + 28);
+    registers.x_small =
+        small_after both_ready.registers.x 30 (s.registers.pc + 28) both_ready.registers.x_small
+          (omega only fits);
+    registers.pc = to;
+  }
+
+at : (a : A.State) {sp sp2 pc pc2 : ℕ}
+    → sp ≡ sp2
+    → pc ≡ pc2
+    → stepped (record a { sp = sp; pc = pc }) ≡ stepped (record a { sp = sp2; pc = pc2 })
+at a {sp} {sp2} {pc} {pc2} one two =
+    ap (λ n. stepped (record a { sp = n; pc = pc })) one
+    ∙ ap (λ n. stepped (record a { sp = sp2; pc = n })) two
+
+-- What the stack has to give: 32 bytes, of which the code uses 24.
+pub record Room (stack : Range) (s : Cpu Registers) : Type 0 where
+  pub free : stack.start + 32 ≤ s.registers.sp
+  pub top : s.registers.sp ≤ end_of stack
+  pub ends : end_of stack ≤ 2 ^ 48
+  pub aligned : s.registers.sp % 16 ≡ 0
+
+abbrev pub MayUse : (allows : ℕ → Bool) → Cpu Registers → Type 0
+MayUse allows s = (address : ℕ) → low s ≤ address → address < low s + 24 → allows address ≡ true
+
+mod _ {image : Image} {stack : Range} (s : Cpu Registers) (to : ℕ)
+    (code : Code image s.registers.pc to) (room : Room stack s) (readable writable : ℕ → Bool)
+    (may_write : MayUse writable s) where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  abbrev Next : Cpu Registers → Cpu Registers → Type 0
+  Next = D.Step image rights
+
+  low_aligned : low s % 16 ≡ 0
+  low_aligned = omega only (room.aligned, room.free)
+
+  sp_fine : eqb (s.registers.sp % 16) 0 ≡ true
+  sp_fine = (eqb-eq-true_iff (s.registers.sp % 16) 0).1 room.aligned
+
+  low_fine : eqb (low s % 16) 0 ≡ true
+  low_fine = (eqb-eq-true_iff (low s % 16) 0).1 low_aligned
+
+  below : wrap (s.registers.sp + wrap (2 ^ 64 - wrap (31 + 1))) ≡ low s
+  below = omega only (room.free, s.registers.sp_small)
+
+  place : wrap (low s + wrap 16) ≡ low s + 16
+  place = omega only (room.top, room.ends)
+
+  same_low : wrap (low s) ≡ low s
+  same_low = omega only (room.top, room.ends)
+
+  step1 : Next s (pushed s)
+  unfolding Atomic.first
+  step1 = record {
+    word = 0xA9BE7BFD;
+    fetches = code.push;
+    instruction = StorePair PreIndex X29 X30 (record { base = Sp; offset = negsuc 31 });
+    decodes = refl;
+    supported =
+        S.transfer
+          (M.stp PreIndex X29 X30 (record { base = Sp; offset = negsuc 31 }) (refl, λ _. refl));
+    aligned = room.aligned;
+    suitable = tt;
+    allowed =
+        subst (λ n. AllPass writable (range n 16)) (sym below)
+          (record {
+            each = λ address from until. may_write address from (omega only until);
+            is_low = omega only (room.top, room.ends);
+          });
+    executed = rw (sp_fine, below) (at (state_of (pushed s)) same_low (omega only code.fits));
+  }
+
+  step2 : Next (pushed s) (marked s)
+  unfolding Atomic.first
+  step2 = record {
+    word = 0x910003FD;
+    fetches = code.mark;
+    instruction = AluImm Add X29 Sp 0 false;
+    decodes = refl;
+    supported = S.arithmetic (I.add_imm X29 Sp 0 false refl refl);
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂ (λ v p. stepped (record (state_of (marked s)) { x = update (x s) 29 v; pc = p }))
+          (omega only (room.top, room.ends)) (omega only code.fits);
+  }
+
+  step3 : Next (marked s) (saved s)
+  unfolding Atomic.first
+  step3 = record {
+    word = 0xF9000BF3;
+    fetches = code.save;
+    instruction = Store Bits64 (record { base = Sp; offset = pos 16 }) X19;
+    decodes = refl;
+    supported = S.transfer (M.str Bits64 (record { base = Sp; offset = pos 16 }) X19);
+    aligned = low_aligned;
+    suitable = tt;
+    allowed =
+        subst (λ n. AllPass writable (range n 8)) (sym place)
+          (record {
+            each = λ address from until. may_write address (omega only from) (omega only until);
+            is_low = omega only (room.top, room.ends);
+          });
+    executed = rw (low_fine, place) (at (state_of (saved s)) refl (omega only code.fits));
+  }
+
+  copied : (v : ℕ) → v < 2 ^ 64 → wrap (Prim.Native.Nat.bit_or 0 v) ≡ v
+  copied v fits = ap wrap (zero-bit_or v) ∙ mod-eq_of_lt fits
+
+  step4 : Next (saved s) (held s)
+  unfolding Atomic.first
+  step4 = record {
+    word = 0xAA0003F3;
+    fetches = code.hold;
+    instruction = Alu Or X19 Zr X0;
+    decodes = refl;
+    supported = S.arithmetic (I.bit_or X19 Zr X0 refl);
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p.
+            stepped (record (state_of (held s)) { x = update (saved s).registers.x 19 v; pc = p }))
+          (copied (x s 0) (s.registers.x_small 0)) (omega only code.fits);
+  }
+
+  step5 : Next (held s) (one_ready s)
+  unfolding Atomic.first
+  step5 = record {
+    word = 0xAA0103E0;
+    fetches = code.first;
+    instruction = Alu Or X0 Zr X1;
+    decodes = refl;
+    supported = S.arithmetic (I.bit_or X0 Zr X1 refl);
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p.
+            stepped
+              (record (state_of (one_ready s)) { x = update (held s).registers.x 0 v; pc = p }))
+          (copied (x s 1) (s.registers.x_small 1)) (omega only code.fits);
+  }
+
+  step6 : Next (one_ready s) (both_ready s)
+  unfolding Atomic.first
+  step6 = record {
+    word = 0xAA0203E1;
+    fetches = code.second;
+    instruction = Alu Or X1 Zr X2;
+    decodes = refl;
+    supported = S.arithmetic (I.bit_or X1 Zr X2 refl);
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p.
+            stepped (record (state_of (both_ready s)) {
+              x = update (one_ready s).registers.x 1 v;
+              pc = p;
+            }))
+          (copied (x s 2) (s.registers.x_small 2)) (omega only code.fits);
+  }
+
+  step7 : Next (both_ready s) (calling s to code.fits)
+  step7 = record {
+    word = call_word code.distance;
+    fetches = code.enter;
+    instruction = Relative BranchLink (distance_of 26 code.distance);
+    decodes = calls code.distance code.in_field;
+    supported = S.control (J.bl (distance_of 26 code.distance));
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p. stepped (record (state_of (calling s to code.fits)) {
+            x = update (both_ready s).registers.x 30 v;
+            pc = p;
+          }))
+          (omega only code.fits)
+          (ap wrap (
+              goes_to (s.registers.pc + 24) code.distance code.in_field (state_of (both_ready s))
+                refl
+              ∙ code.lands)
+            ∙ arrives);
+  }
+    where
+      arrives : wrap to ≡ to
+      arrives = omega only code.lands
+
+  -- However it goes, the code comes to `add` with `b` and `c` in the
+  -- first two registers.
+  pub enters : Always image rights (λ t. state_of t ≡ state_of (calling s to code.fits)) s
+  enters = by_known s (pushed s) s step1 refl λ s1 e1.
+      by_known (pushed s) (marked s) s1 step2 e1 λ s2 e2.
+        by_known (marked s) (saved s) s2 step3 e2 λ s3 e3.
+          by_known (saved s) (held s) s3 step4 e3 λ s4 e4.
+            by_known (held s) (one_ready s) s4 step5 e4 λ s5 e5.
+              by_known (one_ready s) (both_ready s) s5 step6 e5 λ s6 e6.
+                by_known (both_ready s) (calling s to code.fits) s6 step7 e6 λ s7 e7. here e7
+
+-- ## What the frame holds
+
+-- The memory at the entry of `add`.
+abbrev pub in_call : Cpu Registers → ℕ → ℕ
+in_call s = (saved s).bytes
+
+read_word : (address value : ℕ) (now then : ℕ → ℕ)
+    → value < 2 ^ 64
+    → ((k : ℕ) → k < 8 → now (address + k) ≡ stored 8 address value then (address + k))
+    → load 8 address now ≡ value
+read_word address value now then fits same =
+    load_same now (stored 8 address value then) 8 address same
+    ∙ load_stored 8 address value then
+    ∙ mod-eq_of_lt fits
+
+-- Memory keeps the three registers if it keeps the 24 bytes.
+pub record Holds (s : Cpu Registers) (bytes : ℕ → ℕ) : Type 0 where
+  pub frame_pointer : load 8 (low s) bytes ≡ s.registers.x 29
+  pub link : load 8 (low s + 8) bytes ≡ s.registers.x 30
+  pub callers : load 8 (low s + 16) bytes ≡ s.registers.x 19
+
+pub holds : (s : Cpu Registers) (bytes : ℕ → ℕ)
+    → ((address : ℕ) → low s ≤ address → address < low s + 24 → bytes address ≡ in_call s address)
+    → Holds s bytes
+holds s bytes same = record {
+  frame_pointer = read_word (low s) (x s 29) bytes s.bytes (s.registers.x_small 29) λ k few.
+      same (low s + k) (omega only) (omega only few)
+      ∙ stored_outside (pushed s).bytes 8 (low s + 16) (x s 19) (low s + k) (inl (omega only few))
+      ∙ stored_outside (stored 8 (low s) (x s 29) s.bytes) 8 (low s + 8) (x s 30) (low s + k)
+          (inl (omega only few));
+  link =
+      read_word (low s + 8) (x s 30) bytes (stored 8 (low s) (x s 29) s.bytes)
+        (s.registers.x_small 30)
+        λ k few.
+          same (low s + 8 + k) (omega only) (omega only few)
+          ∙ stored_outside (pushed s).bytes 8 (low s + 16) (x s 19) (low s + 8 + k)
+              (inl (omega only few));
+  callers =
+      read_word (low s + 16) (x s 19) bytes (pushed s).bytes (s.registers.x_small 19)
+        λ k few. same (low s + 16 + k) (omega only) (omega only few);
+}
+
+-- Nothing else is written.
+pub outside_frame : (s : Cpu Registers) (address : ℕ)
+    → (address < low s) ⊎ (low s + 24 ≤ address)
+    → in_call s address ≡ s.bytes address
+outside_frame s address out =
+    stored_outside (pushed s).bytes 8 (low s + 16) (x s 19) address
+      (apart (low s + 16) omega omega out)
+    ∙ stored_outside (stored 8 (low s) (x s 29) s.bytes) 8 (low s + 8) (x s 30) address
+        (apart (low s + 8) omega omega out)
+    ∙ stored_outside s.bytes 8 (low s) (x s 29) address (apart (low s) omega omega out)
+  where
+    apart : (place : ℕ)
+        → low s ≤ place
+        → place + 8 ≤ low s + 24
+        → (address < low s) ⊎ (low s + 24 ≤ address)
+        → (address < place) ⊎ (place + 8 ≤ address)
+    apart place above _ (inl under) = inl (omega only (under, above))
+    apart place _ inside (inr over) = inr (omega only (over, inside))
+
+-- ## After `add`
+
+-- What the caller needs of the state that `add` leaves.
+pub record Resumed (s back : Cpu Registers) : Type 0 where
+  pub after_call : back.registers.pc ≡ s.registers.pc + 28
+  pub same_stack : back.registers.sp ≡ low s
+  pub waiting : back.registers.x 19 ≡ s.registers.x 0
+  pub frame_holds : Holds s back.bytes
+
+mod _ (s back : Cpu Registers) where
+  abbrev pub total : ℕ
+  total = (back.registers.x 0 + s.registers.x 0) % 2 ^ 64
+
+  abbrev summed : Cpu Registers
+  summed = record back {
+    registers.x = update back.registers.x 0 total;
+    registers.x_small = small_after back.registers.x 0 total back.registers.x_small omega;
+    registers.pc = s.registers.pc + 32;
+  }
+
+  abbrev restored : Cpu Registers
+  restored = record summed {
+    registers.x = update summed.registers.x 19 (x s 19);
+    registers.x_small =
+        small_after summed.registers.x 19 (x s 19) summed.registers.x_small
+          (s.registers.x_small 19);
+    registers.pc = s.registers.pc + 36;
+  }
+
+  abbrev popped : Cpu Registers
+  popped = record restored {
+    registers.x = update (update restored.registers.x 29 (x s 29)) 30 (x s 30);
+    registers.x_small =
+        small_after (update restored.registers.x 29 (x s 29)) 30 (x s 30)
+          (small_after restored.registers.x 29 (x s 29) restored.registers.x_small
+            (s.registers.x_small 29))
+          (s.registers.x_small 30);
+    registers.sp = s.registers.sp;
+    registers.sp_small = s.registers.sp_small;
+    registers.pc = s.registers.pc + 40;
+  }
+
+  -- Back at the caller's caller.
+  abbrev pub left : Cpu Registers
+  left = record popped { registers.pc = x s 30 }
+
+mod _ {image : Image} {stack : Range} (s back : Cpu Registers) (to : ℕ)
+    (code : Code image s.registers.pc to) (room : Room stack s) (resumed : Resumed s back)
+    (readable writable : ℕ → Bool) (may_read : MayUse readable s) where
+  abbrev after_rights : Rights
+  after_rights = plain readable writable
+
+  abbrev Then : Cpu Registers → Cpu Registers → Type 0
+  Then = D.Step image after_rights
+
+  back_aligned : back.registers.sp % 16 ≡ 0
+  back_aligned = omega only (room.aligned, room.free, resumed.same_stack)
+
+  back_fine : eqb (back.registers.sp % 16) 0 ≡ true
+  back_fine = (eqb-eq-true_iff (back.registers.sp % 16) 0).1 back_aligned
+
+  slot : wrap (back.registers.sp + wrap 16) ≡ low s + 16
+  slot = omega only (room.top, room.ends, resumed.same_stack)
+
+  step8 : Then back (summed s back)
+  unfolding Atomic.first
+  step8 = record {
+    word = 0x8B130000;
+    fetches = subst (λ n. Fetches image n 0x8B130000) (sym resumed.after_call) code.sum;
+    instruction = Alu Add X0 X0 X19;
+    decodes = refl;
+    supported = S.arithmetic (I.add X0 X0 X19 refl);
+    aligned = back_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p.
+            stepped (record (state_of (summed s back)) { x = update back.registers.x 0 v; pc = p }))
+          (omega only resumed.waiting) (omega only (resumed.after_call, code.fits));
+  }
+
+  step9 : Then (summed s back) (restored s back)
+  unfolding Atomic.first
+  step9 = record {
+    word = 0xF9400BF3;
+    fetches = code.restore;
+    instruction = Load Bits64 X19 (record { base = Sp; offset = pos 16 });
+    decodes = refl;
+    supported = S.transfer (M.ldr Bits64 X19 (record { base = Sp; offset = pos 16 }) refl);
+    aligned = back_aligned;
+    suitable = tt;
+    allowed =
+        subst (λ n. AllPass readable (range n 8)) (sym slot)
+          (record {
+            each = λ address from until. may_read address (omega only from) (omega only until);
+            is_low = omega only (room.top, room.ends);
+          });
+    executed =
+        rw (back_fine, slot, resumed.frame_holds.callers, mod-eq_of_lt (s.registers.x_small 19))
+          (at (state_of (restored s back)) refl (omega only code.fits));
+  }
+
+  step10 : Then (restored s back) (popped s back)
+  unfolding Atomic.first
+  step10 = record {
+    word = 0xA8C27BFD;
+    fetches = code.pop;
+    instruction = LoadPair PostIndex X29 X30 (record { base = Sp; offset = pos 32 });
+    decodes = refl;
+    supported = S.transfer (
+        M.ldp PostIndex X29 X30 (record { base = Sp; offset = pos 32 }) refl refl
+          (refl, λ _. refl));
+    aligned = back_aligned;
+    suitable = tt;
+    allowed =
+        subst (λ n. AllPass readable (range n 16)) (sym resumed.same_stack)
+          (record {
+            each = λ address from until. may_read address from (omega only until);
+            is_low = omega only (room.top, room.ends);
+          });
+    executed =
+        rw (back_fine, resumed.same_stack, resumed.frame_holds.frame_pointer,
+            resumed.frame_holds.link, mod-eq_of_lt (s.registers.x_small 29),
+            mod-eq_of_lt (s.registers.x_small 30))
+          (at (state_of (popped s back)) (omega only (room.free, s.registers.sp_small))
+            (omega only code.fits));
+  }
+
+  step11 : Then (popped s back) (left s back)
+  unfolding Atomic.first
+  step11 = record {
+    word = 0xD65F03C0;
+    fetches = code.leave;
+    instruction = Ret;
+    decodes = refl;
+    supported = S.control J.ret;
+    aligned = room.aligned;
+    suitable = tt;
+    allowed = tt;
+    executed = at (state_of (left s back)) refl (mod-eq_of_lt (s.registers.x_small 30));
+  }
+
+  -- However it goes, the code returns with the sum and the registers
+  -- that it was given to keep.
+  pub leaves : Always image after_rights (λ t. state_of t ≡ state_of (left s back)) back
+  leaves = by_known back (summed s back) back step8 refl λ s1 e1.
+      by_known (summed s back) (restored s back) s1 step9 e1 λ s2 e2.
+        by_known (restored s back) (popped s back) s2 step10 e2
+          λ s3 e3. by_known (popped s back) (left s back) s3 step11 e3 λ s4 e4. here e4
