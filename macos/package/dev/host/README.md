@@ -147,6 +147,44 @@ the signature and exit status, then replaces `omega` with `8` in a temporary
 copy. The test requires an error at `proofs/Lib.antt:5:32` and no executable
 from the failing build. The ordinary command above uses the installed library.
 
+## Replay a contract counterexample
+
+The [example](counterexample/larger.rt) is a total function that promises the
+larger of two `u32` numbers. With 0.3.2 or newer, try this from the repository
+root, with `rattle-mac` and its Python 3.11+ on the path.
+
+```sh
+python3 -B macos/package/dev/host/counterexample_control.py "$WORK"
+```
+
+The control swaps the function's two results and requires `--prove` to refuse
+them, to name the broken promise and to give values for both arguments at
+which AnTT's kernel has computed that it fails. It then builds the same bytes
+with `--quick`, runs them on those arguments and requires another result than
+the promised one. Last, it proves the unchanged example and runs that on the
+same arguments, the swapped pair and two pairs at the top of the range.
+
+On an M2 Max with macOS 27.3, 0.3.2 and the full standard library printed this
+in 61 minutes, on a machine that was busy with other work.
+
+```
+PASS refused: goal returns, result ≡ max a b, fails at a = 0, b = 1, 1788 s
+PASS replayed: the same source returns 0, and 1 was promised
+PASS proved: the right version returns 1 there, 1842 s
+```
+
+The compiler's report on the wrong version includes these lines.
+
+```
+goal returns, line 8 : ⟦result ≡ max a b⟧ where a = args.a, b = args.b, result = if-a-b.value
+  -- The hypotheses hold, and the goal fails, where it asks for [..]
+  -- at `Prim.Native.Nat.max known.args.a known.args.b` = `1`, `known.args.b` = `1`, `known.args.a` = `0`, `known.if-a-b.value` = `0`
+```
+
+A refused proof leaves no program, so the replay runs an unproved build of the
+refused source. The verdict on the right version is about its MIR, with the
+library exclusions listed above. No proof covers either Mac executable.
+
 ## Imported module regression on Apple Silicon
 
 On macOS 27.3, `control.py` changed an imported function from returning 0
