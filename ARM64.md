@@ -1,6 +1,6 @@
 # Rattle on ARM64 Linux
 
-This independent source preview adds a native Linux AArch64 compiler and target to the [original Rattle release](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Rattle emits AArch64 instructions and links a Linux ELF executable with its own assembler and linker. Apple Silicon users need an ARM64 Linux environment. No binary is distributed. See [preview 2 results](RESULTS.md) for executable hashes, checker output and the differences between the tested and published trees.
+This independent source preview adds a native Linux AArch64 compiler and target to the [original Rattle release](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Rattle emits AArch64 instructions and links a Linux ELF executable with its own assembler and linker. The Linux proof and bootstrap steps below require ARM64 Linux. For Apple Silicon programs and native tools, start with the [Mac guide](macos/README.md). Preview 2 is a source release. See [preview 2 results](RESULTS.md) for executable hashes, checker output and the differences between the tested and published trees.
 
 ## The proof about one executable
 

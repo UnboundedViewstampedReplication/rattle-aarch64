@@ -142,7 +142,15 @@ symbol tables. The second runs the archived workload.
    Mac program to compile its own MIR. Check against the original O3 ELF
    digest, then translate, link and execute this second optimizer.
 4. Compile cat with all three backends, compare the two optimizer outputs
-   and check three binary copies with each program. Save a new JSON report.
+   and check three binary copies with each program. Compare the instructions
+   for `cat::copy`, `cat::main` and `cat::write_all` with the original ELF.
+   Require a rejection after changing one instruction in a disposable copy.
+   Save a new JSON report.
+
+The [recorded run](mir-result.json) on an M2 Max with macOS 27.3 shows
+the input and output hashes and the selected instruction offsets. The
+two optimizer builds emitted identical cat executables. Signed program
+hashes may change with the SDK or toolchain.
 
 This experiment runs code from local inputs with the user's permissions.
 It checks neither the source front end nor an AnTT proof. An ELF match

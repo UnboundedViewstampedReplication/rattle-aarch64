@@ -1,4 +1,4 @@
-# Rattle for ARM64 Linux
+# Rattle for ARM64 Linux and Apple Silicon
 
 This independent fork adds a native compiler, assembler, linker and runtime for ARM64 Linux. It includes AnTT proofs for parts of the backend and a proof about the bytes of one ARM64 executable, a copy of `cat`. No theorem covers what `rattle build` writes.
 
@@ -14,6 +14,10 @@ On Apple Silicon, [run a live score keeper](macos/live/README.md#start-locally-w
 [import a Rattle module in Python](macos/python/README.md) or
 [call a Rust crate and C callbacks](macos/ffi/llvm/README.md).
 These examples use an independent LLVM backend for a limited `u32` subset.
+
+[Check a Boolean contract on the Mac](macos/tutorial/RELAY.md) or
+[replay the code generators from archived MIR](macos/optimizer/README.md#backend-replay-from-mir).
+The replay requires four pinned files from the original build archive.
 
 [Build a Mac program](macos/README.md) with the ARM64 Linux compiler and the experimental [Darwin runtime](rattle/compiler/backend/aarch64/macos/). No theorem covers the Mac executable.
 

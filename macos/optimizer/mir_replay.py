@@ -18,6 +18,7 @@ import tempfile
 MAC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MAC))
 import macho
+import validate
 
 PINS = {
     "baseline-builder": "9285218670d4cb2b829bf5e4e1713bf63ab60a87294ba2bc5ba20a52e87cf4c4",
@@ -82,6 +83,29 @@ def generate(builder, mir, elf):
     return digest(elf)
 
 
+def compare_code(elf, mac):
+    labels = ["cat::copy", "cat::main", "cat::write_all"]
+    starts = validate.check(elf, mac, labels)
+    # Only the verifier reads this copy. Never run a modified executable.
+    with tempfile.TemporaryDirectory() as tmp:
+        damaged = Path(tmp) / "changed"
+        shutil.copyfile(mac, damaged)
+        with damaged.open("r+b") as stream:
+            pos = starts["cat::copy"]
+            stream.seek(pos)
+            byte = stream.read(1)[0]
+            stream.seek(pos)
+            stream.write(bytes([byte ^ 1]))
+        try:
+            validate.check(elf, damaged, labels)
+        except ValueError as error:
+            if str(error) != "cat::copy+0x0 differs in Mac image":
+                raise
+        else:
+            raise ValueError("the validator accepted a changed instruction")
+    return starts
+
+
 def replay(src, work):
     snapshot(src, work)
     module = translator(work)
@@ -109,12 +133,13 @@ def replay(src, work):
         elf = work / f"cat-{builder.name}.elf"
         code = generate(builder, work / "cat.mir", elf)
         cat = link(work, elf, f"cat-{builder.name}")
+        starts = compare_code(elf, cat)
         samples = [b"", b"Rattle\x00on Mac\n", bytes(range(256)) * 1024]
         for data in samples:
             run = subprocess.run([cat], input=data, capture_output=True, timeout=15, check=True)
             if run.stdout != data or run.stderr:
                 raise ValueError(f"binary copy failed with {builder.name}")
-        report["cat"][builder.name] = dict(elf=code, macho=digest(cat), lengths=list(map(len, samples)))
+        report["cat"][builder.name] = dict(elf=code, macho=digest(cat), starts=starts, lengths=list(map(len, samples)))
         print(f"PASS {builder.name} compiled cat and copied all inputs", flush=True)
     if report["cat"]["optimizer"] != report["cat"]["optimized"]:
         raise ValueError("the optimizer stages disagree on cat")
