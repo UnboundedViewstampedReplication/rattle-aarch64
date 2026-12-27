@@ -99,10 +99,10 @@ def verify(root, handoff_sha):
     return data["units"]
 
 
-def capture(tree, dest, handoff_sha):
+def capture(tree, dest, handoff_sha, *, graph=None):
     if dest.exists() or dest.is_symlink():
         raise ValueError(f"choose a new destination: {dest}")
-    units, full = plan(tree)
+    units, full = plan(tree) if graph is None else graph
     validate(units, full)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         out = Path(tmp) / "rebuild"

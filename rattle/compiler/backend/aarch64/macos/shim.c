@@ -293,6 +293,19 @@ void rat_linux_call(struct frame *f) {
         r = result(clock_gettime(x[0] ? CLOCK_MONOTONIC : CLOCK_REALTIME, (struct timespec *)x[1]));
         break;
     }
+    case 123: { /* sched_getaffinity: report online CPUs for this process */
+        if (x[0] && x[0] != (uint64_t)getpid()) { r = -3; break; }
+        if (!x[2]) { r = -14; break; }
+        long count = sysconf(_SC_NPROCESSORS_ONLN);
+        if (count < 1) count = 1;
+        size_t bytes = ((size_t)count + 63) / 64 * 8;
+        if (x[1] < bytes || x[1] % 8) { r = -22; break; }
+        unsigned char *mask = (void *)x[2];
+        memset(mask, 0, bytes);
+        for (long i = 0; i < count; ++i) mask[i / 8] |= 1u << (i % 8);
+        r = (int64_t)bytes;
+        break;
+    }
     case 124: sched_yield(); r = 0; break;
     case 220: r = spawn(f); break;
     case 134: /* rt_sigaction: the start code only ignores SIGPIPE */

@@ -23,7 +23,7 @@ GENERATED = ("table_listings", "compiler_source", "logic_hashes")
 LABEL = re.compile(r"(?:library|compiler)(?:/[a-zA-Z0-9_-]+)+(?::[a-zA-Z0-9_]+)?")
 
 
-def plan(tree):
+def plan(tree, target="compiler/cli/rattle"):
     """Use steps.sh's exact label convention, then compare to its captured output."""
     twins = {}
     for line in (tree / "compiler/backend/aarch64/overlay").read_text().splitlines():
@@ -54,7 +54,7 @@ def plan(tree):
         units[label] = dict(label=label, name=name, deps=deps, source=source)
         return name
 
-    visit("compiler/cli/rattle")
+    visit(target)
     return list(units.values())
 
 

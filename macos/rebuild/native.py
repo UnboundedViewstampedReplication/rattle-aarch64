@@ -14,7 +14,7 @@ from inputs import build, handoff
 COMPILER = "bin/rattle-bootstrap"
 
 
-def stage(compiler, sources, units, out):
+def stage(compiler, sources, units, out, *, legacy_writer=None):
     """Match bootstrap/steps.sh source_step and its C-locale object order."""
     (out / "bin").mkdir(parents=True)
     (out / "lib").mkdir()
@@ -39,8 +39,16 @@ def stage(compiler, sources, units, out):
             if kind == "object":
                 objects.append(output)
     image = out / "bootstrap.s"
-    build.run(compiler, "link", *common, "--crate-name", "bootstrap", "--output", image,
-              "--unproved", "--target", "aarch64-macos", *sorted(objects), cwd=sources)
+    if legacy_writer is None:
+        build.run(compiler, "link", *common, "--crate-name", "bootstrap", "--output", image,
+                  "--unproved", "--target", "aarch64-macos", *sorted(objects), cwd=sources)
+    else:
+        # A previous native host may predate the Mac target. Use its ARM64
+        # link as data, and compile the new assembly writer separately.
+        elf = out / "bootstrap.elf"
+        build.run(compiler, "link", *common, "--crate-name", "bootstrap", "--output", elf,
+                  "--unproved", *sorted(objects), cwd=sources)
+        build.run(legacy_writer, elf, image)
     hashes[image.name] = handoff.digest(image)
     build.link(image, out / COMPILER)
     hashes[COMPILER] = handoff.digest(out / COMPILER)

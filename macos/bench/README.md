@@ -75,3 +75,25 @@ Use `--cycles N` and `--limit N` to vary the workload. Avoid other heavy jobs
 and report machine model, power settings and load when sharing results.
 The harness does not pin cores or control thermal state. Never combine times
 from different machines or use a control run to claim a three-way result.
+
+## Baseline measurement on Apple M2 Max
+
+[Raw samples and compiler hashes](baseline-m2.json) from 27 December 2026,
+macOS 27.3 arm64. The host was identified with System Information. The
+restricted runner could not read the chip name with sysctl, so the raw field
+is unavailable. Other native compiler builds were running concurrently.
+Power and thermal settings were uncontrolled.
+
+All three programs returned 283,146 primes and the sum 544,501,644,261 at
+4,000,000. They also agreed with the independent reference at seven smaller
+limits. Each median uses 21 process launches, including startup and output.
+
+| Program | Configuration | Median (ms) | Median absolute deviation (ms) |
+| --- | --- | ---: | ---: |
+| Rattle | native baseline, unproved | 567.35 | 63.07 |
+| Rust 1.100.1 | opt-level=0 | 64.12 | 9.80 |
+| Blood 0.0.25 | dev | 36.36 | 8.45 |
+
+Rattle took about 8.85 times as long as Rust in this run. The baseline
+compiler prioritizes a small bootstrap. This result measures one sieve
+under load and says nothing about optimized performance.

@@ -19,6 +19,16 @@ That compiler does not include the prover or optimizers.
 Boolean contract, a failing edit and a repair. The [arithmetic lesson](tutorial/README.md)
 uses the general compiler and requires Linux for its proof steps.
 
+## Native developer tools
+
+If you have matching local ARM64 build products, the [hosted compiler
+bridge](hosted/ARCHIVE.md) can build a signed Mac compiler and check real
+source projects. Use the [Quick and O3 comparison](hosted/QUICK.md) to
+repeat a four-way test, or inspect the [three-language sieve
+measurements](bench/README.md#baseline-measurement-on-apple-m2-max).
+All Mac outputs remain unproved. See [the acceptance list](coverage.tsv)
+and [scoped test evidence](evidence.tsv) for current coverage.
+
 ## Check the Mac tools
 
 Run `python3 -B macos/doctor.py` from the repository root or
