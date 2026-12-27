@@ -33,6 +33,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -366,6 +367,8 @@ def main():
         elif args.mode == "build":
             print(encode(build(args, fingerprint(args.source))), flush=True)
         elif args.mode == "watch":
+            # A background shell may have passed us an ignored SIGINT.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
             watch(args)
         else:
             print(encode(operate(args)), flush=True)

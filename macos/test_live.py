@@ -252,7 +252,12 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(self.state_after(self.cli("undo")), 42)
             finally:
                 watch.send_signal(signal.SIGINT)
-                watch.wait(timeout=10)
+                try:
+                    self.assertEqual(watch.wait(timeout=10), 130)
+                finally:
+                    if watch.poll() is None:
+                        watch.kill()
+                        watch.wait()
 
     @unittest.skipUnless(RUSTC, "rustc unavailable")
     def test_scaffold_logic_with_rustc(self):
