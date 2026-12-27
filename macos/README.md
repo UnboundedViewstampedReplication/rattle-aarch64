@@ -1,6 +1,8 @@
 # Rattle ARM64 on Apple Silicon
 
-[Install the native preview](package/PREVIEW.md) for standalone builds.
+[Install the developer package](package/dev/README.md) on macOS 26 or newer
+for native single-file builds, live reload and AppKit source navigation.
+The [standalone baseline archive](package/PREVIEW.md) is also available.
 For the source and build procedure, see [the Mac bootstrap](rebuild/SEED.md).
 The [Darwin library](darwin/BINDINGS.md) and [function viewer](inspect/README.md)
 use separate developer builds.
