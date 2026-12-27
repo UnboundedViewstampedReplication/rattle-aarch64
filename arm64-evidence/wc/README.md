@@ -317,3 +317,22 @@ Unchecked handoffs:
 | Image to assembly text | [macos.rt](../../rattle/compiler/cli/src/macos.rt); its result is compared, the routine is not proved. |
 | The script's reading of the files | `holds.py`, a second writing of `Holds.antt`. |
 | The file on disk to the running process | Apple's code signature check and dyld, and the host's runtime. |
+
+## The loader and stack premises hold together
+
+[Launch](relax/Launch.antt) models the process at its start: the host's
+code and variables, the image at 0x1_0100_0000, one page of imports after
+it, a page that nothing may touch, a 128 MiB stack, the thread's frame,
+and `pc` and `sp`.
+
+| Theorem | Statement |
+| --- | --- |
+| `constructs` | For every image under 1 TiB, at every 16 KiB slide under 2^45: no two ranges overlap, all end below 2^46, `pc` is in the image and `sp` is aligned and in the stack. |
+| `overlap_refused` | Any placement whose stack and image share an address doesn't fit. |
+| `stack_on_image`, `past_the_bound` | Two computed placements that are refused. |
+
+`relax/check.sh` checks them, and refuses a construction whose stack starts
+on the page of imports. This is a witness that the premises aren't empty,
+not a statement of where macOS puts anything. The other registers, the
+words that the shim builds on the stack and what the host's page holds are
+not modeled, and the range of a stub's `b` to the gate is not part of it.

@@ -42,7 +42,7 @@ cat > "$work/antt-project.json" <<END
  "native-extensions": ["nat", "char", "string"]}
 END
 cp "$here"/*.antt "$work/src/"
-printf 'pub mod %s\n' Relax RelaxCases Relocated Holds Returns HoldsCases > "$work/src/Lib.antt"
+printf 'pub mod %s\n' Relax RelaxCases Relocated Holds Returns HoldsCases Launch > "$work/src/Lib.antt"
 # The register theorems are those of ../src, a library of its own.
 cp "$here"/../src/*.antt "$work/darwin/src/"
 for f in "$work"/darwin/src/*.antt; do
@@ -75,3 +75,4 @@ refused Relax.antt 'jump_word = 0xD61F0200' 'jump_word = 0xD61F0220' 'a veneer t
 refused RelaxCases.antt 'ltb d (2 ^ 27)' 'ltb d (2 ^ 28)' 'a short call accepted across 200 MiB'
 refused Relocated.antt 'w % 1024 + field_value Low12' 'w % 512 + field_value Low12' 'an edit of an add that drops a register bit'
 refused Holds.antt '2 ^ 27 - 1)' '2 ^ 28 - 1)' 'a branch accepted beyond 128 MiB'
+refused Launch.antt 'bottom = imports + page + page' 'bottom = imports' 'a stack on the page of imports'
