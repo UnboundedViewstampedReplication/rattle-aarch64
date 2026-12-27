@@ -1,18 +1,24 @@
 # AArch64 Linux verification and experiments
 
-**30 of 37 criteria have evidence at their stated scope.** Three more
-have results for an isolated compiler variant. Four have partial evidence.
+**31 of 37 criteria have evidence at their stated scope.** Three more
+have results for an isolated compiler variant. Three have partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
 The count measures distinct tasks. A test, a comparison and a machine
 checked implication answer different questions.
 
+[OW17](ordering/separation/README.md) proves ordinary access separation
+and wait protection at every live prefix of the verified thread process.
+Its additional ARM transfer result needs actual release/acquire observations.
+[The combined theorem](ordering/apart/README.md) uses the normal AnTT
+cache. It does not certify every weak execution of the emitted ELF.
+
 ## What remains open
 
-* **OW17 and OW18.** The [Linux pin and snapshot proofs](theory/README.md)
+* **OW18.** The [Linux pin and snapshot proofs](theory/README.md)
   apply to reachable ordered states and certified finite samples.
-  Production needs a derivation of the ownership map, local step
-  simulation and snapshot correspondence for its weak executions.
+  Extending the result to all weak executions needs a connection from
+  actual instructions to process steps and observations.
 * **OW19.** The [proof command](theory/program.py) checks for overflow
   stubs and refuses a missing or changed result. The [fresh build](program/README.md)
   matched the archived cat ELF starting at the committed linked MIR.
@@ -23,7 +29,7 @@ checked implication answer different questions.
   M5 and DGX Spark measurements are outstanding.
 * **OW28, OW29 and OW35.** A [typed fragment](ordering/fragment/README.md)
   proves byte separation, ordered instruction shapes and a graph replay.
-  The [selector](ordering/selector/README.md) checks every byte. The
+  The [selector](ordering/owners/README.md) derives private bytes from the sharing invariant. The
   [service proof](services/proof/handoff/README.md) derives transfer
   bounds from MIR and the machine. The [store-buffer proof](theory/README.md)
   covers multithreaded programs with strong byte operations.
@@ -88,7 +94,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW14 | antt | [Derive executable construction from compiled MIR](theory/Construct.antt) | Computes pieces from MIR. Changing executable text rights from 5 to 7 fails. |
 | OW15 | antt | [Compose the ordered-memory process theorem](theory/README.md) | Ordered theorem for the supported plain-call fragment on 4 KiB TSO. |
 | OW16 | antt | [Prove the ARM atomic instruction cases](ordering/atomic/check.txt) | Single-instruction semantics including both CAS outcomes and alignment faults. |
-| OW17 | partial | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Production ordinary next actions and waits at every live process prefix. ARM handoff order proved for observed release/acquire chains. |
+| OW17 | antt | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Verified process prefixes, ordinary actions and waits. ARM transfer order for observed release/acquire chains. |
 | OW18 | partial | [Prove finite execution safety under ARM ordering](theory/Samples.antt) | Finite safety for certified samples. The step relation and observation map remain caller obligations. |
 | OW19 | partial | [Connect proof replay to source programs](program/README.md) | Fresh ELF from committed linked MIR. Seven missing library theorems prevent a fresh source verdict. |
 | OW20 | test | [Check environment and startup edge cases](cases/README.md) | Raw argv, env, initial registers, auxiliary vector and SP at both page sizes. |
@@ -99,8 +105,8 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW25 | test | [Compare Linux service requests against C](services/README.md) | 502 requests per mode per kernel, all service labels exercised. |
 | OW26 | partial | [Stress dynamic stack and register setup](cases/README.md) | 15,000 matched launches per page size on M2 Max and QEMU TCG. Missing M5 and DGX Spark. |
 | OW27 | test | [Exercise float and unaligned memory semantics](cases/results/edges.txt) | Float, unaligned and fourteen-argument program on hardware and emulation. |
-| OW28 | fragment | [Prove ordered accesses for shared state](ordering/selector/README.md) | Selection proved from byte ownership. Production still needs an ownership map. |
-| OW29 | fragment | [Prove kernel handoff and compare exchange ordering](services/proof/handoff/README.md) | Read and write bounds from MIR. Guarded CAS and fenced services use the isolated generator. |
+| OW28 | fragment | [Prove ordered accesses for shared state](ordering/owners/README.md) | Ownership derived at a shared state and connected to zero-offset lowering. Emitted instruction selection remains open. |
+| OW29 | fragment | [Prove kernel handoff and compare exchange ordering](services/proof/runtime/README.md) | Checked guarded CAS behavior. Production syscall wrappers lack both barriers. Fenced generation is isolated. |
 | OW30 | test | [Compare weak-memory litmus outcomes](ordering/herd.txt) | herd7 7.59, 15 allowed and 17 forbidden outcomes. |
 | OW31 | test | [Exercise oversubscribed wait and wake paths](ordering/THREADS.md) | Forty workers with bounded timeouts and deliberate missing wakes. |
 | OW32 | test | [Exercise refused thread creation and reclamation](ordering/THREADS.md) | Refused starts and memory reuse after reclamation at a 64 MiB limit. |

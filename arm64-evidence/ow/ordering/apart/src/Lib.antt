@@ -1,5 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Exclusive bytes against all next accesses, including final atomic actions.
+use A64.Insn.Mem as Mem
+from A64.Registers use effective
+from A64.State use State
+from OrderedAtoms use at
+from OrderedFragment.Regions use Inside
+from Rattle.a64_assembler.specs.Instructions use Width, Register
+from RattleThreads.Proofs.Sharing.Invariant use Shared
+from ThreadOwners use weak_at, exclusive_at
+from ARMSeparation.Prepared use Prepared
 from ARMSeparation.Ordinary use Access, write_reads
 from ARMSeparation.Enabled use from_acts, from_retires
 from ARMSeparation.Retire use Final
@@ -7,7 +16,7 @@ from ARMSeparation.Reach use reached
 from ARMSeparation.Waiting use Protected, from_access
 from Prim.Native.Nat use ℕ
 from Rattle.apart.specs.Apart use
-    Clash, Mark, NextAccess, StaysApart, both_strong, strong, touches
+    Clash, Mark, NextAccess, StaysApart, both_strong, strong, touches, weak
 from RattleFunction.Operations use is_writable
 from RattleFunction.Processor use
     Processor, Rights, atomic, plain, reads, updates, writes
@@ -19,21 +28,21 @@ from RattleMachine.Proofs.Progress use by_option
 from RattleMemory.Memory use Memory, ThreadId
 from RattleThreads.Buffers use
     Action, IsPlain, Permits, loads, locks, read_by, stores, written_by
-from RattleThreads.Build use Region, setting_of, source_in
+from RattleThreads.Build use Build, Region, setting_of, source_in
 from RattleThreads.Machine use Label, Process
 from RattleThreads.Proofs.Foresight use Foresight
-from RattleThreads.Proofs.SharingLaws use Local
+from RattleThreads.Proofs.SharingLaws use Local, Whole
 from RattleThreads.Proofs.Steps.Forward use Delays, IsFirst
 from RattleThreads.Proofs.Steps.Invariant use Ghost, Premises, scene_of, whole_of
 from RattleThreads.Proofs.Steps.Outcomes use is_also_readable, or_left
 from RattleThreads.Proofs.Steps.Tidied use HasCore
 from RattleThreads.Proofs.Steps.Tidy use tidied
 from RattleThreads.Runs use ProcessSteps, is_update
-from std.Bool use false≢true, true
+from std.Bool use cond, false≢true, true
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, some
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- An unchanged update still reads the byte it attempted to modify.
 update_touch : (rights : Rights) (x : Action) (a : ℕ)
@@ -194,3 +203,109 @@ at_prefix given first region statics tables verified main prepared drained {now 
     let (old, delays, ghost, has) =
       reached given first region statics tables verified main prepared drained path live in
     (old, delays, ghost, has, safe given now old delays ghost has)
+
+-- A selector input covers the whole action, even for an unaligned or
+-- multi-byte operation. Missing coverage always falls back to strong.
+pub record Operand (x : Action) : Type 0 where
+  pub width : Width
+  pub base : Register
+  pub state : State
+  pub covers : (p : ℕ) → touches x p ≡ true
+      → Inside (effective (at base) state) (Mem.bytes_of width) p
+
+mod _ {processor : Processor} (given : Premises processor) (now : Process processor)
+    (old : Foresight) (delays : Delays given) (ghost : Ghost processor)
+    (has : HasCore given now old delays ghost)
+    (shared : Shared given.build (whole_of
+      (scene_of (tidied now old.will_retry has.clean) old.tags) ghost))
+    (marked : processor.Registers → Action → Mark → Type 0) where
+  abbrev w : Whole processor
+  w = whole_of (scene_of (tidied now old.will_retry has.clean) old.tags) ghost
+
+  abbrev pub select : ThreadId → (x : Action) → Option (Operand x) → Mark
+  select i _ none = strong
+  select i _ (some op) = cond (weak_at given.build w shared i op.width op.base op.state)
+      weak strong
+
+  pub selected : (i : ThreadId) (x : Action) (op : Option (Operand x))
+      (p : ℕ) → touches x p ≡ true
+      → (select i x op ≡ strong) ⊎ Exclusive given now old delays ghost has i p
+  selected _ _ none _ _ = inl refl
+  selected i x (some op) p hit =
+      by_test (weak_at given.build w shared i op.width op.base op.state)
+        (λ ok. inr (exclusive_at given.build w shared i op.width op.base op.state ok p
+          (op.covers p hit)))
+        (λ no. inl (rw no refl))
+
+  -- The only emitter-side obligation for the stronger machine marking
+  -- conclusion is agreement with the local selection, byte range included.
+  pub selected_apart :
+      ((i : ThreadId) (x : Action) (m : Mark)
+        → NextAccess given.build.host marked now i x m
+        → (op : Option (Operand x)) × (m ≡ select i x op))
+      → StaysApart (NextAccess given.build.host marked) now
+  selected_apart uses = stays_apart given now old delays ghost has marked λ i x m step p hit.
+      let (op, same) = uses i x m step in
+      elim (selected i x op p hit) [
+        | inl ordered ↦ inl (same ∙ ordered)
+        | inr private ↦ inr private
+      ]
+
+
+  -- Inspect the very same two actions. Only their proposed instruction
+  -- marks change. Each candidate span must cover all touched bytes.
+  pub on_clash : (i j : ThreadId) (x y : Action) (m n : Mark)
+      → ¬ (i ≡ j)
+      → NextAccess given.build.host marked now i x m
+      → NextAccess given.build.host marked now j y n
+      → Clash x y
+      → (left : Option (Operand x)) (right : Option (Operand y))
+      → (select i x left ≡ strong) × (select j y right ≡ strong)
+  on_clash i j x y m n diff first second clash left right =
+      let a = clash.address in
+      (elim (selected i x left a clash.first) [
+         | inl ordered ↦ ordered
+         | inr mine ↦ absurd (diff (separated given now old delays ghost has
+            i j y a mine second clash.second))
+       ],
+       elim (selected j y right a clash.second) [
+         | inl ordered ↦ ordered
+         | inr mine ↦ absurd (diff (sym (separated given now old delays ghost has
+            j i x a mine first clash.first)))
+       ])
+
+  -- This relation contains every original enabled access. In particular
+  -- it does not discard the ones with no successful home choice.
+  abbrev pub Selected : Process processor → ThreadId → Action → Mark → Type 0
+  Selected state i x proposed =
+      (original : Mark) × NextAccess given.build.host marked state i x original
+      × (op : Option (Operand x)) × (proposed ≡ select i x op)
+
+  pub total : (i : ThreadId) (x : Action) (m : Mark)
+      → NextAccess given.build.host marked now i x m → (op : Option (Operand x))
+      → Selected now i x (select i x op)
+  total i x m step op = (m, step, op, refl)
+
+  pub computed_apart : StaysApart Selected now
+  computed_apart i j x y m n diff (u, a, op, same) (v, b, other, equal) clash =
+      let (left, right) = on_clash i j x y u v diff a b clash op other in
+      rw (same ∙ left, equal ∙ right) both_strong
+
+-- Apply the concrete sharing protocol of the linked program. The common
+-- classification and the re-marked next actions are derived at this prefix.
+pub linked_prefix : {processor : Processor} (build : Build processor) (first : Process processor)
+    (prepared : Prepared build first) {labels : List Label} {now : Process processor}
+    → ProcessSteps build.host first labels now → now.ended ≡ none
+    → let given = prepared.given in
+      (old : Foresight) × (delays : Delays given) × (ghost : Ghost processor)
+      × (has : HasCore given now old delays ghost)
+      × ((marked : processor.Registers → Action → Mark → Type 0)
+          → Safe given now old delays ghost has marked
+            × StaysApart (Selected given now old delays ghost has
+                (prepared.concrete _ has.core.shared) marked) now)
+linked_prefix build first prepared {now = now} path live =
+    let (old, delays, ghost, has) = prepared.at_prefix path live in
+    let given = prepared.given in
+    (old, delays, ghost, has, λ marked.
+      (safe given now old delays ghost has marked,
+       computed_apart given now old delays ghost has (prepared.concrete _ has.core.shared) marked))

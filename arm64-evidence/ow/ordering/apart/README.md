@@ -26,6 +26,23 @@ chooses those rights. Plain permission and an instruction marked weak
 are different properties. The theorem does not assert that every LDR or
 STR in the current emitter implements this marking policy.
 
+## From the actual program to the selected marks
+
+[Prepared.prepare](../separation/src/Prepared.antt) constructs the protocol
+and sharing laws from the same linked program, source safety and initial
+state requirements as the production thread theorem. The caller supplies
+neither a sharing invariant nor an ownership map.
+
+[linked_prefix](src/Lib.antt) takes that result and a finite process path.
+It proves both the original action safety property and `StaysApart` for the
+marks computed by [the selector](../owners/README.md). It covers all
+enabled actions. `total` retains each one, even if an operand is absent.
+A candidate operand must cover every touched byte. An absent operand,
+an absent local or a failed private test selects a strong mark. A mark
+alone grants no access. The proof uses the current simulation state to
+compute this policy. Applying the stronger conclusion directly to the
+emitted marks requires the compiler agreement in `selected_apart`.
+
 ## Reproduce
 
 Use the generated AArch64 source mounts from the

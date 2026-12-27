@@ -71,6 +71,32 @@ def variant():
             require(log.splitlines().count("OW_GUEST_EXIT=0") == 1, "64K variant")
 
 
+def separation():
+    """OW17 has scoped checks. Keep their cache provenance visible."""
+    expected = {
+        "ordering/separation/check.txt": dict(Lib=11, Retire=6, Wait=11, Reach=6, Enabled=3,
+                                              Handover=13, Buffered=18, Waiting=5, Prepared=3),
+        "ordering/apart/check.txt": dict(Lib=25),
+        "ordering/owners/gate.txt": dict(Lib=18),
+        "theory/bridge/transfer.txt": dict(Transfer=14),
+    }
+    for path, declarations in expected.items():
+        log = (HERE / path).read_text()
+        rows = re.findall(r"^.*src/(\w+)\.antt: (\d+) declaration\(s\) admitted, "
+                          r"0 rejected, 0 with holes", log, re.M)
+        require(Counter(rows) == Counter((key, str(n)) for key, n in declarations.items()), path)
+        require(not re.search(r"[1-9]\d* (?:rejected|with holes)", log), path)
+    digest_path = HERE / "ordering/separation/sources.sha256"
+    files = set()
+    for line in digest_path.read_text().splitlines():
+        digest, relative = line.split("  ", 1)
+        require(sha256((HERE / relative).read_bytes()).hexdigest() == digest, relative)
+        files.add(relative)
+    sources = {str(f.relative_to(HERE)) for folder in ("apart", "owners", "separation")
+               for f in (HERE / "ordering" / folder / "src").glob("*.antt")}
+    require(files == sources | {"theory/bridge/Transfer.antt"}, "OW17 source inventory")
+
+
 def ledger():
     with (HERE / "coverage.tsv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
@@ -103,6 +129,7 @@ def main():
     require((HERE / "README.md").read_text().endswith(rendered.getvalue()), "table differs from ledger")
     theory("checked.txt", dict(Construct=25, Graph=2, Finite=4, Events=5))
     theory("samples.txt", dict(Pins=6, Samples=6))
+    separation()
     variant()
     cat = (HERE / "program/result.txt").read_text()
     require("stubs: 0" in cat and "copied 65793 bytes exactly" in cat and

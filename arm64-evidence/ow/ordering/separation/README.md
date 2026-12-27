@@ -17,7 +17,7 @@ an input to the ordinary step proof.
 | 17.6 | [Wait](src/Wait.antt) excludes ordinary writes to any of the four futex bytes as the kernel checks them, and ordinary reads or writes to private timeout bytes at entry and during sleep. The shared futex word can change during sleep. |
 | 17.7 | [Reach.reached](src/Reach.antt) constructs the simulation invariant for any nonended finite process prefix from safe, prepared main with empty initial buffers. It reconstructs the scheduling information along the path. |
 | 17.8 | [Buffered](src/Buffered.antt) covers pending stores at any queue position across arbitrary finite prefixes. [Handover](src/Handover.antt) derives drainage, exclusion and reuse at changed region bytes. [Transfer](../../theory/bridge/Transfer.antt) proves ordering for chains of actual release/acquire observations in the ARM byte model. |
-| 17.9 | [at_prefix](../apart/README.md) combines reachability, actual next actions and kernel waits. [Enabled](src/Enabled.antt) and [Waiting](src/Waiting.antt) transport the invariant to the original process, including retry and hidden kernel fill cases. |
+| 17.9 | [linked_prefix](../apart/README.md) combines reachability, actual next actions and kernel waits from [the linked start](src/Prepared.antt). [Enabled](src/Enabled.antt) and [Waiting](src/Waiting.antt) transport the invariant to the original process, including retry and hidden kernel fill cases. |
 
 ## Boundaries
 
@@ -40,7 +40,7 @@ separate simulation obligation in OW35.
 Use the repository's AnTT checker on Linux from this directory.
 
 ```sh
-for module in Ordinary Retire Wait Reach Enabled Waiting Buffered Handover; do
+for module in Ordinary Retire Wait Reach Enabled Waiting Buffered Handover Prepared; do
   antt check -j 4 "src/$module.antt" || exit 1
 done
 ```

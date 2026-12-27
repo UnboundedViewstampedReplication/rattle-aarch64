@@ -44,6 +44,22 @@ def main(source):
 
         for name in ("a64_assembler", "a64_model"):
             mounts[f"Rattle.{name}"] = mount(f"Rattle.{name}", generated / name)
+        # Keep a single assembler identity for the ownership selector and
+        # the production Apart predicate even when using a separate build.
+        for name, folder in (
+            ("A64", RATTLE / "compiler/backend/aarch64/model/a64"),
+            ("OrderedAtoms", HERE.parent / "atomic"),
+            ("OrderedFragment", HERE.parent / "fragment"),
+            ("OrderedSelector", HERE.parent / "selector"),
+            ("ThreadOwners", HERE.parent / "owners"),
+        ):
+            target = project / name
+            target.mkdir()
+            shutil.copytree(folder / "src", target / "src")
+            spec = json.loads((folder / "antt-project.json").read_text())
+            spec["mounts"] = {key: mounts[key] for key in spec["mounts"]}
+            (target / "antt-project.json").write_text(json.dumps(spec))
+            mounts[name] = str(target)
         apart = project / "apart"
         specs = apart / "src/specs"
         specs.mkdir(parents=True)
