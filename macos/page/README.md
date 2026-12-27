@@ -32,6 +32,22 @@ from two crates, the release build, and the page.
 
 Marks are made by these macros only. Code that builds elements another way has none.
 
+## A timed drawing
+
+`serve.py --tick 0.1 demo/scene.crates` also sends the action `tick` ten times a
+second and draws the shapes that `circle!` and `rect!` make. A save swaps in
+between two ticks and the state goes on. Every step is journaled with its state
+before and after, and `App.replay` runs the journal again with the programs that
+ran then. A click on a shape shows where it was drawn; Pause stops the timer.
+
+`python3 -B macos/page/test_scene.py` edits the tick while it runs, checks the
+count of ticks, replays, and selects the ball. Replaying old steps with the new
+program has to fail.
+
+Each tick is a process, so the rate is modest and not guaranteed. Replay is
+exact only for a program that reads nothing but its input. The journal keeps
+the last 10,000 steps, state included, unencrypted.
+
 ## From an address in a running program
 
 `resolve.py record PREFIX PROJECT.crates RECORD` keeps the program it builds,

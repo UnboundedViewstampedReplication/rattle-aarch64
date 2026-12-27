@@ -275,7 +275,7 @@ def fingerprint(source, llvm=False):
     return digest.hexdigest()
 
 
-def build(args, digest):
+def build(args, digest, commit=None):
     source = args.source
     event("building", path=str(source), source=digest)
     with tempfile.TemporaryDirectory(prefix="rattle-build-") as tmp:
@@ -298,7 +298,7 @@ def build(args, digest):
             raise ValueError(f"build failed with status {result.status} {detail}".rstrip())
         if digest != fingerprint(source, args.llvm):
             raise ValueError("source changed during build")
-        return install(args, binary, digest)
+        return (commit or install)(args, binary, digest)
 
 
 def install(args, binary, digest=None):

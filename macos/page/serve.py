@@ -27,13 +27,15 @@ sys.dont_write_bytecode = True
 import live  # noqa: E402
 
 LIMIT = 64 * 1024
+JOURNAL = 10000  # steps kept for replay
 
 
 class App:
     """The live database of macos/live.py plus the watcher that fills it."""
 
-    def __init__(self, source, database, native, timeout=5):
+    def __init__(self, source, database, native, timeout=5, tick=None):
         self.source, self.database, self.timeout = Path(source).resolve(), Path(database), timeout
+        self.tick, self.paused, self.lock = tick, False, threading.Lock()
         self.native, self.problem, self.stop = str(native), None, threading.Event()
 
     def arguments(self, mode, **extra):
@@ -52,13 +54,61 @@ class App:
                 if digest == seen and digest != attempted:
                     attempted = digest
                     texts = self.sources()
-                    live.build(self.arguments("build"), digest)
+                    live.build(self.arguments("build"), digest, self.commit)
                     self.record(digest, texts)
                     self.problem = None
                 seen = digest
             except live.ERRORS as error:
                 self.problem = str(error)
             self.stop.wait(0.3)
+
+    def commit(self, args, binary, digest):
+        """Activate a build between two actions, never in the middle of one."""
+        with self.lock:
+            before = self.current()
+            result = live.install(args, binary, digest)
+            if before is not None:
+                self.journal("migrate", before)
+        return result
+
+    def current(self):
+        """The active version and its state as stored, or None before the first build."""
+        try:
+            rows = self.database_rows("SELECT id,state,program FROM versions "
+                                      "WHERE session='main' ORDER BY id DESC LIMIT 1")
+        except live.sqlite3.OperationalError:
+            return None
+        return rows[0] if rows else None
+
+    def journal(self, action, before):
+        """What ran, on which state, giving which state. Enough to run it again."""
+        version, after, program = self.current()
+        self.database_rows("INSERT OR IGNORE INTO programs VALUES (?,?)", (version, program))
+        self.database_rows("INSERT INTO journal(version,action,before,after) VALUES (?,?,?,?)",
+                           (version, action, before[1], after))
+        self.database_rows("DELETE FROM journal WHERE id <= (SELECT max(id) FROM journal) - ?", (JOURNAL,))
+
+    def replay(self, programs=None):
+        """Run the journal again. Return the number of steps, or raise at the first difference."""
+        rows = self.database_rows("SELECT id,version,action,before,after FROM journal ORDER BY id")
+        state = rows[0][3] if rows else None
+        for number, version, action, before, after in rows:
+            code = self.database_rows("SELECT program FROM programs WHERE version=?",
+                                      ((programs or {}).get(version, version),))[0][0]
+            if before != state:
+                raise ValueError(f"step {number} does not follow the one before it")
+            state = live.transition(code, state, [action], self.timeout)
+            if state != after:
+                raise ValueError(f"step {number} ({action}, version {version}) gave another state")
+        return len(rows)
+
+    def ticker(self):
+        while not self.stop.wait(self.tick):
+            if not self.paused and self.current() is not None:
+                try:
+                    self.action("tick")
+                except live.ERRORS as error:
+                    self.problem = str(error)
 
     def sources(self):
         """The text of every file that goes into a build, by its path in the project."""
@@ -71,6 +121,9 @@ class App:
         with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS sources "
                        "(digest TEXT, path TEXT, text TEXT, PRIMARY KEY(digest,path))")
+            db.execute("CREATE TABLE IF NOT EXISTS programs (version INTEGER PRIMARY KEY, program BLOB)")
+            db.execute("CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "version INTEGER, action TEXT, before TEXT, after TEXT)")
             return db.execute(query, values).fetchall()
 
     def record(self, digest, texts):
@@ -97,7 +150,8 @@ class App:
         code = self.program(status["version"])
         view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout))
         return {"version": status["version"], "source": status["source"],
-                "state": status["state"], "view": view, "problem": self.problem}
+                "state": status["state"], "view": view, "problem": self.problem,
+                "timed": self.tick is not None, "paused": self.paused}
 
     def program(self, version):
         rows = self.database_rows("SELECT program FROM versions WHERE id=?", (version,))
@@ -108,7 +162,10 @@ class App:
     def action(self, name):
         if not isinstance(name, str) or not name.isidentifier() or name in ("view", "migrate"):
             raise ValueError("not an application action")
-        live.operate(self.arguments("send", action=name, words=[]))
+        with self.lock:
+            before = self.current()
+            live.operate(self.arguments("send", action=name, words=[]))
+            self.journal(name, before)
 
 
 class Server(ThreadingHTTPServer):
@@ -187,17 +244,22 @@ class Handler(BaseHTTPRequestHandler):
         if (self.command, self.path) == ("POST", "/api/action"):
             app.action(body["action"])
             return self.reply(200, app.snapshot())
+        if (self.command, self.path) == ("POST", "/api/pause"):
+            app.paused = bool(body["paused"])
+            return self.reply(200, app.snapshot())
         if (self.command, self.path) == ("POST", "/api/source"):
             return self.reply(200, app.source_at(body["version"], body["file"], body["line"]))
         self.reply(404, {"error": "no such page"})
 
 
-def start(source, database, native, port=0):
+def start(source, database, native, port=0, tick=None):
     """Serve in background threads. Return the server, whose app watches the source."""
-    app = App(source, database, native)
+    app = App(source, database, native, tick=tick)
     server = Server(app, port)
     threading.Thread(target=app.watch, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    if tick is not None:
+        threading.Thread(target=app.ticker, daemon=True).start()
     return server
 
 
@@ -213,9 +275,10 @@ def main():
     parser.add_argument("--native", required=True, help="Rattle installation or bootstrap prefix")
     parser.add_argument("--db", type=Path, help="default .rattle-live.sqlite beside the source")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--tick", type=live.seconds, help='send the "tick" action every TICK seconds')
     args = parser.parse_args()
     database = args.db or args.source.parent / ".rattle-live.sqlite"
-    server = start(args.source, database, args.native, args.port)
+    server = start(args.source, database, args.native, args.port, args.tick)
     print(server.url, flush=True)
     try:
         while True:
