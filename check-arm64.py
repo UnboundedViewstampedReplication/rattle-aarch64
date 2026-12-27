@@ -7,7 +7,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-BACKEND = Path(__file__).resolve().parent / "rattle/compiler/backend/aarch64"
+ROOT = Path(__file__).resolve().parent
+BACKEND = ROOT / "rattle/compiler/backend/aarch64"
 RUNTIME = BACKEND / "runtime"
 
 
@@ -57,6 +58,7 @@ def main():
     if not count:
         sys.exit("No system calls found")
     print(f"{count} system call entries match the generated specification")
+    print(run(ROOT / "arm64-evidence/syscalls", "check.py").decode().strip())
 
     # The linter can report differences with a zero exit status.
     report = run(RUNTIME, "tests/spec_lint.py").decode().splitlines()

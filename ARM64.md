@@ -18,7 +18,7 @@ From the repository root, with Python 3 and a checkout that keeps symlinks.
 python3 check-arm64.py
 ```
 
-It checks that generated copies of shared proofs, the system call table and the runtime's instruction constants agree with their sources. These are consistency checks, not proofs. With Clang, LLD and llvm-objcopy, `python3 check-arm64.py --llvm` also compares the recorded instruction words with LLVM.
+It checks that generated copies of shared proofs, the system call table and the runtime's instruction constants agree with their sources. It also compares the numbers of system calls with those of the [pinned Linux 7.0 headers](arm64-evidence/syscalls/README.md). These are consistency checks, not proofs. With Clang, LLD and llvm-objcopy, `python3 check-arm64.py --llvm` also compares the recorded instruction words with LLVM.
 
 ## Build the compiler and run hello
 
