@@ -54,6 +54,7 @@ only the change itself can be refused.
 | Change | Refused at |
 | --- | --- |
 | **Source:** another result, everything made again | `meets_contract` |
+| A sum that overflows, everything made again | `returns_byte`, `is_byte` and `meets_contract` |
 | Another result, or another helper, the old data | `is_read` |
 | Same result from another body, the old image | `is_the_generator's` |
 | **Contract:** `result ≡ 43` | `meets_contract`, or `is_read` with the old data |
@@ -64,20 +65,18 @@ only the change itself can be refused.
 | The header's entry one instruction later | `is_the_generator's` |
 | **Image:** one bit of an instruction, or the image of another function | `is_the_generator's` |
 
-Five versions are accepted, as they should be: nothing changed, another
-comment, another body with its own image, a weaker true clause, and the other
-function with its own image. So a source is refused for what it says and not
+Six versions are accepted, as they should be: nothing changed, another
+comment, another body with its own image, one with a variable, a weaker true
+clause, and the other function with its own image. So a source is refused for what it says and not
 for being different.
 
 ## What stays open
 
-- **Small programs only.** `by_running` covers programs that take no input
-  and store nothing: literals, calls without arguments, `!`, `if`, `&&` and
-  `loop`. The front end gives storage to each `let`, parameter, `match` and
-  first operand of `+` or `<`. The checker refuses the certificate for those,
-  even if the contract is true. DR07, DR08 and DR09 need them, and so need
-  `by_running` for a program with memory. `IsBound` itself doesn't have this
-  limit.
+- **Small programs only.** The checker runs the program for at most 4,096
+  steps, and refuses statics, generic code, vectors, atomics and system
+  calls. The example needs no memory. [DR07](../cases/README.md) has
+  certificates for arithmetic, comparisons and variables. `IsBound` itself
+  doesn't have this limit.
 - **The contract of the entry function only.** The certificate says nothing
   of the contracts of other functions. A clause compares numbers made of `result`,
   numerals, `+ - * %` with `≡ ≢ < ≤`, at most two joined by `×`.

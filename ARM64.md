@@ -62,8 +62,10 @@ and a stack that can't be run.
 
 The [contract check](arm64-evidence/dr/contract/README.md) joins the
 postcondition of a source file's entry function to the bytes of its ARM64
-file in one theorem. It covers programs that take no input and store no
-variables.
+file in one theorem, for programs that take no input. The
+[six cases](arm64-evidence/dr/cases/README.md) use it for arithmetic,
+branches, a helper and a local variable, and compare the proved exit bytes
+with real runs.
 
 The [long loop](arm64-evidence/loop/README.md) counts 2⁶⁴ − 1 rounds. Its
 termination argument and the process theorem show, without running it, that

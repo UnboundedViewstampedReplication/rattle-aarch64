@@ -8,24 +8,16 @@ antt=$(realpath "${ANTT:?set ANTT to a built Linux antt executable}")
 mkdir "${1:?pass a fresh output folder}"
 out=$(realpath "$1") tree=$out/tree
 export ANTT=$antt ANTT_CACHE_DIR=$out/tree/cache LC_ALL=C.UTF-8
-git -C "$here" rev-parse HEAD
+git -C "$here" rev-parse HEAD | tee "$out/commit"
 "$antt" --version
 sha256sum "$antt" | cut -d' ' -f1
 
-# The compiler's theory for AArch64, as ../../loop/view.sh composes it, and two projects beside the loop's: `closed`, with the
-# modules of ../src that every closed file needs, and `contract`, with those of theory and the data of answer.
-bash "$here/../../loop/view.sh" "$tree" >"$out/view.log" 2>&1 || { tail -20 "$out/view.log"; exit 1; }
-git -C "$here/../../.." archive HEAD arm64-evidence/dr | tar -xf - -C "$tree"
+bash "$here/tree.sh" "$out"
 evidence=$tree/arm64-evidence
 cd "$tree/rattle"
-mkdir -p closed/src contract/src
-for module in Pages Unwritten Fetching Launched Process Closed Canonical; do cp "$evidence/dr/src/$module.antt" closed/src/; done
-cp "$evidence"/dr/contract/{theory,answer}/*.antt contract/src/
-python3 -I "$evidence/dr/contract/data.py" readings "$evidence/dr/contract/answer/answer.rt" main contract/src
-python3 -I "$evidence/dr/contract/project.py"
 
 echo '== The proofs'
-for module in Contract Readings Evaluated Front Bound Certificate Answer; do
+for module in Contract Readings Scripts Stored Evaluated Front Bound Certificate Answer; do
     sha256sum "contract/src/$module.antt"
     "$antt" check --step-limit 400000000000 --memory-limit "${MEMORY:-9GiB}" -j "${JOBS:-4}" "contract/src/$module.antt" \
         >"$out/$module.log" 2>&1 || { cat "$out/$module.log"; exit 1; }

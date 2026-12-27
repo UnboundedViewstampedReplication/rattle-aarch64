@@ -6,7 +6,8 @@ usage: altered.py ANTT TREE    TREE is the folder that check.sh prepares, with i
 
 The certificate is the same text for every program, so only its data changes. Where the data is stale for a good reason, as
 when the image was made from another program, the rest is made again, so that nothing else can be what the checker refuses.
-A control passes if the checker refuses exactly the declarations named here, each because two values differ."""
+A control passes if the checker refuses exactly the declarations named here, each because two values differ. Where the
+program returns no value, `returns_byte` is refused because no pair of equations can prove it."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
@@ -34,15 +35,18 @@ def edited(text, edits, name):
     return text
 
 
-def control(antt, tree, name, expected, source=(), entry="main", again=TEXT, data={}, image=None):
-    """SOURCE is the edits of the source, DATA those of the modules, and IMAGE the entry whose image takes the image's place."""
+def control(antt, tree, name, expected, source=(), entry="main", again=TEXT, data={}, image=None,
+            of=("contract", SOURCE, "answer")):
+    """SOURCE is the edits of the source, DATA those of the modules, and IMAGE the entry whose image takes the image's place.
+    OF is what they are made to: a project of the tree, the source that it is about, and the image, a file in the tree."""
+    project, text, made = of
     folder = "altered-" + re.sub(r"\W+", "-", name)
     root = tree / "rattle"
     work = tree / folder
     work.mkdir()
-    shutil.copytree(root / "contract", root / folder)
+    shutil.copytree(root / project, root / folder)
     src = root / folder / "src"
-    (work / "program.rt").write_text(edited(SOURCE, source, name))
+    (work / "program.rt").write_text(edited(text, source, name))
     env = dict(os.environ, ANTT=str(antt), ANTT_CACHE_DIR=str(tree / "cache"), LC_ALL="C.UTF-8", JOBS="2")
 
     def make(entry):
@@ -56,15 +60,15 @@ def control(antt, tree, name, expected, source=(), entry="main", again=TEXT, dat
         make(entry)
     elif source or entry != "main" or image:
         # The layout is that of the image.
-        file = work / f"made-{image}/file" if image else tree / "answer"
+        file = work / f"made-{image}/file" if image else tree / made
         subprocess.run([sys.executable, "-I", HERE / "data.py", "given", work / "program.rt", entry, src, file], check=True)
         if again == PROGRAM or image:
             value = subprocess.run([antt, "nf", *LIMITS[:2], f"{folder}/src/Lowering.antt", "value"], cwd=root, env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
             subprocess.run([sys.executable, "-I", HERE / "data.py", "lowered", src], input=value, check=True)
     if image:
-        for module, text in theirs.items():
-            (src / f"{module}.antt").write_text(text)
+        for module, their in theirs.items():
+            (src / f"{module}.antt").write_text(their)
     for module, edits in data.items():
         path = src / f"{module}.antt"
         path.write_text(edited(path.read_text(), edits, name))
@@ -75,7 +79,8 @@ def control(antt, tree, name, expected, source=(), entry="main", again=TEXT, dat
     if not re.search(r"^\S+/Certificate\.antt: \d+ declaration\(s\) admitted, \d+ rejected, 0 with holes", out, re.M):
         raise SystemExit(f"{name}: no summary\n{out[-3000:]}")
     errors = re.findall(r"^\S+\.antt:\d+:\d+: (?!note|warning|DependsOn)(\w+): (?:in `([^`]+)`)?", out, re.M)
-    refused = {found for kind, found in errors if kind == "TypeMismatch"}
+    refused = {found for kind, found in errors
+               if kind == "TypeMismatch" or (kind, found) == ("ExpectedRecord", "returns_byte")}
     good = refused == expected and len(errors) == len(refused) and run.returncode == (1 if expected else 0)
     good = good and ("DependsOnUnadmitted" in out and "is_bound" in out if expected else True)
     told = f"refused at {', '.join(sorted(refused))}" if refused else "accepted" if not errors else "refused"
@@ -98,9 +103,10 @@ def controls(pieces):
         ("source, a body with the same result, program read again", {"is_the_generator's"}, [(MAIN, same)], "main", PROGRAM),
         ("source, a body with the same result, all made again", set(), [(MAIN, same)], "main", IMAGE),
         ("source, a helper that main calls", {"is_read"}, [("    213", "    212")]),
-        # This one is true as well, but by_running covers no program that stores a variable.
-        ("source, a body with a variable, all made again", {"returns_byte", "is_byte", "meets_contract"},
+        ("source, a body with a variable, all made again", set(),
          [(MAIN, "let it = !base(); if is_ready() { it } else { 7 }")], "main", IMAGE),
+        ("source, a body that overflows, all made again", {"returns_byte", "is_byte", "meets_contract"},
+         [(MAIN, "base() + 43")], "main", IMAGE),
 
         ("contract, a weaker true clause, program read again", set(), [(CLAUSE, "40 < result")], "main", PROGRAM),
         ("contract, a false clause, program read again", {"meets_contract"}, [(CLAUSE, "result ≡ 43")], "main", PROGRAM),

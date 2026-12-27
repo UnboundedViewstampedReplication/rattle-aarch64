@@ -59,6 +59,7 @@ from BoundImage.Front use Program
 use RattleLanguage.Syntax as Mir
 from std.Bool use false, true
 from std.List use [], ◌∷◌
+from std.Option use none
 
 abbrev pub program : Program
 program = ''' + text + '\n')
