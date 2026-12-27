@@ -105,12 +105,27 @@ def matrix():
     print('WC14   250 encodings, 250 round trips, 35 steps, one-bit mutation rejected')
 
 
+def maximum():
+    sys.path.insert(0, str(ROOT / 'max'))
+    from controls import CONTROLS
+
+    count = receipt('maximum.txt', 'Always Maximum MaximumSource MaximumConditions MaximumExample')
+    log = (ROOT / 'records/maximum.txt').read_text().splitlines()
+    for name, _, _, refused in CONTROLS:
+        told = f"refused {', '.join(sorted(refused))}" if refused else 'accepted'
+        require(sum(line.startswith(f'PASS {name}: {told}') for line in log) == 1, name)
+    require(sum(line.startswith('PASS ') for line in log) == len(CONTROLS), 'maximum controls')
+    altered = sum(bool(refused) for *_, refused in CONTROLS)
+    print(f'WC07   {count} declarations, {altered} altered branches rejected')
+
+
 if __name__ == '__main__':
     frames()
     abi = receipt('abi.txt', 'Base Arithmetic Memory Control Sequence Frame NativeFrame')
     print(f'WC03   {abi} declarations and two Mach-O prologues')
     processor = receipt('processor.txt', 'Roles Calling DarwinStep Processor')
     print(f'WC05   {processor} declarations including a fetched RET')
+    maximum()
     spill = receipt('spill.txt', 'Spill SpillCases')
     print(f'WC08   {spill} declarations for a 16-byte frame, six altered programs')
     oracle()
