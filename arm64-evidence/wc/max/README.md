@@ -3,6 +3,10 @@
 **Proved for every pair of `u64` values, equal ones included.** The code
 is six words with a conditional branch and two paths to one `ret`.
 
+[Try the tie case on Apple Silicon](../../../community/maximum/README.md).
+The example adds a second return value to show which path ran. The proof
+here applies to the original code below.
+
 | Address | Word | Instruction |
 | --- | --- | --- |
 | +0 | `eb01001f` | `cmp x0, x1` |
