@@ -6,6 +6,17 @@ keeping their own implementations, release schedules and maintainers.
 
 [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml) · [Contributing and leadership](../CONTRIBUTING.md)
 
+## Pick a question
+
+| Question | What we observed | What another implementation could add |
+| --- | --- | --- |
+| [How far can one frame store reach?](stack/README.md) | A store at −256 bytes fit in one instruction. At −264 we used two. | Show the instructions your compiler emits for each slot and which ones its proof covers. |
+| [What happens when the two inputs to max are equal?](../arm64-evidence/wc/max/README.md) | Two branch conditions give the same result and take different paths on a tie. | Trace the branch in a linked Mac executable and identify the claim that covers it. |
+| [Do the same 35 cases agree on another CPU?](#first-experiment) | We have recorded inputs and outputs for each case. | Run them on a new processor or predict the outputs with another model. |
+
+One case is enough to start. [Share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
+with a link to the code where you maintain it.
+
 ## First experiment
 
 Do different processors and models agree on **35 AArch64 cases**?
