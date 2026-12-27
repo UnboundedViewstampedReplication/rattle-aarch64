@@ -404,12 +404,10 @@ class Body {
           // The new value, by the same code as the operator.
           const before = this.alloc(bytesOf(type), type.layout.align);
           this.emit(`store ${t} ${old}, ptr ${before}`);
-          const l = this.fn.locals.length;
-          this.fn.locals.push(type);
+          const l = `old${this.next++}`;
           this.lines.push(`  %l${l} = getelementptr i8, ptr ${before}, i64 0`);
-          const [result, value] = this.binary(op, 'wrapping', { v: l, type }, args[1]);
+          const [result, value] = this.binary(op[0], op[1], { v: l, type }, args[1]);
           this.emit(`store ${result} ${value}, ptr ${at}, align 1`);
-          this.fn.locals.length = l;
         }
         set(old, t);
         return;
@@ -525,7 +523,6 @@ function define(module, fn) {
   const body = new Body(module, fn);
   const { result, params, positions } = signature(fn);
   const names = [...(inMemory(fn.result) ? ['%out'] : []), ...positions.map((p) => `%p${p.n}`)];
-  const own = fn.locals.length;
   try {
     const { blocks: list, labels } = blocks(fn.body);
     list.forEach(({ code, end }, k) => {
@@ -537,7 +534,6 @@ function define(module, fn) {
     if (error.name === 'Refused' && !error.located) { error.message = `${fn.name}: ${error.message}`; error.located = true; }
     throw error;
   }
-  fn.locals.length = own;
   const entry = ['start:'];
   fn.locals.forEach((type, v) => {
     if (scalarClass(type) !== 'none') entry.push(`  %l${v} = alloca [${Math.max(bytesOf(type), 1)} x i8], align ${Math.max(type.layout.align, 1)}`);

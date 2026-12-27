@@ -115,3 +115,15 @@ that calls another. On 49 pairs of inputs the LLVM build prints what the native
 compiler's does. A changed condition prints something else, and a call of a C
 function, of `spawn` or of a socket is refused by name. This is a test of these
 inputs, not a proof.
+
+### Aggregates and memory
+
+```sh
+node macos/mir/test-llvm-memory.mjs
+```
+
+[fixtures/aggregates.rt](fixtures/aggregates.rt) reads a struct's field, changes
+structs through a mutable slice and returns a struct. The sizes, alignments and
+field offsets that the native build prints are the ones this back end computes,
+and the whole output is the same. A wider slice changes two lines of it. This is
+a test of one program, not a proof.
