@@ -318,6 +318,48 @@ class LiveTests(unittest.TestCase):
         self.cli("build", *target, "game/main.rt", timeout=660, status=1)
         self.assertEqual(self.cli("status", "--show-state"), before)
 
+    @unittest.skipUnless(MAC and os.getenv("RATTLE_LIVE_NATIVE"),
+                         "set RATTLE_LIVE_NATIVE for an actual Rattle build")
+    def test_watch_rebuilds_included_text(self):
+        native = str(Path(os.environ["RATTLE_LIVE_NATIVE"]).resolve())
+        (self.work / "main.rt").write_text(
+            'fn main() { println!("{}", include_str!("score.json")); }\n')
+        text = self.work / "score.json"
+        text.write_text("1")
+        log = self.work / "events"
+        with log.open("wb") as stream:
+            watch = subprocess.Popen([*CLI, "watch", "--interval", "0.1", "--native", native,
+                                      "main.rt"], cwd=self.work, stdout=stream)
+            try:
+                def activations(count):
+                    deadline = time.monotonic() + 600
+                    while time.monotonic() < deadline:
+                        found = [json.loads(line) for line in log.read_bytes().split(b"\n")[:-1]]
+                        self.assertNotIn("rejected", [e["event"] for e in found], found)
+                        found = [e for e in found if e["event"] == "activated"]
+                        if len(found) >= count:
+                            return found[count - 1]
+                        # An edit that the watcher overlooks leaves it with nothing to do.
+                        if count > 1 and time.monotonic() > deadline - 540:
+                            break
+                        time.sleep(0.05)
+                    self.fail(f"no activation {count}: {log.read_text()}")
+
+                first = activations(1)
+                self.assertEqual(self.state_after(first), 1)
+                text.write_text("2")
+                second = activations(2)
+                self.assertNotEqual(second["source"], first["source"])
+                self.assertEqual(self.state_after(self.cli("status")), 2)
+            finally:
+                watch.send_signal(signal.SIGINT)
+                try:
+                    watch.wait(timeout=10)
+                finally:
+                    if watch.poll() is None:
+                        watch.kill()
+                        watch.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

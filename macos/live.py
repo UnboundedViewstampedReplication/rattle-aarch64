@@ -240,6 +240,24 @@ def editor_request(database, session, editor, operation, *, executable=None,
     return operate(args)
 
 
+# The one macro that reads another file, with the literal forms of its argument.
+INCLUDE = re.compile(rb'include_str\s*!\s*[(\[{]\s*(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)', re.S)
+
+
+def included(files, top):
+    """The files that these sources name in include_str!, whether they exist or not."""
+    found = set()
+    for source in files:
+        if source.suffix not in (".rt", ".rs"):
+            continue
+        for plain, _, raw in INCLUDE.findall(source.read_bytes()):
+            name = plain.replace(rb'\"', b'"').replace(rb"\\", b"\\") if plain else raw
+            path = Path(os.path.normpath(source.parent / os.fsdecode(name)))
+            if top in path.parents:
+                found.add(path)
+    return found
+
+
 def fingerprint(source, llvm=False):
     digest = hashlib.sha256()
     files = [source]
@@ -248,9 +266,12 @@ def fingerprint(source, llvm=False):
     elif source.suffix in (".rt", ".crates"):
         files.extend(sorted(p for p in source.parent.rglob("*")
                             if p.suffix in (".rt", ".rs", ".crates") and p != source and p.is_file()))
+        files.extend(sorted(included(files, source.parent) - set(files)))
     for path in files:
         digest.update(os.fsencode(path.relative_to(source.parent)) + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        # An included file that is missing changes the digest when it appears.
+        absent = path != source and not path.is_file()
+        digest.update(b"" if absent else hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 

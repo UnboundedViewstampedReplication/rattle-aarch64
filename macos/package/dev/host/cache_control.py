@@ -16,7 +16,8 @@ CRATES = ("core", "helper", "caller", "sibling")
 
 
 class Project:
-    def __init__(self, prefix, work):
+    def attach(self, prefix, work):
+        """Use the installed driver on a project directory."""
         sys.path[:0] = [str(prefix / "share/rattle/macos"), str(prefix / "share/rattle/host")]
         import build
         import proof
@@ -24,6 +25,9 @@ class Project:
         self.build, self.proof, self.notes = build, proof, proof_cache
         self.share, self.work = prefix / "share/rattle", work
         self.cache = work / "cache"
+
+    def __init__(self, prefix, work):
+        self.attach(prefix, work)
         for folder in (self.cache, self.cache / "v1"):
             folder.mkdir(mode=0o700)
         (work / "core.rt").write_text('#[lang = "prelude"] pub mod prelude {}\n')

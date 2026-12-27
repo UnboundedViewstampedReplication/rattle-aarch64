@@ -95,6 +95,19 @@ run has to give the same MIR as a check without a cache, and a false
 postcondition has to be refused with the cache full. It passed on December 27,
 2026 on macOS 27.3 with the 0.3.2 compiler. It is a test, not a proof.
 
+A second test changes one input at a time, where the library has a proof
+term of its own, and compares the warm check with a fresh one.
+
+```sh
+python3 -B macos/package/dev/host/invalidation_control.py "$PREFIX"
+```
+
+It breaks and then rewrites the proof term, widens the library's interface
+and then changes it so that its caller no longer fits, kills a check while
+the caller is proved and replaces the compiler with a copy under another
+signature. A refused project has to give the same diagnostic warm and fresh,
+and an accepted one the same MIR.
+
 Limits. The directory has to belong to you and be closed to others. Records
 carry checksums, not signatures, so whoever can write there is trusted like
 whoever can write the installed compiler. The test uses the empty prelude,

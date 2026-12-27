@@ -68,6 +68,18 @@ state and up to eight program revisions in the working directory. Undo
 cannot reverse external effects. Stop the watcher before undo. If a
 revision changes during a click, check state before repeating an action.
 
+## What triggers a reload
+
+The watcher hashes the source, the `.rt`, `.rs` and `.crates` files below its
+directory, and every file below that directory which one of them names in
+`include_str!`, including one that doesn't exist yet. Only a literal path
+with no comment inside the macro call is followed. To check an edit of an
+included file with an installed native kit, run
+
+```sh
+RATTLE_LIVE_NATIVE="$PREFIX" python3 -B macos/test_live.py LiveTests.test_watch_rebuilds_included_text
+```
+
 ## Packaging and acceptance
 
 From the repository root, stage into a fresh baseline preview. Existing
