@@ -65,6 +65,21 @@ sandbox that starts only the kit's programs and Python, verifies the signature
 and runs the program. A dependency that the manifest lacks is refused. Needs
 `sandbox-exec`.
 
+## O3 executables
+
+```sh
+python3 -B macos/native/optimized.py "$PREFIX"
+```
+
+This compiles the crates of the [mixed object example](../hosted/MIXED.md) at
+O3, as one whole program and crate by crate, and self-links both with `--image`.
+Each program is verified and gives rustc's answers on 17 inputs, as does a
+control that Apple's linker made of the same executable. A link without a
+library object is refused by the compiler, and an executable whose entry is in
+no function by the native linker. It needs a kit with the hosted compiler,
+rustc and the Xcode command line tools. The builds are unproved, and the
+inputs finite.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
