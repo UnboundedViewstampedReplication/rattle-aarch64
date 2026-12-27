@@ -104,3 +104,7 @@ artifacts only. Use `python3 -B macos/bootstrap/test_cache.py` for driver tests.
 See also the [local MCP service](live/MCP.md) for comparing already staged
 edits, and the [Darwin spawn and wait interface](darwin/README.md) for
 assembly guests.
+
+[Package or reinstall a native bootstrap](package/README.md) using an already
+verified compiler and its matching handoff. This checkout includes the tools
+for preparing a formula. It does not ship a compiler archive or a tap.
