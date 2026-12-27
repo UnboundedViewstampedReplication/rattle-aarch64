@@ -23,7 +23,7 @@ class RattleError(Exception):
 
 
 class RattlePanic(RattleError):
-    """The program received SIGILL, the ARM64 Rattle panic convention."""
+    """A native Rattle panic signal or a verified LLVM guard refusal."""
 
 
 class RattleCrash(RattleError):
@@ -38,7 +38,25 @@ class CallTimeout(RattleError, TimeoutError):
     """The call exceeded its time budget."""
 
 
-def execute(program, words, timeout, *, rattle=True):
+PANIC_STATUS = 86
+
+
+def panic_record(manifest, name):
+    message = manifest["panic_guards"][name]
+    return f'rattle-py:panic-v1:{manifest["id"]}:{name}:{message}\n'.encode("ascii")
+
+
+def _failed(status, out, err, *, rattle, panic):
+    reason = err[:2048].decode("utf-8", "replace").strip()
+    if rattle and status == -signal.SIGILL:
+        raise RattlePanic(reason or "SIGILL at the Rattle panic boundary")
+    if (not rattle and panic is not None and status == PANIC_STATUS
+            and not out and bytes(err) == panic[0]):
+        raise RattlePanic(panic[1])
+    raise RattleCrash(f"program returned {status} {reason}".rstrip())
+
+
+def execute(program, words, timeout, *, rattle=True, panic=None):
     if not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or not 0 < timeout <= 86400:
         raise ValueError("timeout must be positive and at most one day")
     with selectors.DefaultSelector() as streams, subprocess.Popen(
@@ -71,10 +89,7 @@ def execute(program, words, timeout, *, rattle=True):
                 raise CallTimeout(f"call exceeded {timeout} seconds") from exc
             raise
     if status:
-        reason = err[:2048].decode("utf-8", "replace").strip()
-        if rattle and status == -signal.SIGILL:
-            raise RattlePanic(reason or "SIGILL at the Rattle panic boundary")
-        raise RattleCrash(f"program returned {status} {reason}".rstrip())
+        _failed(status, out, err, rattle=rattle, panic=panic)
     return bytes(out)
 
 
@@ -100,7 +115,7 @@ def decode(raw, kind):
     raise ProtocolError(f"expected one {kind} line")
 
 
-def binding(module, program, name, params, result, timeout, *, rattle=True):
+def binding(module, program, name, params, result, timeout, *, rattle=True, panic=None):
     signature = inspect.Signature(
         [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=TYPES[kind])
          for key, kind in params], return_annotation=TYPES[result])
@@ -108,7 +123,8 @@ def binding(module, program, name, params, result, timeout, *, rattle=True):
     def invoke(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
         words = [name, *(scalar(bound.arguments[key], kind) for key, kind in params)]
-        return decode(execute(program, words, timeout, rattle=rattle), result)
+        guard = panic if words[1:] == ["0"] else None
+        return decode(execute(program, words, timeout, rattle=rattle, panic=guard), result)
 
     invoke.__name__ = invoke.__qualname__ = name
     invoke.__module__ = module
@@ -125,5 +141,9 @@ def populate(namespace, program, manifest, timeout):
     if execute(program, ["--rattle-api"], timeout, rattle=rattle) != (manifest["id"] + "\n").encode():
         raise ProtocolError("program and source signatures do not match")
     for name, (params, result) in manifest["functions"].items():
-        namespace[name] = binding(namespace["__name__"], program, name, params, result, timeout, rattle=rattle)
+        panic = None
+        if not rattle and name in manifest.get("panic_guards", {}):
+            panic = panic_record(manifest, name), manifest["panic_guards"][name]
+        namespace[name] = binding(namespace["__name__"], program, name, params, result,
+                                  timeout, rattle=rattle, panic=panic)
     namespace["__all__"] = list(manifest["functions"])

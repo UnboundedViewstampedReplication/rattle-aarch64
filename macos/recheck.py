@@ -29,7 +29,7 @@ def checks(offline):
     yield "I10 I13", ("macos/python/test_python.py SignatureTests.test_offline_pip_source_installation "
                       "FixtureTests.test_crash_timeout_panic_and_recovery")
     yield "I01 I02 I03 I05", "macos/ffi/llvm/test_llvm_ffi.py"
-    yield "I11 I14", "macos/python/test_llvm_bridge.py"
+    yield "I11 I12 I14", "macos/python/test_llvm_bridge.py"
     yield "I04 I06 I07 I08 I09", "macos/ffi/test.py"
 
 

@@ -137,7 +137,7 @@ def _read(source, *, llvm=False):
         raise SignatureError("expected a single .rt module")
     _identifier(path.stem)
     raw = path.read_bytes()
-    if llvm and len(raw) > 32768:
+    if llvm and (len(raw) > 32768 or not raw.isascii()):
         raise SignatureError("LLVM mode accepts at most 32 KiB of ASCII source")
     functions = _exports(raw.decode("utf-8"))
     if llvm:

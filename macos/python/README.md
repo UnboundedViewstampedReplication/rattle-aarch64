@@ -17,7 +17,7 @@ python3 -m venv .venv
 python3 -m pip install --no-index --no-deps --no-build-isolation ./macos/python
 ```
 
-For source compilation, install [this checkout's native bootstrap](../bootstrap/README.md)
+For the default compiler path, install [this checkout's native bootstrap](../bootstrap/README.md)
 and Apple's command line tools. Set the paths before starting Python.
 
 ```sh
@@ -25,7 +25,75 @@ export RATTLE_PY_NATIVE="$HOME/rattle-native"
 export RATTLE_PY_DRIVER="$PWD/macos/bootstrap/build.py"
 ```
 
-## Load source
+## Use LLVM directly for u32 functions
+
+For [bitops.rt](bitops.rt) the explicit LLVM path works with Python 3.9+
+and Apple's command line tools on Apple Silicon macOS 15 or later. It
+needs neither a Rattle bootstrap installation nor rustc. Install the
+bridge from the checkout as above so the tool wheel includes the
+[shared expression translator](../llvm/README.md).
+
+```sh
+python3 -m rattle_py check macos/python/bitops.rt --llvm
+python3 -m rattle_py wheel macos/python/bitops.rt --llvm -o dist
+```
+
+`check` validates the supported signatures and bodies, compiles a native
+module and probes its interface. Use the same mode explicitly from Python.
+
+```python
+import rattle_py
+
+with rattle_py.imports("macos/python", llvm=True):
+    import bitops
+
+assert bitops.advance(total=4294967295) == 0
+assert bitops.fold(value=65538) == 3
+try:
+    bitops.require_nonzero(0)
+except rattle_py.RattlePanic as error:
+    assert str(error) == "expected nonzero"
+assert bitops.require_nonzero(37) == 37
+```
+
+`rattle_py.load(path, llvm=True)` builds a fresh module. The LLVM option
+cannot be combined with a prelinked executable or explicit compiler paths.
+It ignores the bootstrap environment variables and never falls back to
+another compiler. Modules expose `__rattle_backend__ == "llvm-u32"`.
+
+The input starts with `#![dialect(Rust)]` and contains one or more
+`pub fn name(arg: u32) -> u32` definitions. Use one named argument and
+an explicit result. Expressions use wrapping add, subtract and multiply,
+bitwise operators, bounded literal shifts, immutable local bindings and
+an optional final conditional. Functions cannot call each other. The
+shared expression limits apply, including 32 KiB of ASCII and 512 tokens
+across this module. The adapter compiles function bodies into LLVM IR,
+then Clang optimizes them at O3. A small C adapter implements the scalar
+process protocol. This mode checks only this syntax and these types.
+It does no general Rattle semantic analysis or proof checking.
+
+One optional guard may appear at the beginning of each body. For an
+argument called `value`, its exact form is
+`if value == 0u32 { panic!("expected nonzero"); }`. Use a fixed message
+of 1 to 96 ASCII characters starting with a letter or digit and containing
+only letters, digits, spaces, underscores, dots or hyphens. The native
+branch runs in the child. Only a zero argument to that function, exit 86,
+empty stdout and the expected source, function and message record on
+stderr produce `RattlePanic`. Other failures, including SIGILL in this mode,
+produce `RattleCrash`. Arbitrary panics and formatted messages are unsupported.
+
+Install the resulting independent module on another compatible Mac.
+It contains the prelinked program and its Python runtime. It needs no
+toolchain, bridge or checkout on that machine.
+
+```sh
+python3 -m pip install --no-index --no-deps dist/bitops-*.whl
+python3 -c 'import bitops; print(bitops.distance(23))'
+```
+
+Catch `bitops.runtime.RattlePanic` when using the installed wheel.
+
+## Load source through the bootstrap
 
 [scoreops.rt](scoreops.rt) is a complete example. Use a single UTF-8 file
 named for the module. Include a `pub fn` for each export and specify its
@@ -121,13 +189,15 @@ For a standalone package, import exceptions from `scoreops.runtime`.
 ## Verify
 
 ```sh
-python3 -B macos/python/test_python.py -v
+python3 -B -m unittest discover -s macos/python -v
 ```
 
 The tests install into disposable directories with pip. A C compiler builds
 a native protocol fixture. On Apple Silicon the test installs its wheel and
 runs it with no site packages and an empty tool search path. With Rust
 installed, a separate test checks the generated wrapper logic using a Rust
-entry point. Only the test gated on `RATTLE_PY_NATIVE` compiles the original
-Rattle module and tests its wheel. It also accepts `RATTLE_LIVE_NATIVE` for
+entry point. The LLVM tests compile the four `bitops.rt` functions, check the
+guard's exit status and message, install the wheel and verify a successful
+call after a panic with no tooling available. Only the test gated on
+`RATTLE_PY_NATIVE` builds `scoreops.rt` with the native bootstrap. It also accepts `RATTLE_LIVE_NATIVE` for
 a shared bootstrap installation.

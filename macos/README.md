@@ -1,9 +1,13 @@
 # Rattle ARM64 on Apple Silicon
 
-This independent preview builds a program with this fork's ARM64 Linux compiler.
-Apple's tools then assemble and sign it. The program runs on a Mac without
-Docker. The compiler still needs Linux. The runtime implements a subset of
-the Linux interface using Darwin calls. **No proof covers a Mac executable.**
+Start locally with the [live score keeper](live/README.md#start-locally-without-a-compiler-bootstrap),
+[Python module](python/README.md) or [C and Rust example](ffi/llvm/README.md).
+Their direct LLVM compiler supports a small unsigned integer subset of the
+Rust dialect. Use the bootstrap or cross compiler for general programs.
+
+The cross compiler runs on ARM64 Linux. Apple's tools then assemble and sign
+the program for a Mac. The runtime implements a subset of the Linux interface
+using Darwin calls. **No proof covers a Mac executable.**
 Use trusted sources, compilers and images only.
 
 [Build the experimental bootstrap compiler](bootstrap/README.md) to try the
@@ -62,6 +66,7 @@ python3 -B macos/test_cross.py
 python3 -B macos/test_compare.py
 python3 rattle/compiler/backend/aarch64/macos/test-runtime.py
 python3 macos/status.py
+python3 macos/status.py --open
 ```
 
 [Acceptance checks](coverage.tsv) cover both implemented and planned features.
@@ -181,6 +186,12 @@ return codes, timings and digests. A missing test or detected skip fails its
 group. Browser and publication checks are separate. See the [WebAssembly
 workflow](../.github/workflows/wasm.yml) and the [published
 walkthrough](walkthrough/README.md). The ledger is never updated automatically.
+Use `python3 macos/status.py --json` for every criterion with its evidence
+or null. Add `--require-complete` to return a nonzero exit code when any
+criterion is outstanding. The checker rejects duplicate, malformed and
+unknown evidence rows. Each result applies to the implementation and scope
+in its row. In particular, LLVM subset tests do not imply a successful
+general compiler bootstrap.
 
 ## Native experiments
 
