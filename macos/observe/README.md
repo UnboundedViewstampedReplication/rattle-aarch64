@@ -96,3 +96,20 @@ times, and the unfenced additions lost updates. The controls of the two message 
 showed it, so those ordered rows are no evidence of ordering here.
 
 This is a test on hardware and no proof. A zero means that the run didn't see it.
+
+## explain
+
+Which generator compiled each function of an optimized program, and why one didn't. This check
+builds [explain.rt](explain.rt) with Quick and with O3, gives every linked function its generator
+and the first reason of each fallback from the compiler's notes, and links and runs the Mac
+program. Quick leaves `app::wide`, which has a variable over 1 MiB, to the baseline generator, and
+O3 compiles it. A note on a function that isn't linked is refused. The names come from the Linux
+file of the same build, whose code is the Mac file's but for its system calls, and the check
+compares the two.
+
+```sh
+python3 -B macos/observe/run.py explain --kit PREFIX
+```
+
+It needs a kit with `rattle-host`. Limits: the choice is what the compiler reports, not something
+read from the instructions. A function that was inlined everywhere has no symbol and no row.
