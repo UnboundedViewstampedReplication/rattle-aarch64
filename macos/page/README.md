@@ -32,6 +32,24 @@ from two crates, the release build, and the page.
 
 Marks are made by these macros only. Code that builds elements another way has none.
 
+## From an address in a running program
+
+`resolve.py record PREFIX PROJECT.crates RECORD` keeps the program it builds,
+the ELF image of the same sources, their MIR and their text. `resolve.py attach
+RECORD` starts that program in probe mode ([loaded/](loaded) shows how a program
+offers it), takes its load address from `vmmap` and answers addresses: the
+function, its MIR and its declaration, each line with where it came from. It
+first compares the whole function in memory with the recorded bytes and refuses
+other code. After an edit it shows the recorded revision and says so.
+
+`python3 -B macos/page/test_resolve.py` (needs Node) runs this and the refusal
+of another build of the same program.
+
+The MIR and source are per function, not per instruction: the compiler writes no
+line data, so the declaration is found by name, at the crate root only. Library
+functions, and functions whose system calls the Mac linker rewrote, are not
+resolved. The program reads its own memory for the check, so this trusts it.
+
 Limits: one owner and trusted programs only. The token is in the URL, so anyone
 who can read this user's screen or browser history during the run has it. Other
 processes of the same user can read the database. The build is unproved.
