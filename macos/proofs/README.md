@@ -26,6 +26,15 @@ vendor directory, use `(cd antt && cargo vendor --locked --versioned-dirs "$CACH
 on the preparation host, copy the directory intact, then pass `--vendor "$CACHE"`
 to the installer. Keep it outside the checkout.
 
+The [Mac proof workflow](../../.github/workflows/mac-proof.yml) provides
+a second route to the dependency cache. Its Linux job compares the vendored
+package names, versions and digests with the same Cargo.lock, checks a
+frozen build and uploads only the vendored sources and checksums for five days.
+Use a trusted run matching the checkout. Compare your archive's SHA-256
+with the value printed by its Linux job before extracting it. Pass the
+extracted `vendor` directory to the installer. The native job repeats
+the build on macOS and checks the Boolean contract examples separately.
+
 The installer runs a small independent AnTT control. Copying one bit preserves
 its value. Replacing the implementation with a constant must produce
 an index or type mismatch at `Copy.post`. Both checks must finish before publication.

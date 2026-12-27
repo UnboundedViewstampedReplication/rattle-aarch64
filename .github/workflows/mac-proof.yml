@@ -14,22 +14,31 @@ permissions:
 
 jobs:
   checker:
-    runs-on: macos-15
+    needs: linux-control
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: checker-inputs-${{ github.sha }}
+          path: ${{ runner.temp }}/checker-inputs
       - name: Build the locked native checker and reject a false claim
+        env:
+          CHECKSUM: ${{ needs.linux-control.outputs.checksum }}
         run: |
           set -eu
           sw_vers
           test "$(uname -m)" = arm64
           export CARGO_BUILD_JOBS=2
           rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt
-          (cd antt && cargo fetch --locked)
+          inputs="$RUNNER_TEMP/checker-inputs"
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          (cd "$inputs" && echo "$CHECKSUM  vendor.tar.gz" | shasum -a 256 -c - && tar -xzf vendor.tar.gz)
           export RATTLE_CORE="$RUNNER_TEMP/antt-core"
-          python3 -B macos/proofs/install.py "$RATTLE_CORE"
+          python3 -B macos/proofs/install.py "$RATTLE_CORE" --vendor "$inputs/vendor"
           python3 -B macos/proofs/test_proofs.py -v
           python3 -B macos/contracts/test_contracts.py -v
           python3 -B macos/contracts/test_build_llvm.py -v
@@ -47,6 +56,8 @@ jobs:
 
   linux-control:
     runs-on: ubuntu-24.04-arm
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -78,3 +89,37 @@ jobs:
           (cd antt && cargo build --locked --release -p antt-core --config profile.release.lto=false --config profile.release.codegen-units=16 --target-dir "$RUNNER_TEMP/kernel")
           python3 -B macos/contracts/linux_control.py "$RUNNER_TEMP/kernel/release/antt-core"
           git diff --exit-code -- antt/Cargo.lock
+
+      - name: Archive the locked crate sources and verify a frozen build
+        id: pack
+        working-directory: antt
+        run: |
+          set -eu
+          cargo vendor --locked --versioned-dirs "$RUNNER_TEMP/vendor"
+          python3 -B - "$RUNNER_TEMP/vendor" <<'PYCODE'
+          import json, pathlib, sys, tomllib
+          src = pathlib.Path(sys.argv[1])
+          locked = tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"]
+          want = {f"{p['name']}-{p['version']}": p["checksum"] for p in locked if "source" in p}
+          got = {p.name: json.loads((p/".cargo-checksum.json").read_text())["package"] for p in src.iterdir()}
+          if not want or want != got or any(p.is_symlink() for p in src.rglob("*")):
+              raise SystemExit("unexpected vendor contents")
+          print(f"Matched {len(got)} source packages against Cargo.lock")
+          PYCODE
+          cargo --config 'source.crates-io.replace-with="vendored-sources"' \
+            --config "source.vendored-sources.directory=\"$RUNNER_TEMP/vendor\"" \
+            build --frozen --release -p antt-core --config profile.release.lto=false \
+            --config profile.release.codegen-units=16 --target-dir "$RUNNER_TEMP/frozen"
+          python3 -B ../macos/contracts/linux_control.py "$RUNNER_TEMP/frozen/release/antt-core"
+          cd "$RUNNER_TEMP"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 -cf - vendor | gzip -n >vendor.tar.gz
+          sha256sum vendor.tar.gz | tee SHA256SUMS
+          echo "checksum=$(cut -d' ' -f1 SHA256SUMS)" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: checker-inputs-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vendor.tar.gz
+            ${{ runner.temp }}/SHA256SUMS
+          retention-days: 5
+          if-no-files-found: error
