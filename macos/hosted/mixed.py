@@ -20,7 +20,6 @@ import cross
 import macho
 import mir_replay
 import validate
-import writer
 
 EXAMPLE = Path(__file__).resolve().parent / "mixed-example"
 SOURCES = {"helper": "helper.rs", "left": "caller.rs", "right": "caller.rs", "app": "app.rs"}
@@ -38,7 +37,7 @@ EDITS = {"generic": ("^ 0x51", "^ 0x52", True),
 # The edits after which an old caller still links. An O3 caller records a version
 # of the bodies that it was given: all of them, or only the exported ones.
 STILL_LINKS = {"baseline": {"generic", "inline", "private"}, "o3": set(), "o3-exports": {"private"}}
-# The compiler puts a Mac program's system call stubs after its code, in the same segment.
+# What a compiler older than the separate stub section says when the stubs don't fit.
 NO_ROOM = "error: no room for the stubs after the code"
 
 
@@ -140,12 +139,13 @@ class Compiler:
         return program
 
     def mac_image(self, step, name, elf, args):
-        """The compiler's Mac assembly. If the stubs don't fit, writer.py's has them in their own section."""
+        """The compiler's Mac assembly, the same as this checkout's macos.rt writes. An older compiler
+        refuses a program whose stubs don't fit, and then only the checkout's writer is used."""
         image, spare = self.work / (name + ".s"), self.work / (name + ".writer.s")
         subprocess.run([self.work / "translator", elf, spare], check=True, timeout=120)
         result = self.call(step, "app", image, "--unproved", "--target", "aarch64-macos", *args)
         if result.returncode == 1 and result.stderr.strip().splitlines()[-1:] == [NO_ROOM]:
-            self.writers[name] = "writer.py"
+            self.writers[name] = "checkout macos.rt, older compiler refused"
             return spare
         require(not result.returncode and not result.stdout and image.is_file(),
                 f"{step} of {image.name} exited {result.returncode}: {result.stderr[:4096]}")
@@ -207,7 +207,7 @@ def check(path, library, destination, extra=()):
         work = Path(tmp).resolve() / "outputs"
         work.mkdir()
         with contextlib.chdir(work):
-            writer_source = writer.translator(mir_replay)
+            writer_source = mir_replay.translator(Path("."))
         report = matrix(Compiler(path, work), library, seeds)
         require(identity == llvm.digest(path), "the compiler changed during the comparison")
         report.update(macos=platform.mac_ver()[0], compiler_sha256=identity, writer_source_sha256=writer_source,

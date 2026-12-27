@@ -71,20 +71,19 @@ with macOS 27.3, using the published 0.3.0 hosted compiler and its library
 sources. All 17 programs matched rustc on the 17 inputs and all 22 refusals
 gave the expected reason. The merged and separate baseline ELF files were
 identical. The merged and separate O3 files differed and gave the same results.
-One program, a baseline application with both callers at O3, needed `writer.py`.
+One program, a baseline application with both callers at O3, has stubs that
+don't fit after its code. The published compiler refuses it, so its image
+comes from the checkout's `macos.rt`.
 
 The [workflow](../../.github/workflows/mac-mixed.yml) repeats the check on a
 hosted macOS 26 runner. It has no result yet, since no runner was available.
 
 ## Limits
 
-* The compiler's Mac writer puts the system call stubs between the code and the
-  next segment, and refuses a program whose code ends too close to it with `no
-  room for the stubs after the code`. This depends on the size of the code, not
-  on the mix of objects. For such a program only, the check uses
-  [writer.py](writer.py), which gives the stubs their own section. The report
-  names the writer of each program. For all others the two writers have to
-  agree byte for byte.
+* Compilers published up to 0.3.2 refuse a program whose system call stubs
+  don't fit after its code, with `no room for the stubs after the code`. For
+  such a program only, the check takes the image of the checkout's `macos.rt`,
+  and the report says so. For all others the two have to agree byte for byte.
 * Exported bodies hold the absolute path of their source. The same source in
   another folder counts as another version.
 * The inputs and the example are finite. No theorem covers these programs. Quick

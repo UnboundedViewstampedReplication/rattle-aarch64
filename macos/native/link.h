@@ -105,7 +105,13 @@ static byte *link_image(Guest g, size_t *length) {
     size_t template_size = (uintptr_t)runtime_end - (uintptr_t)runtime_start;
     size_t data_file = up(g.rw.file ? g.rw.file : 1, PAGE_BYTES);
     size_t data_mem = up(g.rw.mem ? g.rw.mem : 1, PAGE_BYTES);
-    size_t payload = g.rw.addr + data_file;
+    // All stubs follow the code, or all of them go to a segment before the guest.
+    size_t span = g.rw.addr - g.rx.addr;
+    size_t need = stub_bytes(g);
+    bool apart = need > span - g.code_size;
+    size_t front = apart ? up(need, PAGE_BYTES) : 0;
+    size_t extra = apart ? sizeof(Segment) + sizeof(MachSection) : 0;
+    size_t payload = front + g.rw.addr + data_file;
     size_t cap = template_size + payload;
     byte *out = calloc(1, cap + signature_size(cap));
     if (!out) err(1, "allocate image");
@@ -138,7 +144,7 @@ static byte *link_image(Guest g, size_t *length) {
         ro->maxprot != 1 || rx->maxprot != 5 || rw->maxprot != 3 ||
         !(ro->fileoff < rx->fileoff && rx->fileoff < rw->fileoff && rw->fileoff < edit->fileoff) ||
         edit->fileoff + edit->filesize != template_size ||
-        sizeof(*h) + h->sizeofcmds + sizeof(DataCommand) > first)
+        sizeof(*h) + h->sizeofcmds + sizeof(DataCommand) + extra > first)
         errx(1, "incompatible embedded runtime");
     uint64_t base = ro->vmaddr, start = ro->fileoff;
     size_t new_edit = start + payload;
@@ -146,19 +152,37 @@ static byte *link_image(Guest g, size_t *length) {
     memset(out + start, 0, cap - start);
     memcpy(out + new_edit, runtime_start + edit->fileoff, edit->filesize);
     Metadata *m = (void *)(out + meta->offset);
-    m->entry = g.entry;
-    size_t code = emit(g, out + start, base, meta->addr + m->gate, meta->addr + m->key);
-    size_t span = g.rw.addr - g.rx.addr;
-    map_segment(ro, base, start, g.rx.addr, g.rx.addr, g.ro.file);
-    map_segment(rx, base + g.rx.addr, start + g.rx.addr, span, span, code);
-    map_segment(rw, base + g.rw.addr, start + g.rw.addr, data_mem, data_file, g.rw.file);
+    m->entry = front + g.entry;
+    // `region` is where the runtime looks for the image, `moved` where the guest starts.
+    uint64_t moved = base + front;
+    byte *guest = out + start + front;
+    byte *stubs = apart ? out + start : guest + g.rx.addr + g.code_size;
+    uint64_t place = apart ? base : moved + g.rx.addr + g.code_size;
+    emit(g, guest, moved, stubs, place, meta->addr + m->gate, meta->addr + m->key);
+    size_t code = g.code_size + (apart ? 0 : need);
+    map_segment(ro, moved, start + front, g.rx.addr, g.rx.addr, g.ro.file);
+    map_segment(rx, moved + g.rx.addr, start + front + g.rx.addr, span, span, code);
+    map_segment(rw, moved + g.rw.addr, start + front + g.rw.addr, data_mem, data_file, g.rw.file);
     edit->fileoff = new_edit;
-    edit->vmaddr = base + g.rw.addr + data_mem;
+    edit->vmaddr = moved + g.rw.addr + data_mem;
     size_t signed_bytes = up(new_edit + edit->filesize, 16);
     size_t sigbytes = signature_size(signed_bytes);
     *length = signed_bytes + sigbytes;
     edit->filesize = *length - new_edit;
     edit->vmsize = up(edit->filesize, PAGE_BYTES);
+    if (apart) {
+        byte *at = (byte *)ro, *end = (byte *)lc;
+        memmove(at + extra, at, (size_t)(end - at));
+        memset(at, 0, extra);
+        Segment *added = (void *)at;
+        *added = (Segment){LC_SEGMENT_64, (uint32_t)extra, "__RSTUBS", base, front, start, front, 5, 5, 1, 0};
+        *(MachSection *)(added + 1) = (MachSection){"__text", "__RSTUBS", base, need, (uint32_t)start, 2,
+            0, 0, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, 0, 0, 0};
+        h->ncmds++;
+        h->sizeofcmds += extra;
+        lc = (void *)(end + extra);
+        if (uuid > at) uuid += extra;
+    }
     DataCommand *sig = (void *)lc;
     *sig = (DataCommand){LC_CODE_SIGNATURE, sizeof(*sig), signed_bytes, sigbytes};
     h->ncmds++;

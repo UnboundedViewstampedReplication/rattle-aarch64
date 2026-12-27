@@ -1,33 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep hosted ARM64 syscall stubs executable when the guest code fills its page."""
+"""Check where the system call stubs of a linked hosted program ended up."""
 from pathlib import Path
-import subprocess
-
-# The regular writer reserves the tail of __RTEXT. The hosted link also
-# has an executable host segment, so only overflow needs a separate section.
-ORIGINAL = '''    if execute.address.wrapping_add(code_bytes).wrapping_add(stubs) > write.address {
-        return Err(String::from("error: no room for the stubs after the code"));
-    }
-    put_stubs(&mut out, sites);'''
-HOSTED = r'''    let available = write.address.checked_sub(execute.address)
-        .and_then(|span| span.checked_sub(code_bytes))
-        .ok_or("error: overlapping code and write segments")?;
-    if stubs > available {
-        out.push_str(".section __TEXT,__rat_stubs,regular,pure_instructions\n.p2align 2\n");
-    }
-    put_stubs(&mut out, sites);'''
-
 
 def translator(mir_replay):
-    """Build the same checked writer with a hosted-only overflow section."""
-    module = mir_replay.translator(Path("."))
-    source = Path("macos.rs")
-    text = source.read_text()
-    if text.count(ORIGINAL) != 1:
-        raise ValueError("unrecognized macOS stub placement code")
-    source.write_text(text.replace(ORIGINAL, HOSTED))
-    subprocess.run(["rustc", "-O", source, "-o", "translator"], timeout=180, check=True)
-    return module
+    """Build the checkout's macos.rt, which puts stubs that don't fit in their own section."""
+    return mir_replay.translator(Path("."))
 
 
 def verify(archive, image, fixed, jumps, output):

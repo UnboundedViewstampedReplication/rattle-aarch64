@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Standalone .rt build driver. Its only child before --run is the kit's own
+// Standalone .rt build driver, and the linker for a trusted compiler image. Its only child before --run is the kit's own
 // native Rattle compiler. Keep stdin untouched for the resulting program.
 #include "link.h"
 #include <errno.h>
@@ -87,20 +87,13 @@ static void compile(char **args) {
         errx(1, "bootstrap %s failed (status %d)", args[1], WEXITSTATUS(status));
 }
 
-static void build(const char *src, const char *out) {
-    const char *ext = strrchr(src, '.');
-    if (!ext || strcmp(ext, ".rt")) errx(1, "expected one standalone .rt input");
+static void fresh(const char *out) {
     struct stat s;
     if (!*out || !lstat(out, &s) || errno != ENOENT) errx(1, "choose a new output file");
-    char path[PATH_MAX], bin[PATH_MAX];
-    uint32_t n = sizeof(path);
-    if (_NSGetExecutablePath(path, &n) || !realpath(path, bin))
-        errx(1, "cannot locate installed driver");
-    *strrchr(bin, '/') = 0;
-    char *compiler = join(bin, "rattle-bootstrap");
-    char *lib = join(bin, "../lib");
-    if (access(compiler, X_OK)) err(1, "%s", compiler);
+}
 
+// A private directory next to the output, so that publishing is one hard link.
+static void begin(const char *out) {
     char *dir = strdup(out);
     if (!dir) err(1, "path");
     char *slash = strrchr(dir, '/');
@@ -112,6 +105,35 @@ static void build(const char *src, const char *out) {
         cleanup();
         errx(1, "cannot register cleanup");
     }
+}
+
+static void finish(const char *image_path, const char *out) {
+    size_t size;
+    byte *elf = read_file(image_path, &size);
+    Guest guest = parse(elf, size);
+    byte *image = link_image(guest, &size);
+    free(elf);
+    char *program = join(work, names[3]);
+    write_file(program, image, size, 0755);
+    free(image);
+    // Publish a finished executable on the same filesystem without overwriting.
+    if (link(program, out)) err(1, "publish %s", out);
+    cleanup();
+}
+
+static void build(const char *src, const char *out) {
+    const char *ext = strrchr(src, '.');
+    if (!ext || strcmp(ext, ".rt")) errx(1, "expected one standalone .rt input");
+    fresh(out);
+    char path[PATH_MAX], bin[PATH_MAX];
+    uint32_t n = sizeof(path);
+    if (_NSGetExecutablePath(path, &n) || !realpath(path, bin))
+        errx(1, "cannot locate installed driver");
+    *strrchr(bin, '/') = 0;
+    char *compiler = join(bin, "rattle-bootstrap");
+    char *lib = join(bin, "../lib");
+    if (access(compiler, X_OK)) err(1, "%s", compiler);
+    begin(out);
     size_t size;
     byte *source = read_file(src, &size);
     write_file(join(work, names[0]), source, size, 0600);
@@ -131,22 +153,21 @@ static void build(const char *src, const char *out) {
         join(lib, "std.object"), "app.object", NULL
     });
 
-    byte *elf = read_file(join(work, names[2]), &size);
-    Guest guest = parse(elf, size);
-    byte *image = link_image(guest, &size);
-    free(elf);
-    char *program = join(work, names[3]);
-    write_file(program, image, size, 0755);
-    free(image);
-    // Publish a finished executable on the same filesystem without overwriting.
-    if (link(program, out)) err(1, "publish %s", out);
-    cleanup();
+    finish(join(work, names[2]), out);
 }
 
 int main(int argc, char **argv) {
-    const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]";
+    const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]\n"
+        "       rattle-native --image IMAGE.elf -o OUTPUT";
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts(usage);
+        return 0;
+    }
+    // Link an image that a compiler's `link --unproved` or `build --unproved` wrote.
+    if (argc == 5 && !strcmp(argv[1], "--image") && !strcmp(argv[3], "-o")) {
+        fresh(argv[4]);
+        begin(argv[4]);
+        finish(argv[2], argv[4]);
         return 0;
     }
     if (argc < 4 || strcmp(argv[2], "-o") ||

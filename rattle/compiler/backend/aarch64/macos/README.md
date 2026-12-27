@@ -12,6 +12,8 @@ branches to stubs. The gaps between functions can contain recipe data with
 the same bit pattern, so those bytes must stay intact. The translator relies
 on complete function symbols in address order from this linker. `gate.s` keeps the registers as Linux does, and `shim.c` answers the calls with
 `libSystem`'s. The code generators, the linker and the output for Linux and x86-64 are as they were.
+The stubs follow the code, or all of them go to the section `__TEXT,__rat_stubs` if they don't fit before the
+variables.
 
 **No theorem covers the Mac file.** The final theorem speaks of a Linux executable and a Linux process.
 Trusted: `macos.rt`, `shim.c`, `gate.s`, Apple's assembler, linker and ad-hoc signature, dyld, `libSystem`, XNU,

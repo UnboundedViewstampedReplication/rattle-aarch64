@@ -108,13 +108,18 @@ static uint32_t adrp(uint64_t pc, uint64_t target) {
     return 0x90000011u | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5);
 }
 
-// Preserve code-section data between actual function symbols. Only issue a
-// branch at a function's svc instruction, exactly as the assembly backend does.
-static size_t emit(Guest g, byte *dst, uint64_t base, uint64_t gate, uint64_t key) {
-    memcpy(dst, g.bytes + g.ro.off, g.ro.file);
-    memcpy(dst + g.rx.addr, g.bytes + g.rx.off, g.code_size);
-    memcpy(dst + g.rw.addr, g.bytes + g.rw.off, g.rw.file);
-    uint64_t cursor = g.rx.addr, end = cursor + g.code_size, stub = end;
+static bool is_call(const Guest *g, uint64_t at) {
+    uint32_t word;
+    memcpy(&word, g->bytes + g->rx.off + (at - g->rx.addr), 4);
+    return (word & 0xffe0001fu) == 0xd4000001u;
+}
+
+enum { STUB_BYTES = 40 };
+
+// Check the function symbols and count the bytes of stubs that their calls need.
+static size_t stub_bytes(Guest g) {
+    uint64_t cursor = g.rx.addr, end = cursor + g.code_size;
+    size_t need = 0;
     bool entry = false;
     for (size_t i = 0; i < g.count; i++) {
         Symbol s = g.symbols[i];
@@ -124,11 +129,28 @@ static size_t emit(Guest g, byte *dst, uint64_t base, uint64_t gate, uint64_t ke
             errx(1, "invalid guest function range");
         entry |= g.entry == s.addr;
         cursor = s.addr + s.size;
-        for (uint64_t at = s.addr; at < cursor; at += 4) {
-            uint32_t word;
-            memcpy(&word, dst + at, 4);
-            if ((word & 0xffe0001fu) != 0xd4000001u) continue;
-            uint64_t pc = base + stub, back = base + at + 4;
+        for (uint64_t at = s.addr; at < cursor; at += 4)
+            need += is_call(&g, at) ? STUB_BYTES : 0;
+    }
+    if (!entry) errx(1, "missing guest entry function");
+    return need;
+}
+
+// Preserve code-section data between actual function symbols. Only issue a
+// branch at a function's svc instruction, exactly as the assembly backend does.
+// dst is the guest at address base. The stubs go to `out`, at address `place`.
+static void emit(Guest g, byte *dst, uint64_t base, byte *out, uint64_t place,
+                 uint64_t gate, uint64_t key) {
+    memcpy(dst, g.bytes + g.ro.off, g.ro.file);
+    memcpy(dst + g.rx.addr, g.bytes + g.rx.off, g.code_size);
+    memcpy(dst + g.rw.addr, g.bytes + g.rw.off, g.rw.file);
+    size_t stub = 0;
+    for (size_t i = 0; i < g.count; i++) {
+        Symbol s = g.symbols[i];
+        if ((s.info & 15) != 2) continue;
+        for (uint64_t at = s.addr; at < s.addr + s.size; at += 4) {
+            if (!is_call(&g, at)) continue;
+            uint64_t pc = place + stub, back = base + at + 4;
             const uint32_t code[] = {
                 0xd53bd070, 0x927df210,       // mrs x16, TPIDRRO_EL0 and clear low bits
                 adrp(pc + 8, key), 0xf9400231u | (((key & 4095) >> 3) << 10),
@@ -136,13 +158,11 @@ static size_t emit(Guest g, byte *dst, uint64_t base, uint64_t gate, uint64_t ke
                 adrp(pc + 24, back), 0x91000231u | ((back & 4095) << 10),
                 0xf9004e11, branch(pc + 36, gate) // save return PC at +152, enter gate
             };
-            if (sizeof(code) > g.rw.addr - stub) errx(1, "no room for gate stubs");
-            word = branch(at, stub);
+            _Static_assert(sizeof(code) == STUB_BYTES, "stub size");
+            uint32_t word = branch(base + at, pc);
             memcpy(dst + at, &word, 4);
-            memcpy(dst + stub, code, sizeof(code));
+            memcpy(out + stub, code, sizeof(code));
             stub += sizeof(code);
         }
     }
-    if (!entry) errx(1, "missing guest entry function");
-    return stub - g.rx.addr;
 }

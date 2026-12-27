@@ -100,11 +100,10 @@ When Cargo runs separately, both static archive digests are recorded.
 Unlinked archive metadata is outside the equality check.
 
 The hosted link preserves the guest distances and uses a Rust build of
-the checkout's `macos.rt` assembly routine. [writer.py](writer.py) changes
-only where system call stubs go if the executable segment has insufficient
-trailing space. Overflow uses the executable host section
-`__TEXT,__rat_stubs`. The regular Rattle source and its ID stay unchanged.
-The verifier checks every guest text byte against the ELF, allowing only
+the checkout's `macos.rt` assembly routine. If the executable segment has
+too little space after the code, it puts the stubs in the executable host
+section `__TEXT,__rat_stubs`.
+The [verifier](writer.py) checks every guest text byte against the ELF, allowing only
 direct branches at identified system calls. It checks each stub's return
 address, the import entry and jump forms, data contents, segment distances
 and protections. The default table has 141 AnTT imports and eight libc

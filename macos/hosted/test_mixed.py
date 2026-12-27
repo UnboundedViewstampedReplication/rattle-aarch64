@@ -42,7 +42,7 @@ class Controls(unittest.TestCase):
             self.compiler("exit 0\n").run("object", "app", self.root / "absent")
 
     def test_mac_writers(self):
-        """Only the known size limit leads to the second writer, and the two have to agree."""
+        """Only the older size limit leaves the compiler out, and the two have to agree."""
         def image(script):
             for old in self.root.glob("app.*s"):
                 old.unlink()
@@ -54,7 +54,7 @@ class Controls(unittest.TestCase):
 
         self.assertEqual(image("echo image > app.s\n"), ("app.s", "compiler"))
         self.assertEqual(image(f"echo elf > app.s; echo '{mixed.NO_ROOM}' >&2; exit 1\n"),
-                         ("app.writer.s", "writer.py"))
+                         ("app.writer.s", "checkout macos.rt, older compiler refused"))
         for script, reason in (("echo other > app.s\n", "disagree"), ("exit 0\n", "exited 0"),
                                ("echo other >&2; exit 1\n", "exited 1"),
                                (f"echo '{mixed.NO_ROOM}' >&2; echo other >&2; exit 1\n", "exited 1")):

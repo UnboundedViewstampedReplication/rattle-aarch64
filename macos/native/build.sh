@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 export MACOSX_DEPLOYMENT_TARGET=26.0
 # All native fixups precede the guest. Keep ordinary dyld opcodes and space
 # for a new LC_CODE_SIGNATURE. The runtime itself is a build input only.
-xcrun clang -arch arm64 -O1 -Wl,-no_adhoc_codesign,-no_fixup_chains,-headerpad,0x100,-x \
+xcrun clang -arch arm64 -O1 -Wl,-no_adhoc_codesign,-no_fixup_chains,-headerpad,0x200,-x \
     -Wl,-segprot,__RRO,r,r,-segprot,__RTEXT,rx,rx,-segprot,__RDATA,rw,rw \
     "$runtime/shim.c" "$runtime/gate.s" "$src/runtime.s" -o "$tmp/runtime"
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror \

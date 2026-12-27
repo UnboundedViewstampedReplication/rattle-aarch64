@@ -19,7 +19,28 @@ The compiler is the only program the driver invokes before an optional run.
 There is no Python, shell, SDK, external assembler, external linker or
 external code signing command in a user build.
 
+## Stubs near a segment boundary
+
+Each system call gets a stub of 40 bytes. All stubs follow the code if they end
+before the writable segment. Otherwise all of them go to an executable segment
+of their own, `__RSTUBS` here and the section `__TEXT,__rat_stubs` in the
+assembly of [macos.rt](../../rattle/compiler/cli/src/macos.rt).
+
+```sh
+python3 -B macos/native/boundary.py "$PREFIX"
+```
+
+This builds both writers from the checkout with the kit's compiler, then makes,
+verifies and runs programs whose code ends 0 to 96 bytes before the boundary,
+and two that need more than a page of stubs. Code that reaches into the
+variables is refused. Add `--writer-source OLD.rt` to see an older writer
+refuse. The guests are built by the script, not compiled from Rattle, and no
+theorem covers them.
+
 ## Linker scope
+
+`rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
+`link --unproved` or `build --unproved` wrote, at any optimization level.
 
 The compiler emits its own AArch64 position-independent image using
 `link --unproved`. The native linker reads that private intermediate, copies
@@ -35,7 +56,7 @@ or notarization is involved.
 This path supports the kit's Rattle layout only. A source or intermediate
 can be at most 64 MiB, the initialized guest must fit in 64 MiB and the
 guest including static data must occupy less than 1 GiB. Unsupported image
-layouts and insufficient space for system call stubs fail before publication.
+layouts and code that reaches into the writable segment fail before publication.
 The output filesystem must support hard links. For nearby modules,
 `.crates` projects or alternate backends use the corresponding project
 builder. No theorem covers this translation, runtime or final executable.
