@@ -57,3 +57,16 @@ All 13 fallbacks are Quick's, for operations on vectors, most in the hash tables
 one, and it costs: that workload takes Quick about six times O3's instructions. So O3's figures
 involve no fallback, while Quick's maps measure mostly the baseline. The code sizes include the
 linked standard library.
+
+## Seeds and sizes
+
+```sh
+python3 -B macos/bench/workloads/run.py seeds --kit PREFIX --runs 5
+```
+
+Sorting, a histogram of skewed keys and an exact sum of floating point numbers, over three sizes
+and three seeds, each given when the program runs. Each also runs with its input generation
+alone, and the difference is the work. [seeds-m2.txt](seeds-m2.txt) gives CPU cycles with the
+least and most of five runs. A row whose runs spread over more than a quarter of their median is
+marked: 62 of 135 were, mostly the small sizes, under this load. Small differences between
+builds, and any work figure near zero, say nothing. The largest sizes are the ones to read.
