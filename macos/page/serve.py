@@ -33,16 +33,17 @@ JOURNAL = 10000  # steps kept for replay
 class App:
     """The live database of macos/live.py plus the watcher that fills it."""
 
-    def __init__(self, source, database, native, timeout=5, tick=None):
+    def __init__(self, source, database, native, timeout=5, tick=None, confine=False):
         self.source, self.database, self.timeout = Path(source).resolve(), Path(database), timeout
         self.tick, self.paused, self.lock = tick, False, threading.Lock()
+        self.confine = confine
         self.native, self.problem, self.stop = str(native), None, threading.Event()
 
     def arguments(self, mode, **extra):
         values = dict(db=self.database, session="main", editor=None, mode=mode,
                       timeout=self.timeout, show_state=False, source=self.source, llvm=False,
                       native=self.native, image=None, compiler=None, library=None, cache=None,
-                      build_timeout=600)
+                      build_timeout=600, confine=self.confine)
         values.update(extra)
         return argparse.Namespace(**values)
 
@@ -97,7 +98,7 @@ class App:
                                       ((programs or {}).get(version, version),))[0][0]
             if before != state:
                 raise ValueError(f"step {number} does not follow the one before it")
-            state = live.transition(code, state, [action], self.timeout)
+            state = live.transition(code, state, [action], self.timeout, live.confined(self.database))
             if state != after:
                 raise ValueError(f"step {number} ({action}, version {version}) gave another state")
         return len(rows)
@@ -148,7 +149,8 @@ class App:
         """The active version, its state and the view it draws of that state."""
         status = live.operate(self.arguments("status", show_state=True))
         code = self.program(status["version"])
-        view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout))
+        view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout,
+                                          live.confined(self.database)))
         return {"version": status["version"], "source": status["source"],
                 "state": status["state"], "view": view, "problem": self.problem,
                 "timed": self.tick is not None, "paused": self.paused}
@@ -252,9 +254,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "no such page"})
 
 
-def start(source, database, native, port=0, tick=None):
+def start(source, database, native, port=0, tick=None, confine=False):
     """Serve in background threads. Return the server, whose app watches the source."""
-    app = App(source, database, native, tick=tick)
+    app = App(source, database, native, tick=tick, confine=confine)
     server = Server(app, port)
     threading.Thread(target=app.watch, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -276,9 +278,10 @@ def main():
     parser.add_argument("--db", type=Path, help="default .rattle-live.sqlite beside the source")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--tick", type=live.seconds, help='send the "tick" action every TICK seconds')
+    parser.add_argument("--confine", action="store_true", help="run the program in a sandbox")
     args = parser.parse_args()
     database = args.db or args.source.parent / ".rattle-live.sqlite"
-    server = start(args.source, database, args.native, args.port, args.tick)
+    server = start(args.source, database, args.native, args.port, args.tick, args.confine)
     print(server.url, flush=True)
     try:
         while True:

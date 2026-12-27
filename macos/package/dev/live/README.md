@@ -43,6 +43,22 @@ window on an existing live session without starting a watcher. For a CLI
 only session, run `rattle-live watch --installed main.rt` and send actions
 from the same directory using `rattle-live send win`.
 
+## Confine each version
+
+Add `--confine` to the first command on a database, as in
+`rattle-live --confine build --installed main.rt`, `macos/live.py --confine` or
+`macos/page/serve.py --confine`. From then on every action, migration, trial and
+undo of every session in that database runs under `sandbox-exec` with the
+deny-by-default [profile](../../../trials/restrict.sb), with an empty
+environment: no network, no private files, no file writes, no child processes.
+State still goes in and out through standard input and output. If the policy
+can't be applied, nothing runs. The build itself is not confined, and neither
+is a watcher or a page server.
+
+`RATTLE_PREFIX=/path/to/rattle python3 -B macos/test_confine.py` checks a
+program that tries all four, against the same program unconfined. It is a test
+of one profile on one system version, and `sandbox-exec` is deprecated by Apple.
+
 ## How the buttons find their source
 
 The app associates each button with its matching branch by convention.

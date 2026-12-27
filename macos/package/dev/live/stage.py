@@ -7,7 +7,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOLS = ("rattle-live", "rattle-trace")
 FILES = (
-    "macos/live.py", "macos/compare.py", "macos/live/main.rt", "macos/live/step.rt",
+    "macos/live.py", "macos/compare.py", "macos/trials/trial.py", "macos/trials/restrict.sb", "macos/live/main.rt", "macos/live/step.rt",
     "macos/live/step.c", "macos/live/step.py", "macos/llvm/lower.py",
     "macos/trace/rat_trace.py", "macos/trace/sources.py", "macos/trace/score.c",
     "macos/trace/observe.h", "macos/validate.py", "macos/macho.py", "macos/cross.py",

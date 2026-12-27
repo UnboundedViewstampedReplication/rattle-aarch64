@@ -24,12 +24,12 @@ class Result(NamedTuple):
     stderr: bytes
 
 
-def run(label, command, data, timeout, executable=None):
+def run(label, command, data, timeout, executable=None, cwd=None, env=None):
     """Bound output while draining both pipes. Stop the process group on failure."""
     with tempfile.TemporaryFile() as source, selectors.DefaultSelector() as events:
         source.write(data)
         source.seek(0)
-        with subprocess.Popen(command, executable=executable, stdin=source,
+        with subprocess.Popen(command, executable=executable, stdin=source, cwd=cwd, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as proc:
             try:

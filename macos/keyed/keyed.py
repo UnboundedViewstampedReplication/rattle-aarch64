@@ -53,10 +53,14 @@ class Turns:
 class Keyed:
     """Use one of these per database: the order of requests is kept in memory."""
 
-    def __init__(self, database, timeout=5, effects=False):
+    def __init__(self, database, timeout=5, effects=False, confine=False):
         self.database, self.timeout, self.effects = Path(database), timeout, effects
         self.keys, self.guard, self.sending = {}, threading.Lock(), threading.Lock()
         self.database.touch(mode=0o600, exist_ok=True)
+        self.confine = live.confined(self.database) or confine
+        if confine:
+            with self.transaction() as db:
+                db.execute("INSERT OR IGNORE INTO policy VALUES ('confine')")
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS versions "
                        "(id INTEGER PRIMARY KEY AUTOINCREMENT, program BLOB NOT NULL)")
@@ -118,8 +122,8 @@ class Keyed:
             version, program = self.current()
             old, state, sequence = self.stored(key)
             if old != version:
-                state = live.transition(program, state, ["migrate"], self.timeout)
-            state = live.transition(program, state, [action, *words], self.timeout)
+                state = live.transition(program, state, ["migrate"], self.timeout, self.confine)
+            state = live.transition(program, state, [action, *words], self.timeout, self.confine)
             state, effects = self.split(state)
             with self.transaction() as db:
                 # Another process that wrote this key meanwhile must not be overwritten.
@@ -147,8 +151,8 @@ class Keyed:
         """What another executable would do with this key. Writes and sends nothing."""
         _, state, _ = self.stored(key)
         code = Path(program).read_bytes()
-        state = live.transition(code, state, ["migrate"], self.timeout)
-        return self.split(live.transition(code, state, [action, *words], self.timeout))
+        state = live.transition(code, state, ["migrate"], self.timeout, self.confine)
+        return self.split(live.transition(code, state, [action, *words], self.timeout, self.confine))
 
     def journal(self):
         with self.transaction() as db:

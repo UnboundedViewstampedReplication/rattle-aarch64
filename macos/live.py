@@ -41,8 +41,10 @@ import time
 
 if __package__:
     from .compare import run
+    from .trials import trial as sandbox
 else:
     from compare import run
+    from trials import trial as sandbox
 
 HERE = Path(__file__).resolve().parent
 ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
@@ -57,13 +59,20 @@ def event(name, **details):
     print(encode({"event": name, **details}), flush=True)
 
 
-def transition(code, state, words, timeout):
+def transition(code, state, words, timeout, confine=False):
+    if confine:
+        sandbox.probe()  # Raises rather than run without the policy.
     with tempfile.TemporaryDirectory(prefix="rattle-action-") as work:
-        executable = Path(work) / "app"
+        # The policy names the real path, and /var is a link to /private/var.
+        executable = Path(work).resolve() / "app"
         executable.write_bytes(code)
         executable.chmod(0o700)
-        result = run("action", ["app", *words], (state + "\n").encode(),
-                     timeout, str(executable))
+        data = (state + "\n").encode()
+        if confine:
+            result = run("action", sandbox.invocation(str(executable), list(words)), data,
+                         timeout, cwd="/", env={})
+        else:
+            result = run("action", ["app", *words], data, timeout, str(executable))
     if result.status:
         raise ValueError(f"action failed with status {result.status}")
     try:
@@ -74,6 +83,13 @@ def transition(code, state, words, timeout):
     if len(next_state) > 1024 * 1024:
         raise ValueError("state exceeds 1 MiB")
     return next_state
+
+
+def confined(database):
+    """Whether this database's programs may only run in the sandbox."""
+    with closing(sqlite3.connect(str(database), timeout=30)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS policy (name TEXT PRIMARY KEY)")
+        return db.execute("SELECT 1 FROM policy WHERE name='confine'").fetchone() is not None
 
 
 def identifier(name):
@@ -93,6 +109,7 @@ def setup(db):
         program BLOB, state TEXT, digest TEXT, PRIMARY KEY(session,editor))""")
     db.execute("""CREATE TABLE IF NOT EXISTS history (
         id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, stamp INTEGER, record TEXT)""")
+    db.execute("CREATE TABLE IF NOT EXISTS policy (name TEXT PRIMARY KEY)")
 
 
 def activate(db, session, code, state, digest):
@@ -119,6 +136,11 @@ def operate(args, code=None, digest=None):
         args.db.touch(mode=0o600, exist_ok=True)
     with closing(sqlite3.connect(str(args.db), timeout=30)) as db, db:
         setup(db)
+        # Once asked for, confinement stays with the database: every later
+        # action, migration, undo and trial of every session runs confined.
+        if getattr(args, "confine", False):
+            db.execute("INSERT OR IGNORE INTO policy VALUES ('confine')")
+        confine = db.execute("SELECT 1 FROM policy WHERE name='confine'").fetchone() is not None
         rows = db.execute("SELECT id,state,digest FROM versions WHERE session=? "
                           "ORDER BY id DESC LIMIT 2", (session,)).fetchall()
         current, state, source = rows[0] if rows else (None, "null", None)
@@ -160,7 +182,7 @@ def operate(args, code=None, digest=None):
                 return dict(result, state=json.loads(state))
             return dict(result, event="status")
         if code is not None:
-            migrated = transition(code, state, ["migrate"], args.timeout)
+            migrated = transition(code, state, ["migrate"], args.timeout, confine)
             if editor:
                 ticket = secrets.token_hex(12)
                 db.execute("INSERT OR REPLACE INTO proposals VALUES (?,?,?,?,?,?,?,?)",
@@ -193,8 +215,8 @@ def operate(args, code=None, digest=None):
             # Approval will recheck both the version and the saved state.
             db.commit()
             with ThreadPoolExecutor(max_workers=2) as pool:
-                a = pool.submit(transition, active, state, words, args.timeout)
-                b = pool.submit(transition, candidate, other, words, args.timeout)
+                a = pool.submit(transition, active, state, words, args.timeout, confine)
+                b = pool.submit(transition, candidate, other, words, args.timeout, confine)
                 # Compare normalized JSON, including distinctions such as true vs 1.
                 match = a.result() == b.result()
             return record("trial", match=match, identical_input=state == other, **detail)
@@ -212,12 +234,12 @@ def operate(args, code=None, digest=None):
             db.execute("DELETE FROM versions WHERE id=?", (current,))
             previous, _, digest = rows[1]
             # An unsuccessful reverse migration also rolls back the deletion.
-            migrated = transition(program(previous), state, ["migrate"], args.timeout)
+            migrated = transition(program(previous), state, ["migrate"], args.timeout, confine)
             db.execute("UPDATE versions SET state=? WHERE id=?", (migrated, previous))
             return record("undone", previous=current, version=previous, source=digest)
         if args.mode != "send" or args.action == "migrate":
             raise ValueError("expected an application action")
-        state = transition(program(current), state, [args.action, *args.words], args.timeout)
+        state = transition(program(current), state, [args.action, *args.words], args.timeout, confine)
         db.execute("UPDATE versions SET state=? WHERE id=?", (state, current))
         return record("applied")
 
@@ -341,6 +363,8 @@ def main():
     parser.add_argument("--db", type=Path, default=Path(".rattle-live.sqlite"),
                         help="trusted local SQLite file (default .rattle-live.sqlite)")
     parser.add_argument("--timeout", type=seconds, default=5, help="seconds per action (default 5)")
+    parser.add_argument("--confine", action="store_true",
+                        help="run this database's programs in the sandbox of trials/restrict.sb from now on")
     parser.add_argument("--session", default="main", type=identifier, help="independent state and version history")
     parser.add_argument("--editor", type=identifier, help="stage builds and restrict operations to this editor")
     sub = parser.add_subparsers(dest="mode", required=True)

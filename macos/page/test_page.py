@@ -56,7 +56,7 @@ class Page(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.work, True)
         self.source = self.work / "main.rt"
         shutil.copyfile(HERE / "app/main.rt", self.source)
-        self.server = serve.start(self.source, self.work / "state.sqlite", PREFIX)
+        self.server = serve.start(self.source, self.work / "state.sqlite", PREFIX, confine=True)
         self.addCleanup(serve.stop, self.server)
         self.browser = Browser()
         self.addCleanup(self.browser.close)
