@@ -42,6 +42,35 @@ def checksum(path):
     return h.hexdigest()
 
 
+WORKER_SHA = checksum(__file__)
+TOOL_KEYS = ("compiler_sha256", "bazel_sha256", "rules_sha256", "module_sha256",
+             "bazel_tree_sha256", "worker_sha256", "paths_sha256")
+
+
+def toolchain(tree, bazel):
+    """Fingerprint the selected Linux worker inputs before reusing a result."""
+    if platform.system() != "Linux":
+        raise ValueError("the full Rattle proof compiler requires Linux")
+    compiler = tree / "build/rattle"
+    rules = tree / "bazel/proofs.bzl"
+    module = tree / "MODULE.bazel"
+    if not (compiler.is_file() and os.access(compiler, os.X_OK) and rules.is_file()
+            and (tree / "bazel/rules.bzl").is_file() and module.is_file()):
+        raise ValueError("full checkout and build/rattle required")
+    if not bazel or not Path(bazel).is_file() or not os.access(bazel, os.X_OK):
+        raise ValueError("installed Bazel executable required")
+    if checksum(__file__) != WORKER_SHA:
+        raise ValueError("proof worker changed, restart it")
+    files = [(str(p.relative_to(tree)), checksum(p))
+             for p in sorted((tree / "bazel").rglob("*")) if p.is_file()]
+    paths = [str(tree.resolve()), str(Path(bazel).resolve())]
+    return {"compiler_sha256": checksum(compiler), "bazel_sha256": checksum(bazel),
+            "rules_sha256": checksum(rules), "module_sha256": checksum(module),
+            "bazel_tree_sha256": hashlib.sha256(json.dumps(files).encode()).hexdigest(),
+            "worker_sha256": WORKER_SHA,
+            "paths_sha256": hashlib.sha256(json.dumps(paths).encode()).hexdigest()}
+
+
 def inputs(source):
     if source.is_symlink():
         raise ValueError("use regular input files")
@@ -108,7 +137,39 @@ def queue(source, store):
     return job
 
 
-def status(source, store):
+def verified_record(job, record, tools=None):
+    """A stored action and tool digests are necessary even for historical display."""
+    graph = job / "actions.json"
+    if (record.get("job") != job.name or record.get("state") != "verdict-build-completed"
+            or record.get("worker_sha256") != WORKER_SHA
+            or any(not re.fullmatch("[0-9a-f]{64}", str(record.get(k))) for k in TOOL_KEYS)
+            or (tools is not None and any(record.get(k) != tools[k] for k in TOOL_KEYS))
+            or graph.is_symlink() or not graph.is_file()):
+        return False
+    data = graph.read_bytes()
+    return (hashlib.sha256(data).hexdigest() == record.get("action_graph_sha256")
+            and verdict_action(json.loads(data)))
+
+
+def previous(job, tree, bazel):
+    """Return a cache hit only for the current toolchain and exact source job."""
+    path = job / "status.json"
+    if not path.exists():
+        return None
+    record = json.loads(path.read_text())
+    if record.get("state") != "verdict-build-completed":
+        return None
+    try:
+        tools = toolchain(tree, bazel)
+    except (ValueError, OSError) as exc:
+        # Keep a Linux result in a shared store if a Mac queues the same files.
+        return {"job": job.name, "state": "pending", "reason": str(exc)}
+    if verified_record(job, record, tools):
+        return dict(record, cache_reused=True)
+    return None
+
+
+def status(source, store, tree=None, bazel=None):
     job = store / key(source)
     path = job / "status.json"
     if not path.exists():
@@ -123,6 +184,15 @@ def status(source, store):
                 record = json.loads(path.read_text())
                 if record["state"] == "running":
                     return {"job": job.name, "state": "pending", "reason": "worker interrupted, retry"}
+    if record["state"] == "verdict-build-completed":
+        try:
+            tools = toolchain(tree, bazel) if tree is not None else None
+        except (ValueError, OSError) as exc:
+            return {"job": job.name, "state": "pending", "reason": str(exc)}
+        if not verified_record(job, record, tools):
+            return {"job": job.name, "state": "pending",
+                    "reason": "stale toolchain or damaged verdict record, retry"}
+        record["toolchain_checked"] = tools is not None
     return record
 
 
@@ -170,21 +240,14 @@ def worker(job, tree, bazel, timeout):
             return {"job": job.name, "state": "running"}
         if key(job / "input") != job.name:
             return update(job, "refused", reason="damaged snapshot")
-        status_file = job / "status.json"
-        if status_file.exists():
-            saved = json.loads(status_file.read_text())
-            if saved.get("job") == job.name and saved.get("state") == "verdict-build-completed":
-                return saved
-        compiler = tree / "build/rattle"
-        if platform.system() != "Linux":
-            return update(job, "pending", reason="the full Rattle proof compiler requires Linux")
-        if not (compiler.is_file() and os.access(compiler, os.X_OK) and
-                (tree / "bazel/proofs.bzl").is_file() and (tree / "MODULE.bazel").is_file()):
-            return update(job, "pending", reason="full checkout and build/rattle required")
-        if not bazel or not Path(bazel).is_file() or not os.access(bazel, os.X_OK):
-            return update(job, "pending", reason="installed Bazel executable required")
-        evidence = {"compiler_sha256": checksum(compiler), "bazel_sha256": checksum(bazel),
-                    "rules_sha256": checksum(tree / "bazel/proofs.bzl")}
+        saved = previous(job, tree, bazel)
+        if saved is not None:
+            return saved
+        try:
+            tools = toolchain(tree, bazel)
+        except (ValueError, OSError) as exc:
+            return update(job, "pending", reason=str(exc))
+        evidence = tools.copy()
         update(job, "running", **evidence)
         end = time.monotonic() + timeout
         try:
@@ -210,9 +273,8 @@ def worker(job, tree, bazel, timeout):
                 if code:
                     return update(job, "build-failed", exit_status=code, **evidence)
                 if (key(workspace) != job.name or key(job / "input") != job.name
-                        or checksum(compiler) != evidence["compiler_sha256"]
-                        or checksum(tree / "bazel/proofs.bzl") != evidence["rules_sha256"]
-                        or checksum(bazel) != evidence["bazel_sha256"]):
+                        or toolchain(tree, bazel) != tools
+                        or checksum(graph) != evidence["action_graph_sha256"]):
                     raise ValueError("inputs changed during proof build")
                 return update(job, "verdict-build-completed", **evidence)
         except subprocess.TimeoutExpired:
@@ -226,7 +288,7 @@ def main():
     parser.add_argument("command", choices=["start", "status", "worker"])
     parser.add_argument("source", help=".rt, project directory, or for worker a queued job ID")
     parser.add_argument("--store", required=True, type=Path, help="trusted private job directory")
-    parser.add_argument("--tree", type=Path, default=Path(__file__).resolve().parents[2] / "rattle",
+    parser.add_argument("--tree", type=Path,
                         help="full Linux rattle/ checkout with build/rattle")
     parser.add_argument("--bazel", type=Path, help="installed Bazel binary with cached dependencies")
     parser.add_argument("--timeout", type=int, default=3600)
@@ -234,28 +296,29 @@ def main():
     store = args.store.resolve()
     if not 0 < args.timeout <= 86400:
         parser.error("timeout must be in (0, 86400]")
-    if args.command == "status":
-        return status(Path(args.source), store)
     # A Bazelisk wrapper can download Bazel before the --nofetch flag takes
     # effect. Only invoke an explicitly selected local Bazel binary.
     bazel = args.bazel.resolve() if args.bazel else None
+    tree = (args.tree or Path(__file__).resolve().parents[2] / "rattle").resolve()
+    if args.command == "status":
+        selected = tree if args.tree or bazel else None
+        return status(Path(args.source), store, selected, bazel)
     if args.command == "worker":
         if not re.fullmatch("[0-9a-f]{64}", args.source):
             parser.error("worker requires a job ID")
-        return worker(store / args.source, args.tree.resolve(), bazel, args.timeout)
+        return worker(store / args.source, tree, bazel, args.timeout)
     job = queue(Path(args.source), store)
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "worker", job.name,
-           "--store", str(store), "--tree", str(args.tree.resolve()), "--timeout", str(args.timeout)]
+           "--store", str(store), "--tree", str(tree), "--timeout", str(args.timeout)]
     if bazel:
         cmd.extend(["--bazel", str(bazel)])
-    # Keep one worker per content key. Launching another identical job must
-    # never convert a completed proof build to an unavailable-tool status.
+    # Check before launching and again inside the detached worker.
     with lock(job) as held:
         if not held:
             return {"job": job.name, "state": "running"}
-        record = job / "status.json"
-        if record.exists() and json.loads(record.read_text()).get("state") == "verdict-build-completed":
-            return json.loads(record.read_text())
+        saved = previous(job, tree, bazel)
+        if saved is not None:
+            return saved
         result = update(job, "pending", reason="queued")
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)

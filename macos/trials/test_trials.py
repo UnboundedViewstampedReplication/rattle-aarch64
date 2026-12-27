@@ -17,6 +17,18 @@ import proof
 import trial
 
 HERE = Path(__file__).resolve().parent
+REQUIRE_SANDBOX = False
+
+
+def sandbox_prerequisites(required):
+    try:
+        trial.probe()
+        if not shutil.which("xcrun"):
+            raise trial.Unavailable("requires Xcode command line tools")
+    except trial.Unavailable as error:
+        if required:
+            raise AssertionError(str(error)) from error
+        raise unittest.SkipTest(str(error)) from error
 
 
 class TempCase(unittest.TestCase):
@@ -95,6 +107,72 @@ class ProofTests(TempCase):
         action["targetId"] = 9
         self.assertFalse(proof.verdict_action(graph))
 
+    def tool_files(self):
+        tree = self.root / "compiler"
+        bazel = self.root / "bazel"
+        for name in ("MODULE.bazel", "bazel/proofs.bzl", "bazel/rules.bzl",
+                     "bazel/other.bzl", "build/rattle"):
+            file = tree / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("test input")
+        for file in (tree / "build/rattle", bazel):
+            file.write_text("#!/bin/sh\nexit 17\n")
+            file.chmod(0o700)
+        return tree, bazel
+
+    def stale_record(self, tree, bazel):
+        # A deliberately incomplete record exercises refusal only. Nothing here
+        # can produce proof evidence or run a successful Bazel process.
+        job = proof.queue(self.source, self.store)
+        graph = job / "actions.json"
+        graph.write_text("{}")
+        proof.update(job, "verdict-build-completed", **proof.toolchain(tree, bazel),
+                     action_graph_sha256=proof.checksum(graph))
+        return job
+
+    @patch.object(proof.platform, "system", return_value="Linux")
+    def test_changed_toolchain_rejected(self, _system):
+        tree, bazel = self.tool_files()
+        for path in (tree / "build/rattle", bazel, tree / "bazel/proofs.bzl",
+                     tree / "bazel/rules.bzl", tree / "bazel/other.bzl", tree / "MODULE.bazel"):
+            with self.subTest(path=path):
+                job = self.stale_record(tree, bazel)
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                # A changed fingerprint must invalidate before parsing the graph.
+                with patch.object(proof, "verdict_action", side_effect=AssertionError):
+                    self.assertIsNone(proof.previous(job, tree, bazel))
+                    status = proof.status(self.source, self.store, tree, bazel)
+                    self.assertEqual(status["state"], "pending")
+                    result = proof.worker(job, tree, bazel, 10)
+                    self.assertEqual(result["state"], "pending")
+                    self.assertIn("analysis unavailable", result["reason"])
+                path.write_bytes(original)
+
+    @patch.object(proof.platform, "system", return_value="Linux")
+    def test_start_rechecks_and_damaged_action_is_refused(self, _system):
+        tree, bazel = self.tool_files()
+        job = self.stale_record(tree, bazel)
+        self.assertIsNone(proof.previous(job, tree, bazel))
+        (job / "actions.json").write_text("tampered")
+        self.assertEqual(proof.status(self.source, self.store)["state"], "pending")
+        argv = ["proof.py", "start", str(self.source), "--store", str(self.store),
+                "--tree", str(tree), "--bazel", str(bazel)]
+        with patch.object(sys, "argv", argv), patch.object(proof.subprocess, "Popen") as launch:
+            result = proof.main()
+            self.assertEqual(result["state"], "pending")
+            launch.assert_called_once()
+
+    @patch.object(proof.platform, "system", return_value="Linux")
+    def test_missing_tool_cannot_reuse_or_overwrite(self, _system):
+        tree, bazel = self.tool_files()
+        job = self.stale_record(tree, bazel)
+        saved = (job / "status.json").read_bytes()
+        bazel.unlink()
+        self.assertEqual(proof.worker(job, tree, bazel, 10)["state"], "pending")
+        self.assertEqual(proof.status(self.source, self.store, tree, bazel)["state"], "pending")
+        self.assertEqual((job / "status.json").read_bytes(), saved)
+
     @unittest.skipUnless(platform.system() == "Linux" and os.getenv("RATTLE_PROOF_TREE")
                          and os.getenv("RATTLE_BAZEL"), "requires a real Linux proof installation")
     def test_real_verdict(self):
@@ -103,6 +181,11 @@ class ProofTests(TempCase):
                               Path(os.environ["RATTLE_BAZEL"]).resolve(), 3600)
         self.assertEqual(answer["state"], "verdict-build-completed", answer)
         self.assertIn("action_graph_sha256", answer)
+        tree = Path(os.environ["RATTLE_PROOF_TREE"]).resolve()
+        bazel = Path(os.environ["RATTLE_BAZEL"]).resolve()
+        self.assertTrue(proof.worker(job, tree, bazel, 3600)["cache_reused"])
+        self.assertTrue(proof.status(self.source, self.store, tree, bazel)["toolchain_checked"])
+        self.assertFalse(proof.status(self.source, self.store)["toolchain_checked"])
 
 
 class TrialTests(TempCase):
@@ -126,7 +209,7 @@ class TrialTests(TempCase):
     def test_probe_status(self):
         cmd = [sys.executable, "-B", str(HERE / "trial.py"), "--probe"]
         result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
-        self.assertIn(result.returncode, (0, 2))
+        self.assertIn(result.returncode, (0,) if REQUIRE_SANDBOX else (0, 2))
         expected = "unavailable" if result.returncode else "probe"
         self.assertEqual(json.loads(result.stdout)["event"], expected)
 
@@ -146,13 +229,22 @@ class TrialTests(TempCase):
                        (program, '{"points":9,"name":"private-marker"}'))
         db.close()
 
+    def test_strict_sandbox_cannot_skip(self):
+        with patch.object(trial, "probe", side_effect=trial.Unavailable("probe failed")):
+            with self.assertRaisesRegex(AssertionError, "probe failed"):
+                sandbox_prerequisites(True)
+            with self.assertRaises(unittest.SkipTest):
+                sandbox_prerequisites(False)
+        with patch.object(trial, "probe"), patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(AssertionError, "requires Xcode"):
+                sandbox_prerequisites(True)
+            with self.assertRaises(unittest.SkipTest):
+                sandbox_prerequisites(False)
+
+    sandbox_exercised = False
+
     def test_native_sandbox(self):
-        try:
-            trial.probe()
-        except trial.Unavailable as err:
-            self.skipTest(str(err))
-        if not shutil.which("xcrun"):
-            self.skipTest("requires Xcode command line tools")
+        sandbox_prerequisites(REQUIRE_SANDBOX)
         # A local fixture checks denial by opening only our own temporary
         # canary file. No system data, network endpoint or external action.
         fixture = r"""
@@ -183,13 +275,15 @@ int main(int argc, char **argv) {
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(json.loads(result.stdout), {"event":"sandboxed-trial","version":1,"match":True})
         self.assertEqual(result.stderr, "")
+        TrialTests.sandbox_exercised = True
 
 
 if __name__ == "__main__":
     if "--require-sandbox" in sys.argv:
         sys.argv.remove("--require-sandbox")
-        try:
-            trial.probe()
-        except trial.Unavailable as error:
-            sys.exit(str(error))
-    unittest.main()
+        REQUIRE_SANDBOX = True
+    suite = unittest.main(exit=False)
+    if not suite.result.wasSuccessful():
+        sys.exit(1)
+    if REQUIRE_SANDBOX and not TrialTests.sandbox_exercised:
+        sys.exit("required sandbox denial test did not run")

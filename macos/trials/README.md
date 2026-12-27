@@ -80,7 +80,11 @@ python3 -B macos/trials/proof.py worker "$JOB" --store "$STORE" \
 
 Use a full trusted Linux [compiler checkout](../../rattle/README.md)
 including `build/rattle`, its cached dependencies and the local Bazel binary
-matching `.bazelversion`. The two options also work with `start` on Linux.
+matching `.bazelversion`. The two options also work with `start` and
+`status` on Linux. Supply both to `status` to validate a stored result
+against those tools. Without them, status displays a historical result
+marked `toolchain_checked: false`. A Mac can read a shared Linux result
+this way without claiming a local toolchain check.
 No network transfer is performed by the queue. Use a store with reliable
 file locks and atomic rename, or transfer an idle job directory between
 machines through a trusted channel. The snapshot and logs contain source
@@ -96,12 +100,16 @@ build of this configured target. It does not assert a fresh proof replay,
 establish the provenance of a live candidate, or prove a Mac executable.
 
 The job ID covers the application files, generated rule template and build
-flags. The worker records digests of the compiler, Bazel, proof rule and
-action graph. The rest of the checkout, transitive toolchain and caches are
-trusted. A completed record is reused for identical application inputs.
-Use a new store after a toolchain change. Missing tools or unavailable
-analysis leave a pending result. A build failure, refused action or timeout
-cannot produce a successful verdict record.
+flags. The worker checks the selected compiler, Bazel executable, checkout
+and Bazel paths, MODULE.bazel, files in the bazel directory and the worker
+script. A completed record is reused only when these fingerprints match
+and the stored action graph still has the recorded digest and a qualifying
+verdict action. Reuse returns `cache_reused: true`. Changed or damaged
+inputs require a new build. The rest of the checkout, transitive toolchain
+and external caches remain trusted. Use a new store after changing those.
+Missing tools or unavailable analysis return a pending result. A worker
+without its tools preserves existing historical evidence. A failed build,
+refused action or timeout cannot produce a successful verdict record.
 
 ## Tests
 
@@ -110,7 +118,8 @@ python3 -B macos/trials/test_trials.py -v
 python3 -B macos/trials/test_trials.py --require-sandbox -v
 ```
 
-The second command requires a host that allows the sandbox. The native check
+The second command fails if the sandbox or Xcode tools are unavailable,
+or if a test filter prevents the actual denial check from running. The native check
 compiles a local C fixture, attempts to read only a temporary test file and
 checks the data projection. It performs no network request. On Linux set
 `RATTLE_PROOF_TREE` and `RATTLE_BAZEL` to exercise the real verdict build.
