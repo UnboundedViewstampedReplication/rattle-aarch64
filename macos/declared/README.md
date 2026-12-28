@@ -34,8 +34,24 @@ finds in each program the adapter of each declared function, from the branch to 
 compares every word with the listing in [words.py](words.py), written from what the adapter README
 says of a call to C: mixed widths and Booleans included. It reports the first word that differs, and
 changes one word of each adapter to show it. Of the two branches in an adapter only the instruction is
-compared, as their distances are the link's. There is no checked Mac build of a program with C
-functions yet, so only the ordinary one can be given to it. It is a test, not a proof.
+compared, as their distances are the link's. It is a test, not a proof.
+
+## With a verdict
+
+```sh
+python3 -B macos/declared/verdict.py KIT [--cache DIR]
+```
+
+`KIT` has the hosted compiler built from this checkout. `rattle verdict --target aarch64-macos --axiom PATH`
+checks the program of [assuming](assuming/src/main.rt) with the contracts of its C functions taken as axioms,
+prints that the verdict is conditional and names them, and writes the Mac assembly of the same build, which
+is linked as usual. The check also tries a false contract, which the verdict takes and the program
+disproves when it runs, a body that is wrong under its own contracts and a second thread, and compares
+the adapters of this program and the ordinary one.
+
+The verdict says that the program's MIR keeps `main`'s contract if those contracts hold. No theorem
+says that the Mac program does what the MIR says: the adapters, the assembly, the link and the C side are
+not covered. Without `--axiom`, a Mac verdict is refused.
 
 ## What a build admits
 

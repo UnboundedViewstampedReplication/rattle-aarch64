@@ -142,7 +142,8 @@ def schedule(units, jobs, check):
 
 
 def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None,
-           executable=None, library=False, level="baseline", strict=False, notes=None, jobs=None):
+           executable=None, library=False, level="baseline", strict=False, notes=None, jobs=None,
+           assuming=None):
     # A library has no program: each of its crates is checked, and no verdict makes a MIR.
     # Without a cache directory every step runs. The verdict is never cached.
     # With `executable`, a second run of the same verdict writes the compiler's
@@ -240,6 +241,14 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
             cache.publish()
             cache.summary()
         return None
+    # With `assuming`, the program declares C functions and its verdict takes their contracts as
+    # axioms: the options name them and say what to link with. It writes `assuming.out`.
+    if assuming is not None:
+        step("verdict", main, "assuming.out", *options, *assuming, *linked)
+        if cache is not None:
+            cache.publish()
+            cache.summary()
+        return work / "assuming.out"
     step("verdict", main, "program.mir", *options, "--mir", *linked)
     path = work / "program.mir"
     if path.is_symlink() or not path.is_file():

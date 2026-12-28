@@ -8,15 +8,18 @@
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
-use cli::arguments::Arguments;
-use cli::steps::{image_error, link_error};
+use cli::arguments::{Arguments, Level};
+use cli::steps::{self, image_error, link_error};
 use cli::{disk, messages};
-use codegen::Unlinked;
+use backend::Built;
+use foreign::Role;
+use mir::{AllStatements, Intrinsic, Rvalue, Statement};
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
-use object::{Definition, Object, Rope};
+use object::{Code, Contents, Declaration, Definition, Object, Rope};
 use pool::Pool;
 use prover::ConditionalVerdict;
+use std::collections::HashMap;
 
 #[never_panics]
 #[unconfined]
@@ -28,15 +31,25 @@ pub fn write_executable(
     pool: &Pool,
 ) -> Result<(), String> {
     axioms::check(&arguments.axioms, verdict.imports())?;
-    let bytes = executable(arguments, verdict, pool)?;
+    let bytes = if arguments.is_macos {
+        mac_executable(arguments, verdict, pool)?
+    } else {
+        executable(arguments, verdict, pool)?
+    };
     ids.with_own()?;
 
     // No executable is left without its list.
     let list = axioms::list(verdict.imports(), logic_axioms);
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
-    if let Err(message) = disk::write_executable(arguments.output, &bytes) {
+    let mut written = disk::write_executable(arguments.output, &bytes);
+    // A Mac links the assembly that this becomes.
+    if arguments.is_macos && written.is_ok() {
+        written = cli::macos::rewrite(arguments.output);
+    }
+    if let Err(message) = written {
         disk::remove_old(&disk::axioms_beside(arguments.output))?;
+        disk::remove_old(arguments.output)?;
         return Err(message);
     }
     Ok(())
@@ -61,6 +74,7 @@ fn executable(
         .map_err(|error| image_error(path, &error))?;
 
     let program = compile(arguments, verdict, &stubs, pool)?
+        .unlinked
         .link_hosted(
             verdict.limits(),
             arguments.runtime(),
@@ -80,7 +94,7 @@ fn compile(
     verdict: &ConditionalVerdict,
     stubs: &Object,
     pool: &Pool,
-) -> Result<Unlinked, String> {
+) -> Result<Built, String> {
     let mut foreign = adapters_of(verdict)?;
     'stubs: for batch in stubs.batches() {
         foreign.append(&mut batch.definitions().to_vec());
@@ -96,7 +110,83 @@ fn compile(
         runtime: arguments.runtime(),
     };
     let config = config::of(arguments).keeping_atomics();
-    Ok(proved::build(arguments, program, config, pool)?.unlinked)
+    proved::build(arguments, program, config, pool)
+}
+
+/// The program of a macOS link: a static one that starts as any Rattle program does, with each C
+/// function's adapter and, in place of a stub, the routine that the macOS writer turns into a branch to
+/// the C name. No theorem covers the adapters, the writer or the link.
+#[never_panics]
+#[unconfined]
+fn mac_executable(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    pool: &Pool,
+) -> Result<Rope, String> {
+    if matches!(arguments.level(), Level::O3) {
+        return Err(String::from("error: a macOS program with C functions doesn't build with -O3 yet"));
+    }
+    let (mut names, mut declared, mut stubs) = (Vec::new(), Vec::new(), Vec::new());
+    'imports: for import in verdict.imports() {
+        steps::check_shape(import.crossing())?;
+        // A pointer to a C function, and a call through one, have crossings of their own.
+        let Some(name) = import.crossing().symbol() else {
+            return Err(String::from("error: a macOS program only calls its C functions by name"));
+        };
+        if !matches!(import.crossing().role(), Role::Import) {
+            return Err(format!(
+                "error: a macOS program takes the address of the C function `{}`; it may only call it",
+                name.as_str(),
+            ));
+        }
+        let bytes = name.as_str().as_bytes().to_vec();
+        if !declared.contains(&bytes) {
+            declared.push(bytes);
+            names.push(name.clone());
+            let code = Code::new(cli::macos::IMPORT.to_le_bytes().to_vec(), Vec::new());
+            stubs.push(Definition::new(Declaration::foreign(name.as_str()), Contents::Code(code)));
+        }
+    }
+    if starts_threads(verdict, &arguments.library_crates) {
+        return Err(String::from("error: a macOS program with C functions can't start a second thread yet"));
+    }
+
+    let stubs = Object::new(stubs, Vec::new());
+    let bytes = compile(arguments, verdict, &stubs, pool)?.bytes;
+    let mut bound = Vec::new();
+    for name in cli::macos::imports(&bytes.to_vec())? {
+        bound.push(name.as_str().as_bytes().to_vec());
+    }
+    // Every declared name has its adapter, and no pointer to it.
+    admission::admit(&declared, &[], &declared, &bound).map_err(|refusal| steps::refused(&refusal))?;
+    Ok(bytes)
+}
+
+/// Whether a function of the program, or one that it leads to, starts a thread. Every function of the
+/// program's own crates counts, called or not, so that one behind a trait counts too.
+#[never_panics]
+#[unconfined]
+fn starts_threads(verdict: &ConditionalVerdict, library_crates: &[&str]) -> bool {
+    let (mut waiting, mut pending) = (HashMap::new(), vec![verdict.main()]);
+    'units: for unit in verdict.crates() {
+        'functions: for function in unit.functions() {
+            waiting.insert(function.id(), function.item());
+            let of = function.name().as_str().split("::").next();
+            if !library_crates.iter().any(|library| of == Some(*library)) {
+                pending.push(function.id());
+            }
+        }
+    }
+    'search: while let Some(id) = pending.pop() {
+        let Some(function) = waiting.remove(&id) else { continue };
+        'statements: for statement in AllStatements::new(function.get().body) {
+            if matches!(statement, Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _))) {
+                return true;
+            }
+        }
+        pruning::add_function(function.get(), &mut pending);
+    }
+    false
 }
 
 #[never_panics]
