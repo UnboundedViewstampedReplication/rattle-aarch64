@@ -12,7 +12,7 @@ const CLASS = { i32: I32, i64: I64, f32: F32, f64: F64 };
 const PAGE = 65536;
 const STATICS_AT = 1024;
 export const STACK_BYTES = 8 << 20;
-export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom', 'fstat', 'newfstatat', 'open', 'ftruncate', 'readv', 'writev'];
+export const SYSTEM_CALLS = ['read', 'write', 'report', 'exit_group', 'clock_gettime', 'nanosleep', 'openat', 'close', 'lseek', 'getrandom', 'fstat', 'newfstatat', 'open', 'ftruncate', 'readv', 'writev', 'statx', 'unlinkat'];
 // The operations on wider numbers that the host does, on values in memory.
 export const WIDE = ['add', 'sub', 'mul', 'div', 'rem', 'shl', 'shr', 'rotl', 'rotr', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'cmp', 'min', 'max', 'and', 'or', 'xor', 'neg', 'not', 'abs', 'ctlz', 'cttz', 'ctpop', 'bswap', 'bitreverse', 'cast', 'overflowing_add', 'overflowing_sub', 'overflowing_mul', 'widening_mul'];
 export const MODE = { strict: 0, wrapping: 1, saturating: 2, anynan: 1 };
@@ -427,7 +427,19 @@ class Body {
     if (tc === 'none') return;
     if (kind === 'bits') { this.transmute(v, a); return; }
     if (tc === 'mem' || fc === 'mem') {
-      if (from.k === 'float' || to.k === 'float') refuse('a cast between a float and a 128-bit integer isn\'t supported');
+      if (from.k === 'float') {
+        // Saturating, as the native build's cast is.
+        this.value(a);
+        if (fc === 'f32') this.op(0xbb);
+        this.i32(to.signed ? 1 : 0).frameAddress(this.slot(v)).host('f64_to_wide', [F64, I32, I32], []);
+        return;
+      }
+      if (to.k === 'float') {
+        this.address(a).i32((from.signed ? 1 : 0) | (tc === 'f32' ? 2 : 0)).host('wide_to_f64', [I32, I32], [F64]);
+        if (tc === 'f32') this.op(0xb6);
+        this.set(this.local(v));
+        return;
+      }
       // Sign of the source, width of the target.
       const info = { signed: from.signed, bits: to.bits };
       const at = this.wide('cast', kind === 'saturate' ? (to.signed ? 'saturating' : 'saturating') : 'wrapping', info, [a, { c: to.signed ? 1n : 0n, type: this.m.program.types.int('u32') }]);
@@ -559,7 +571,11 @@ class Body {
       }
       case 'syscall': {
         const [, name, args] = r;
-        if (!SYSTEM_CALLS.includes(name)) refuse(`the system call \`${name}\` isn't supported`);
+        if (!SYSTEM_CALLS.includes(name)) {
+          if (!this.m.program.trapThreads) refuse(`the system call \`${name}\` isn't supported`);
+          this.trap(ABORTS.indexOf('user'));
+          return;
+        }
         for (const a of args) { this.value(a); const ac = scalarClass(a.type); if (ac === 'i32') this.op(a.type.signed ? 0xac : 0xad); }
         this.host(`syscall_${name}`, args.map(() => I64), [I64]);
         if (c === 'none') this.op(0x1a); else this.resize('i64', c, true).set(this.local(v));

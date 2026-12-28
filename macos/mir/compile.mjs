@@ -6,8 +6,8 @@ import { emit } from './wasm.mjs';
 
 // `files` are {name, bytes}; `crate` is the program's own, and `entries` names
 // its functions to export. With none, `main` is exported.
-export function compile(files, crate, entries = []) {
-  const program = new Program(new Items(files));
+export function compile(files, crate, entries = [], options = {}) {
+  const program = new Program(new Items(files), options);
   const exports = new Map();
   for (const name of entries.length ? entries : ['main']) {
     const id = program.items.named(`${crate}::${name}`);

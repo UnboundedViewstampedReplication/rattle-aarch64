@@ -13,7 +13,19 @@ export class Trap extends Error {
 }
 class Exit { constructor(status) { this.status = status; } }
 
-const NAMES = ['abort', 'map', 'unmap', 'remap', 'wide', 'fma32', 'fma64', ...SYSTEM_CALLS.map((n) => `syscall_${n}`)];
+const NAMES = ['abort', 'map', 'unmap', 'remap', 'wide', 'fma32', 'fma64', 'f64_to_wide', 'wide_to_f64', ...SYSTEM_CALLS.map((n) => `syscall_${n}`)];
+
+// The nearest number of `digits` binary digits to an integer, ties to even.
+// Rounding once, so that it is also right for an f32.
+function nearest(x, digits) {
+  const size = x < 0n ? -x : x;
+  const extra = BigInt(Math.max(0, size.toString(2).length - digits));
+  let kept = size >> extra;
+  const rest = size - (kept << extra), half = extra ? 1n << (extra - 1n) : 0n;
+  if (extra && (rest > half || (rest === half && kept & 1n))) kept++;
+  const result = Number(kept << extra);
+  return x < 0n ? -result : result;
+}
 
 // A finite number as `mantissa * 2 ** exponent`.
 function parts(x) {
@@ -196,6 +208,21 @@ export class Host {
         this.status(at, bytes);
         return 0n;
       }
+      case 'statx': {
+        const [, pathAt, , , at] = a;
+        const bytes = this.files.get(this.path(pathAt));
+        if (bytes === undefined) return -2n;
+        // Linux's `struct statx`: the basic fields, for a regular file.
+        this.slice(at, 256).fill(0);
+        const view = this.view, to = Number(at);
+        view.setUint32(to, 0x7ff, true);
+        view.setUint32(to + 4, 4096, true);
+        view.setUint32(to + 16, 1, true);
+        view.setUint16(to + 28, 0o100644, true);
+        view.setBigUint64(to + 40, BigInt(bytes.length), true);
+        return 0n;
+      }
+      case 'unlinkat': return this.files.delete(this.path(a[1])) ? 0n : -2n;
       case 'close': return this.open.delete(Number(a[0])) ? 0n : -9n;
       case 'lseek': {
         const [fd, offset, whence] = a;
@@ -345,6 +372,18 @@ export class Host {
       unmap: (at, size) => this.unmap(at, size),
       remap: (at, size, wanted) => this.remap(at, size, wanted),
       wide: (...args) => this.wide(...args),
+      f64_to_wide: (value, signed, dst) => {
+        const max = signed ? (1n << 127n) - 1n : (1n << 128n) - 1n, min = signed ? -(1n << 127n) : 0n;
+        let x = Number.isNaN(value) ? 0n : !Number.isFinite(value) ? (value > 0 ? max : min) : BigInt(Math.trunc(value));
+        x = BigInt.asUintN(128, x > max ? max : x < min ? min : x);
+        this.view.setBigUint64(dst, BigInt.asUintN(64, x), true);
+        this.view.setBigUint64(dst + 8, x >> 64n, true);
+      },
+      wide_to_f64: (at, info) => {
+        let x = this.view.getBigUint64(at, true) | (this.view.getBigUint64(at + 8, true) << 64n);
+        if (info & 1) x = BigInt.asIntN(128, x);
+        return nearest(x, info & 2 ? 24 : 53);
+      },
       fma32: (a, b, c) => fusedMultiplyAdd(a, b, c, 24, -149),
       fma64: (a, b, c) => fusedMultiplyAdd(a, b, c, 53, -1074),
     };
@@ -353,7 +392,7 @@ export class Host {
   }
 
   async load(bytes) {
-    const module = await WebAssembly.compile(bytes);
+    const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes);
     for (const i of WebAssembly.Module.imports(module)) {
       if (i.module !== 'env' || i.kind !== 'function' || !NAMES.includes(i.name)) refuse(`unknown import ${i.module}.${i.name}`);
     }

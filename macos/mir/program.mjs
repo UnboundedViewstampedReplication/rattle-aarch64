@@ -26,7 +26,11 @@ export function scalarClass(type) {
 }
 
 export class Program {
-  constructor(items) {
+  // With `trapThreads`, a program that only may start a thread, or make a
+  // system call that the host lacks, is built and stops if it does. It is for
+  // the front end, which is told to use one thread.
+  constructor(items, { trapThreads = false } = {}) {
+    this.trapThreads = trapThreads;
     this.items = items;
     this.types = new Types(items);
     this.functions = [];
@@ -479,7 +483,10 @@ export class Program {
       case 'black_box': set(['use', args[0]]); return;
       case 'prefetch': case 'spin_loop': case 'fence': return;
       case 'select': set(['select', args[0], args[1], args[2]]); return;
-      case 'spawn': refuse('threads (`spawn`) aren\'t supported'); return;
+      case 'spawn':
+        if (!this.trapThreads) refuse('threads (`spawn`) aren\'t supported');
+        out.push(['abort', 'user']);
+        return;
       case 'syscall': set(['syscall', i.call, args]); return;
       case 'transmute': set(['transmute', args[0]]); return;
       case 'repeat': {
