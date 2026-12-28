@@ -535,7 +535,7 @@ class Redundant:
         if type(corrections) is not int or corrections < 0:
             raise ValueError("corrections is a whole number")
         self.__wrapped__, self._run, self.limit = function, run, corrections
-        #: Differences seen, and how many a third copy settled.
+        #: Differences seen, and how many had a third copy run.
         self.disagreements = self.corrected = 0
         #: What the copies of the last differing call did.
         self.last = []
