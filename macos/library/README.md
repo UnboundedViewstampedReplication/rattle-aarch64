@@ -13,6 +13,8 @@ The library starts when the host loads. Its runtime is the one of Rattle's hoste
 
 **No theorem covers a library**, nor the adapters and the runtime in it.
 
+Any thread may call, also at the same time and on a small stack: the library's code runs on a borrowed stack of the default size of a Rattle thread. A thread's locals are dropped as it ends. What the library allocates comes from its own heap, so the host hands it back through an export. [`threads/`](threads) is a Rust host that does all of this, and `test_threads.py` runs it.
+
 Limits:
 
 - A host has room for one such library: its parts are at fixed distances, which `link-flags` states.
