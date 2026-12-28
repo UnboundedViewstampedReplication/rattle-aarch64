@@ -70,9 +70,7 @@ class Keyed:
                        "(key TEXT PRIMARY KEY, version INTEGER, state TEXT, sequence INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS effects (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "key TEXT, version INTEGER, payload TEXT, status TEXT, why TEXT)")
-            # A host that died while sending cannot know whether it arrived.
-            db.execute("UPDATE effects SET status='review', "
-                       "why='the host stopped before confirming' WHERE status='sending'")
+        self.doubt("the host stopped before confirming")
 
     @contextmanager
     def transaction(self):
@@ -170,24 +168,37 @@ class Keyed:
         with self.transaction() as db:
             db.execute("UPDATE effects SET status=?, why=? WHERE id=?", (status, why, number))
 
+    def doubt(self, why):
+        """Nobody knows whether an unconfirmed effect arrived: only the owner may repeat it."""
+        with self.transaction() as db:
+            db.execute("UPDATE effects SET status='review', why=? WHERE status='sending'", (why,))
+
+    def claim(self, number):
+        """Mark an effect as being sent, unless it has to wait for the owner."""
+        with self.transaction() as db:
+            version, status = db.execute("SELECT version,status FROM effects WHERE id=?", (number,)).fetchone()
+            if status == "pending" and not db.execute(
+                    "SELECT 1 FROM active WHERE version=?", (version,)).fetchone():
+                # Rolled back since it was queued, and not yet released by the owner.
+                db.execute("UPDATE effects SET status='review', why='its version was rolled back' "
+                           "WHERE id=?", (number,))
+            elif status in ("pending", "approved"):
+                db.execute("UPDATE effects SET status='sending', why=NULL WHERE id=?", (number,))
+                return True
+        return False
+
     def dispatch(self, sink, checkpoint=lambda stage, number: None):
         """Send what is pending, in order. An effect in review holds back its key."""
         with self.sending:
+            self.doubt("an earlier dispatch failed before confirming")
             held = set()
-            for number, key, version, payload, status, _ in self.journal():
-                if status == "done":
-                    continue
-                with self.transaction() as db:
-                    # Rolled back since it was queued, and not yet released by the owner.
-                    gone = status == "pending" and not db.execute(
-                        "SELECT 1 FROM active WHERE version=?", (version,)).fetchone()
-                if key in held or status == "review" or gone:
-                    held.add(key)
-                    if gone:
-                        self.mark(number, "review", "its version was rolled back")
+            for number, key, _, payload, status, _ in self.journal():
+                if status == "done" or key in held:
                     continue
                 checkpoint("before-send", number)
-                self.mark(number, "sending")
+                if not self.claim(number):
+                    held.add(key)
+                    continue
                 sink(number, payload)
                 checkpoint("before-confirm", number)
                 self.mark(number, "done")

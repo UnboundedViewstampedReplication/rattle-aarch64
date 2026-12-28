@@ -158,6 +158,9 @@ def operate(args, code=None, digest=None):
             stamp = time.time_ns()
             cursor = db.execute("INSERT INTO history(session,stamp,record) VALUES (?,?,?)",
                                 (session, stamp, encode(item)))
+            within = getattr(args, "within", None)
+            if within:
+                within(db)  # What a caller keeps about this event is stored with it or not at all.
             return dict(item, sequence=cursor.lastrowid, timestamp_ns=stamp)
 
         def journal(version, action, after):

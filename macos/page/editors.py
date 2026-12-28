@@ -5,8 +5,13 @@ An editor changes its copy and asks for a build, which stages a proposal and
 nothing more. Only the owner swaps one in, undoes a swap, or writes an editor's
 changes back into the owner's files.
 """
+from contextlib import suppress
+import ctypes
+import errno
+import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -27,17 +32,17 @@ class Editors:
         self.tokens, self.building = {}, {}
         self.built = {}  # the sources of each editor's last successful build
         self.fault = lambda stage: None  # for tests that interrupt
-        self.finish_keep()
 
     def base(self, name):
         """What the owner's files held when the editor last got or gave them. Kept from the editor."""
         return dict(self.app.database_rows("SELECT path,text FROM bases WHERE editor=?", (name,)))
 
-    def rebase(self, name, texts):
-        for path, text in texts.items():
-            self.app.database_rows("INSERT OR REPLACE INTO bases VALUES (?,?,?)", (name, path, text))
+    def rebase(self, db, name, texts):
+        db.executemany("INSERT OR REPLACE INTO bases VALUES (?,?,?)",
+                       [(name, path, text) for path, text in texts.items()])
 
     def add(self, name):
+        """Give a new editor a copy, or one from before a restart a new token for the copy it has."""
         live.identifier(name)
         if name in self.tokens:
             raise ValueError("that editor exists")
@@ -46,12 +51,20 @@ class Editors:
         self.app.confine = True
         live.operate(self.app.arguments("status"))
         workspace = self.folder / name
-        workspace.mkdir(parents=True)
-        texts = self.app.sources()
-        for path, text in texts.items():
-            (workspace / path).parent.mkdir(parents=True, exist_ok=True)
-            (workspace / path).write_text(text, encoding="utf-8")
-        self.rebase(name, texts)
+        if not workspace.exists():
+            texts = self.app.sources()
+            with self.app.writing() as db:
+                db.execute("DELETE FROM bases WHERE editor=?", (name,))
+                self.rebase(db, name, texts)
+            # The folder gets its name when it is complete.
+            started = self.folder / f".{name}"
+            shutil.rmtree(started, ignore_errors=True)
+            for path, text in texts.items():
+                (started / path).parent.mkdir(parents=True, exist_ok=True)
+                (started / path).write_text(text, encoding="utf-8")
+            started.rename(workspace)
+        elif not self.base(name):
+            raise ValueError(f"{workspace} is there already, and not from this program")
         self.tokens[name] = secrets.token_urlsafe(32)
         self.building[name] = threading.Lock()
         return {"editor": name, "token": self.tokens[name], "workspace": str(workspace)}
@@ -73,12 +86,11 @@ class Editors:
 
     def build(self, name):
         with self.building[name]:
-            texts = self.files(name)
             source = self.folder / name / self.app.source.name
-            digest = live.fingerprint(source)
-            args = self.app.arguments("build", source=source, editor=name)
+            digest, texts = live.fingerprint(source), self.files(name)
+            args = self.app.arguments("build", source=source, editor=name,
+                                      within=lambda db: self.app.record(db, digest, texts))
             result = live.build(args, digest)
-            self.app.record(digest, texts)
             self.built[name] = texts
             if (self.app.source.parent / self.app.trial.manifest).is_file():
                 self.app.trial.submit(name)
@@ -117,8 +129,8 @@ class Editors:
             with self.app.lock:
                 if base != self.app.current_version():
                     raise ValueError("another version came in since this was built, build again")
-                live.install(self.app.arguments("load"), binary, digest)
-        self.reject(ticket)
+                live.install(self.app.arguments("load", within=lambda db: db.execute(
+                    "DELETE FROM proposals WHERE ticket=?", (ticket,))), binary, digest)
 
     def reject(self, ticket):
         live.operate(self.app.arguments("reject", ticket=ticket))
@@ -131,51 +143,102 @@ class Editors:
         """Merge an editor's changes into the owner's files, all of them or none."""
         if name not in self.tokens:
             raise ValueError("no such editor")
+        with self.app.files:
+            self.finish_keep()
+            theirs = self.files(name)
+            changes = self.changes(name, theirs)
+            # Written down first, so that an interrupted write is finished at the next start.
+            with self.app.writing() as db:
+                self.rebase(db, name, {path: text for path, text in theirs.items() if path not in changes})
+                db.executemany("INSERT INTO writes VALUES (?,?,?,?,?)",
+                               [(path, mine, text, name, theirs[path])
+                                for path, (mine, text) in changes.items()])
+            with suppress(OSError, live.sqlite3.Error):  # The watcher goes on with it.
+                self.finish_keep()
+        return sorted(changes)
+
+    def changes(self, name, theirs):
+        """path -> (the owner's text, the merged text), for each file that has to change."""
         root, base, changes = self.app.source.parent, self.base(name), {}
-        theirs = self.files(name)
         for path, text in theirs.items():
             old = base.get(path)
             if text == old:
                 continue
-            target = root / path
-            mine = target.read_text(encoding="utf-8") if target.is_file() else None
+            mine = read(root / path)
             if mine == text:
                 continue
             if mine != old:
                 if mine is None or old is None:
                     raise ValueError(f"{path} was added or removed on both sides, nothing written")
                 text = merge(mine, old, text, path)
-            changes[path] = (mine, text)
-        for path, (mine, _) in changes.items():
-            target = root / path
-            if (target.read_text(encoding="utf-8") if target.is_file() else None) != mine:
-                raise ValueError(f"{path} was saved while merging, nothing written")
-        # Written down first, so that an interrupted write is finished at the next start.
-        with self.app.writing() as db:
-            db.executemany("INSERT INTO keeping VALUES (?,?,?)",
-                           [(path, mine, text) for path, (mine, text) in changes.items()])
-        self.finish_keep()
-        self.rebase(name, theirs)
-        return sorted(changes)
+            if mine != text:
+                changes[path] = (mine, text)
+        return changes
 
     def finish_keep(self):
-        """Write the files of a keep that was decided. A file saved since is left alone."""
-        root, saved = self.app.source.parent, []
-        for path, mine, text in self.app.database_rows("SELECT path,before,text FROM keeping"):
-            target = root / path
-            now = target.read_text(encoding="utf-8") if target.is_file() else None
-            if now == mine:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                part = target.with_name(f".{target.name}.keeping")
-                part.write_text(text, encoding="utf-8")
+        """Write the files of a keep that was decided, also by a server that is gone."""
+        overlaps = []
+        for path, mine, text, name, theirs in self.app.database_rows("SELECT * FROM writes ORDER BY path"):
+            try:
+                self.write(path, mine, text)
+                written = {path: theirs}
+            except ValueError as error:
+                overlaps.append(str(error))
+                written = {}
+            with self.app.writing() as db:
+                self.rebase(db, name, written)
+                db.execute("DELETE FROM writes WHERE path=?", (path,))
+        if overlaps:
+            raise ValueError("; ".join(overlaps))
+
+    def write(self, path, mine, text):
+        """Put `text` where the owner had `mine`. A save that comes in between is merged, not lost."""
+        target = (self.app.source.parent / path).resolve()
+        spare = target.with_name(f".{target.name}.keeping")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            here = read(target)
+            if here != text or not spare.exists():
+                if here == text:
+                    return
+                if here != mine:
+                    spare.unlink(missing_ok=True)
+                    mine, text = here, merge(here or "", mine or "", text, path)
+                    self.app.database_rows("UPDATE writes SET before=?, text=? WHERE path=?",
+                                           (mine, text, path))
+                spare.write_text(text, encoding="utf-8")
                 self.fault("keep-written")
-                part.replace(target)
+                if here is None:
+                    with suppress(FileExistsError):
+                        os.link(spare, target)
+                    continue
+                shutil.copymode(target, spare)
+                exchange(spare, target)
                 self.fault("keep-renamed")
-            elif now != text:
-                saved.append(path)
-            self.app.database_rows("DELETE FROM keeping WHERE path=?", (path,))
-        if saved:
-            self.app.problem = f"not written, you saved since: {', '.join(saved)}"
+            # What was there until now is in `spare`, also after a crash.
+            found, there = read(spare), text
+            if found in (mine, text, None):
+                spare.unlink(missing_ok=True)
+                return
+            while True:  # A save came in just before. Put it back, or a later one, and start again.
+                exchange(spare, target)
+                last = read(spare)
+                if last == there:
+                    break
+                found, there = last, found
+
+
+def read(path):
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def exchange(one, other):
+    """Swap two files in one step. Whatever was saved until then is in one of them."""
+    library = ctypes.CDLL(None, use_errno=True)
+    if library.renamex_np(os.fsencode(one), os.fsencode(other), 2):  # RENAME_SWAP
+        if ctypes.get_errno() != errno.ENOTSUP:
+            raise OSError(ctypes.get_errno(), f"cannot exchange {one} and {other}")
+        os.replace(one, other)  # Such a volume can't tell us of a save in the last moment.
 
 
 def merge(mine, base, theirs, path):

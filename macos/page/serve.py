@@ -40,12 +40,17 @@ class App:
     def __init__(self, source, database, native, timeout=5, tick=None, confine=False):
         self.source, self.database, self.timeout = Path(source).resolve(), Path(database), timeout
         self.tick, self.paused, self.lock = tick, False, threading.Lock()
+        self.files = threading.Lock()  # Held while the owner's files change or are looked at.
         self.confine = confine
         self.database_rows("SELECT 1")
         self.editors = Editors(self)
         self.trial = Composer(self)
         self.viewers = {}  # session -> [fields disclosed to it, last heard from]
         self.native, self.problem, self.stop = str(native), None, threading.Event()
+        try:
+            self.editors.finish_keep()
+        except live.ERRORS as error:
+            self.problem = str(error)
 
     def arguments(self, mode, **extra):
         values = dict(db=self.database, session="main", editor=None, mode=mode,
@@ -56,20 +61,37 @@ class App:
         return argparse.Namespace(**values)
 
     def watch(self):
-        seen, attempted = None, None
+        seen, attempted, compiler = None, None, self.compiler()
         while not self.stop.is_set():
             try:
-                digest = live.fingerprint(self.source)
-                if digest == seen and digest != attempted:
-                    attempted = digest
+                if attempted is None:
+                    # A restart is no edit: what was built before stays as the owner left it.
+                    attempted = dict(self.database_rows("SELECT compiler,digest FROM watched"))
+                with self.files:
+                    self.editors.finish_keep()
+                    digest = live.fingerprint(self.source)
                     texts = self.sources()
-                    live.build(self.arguments("build"), digest, self.commit)
-                    self.record(digest, texts)
+                if digest == seen and digest != attempted.get(compiler):
+                    attempted[compiler] = digest
+
+                    def note(db, digest=digest, texts=texts):
+                        self.record(db, digest, texts)
+                        db.execute("DELETE FROM watched")
+                        db.execute("INSERT INTO watched VALUES (?,?)", (compiler, digest))
+
+                    live.build(self.arguments("build", within=note), digest, self.commit)
                     self.problem = None
                 seen = digest
             except live.ERRORS as error:
                 self.problem = str(error)
+                if isinstance(error, live.sqlite3.Error):
+                    attempted = None  # The storage failed, not the edit. Try that again.
             self.stop.wait(0.3)
+
+    def compiler(self):
+        """Another compiler is a reason to build the same sources again."""
+        program = Path(self.native) / "bin/rattle-bootstrap"
+        return f"{program} {program.stat().st_mtime_ns if program.is_file() else 0}"
 
     def commit(self, args, binary, digest):
         """Activate a build between two actions, never in the middle of one."""
@@ -107,7 +129,9 @@ class App:
         try:
             rows = self.database_rows("SELECT id,state,program FROM versions "
                                       "WHERE session='main' ORDER BY id DESC LIMIT 1")
-        except live.sqlite3.OperationalError:
+        except live.sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                raise
             return None
         return rows[0] if rows else None
 
@@ -134,11 +158,11 @@ class App:
 
     def ticker(self):
         while not self.stop.wait(self.tick):
-            if not self.paused and self.current() is not None:
-                try:
-                    self.action("tick")
-                except live.ERRORS as error:
-                    self.problem = str(error)
+            try:
+                if not self.paused and self.current() is not None:
+                    self.action("tick", timed=True)
+            except live.ERRORS as error:
+                self.problem = str(error)
 
     def sources(self):
         """The text of every file that goes into a build, by its path in the project."""
@@ -159,14 +183,16 @@ class App:
             db.execute("CREATE TABLE IF NOT EXISTS programs (version INTEGER PRIMARY KEY, program BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "version INTEGER, action TEXT, before TEXT, after TEXT)")
-            db.execute("CREATE TABLE IF NOT EXISTS keeping (path TEXT, before TEXT, text TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS writes (path TEXT PRIMARY KEY, before TEXT, "
+                       "text TEXT, editor TEXT, theirs TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS watched (compiler TEXT, digest TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS bases "
                        "(editor TEXT, path TEXT, text TEXT, PRIMARY KEY(editor,path))")
             return db.execute(query, values).fetchall()
 
-    def record(self, digest, texts):
-        for path, text in texts.items():
-            self.database_rows("INSERT OR REPLACE INTO sources VALUES (?,?,?)", (digest, path, text))
+    def record(self, db, digest, texts):
+        db.executemany("INSERT OR REPLACE INTO sources VALUES (?,?,?)",
+                       [(digest, path, text) for path, text in texts.items()])
 
     def source_at(self, version, path, line):
         """The line of the source that the given version was built from."""
@@ -202,11 +228,12 @@ class App:
             raise ValueError("that version is gone, reload")
         return rows[0][0]
 
-    def action(self, name):
+    def action(self, name, timed=False):
         if not isinstance(name, str) or not name.isidentifier() or name in ("view", "migrate"):
             raise ValueError("not an application action")
         with self.lock:
-            live.operate(self.arguments("send", action=name, words=[]))
+            if not (timed and self.paused):
+                live.operate(self.arguments("send", action=name, words=[]))
 
 
 class Server(ThreadingHTTPServer):
@@ -241,6 +268,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
+
+    def done(self, session, **more):
+        """Answer with the page after a change. That it was made stands, also if this fails."""
+        try:
+            page = self.server.app.shown(session)
+        except live.ERRORS as error:
+            return self.reply(202, dict(more, problem=f"done, but not shown: {error}"))
+        self.reply(200, dict(page, **more))
 
     def refusal(self):
         """Why this request is not the owner's own page, or None."""
@@ -308,10 +343,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, app.shown(session))
         if (self.command, self.path) == ("POST", "/api/action"):
             app.action(body["action"])
-            return self.reply(200, app.shown(session))
+            return self.done(session)
         if (self.command, self.path) == ("POST", "/api/pause"):
-            app.paused = bool(body["paused"])
-            return self.reply(200, app.shown(session))
+            with app.lock:  # The answer says that no tick is under way.
+                app.paused = bool(body["paused"])
+            return self.done(session)
         if (self.command, self.path) == ("POST", "/api/source"):
             return self.reply(200, app.source_at(body["version"], body["file"], body["line"]))
         editors = app.editors
@@ -324,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, editors.build(self.editor))
         if (self.command, self.path) == ("POST", "/api/trial"):
             app.trial.approve(body["revision"])
-            return self.reply(200, app.shown(session))
+            return self.done(session)
         if (self.command, self.path) == ("POST", "/api/editors"):
             return self.reply(200, editors.add(body["name"]))
         if self.command == "POST" and self.path in ("/api/swap", "/api/reject", "/api/keep", "/api/undo"):
@@ -335,8 +371,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/undo":
                 editors.undo()
             else:
-                return self.reply(200, dict(app.shown(session), kept=editors.keep(body["editor"])))
-            return self.reply(200, app.shown(session))
+                return self.done(session, kept=editors.keep(body["editor"]))
+            return self.done(session)
         self.reply(404, {"error": "no such page"})
 
 

@@ -32,6 +32,7 @@ for script in \
     macos/raytracer/test_check.py \
     macos/live/test_mcp.py \
     macos/live/test_step.py \
+    macos/page/test_keep.py \
     macos/package/test_package.py \
     macos/test_validate.py \
     macos/rebuild/test_rebuild.py \

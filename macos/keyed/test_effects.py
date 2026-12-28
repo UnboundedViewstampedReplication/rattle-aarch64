@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -90,6 +92,31 @@ class Effects(unittest.TestCase):
         self.assertEqual(self.sent(), ["receipt 1", "receipt 1", "receipt 2"])
         with self.assertRaisesRegex(ValueError, "only an effect in review"):
             running.decide(number, "resend")
+
+    def test_a_failed_confirmation_waits_for_the_owner(self):
+        """The host lives on, but its storage refused the confirmation."""
+        running = host(self.database)
+        running.send("alice", "pay")
+        mark = running.mark
+
+        def refuse(number, status, why=None):
+            if status == "done":
+                raise sqlite3.OperationalError("database is locked")
+            mark(number, status, why)
+
+        with mock.patch.object(running, "mark", refuse), self.assertRaises(sqlite3.OperationalError):
+            running.dispatch(receipts(self.sink))
+        running.dispatch(receipts(self.sink))
+        self.assertEqual(self.sent(), ["receipt 1"])
+        self.assertEqual(self.statuses(running), [("receipt 1", "review")])
+
+    def test_a_rollback_just_before_the_send_holds_it(self):
+        running = host(self.database)
+        running.switch(self.program)
+        running.send("alice", "pay")
+        running.dispatch(receipts(self.sink), lambda stage, _: stage == "before-send" and running.rollback())
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.statuses(running), [("receipt 1", "review")])
 
     def test_owner_may_send_again(self):
         self.killed("before-confirm")

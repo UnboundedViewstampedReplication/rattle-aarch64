@@ -56,7 +56,15 @@ call two things: `POST /api/editor/build`, which builds the copy and stages it,
 and `GET /api/editor/status`. Everything else is refused to it. On the page the
 owner swaps a proposal in or rejects it, undoes a swap, and writes an editor's
 changes back with "Keep in my files", a three-way merge against what the editor
-was given that writes nothing if a save of the owner's overlaps.
+was given that writes nothing if a save of the owner's overlaps. What it writes
+is planned in the database first, so a server that dies there finishes at its
+next start, and a save in the last moment is merged too (`test_keep.py`).
+
+A restart keeps what the owner chose: the version that was swapped in or undone
+to stays, and the sources are built again only if they or the compiler changed.
+Tokens end with the server. Add an editor by its old name to give it a new one
+for the copy that it has. [macos/recovery](../recovery) kills the server in all
+of this.
 
 An editor's status also lists notices: what another editor's last successful
 build changed that the editor's own changed declarations use, as `body`,

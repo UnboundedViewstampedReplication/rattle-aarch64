@@ -17,9 +17,11 @@ With `effects=True` an action prints `{"state":..,"effects":[..]}`. The host
 commits both together and `dispatch` sends what is pending, in order, marking
 each before and after. A host that dies between the two leaves it in review: it
 is not sent again, and its key's later effects wait, until the owner `decide`s
-"resend" or "done". Effects of a rolled back version wait the same way. A trial
-sends nothing. `test_effects.py` kills a real host process before dispatch and
-before confirmation, with a local receipt file as the outside world.
+"resend" or "done". So does a send whose confirmation the storage refused.
+Effects of a rolled back version wait the same way. A trial sends nothing.
+`test_effects.py` kills a real host process before dispatch and before
+confirmation, with a local receipt file as the outside world.
+[macos/recovery](../recovery) kills it at every call to its storage.
 
 This is at-most-once without the owner, not exactly-once: no journal can learn
 whether an unconfirmed send arrived. It covers only effects a program asks the

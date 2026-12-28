@@ -191,8 +191,9 @@ class Composer:
                 write(Path(work), tree)
                 source = Path(work) / self.app.source.name
                 digest = live.fingerprint(source)
-                live.build(self.app.arguments("build", source=source), digest, self.app.commit)
-                self.app.record(digest, tree)
+                live.build(self.app.arguments("build", source=source,
+                                              within=lambda db: self.app.record(db, digest, tree)),
+                           digest, self.app.commit)
         except live.ERRORS:
             with self.ready:
                 self.status = "proved"
