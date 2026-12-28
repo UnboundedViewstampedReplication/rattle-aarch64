@@ -355,3 +355,8 @@ not modeled, and the range of a stub's `b` to the gate is not part of it.
 
 [A modeled Mac process](getpid/README.md) asks for its ID and exits, and MIR
 allows what it shows, under named rules for the system-call gate.
+
+## A foreign call with an argument on the stack
+
+[The adapter](adapter/README.md) that Rattle's link writes for a C function of
+nine arguments passes them as C takes them. The C function is trusted.

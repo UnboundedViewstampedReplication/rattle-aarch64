@@ -1,0 +1,1710 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The adapter that Rattle links for calling the C function
+--
+--     fn nine(a, b, c, d, e, f, g, h: u64, i: u32) -> u64
+--
+-- Six arguments come in registers and `g`, `h` and `i` on the stack. C takes
+-- eight in registers and `i` on the stack. The words are those of
+-- `app::nine::adapter` in a linked Linux arm64 executable. `nine` itself is
+-- not here: what it must do is the premise `Returned`. With one argument on
+-- the stack, Apple's convention puts it where AAPCS64 does.
+use A64.State as A
+from A64.Base use load, stored, update, wrap
+from A64.State use stepped
+from A64.Registers use read_scalar
+from A64.Conditions use holds
+from A64.Insn.IntOps use alu_flags
+from A64.Insn.Branch use target_of
+from A64.Step use access_of, decode, exec
+from Darwin.AddThree use small_after
+from Darwin.Base use Aligned
+use Darwin.DarwinStep as D
+from Darwin.DarwinStep use state_of
+from Darwin.Spill use load_stored
+from A64.Proofs.Frame use load_same, stored_outside
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use
+    Alu, Alu32, AluImm, Bits64, BranchIf, BranchLink, Double, Fp, GreaterOrEqual, Instruction,
+    Load, LoadPair, Offset, Or, PostIndex, PreIndex, Relative, Ret, Sp, Store, StoreFp, StorePair,
+    Sub, SubFlags, V0, V1, V2, V3, V4, V5, V6, V7, X0, X1, X16, X17, X2, X27, X29, X3, X30, X4,
+    X5, X6, X7, X9, Zr, Add
+from Rattle.a64_native.specs.Chip64 use AllPass, Allows, Suits
+from Rattle.a64_processor.specs.Fetch use Fetches
+from Rattle.a64_processor.specs.Instruction use seen_access
+from Rattle.a64_processor.specs.Registers use Registers
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use range
+from native.Bits use zero-bit_or
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps
+--
+-- A step is the repository's decoder and A64 execution at the word the image
+-- has, within the thread's rights: the step of `DarwinStep` without its list
+-- of instructions, which has no store of a float register.
+
+pub record Step (image : Image) (rights : Rights) (before after : Cpu Registers) : Type 0 where
+  pub word : ℕ
+  pub fetches : Fetches image before.registers.pc word
+  pub instruction : Instruction
+  pub decodes : decode word ≡ some instruction
+  pub aligned : Aligned (state_of before)
+  pub suitable : Suits rights instruction
+  pub allowed : Allows rights (seen_access (D.access (access_of instruction (state_of before))))
+  pub executed : exec instruction (state_of before) ≡ stepped (state_of after)
+
+-- The next instruction can run, and however it goes the goal is reached.
+pub data Always (image : Image) (rights : Rights) (Goal : Cpu Registers → Type 0)
+    : Cpu Registers → Type 0 where
+  here : {now : Cpu Registers} → Goal now → Always image rights Goal now
+  onward : {now : Cpu Registers}
+      → (after : Cpu Registers) × Step image rights now after
+      → ((next : Cpu Registers) → Step image rights now next → Always image rights Goal next)
+      → Always image rights Goal now
+
+same_word : {image : Image} {pc a b : ℕ} → Fetches image pc a → Fetches image pc b → a ≡ b
+same_word one two =
+    let e0 = some-injective one.byte0 two.byte0 (sym one.has0 ∙ two.has0) in
+    let e1 = some-injective one.byte1 two.byte1 (sym one.has1 ∙ two.has1) in
+    let e2 = some-injective one.byte2 two.byte2 (sym one.has2 ∙ two.has2) in
+    let e3 = some-injective one.byte3 two.byte3 (sym one.has3 ∙ two.has3) in
+    omega only (one.is_word, two.is_word, e0, e1, e2, e3)
+
+abbrev reached : A.State → A.Outcome → A.State
+reached _ (A.stepped s) = s
+reached other _ = other
+
+mod _ {image : Image} {rights : Rights} where
+  abbrev allowed_in : Instruction → A.State → Type 0
+  allowed_in i s = Allows rights (seen_access (D.access (access_of i s)))
+
+  by_known : {Goal : Cpu Registers → Type 0} (from to now : Cpu Registers)
+      → Step image rights from to
+      → state_of now ≡ state_of from
+      → ((next : Cpu Registers) → state_of next ≡ state_of to → Always image rights Goal next)
+      → Always image rights Goal now
+  by_known from to now step same rest =
+      let own : Step image rights now to = record {
+        word = step.word;
+        fetches = subst⁻¹ (λ (s : A.State). Fetches image s.pc step.word) same step.fetches;
+        instruction = step.instruction;
+        decodes = step.decodes;
+        aligned = subst⁻¹ Aligned same step.aligned;
+        suitable = step.suitable;
+        allowed = subst⁻¹ (allowed_in step.instruction) same step.allowed;
+        executed = ap (exec step.instruction) same ∙ step.executed;
+      } in
+      onward (to, own) λ next went. rest next (only_one now to next own went)
+    where
+      only_one : (now to next : Cpu Registers)
+          → Step image rights now to
+          → Step image rights now next
+          → state_of next ≡ state_of to
+      only_one now to next one two =
+          let words : two.word ≡ one.word = same_word two.fetches one.fetches in
+          let same : two.instruction ≡ one.instruction =
+            some-injective two.instruction one.instruction
+              (sym two.decodes ∙ ap decode words ∙ one.decodes) in
+          let both : stepped (state_of next) ≡ stepped (state_of to) =
+            sym two.executed ∙ ap (λ j. exec j (state_of now)) same ∙ one.executed in
+          ap (reached (state_of to)) both
+
+at : (a : A.State) {sp sp2 pc pc2 : ℕ}
+    → sp ≡ sp2
+    → pc ≡ pc2
+    → stepped (record a { sp = sp; pc = pc }) ≡ stepped (record a { sp = sp2; pc = pc2 })
+at a {sp} {sp2} {pc} {pc2} one two =
+    ap (λ n. stepped (record a { sp = n; pc = pc })) one
+    ∙ ap (λ n. stepped (record a { sp = sp2; pc = n })) two
+
+-- ## The words
+
+pub record Code (image : Image) (at : ℕ) : Type 0 where
+  pub w00 : Fetches image (at) 0xa9bf7bfd
+  pub w01 : Fetches image (at + 4) 0x910003fd
+  pub w02 : Fetches image (at + 8) 0xd102c3f1
+  pub w03 : Fetches image (at + 12) 0xeb1b023f
+  pub w04 : Fetches image (at + 16) 0x5400004a
+  pub w06 : Fetches image (at + 24) 0x9100023f
+  pub w07 : Fetches image (at + 28) 0xa93607a0
+  pub w08 : Fetches image (at + 32) 0xa9370fa2
+  pub w09 : Fetches image (at + 36) 0xa93817a4
+  pub w10 : Fetches image (at + 40) 0xa9391fa6
+  pub w11 : Fetches image (at + 44) 0xfc1a03a0
+  pub w12 : Fetches image (at + 48) 0xfc1a83a1
+  pub w13 : Fetches image (at + 52) 0xfc1b03a2
+  pub w14 : Fetches image (at + 56) 0xfc1b83a3
+  pub w15 : Fetches image (at + 60) 0xfc1c03a4
+  pub w16 : Fetches image (at + 64) 0xfc1c83a5
+  pub w17 : Fetches image (at + 68) 0xfc1d03a6
+  pub w18 : Fetches image (at + 72) 0xfc1d83a7
+  pub w19 : Fetches image (at + 76) 0xf85603a0
+  pub w20 : Fetches image (at + 80) 0xf85683a1
+  pub w21 : Fetches image (at + 84) 0xf85703a2
+  pub w22 : Fetches image (at + 88) 0xf85783a3
+  pub w23 : Fetches image (at + 92) 0xf85803a4
+  pub w24 : Fetches image (at + 96) 0xf85883a5
+  pub w25 : Fetches image (at + 100) 0xf9400ba6
+  pub w26 : Fetches image (at + 104) 0xf9400fa7
+  pub w27 : Fetches image (at + 108) 0xf94013b0
+  pub w28 : Fetches image (at + 112) 0x2a1003f0
+  pub w29 : Fetches image (at + 116) 0xf90003f0
+  pub w30 : Fetches image (at + 120) 0x94000016
+  pub w31 : Fetches image (at + 124) 0xaa0003e9
+  pub w32 : Fetches image (at + 128) 0x910003bf
+  pub w33 : Fetches image (at + 132) 0xa8c17bfd
+  pub w34 : Fetches image (at + 136) 0xd65f03c0
+
+-- ## Memory
+
+keep : (a b v : ℕ) (bytes : ℕ → ℕ) → (a + 8 ≤ b) ⊎ (b + 8 ≤ a)
+    → load 8 a (stored 8 b v bytes) ≡ load 8 a bytes
+keep a b v bytes apart =
+    load_same (stored 8 b v bytes) bytes 8 a λ k less.
+      stored_outside bytes 8 b v (a + k) (outside k less apart)
+  where
+    outside : (k : ℕ) → k < 8 → (a + 8 ≤ b) ⊎ (b + 8 ≤ a) → (a + k < b) ⊎ (b + 8 ≤ a + k)
+    outside k less (inl first) = inl (omega only (less, first))
+    outside k _ (inr second) = inr (omega only second)
+
+got : (a v : ℕ) → v < 2 ^ 64 → (bytes : ℕ → ℕ) → load 8 a (stored 8 a v bytes) ≡ v
+got a v small bytes = load_stored 8 a v bytes ∙ mod-eq_of_lt small
+
+adv : (a b : ℕ) → a + 4 ≡ b → b < 2 ^ 64 → wrap (a + 4) ≡ b
+adv a b is_next small = omega only (is_next, small)
+
+back_up : (a : ℕ) → 16 ≤ a → a < 2 ^ 64 → wrap (wrap (a - 16 + wrap 16)) ≡ a
+back_up a enough small = omega
+
+same : (a : ℕ) → a < 2 ^ 64 → wrap a ≡ a
+same a small = mod-eq_of_lt small
+
+up : (a k : ℕ) → a + k < 2 ^ 64 → wrap (a + wrap k) ≡ a + k
+up a k small = omega only small
+
+down : (a k : ℕ) → k ≤ a → a < 2 ^ 64 → wrap (a + wrap (2 ^ 64 - wrap k)) ≡ a - k
+down a k enough small = omega
+
+fine : (a : ℕ) → a % 16 ≡ 0 → eqb (a % 16) 0 ≡ true
+fine a aligned = (eqb-eq-true_iff (a % 16) 0).1 aligned
+
+copied : (v : ℕ) → v < 2 ^ 64 → wrap (Prim.Native.Nat.bit_or 0 v) ≡ v
+copied v small = ap wrap (zero-bit_or v) ∙ mod-eq_of_lt small
+
+low_word : (v : ℕ)
+    → wrap (Prim.Native.Nat.bit_or 0 (v % 2 ^ 32) % 2 ^ 32) ≡ v % 2 ^ 32
+low_word v = rw (zero-bit_or (v % 2 ^ 32)) (omega)
+
+-- ## The call of `nine`
+
+-- The flags of `cmp x17, x27`.
+abbrev pub compared : Cpu Registers → A.Nzcv
+compared s =
+    alu_flags 64 SubFlags (s.registers.sp - 192) (s.registers.x 27) (state_of s).nzcv
+
+-- How the adapter is entered: by Rattle's convention, with room on the stack.
+-- `to` is where `bl` goes, the stub of `nine`.
+pub record Entry (image : Image) (s : Cpu Registers) (to g h k : ℕ) : Type 0 where
+  pub room : 192 ≤ s.registers.sp
+  pub top : s.registers.sp + 24 ≤ 2 ^ 48
+  pub aligned : s.registers.sp % 16 ≡ 0
+  pub fits : s.registers.pc + 140 ≤ 2 ^ 64
+  pub target : to ≡ s.registers.pc + 208
+  pub target_fits : to < 2 ^ 64
+  -- The check against the stack's limit in X27 passes.
+  pub passes : holds GreaterOrEqual (compared s) ≡ true
+  -- The three arguments that are on the stack.
+  pub g_small : g < 2 ^ 64
+  pub h_small : h < 2 ^ 64
+  pub k_small : k < 2 ^ 64
+  pub has_g : load 8 s.registers.sp s.bytes ≡ g
+  pub has_h : load 8 (s.registers.sp + 8) s.bytes ≡ h
+  pub has_k : load 8 (s.registers.sp + 16) s.bytes ≡ k
+
+mod _ {image : Image} (s : Cpu Registers) (to g h k : ℕ) (code : Code image s.registers.pc)
+    (entry : Entry image s to g h k) (readable writable : ℕ → Bool)
+    (may_read : (a : ℕ) → s.registers.sp - 192 ≤ a → a < s.registers.sp + 24 → readable a ≡ true)
+    (may_write : (a : ℕ) → s.registers.sp - 192 ≤ a → a < s.registers.sp + 24 → writable a ≡ true)
+    where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  abbrev Next : Cpu Registers → Cpu Registers → Type 0
+  Next = Step image rights
+
+  low_half : (v : Fp) → read_scalar 64 v (state_of s) < 2 ^ 64
+  low_half v = omega
+
+  narrow : (v : ℕ) → v % 2 ^ 32 < 2 ^ 64
+  narrow v = omega
+
+  abbrev m01 : ℕ → ℕ
+  m01 = stored 8 (s.registers.sp - 16) (s.registers.x 29) s.bytes
+
+  abbrev m02 : ℕ → ℕ
+  m02 = stored 8 (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+
+  abbrev m03 : ℕ → ℕ
+  m03 = stored 8 (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+
+  abbrev m04 : ℕ → ℕ
+  m04 = stored 8 (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+
+  abbrev m05 : ℕ → ℕ
+  m05 = stored 8 (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+
+  abbrev m06 : ℕ → ℕ
+  m06 = stored 8 (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+
+  abbrev m07 : ℕ → ℕ
+  m07 = stored 8 (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+
+  abbrev m08 : ℕ → ℕ
+  m08 = stored 8 (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+
+  abbrev m09 : ℕ → ℕ
+  m09 = stored 8 (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+
+  abbrev m10 : ℕ → ℕ
+  m10 = stored 8 (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+
+  abbrev m11 : ℕ → ℕ
+  m11 = stored 8 (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+
+  abbrev m12 : ℕ → ℕ
+  m12 = stored 8 (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+
+  abbrev m13 : ℕ → ℕ
+  m13 = stored 8 (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+
+  abbrev m14 : ℕ → ℕ
+  m14 = stored 8 (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+
+  abbrev m15 : ℕ → ℕ
+  m15 = stored 8 (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+
+  abbrev m16 : ℕ → ℕ
+  m16 = stored 8 (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+
+  abbrev m17 : ℕ → ℕ
+  m17 = stored 8 (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+
+  abbrev m18 : ℕ → ℕ
+  m18 = stored 8 (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+
+  abbrev m19 : ℕ → ℕ
+  m19 = stored 8 (s.registers.sp - 192 + 0) (k % 2 ^ 32) m18
+
+  abbrev q00 : Cpu Registers
+  q00 = record s {
+    registers.sp = s.registers.sp - 16;
+    registers.sp_small = omega only s.registers.sp_small;
+    registers.pc = s.registers.pc + 4;
+    bytes = m02;
+  }
+
+  abbrev q01 : Cpu Registers
+  q01 = record q00 {
+    registers.x = update q00.registers.x 29 (s.registers.sp - 16);
+    registers.x_small =
+        small_after q00.registers.x 29 (s.registers.sp - 16) q00.registers.x_small
+          (omega only s.registers.sp_small);
+    registers.pc = s.registers.pc + 8;
+  }
+
+  abbrev q02 : Cpu Registers
+  q02 = record q01 {
+    registers.x = update q01.registers.x 17 (s.registers.sp - 192);
+    registers.x_small =
+        small_after q01.registers.x 17 (s.registers.sp - 192) q01.registers.x_small
+          (omega only s.registers.sp_small);
+    registers.pc = s.registers.pc + 12;
+  }
+
+  abbrev q03 : Cpu Registers
+  q03 = record q02 {
+    registers.nzcv = record {
+      negative = (compared s).negative;
+      zero = (compared s).zero;
+      carry = (compared s).carry;
+      overflow = (compared s).overflow;
+    };
+    registers.pc = s.registers.pc + 16;
+  }
+
+  abbrev q04 : Cpu Registers
+  q04 = record q03 {
+    registers.pc = s.registers.pc + 24;
+  }
+
+  abbrev q06 : Cpu Registers
+  q06 = record q04 {
+    registers.sp = s.registers.sp - 192;
+    registers.sp_small = omega only s.registers.sp_small;
+    registers.pc = s.registers.pc + 28;
+  }
+
+  abbrev q07 : Cpu Registers
+  q07 = record q06 {
+    registers.pc = s.registers.pc + 32;
+    bytes = m04;
+  }
+
+  abbrev q08 : Cpu Registers
+  q08 = record q07 {
+    registers.pc = s.registers.pc + 36;
+    bytes = m06;
+  }
+
+  abbrev q09 : Cpu Registers
+  q09 = record q08 {
+    registers.pc = s.registers.pc + 40;
+    bytes = m08;
+  }
+
+  abbrev q10 : Cpu Registers
+  q10 = record q09 {
+    registers.pc = s.registers.pc + 44;
+    bytes = m10;
+  }
+
+  abbrev q11 : Cpu Registers
+  q11 = record q10 {
+    registers.pc = s.registers.pc + 48;
+    bytes = m11;
+  }
+
+  abbrev q12 : Cpu Registers
+  q12 = record q11 {
+    registers.pc = s.registers.pc + 52;
+    bytes = m12;
+  }
+
+  abbrev q13 : Cpu Registers
+  q13 = record q12 {
+    registers.pc = s.registers.pc + 56;
+    bytes = m13;
+  }
+
+  abbrev q14 : Cpu Registers
+  q14 = record q13 {
+    registers.pc = s.registers.pc + 60;
+    bytes = m14;
+  }
+
+  abbrev q15 : Cpu Registers
+  q15 = record q14 {
+    registers.pc = s.registers.pc + 64;
+    bytes = m15;
+  }
+
+  abbrev q16 : Cpu Registers
+  q16 = record q15 {
+    registers.pc = s.registers.pc + 68;
+    bytes = m16;
+  }
+
+  abbrev q17 : Cpu Registers
+  q17 = record q16 {
+    registers.pc = s.registers.pc + 72;
+    bytes = m17;
+  }
+
+  abbrev q18 : Cpu Registers
+  q18 = record q17 {
+    registers.pc = s.registers.pc + 76;
+    bytes = m18;
+  }
+
+  abbrev q19 : Cpu Registers
+  q19 = record q18 {
+    registers.x = update q18.registers.x 0 (s.registers.x 0);
+    registers.x_small =
+        small_after q18.registers.x 0 (s.registers.x 0) q18.registers.x_small
+          (s.registers.x_small 0);
+    registers.pc = s.registers.pc + 80;
+  }
+
+  abbrev q20 : Cpu Registers
+  q20 = record q19 {
+    registers.x = update q19.registers.x 1 (s.registers.x 1);
+    registers.x_small =
+        small_after q19.registers.x 1 (s.registers.x 1) q19.registers.x_small
+          (s.registers.x_small 1);
+    registers.pc = s.registers.pc + 84;
+  }
+
+  abbrev q21 : Cpu Registers
+  q21 = record q20 {
+    registers.x = update q20.registers.x 2 (s.registers.x 2);
+    registers.x_small =
+        small_after q20.registers.x 2 (s.registers.x 2) q20.registers.x_small
+          (s.registers.x_small 2);
+    registers.pc = s.registers.pc + 88;
+  }
+
+  abbrev q22 : Cpu Registers
+  q22 = record q21 {
+    registers.x = update q21.registers.x 3 (s.registers.x 3);
+    registers.x_small =
+        small_after q21.registers.x 3 (s.registers.x 3) q21.registers.x_small
+          (s.registers.x_small 3);
+    registers.pc = s.registers.pc + 92;
+  }
+
+  abbrev q23 : Cpu Registers
+  q23 = record q22 {
+    registers.x = update q22.registers.x 4 (s.registers.x 4);
+    registers.x_small =
+        small_after q22.registers.x 4 (s.registers.x 4) q22.registers.x_small
+          (s.registers.x_small 4);
+    registers.pc = s.registers.pc + 96;
+  }
+
+  abbrev q24 : Cpu Registers
+  q24 = record q23 {
+    registers.x = update q23.registers.x 5 (s.registers.x 5);
+    registers.x_small =
+        small_after q23.registers.x 5 (s.registers.x 5) q23.registers.x_small
+          (s.registers.x_small 5);
+    registers.pc = s.registers.pc + 100;
+  }
+
+  abbrev q25 : Cpu Registers
+  q25 = record q24 {
+    registers.x = update q24.registers.x 6 (g);
+    registers.x_small =
+        small_after q24.registers.x 6 (g) q24.registers.x_small
+          (entry.g_small);
+    registers.pc = s.registers.pc + 104;
+  }
+
+  abbrev q26 : Cpu Registers
+  q26 = record q25 {
+    registers.x = update q25.registers.x 7 (h);
+    registers.x_small =
+        small_after q25.registers.x 7 (h) q25.registers.x_small
+          (entry.h_small);
+    registers.pc = s.registers.pc + 108;
+  }
+
+  abbrev q27 : Cpu Registers
+  q27 = record q26 {
+    registers.x = update q26.registers.x 16 (k);
+    registers.x_small =
+        small_after q26.registers.x 16 (k) q26.registers.x_small
+          (entry.k_small);
+    registers.pc = s.registers.pc + 112;
+  }
+
+  abbrev q28 : Cpu Registers
+  q28 = record q27 {
+    registers.x = update q27.registers.x 16 (k % 2 ^ 32);
+    registers.x_small =
+        small_after q27.registers.x 16 (k % 2 ^ 32) q27.registers.x_small
+          (omega);
+    registers.pc = s.registers.pc + 116;
+  }
+
+  abbrev q29 : Cpu Registers
+  q29 = record q28 {
+    registers.pc = s.registers.pc + 120;
+    bytes = m19;
+  }
+
+  abbrev q30 : Cpu Registers
+  q30 = record q29 {
+    registers.x = update q29.registers.x 30 (s.registers.pc + 124);
+    registers.x_small =
+        small_after q29.registers.x 30 (s.registers.pc + 124) q29.registers.x_small
+          (omega only entry.fits);
+    registers.pc = to;
+  }
+
+  abbrev q31 : (back : Cpu Registers) → Cpu Registers
+  q31 back = record back {
+    registers.x = update back.registers.x 9 (back.registers.x 0);
+    registers.x_small =
+        small_after back.registers.x 9 (back.registers.x 0) back.registers.x_small
+          (back.registers.x_small 0);
+    registers.pc = s.registers.pc + 128;
+  }
+
+  abbrev q32 : (back : Cpu Registers) → Cpu Registers
+  q32 back = record (q31 back) {
+    registers.sp = s.registers.sp - 16;
+    registers.sp_small = omega only s.registers.sp_small;
+    registers.pc = s.registers.pc + 132;
+  }
+
+  abbrev q33 : (back : Cpu Registers) → Cpu Registers
+  q33 back = record (q32 back) {
+    registers.x = update (update (q32 back).registers.x 29 (s.registers.x 29)) 30 (s.registers.x 30);
+    registers.x_small =
+        small_after (update (q32 back).registers.x 29 (s.registers.x 29)) 30 (s.registers.x 30)
+          (small_after (q32 back).registers.x 29 (s.registers.x 29) (q32 back).registers.x_small
+            (s.registers.x_small 29))
+          (s.registers.x_small 30);
+    registers.sp = s.registers.sp;
+    registers.sp_small = s.registers.sp_small;
+    registers.pc = s.registers.pc + 136;
+  }
+
+  abbrev q34 : (back : Cpu Registers) → Cpu Registers
+  q34 back = record (q33 back) {
+    registers.pc = s.registers.x 30;
+  }
+
+  -- What `nine` has to do, by C's convention: come back after the `bl` with
+  -- SP and X29 as they were and the two saved words still there.
+  pub record Returned (back : Cpu Registers) : Type 0 where
+    pub pc : back.registers.pc ≡ s.registers.pc + 124
+    pub sp : back.registers.sp ≡ s.registers.sp - 192
+    pub frame_pointer : back.registers.x 29 ≡ s.registers.sp - 16
+    pub kept_fp : load 8 (s.registers.sp - 16) back.bytes ≡ s.registers.x 29
+    pub kept_lr : load 8 (s.registers.sp - 8) back.bytes ≡ s.registers.x 30
+  up_g : load 8 (s.registers.sp - 16 + 16) s.bytes ≡ g
+  up_g = ap (λ a. load 8 a s.bytes) (omega only entry.room) ∙ entry.has_g
+
+  up_h : load 8 (s.registers.sp - 16 + 24) s.bytes ≡ h
+  up_h = ap (λ a. load 8 a s.bytes) (omega only entry.room) ∙ entry.has_h
+
+  up_k : load 8 (s.registers.sp - 16 + 32) s.bytes ≡ k
+  up_k = ap (λ a. load 8 a s.bytes) (omega only entry.room) ∙ entry.has_k
+
+  loads0 : load 8 (s.registers.sp - 16 - 160) m18 ≡ s.registers.x 0
+  loads0 =
+      keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 160) (s.registers.x 0) ((s.registers.x_small 0)) m02
+  loads1 : load 8 (s.registers.sp - 16 - 152) m18 ≡ s.registers.x 1
+  loads1 =
+      ap (λ a. load 8 a m18) (let e : s.registers.sp - 16 - 152 ≡ s.registers.sp - 16 - 160 + 8 = omega only entry.room in e)
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 160 + 8) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) ((s.registers.x_small 1)) m03
+  loads2 : load 8 (s.registers.sp - 16 - 144) m18 ≡ s.registers.x 2
+  loads2 =
+      keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 144) (s.registers.x 2) ((s.registers.x_small 2)) m04
+  loads3 : load 8 (s.registers.sp - 16 - 136) m18 ≡ s.registers.x 3
+  loads3 =
+      ap (λ a. load 8 a m18) (let e : s.registers.sp - 16 - 136 ≡ s.registers.sp - 16 - 144 + 8 = omega only entry.room in e)
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 144 + 8) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) ((s.registers.x_small 3)) m05
+  loads4 : load 8 (s.registers.sp - 16 - 128) m18 ≡ s.registers.x 4
+  loads4 =
+      keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 128) (s.registers.x 4) ((s.registers.x_small 4)) m06
+  loads5 : load 8 (s.registers.sp - 16 - 120) m18 ≡ s.registers.x 5
+  loads5 =
+      ap (λ a. load 8 a m18) (let e : s.registers.sp - 16 - 120 ≡ s.registers.sp - 16 - 128 + 8 = omega only entry.room in e)
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inl (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 - 128 + 8) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) ((s.registers.x_small 5)) m07
+  loads6 : load 8 (s.registers.sp - 16 + 16) m18 ≡ g
+  loads6 =
+      keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 16) (s.registers.sp - 16) (s.registers.x 29) s.bytes
+              (inr (omega only (entry.room, entry.top)))
+      ∙ up_g
+  loads7 : load 8 (s.registers.sp - 16 + 24) m18 ≡ h
+  loads7 =
+      keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 24) (s.registers.sp - 16) (s.registers.x 29) s.bytes
+              (inr (omega only (entry.room, entry.top)))
+      ∙ up_h
+  loads16 : load 8 (s.registers.sp - 16 + 32) m18 ≡ k
+  loads16 =
+      keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 32) (s.registers.sp - 16) (s.registers.x 29) s.bytes
+              (inr (omega only (entry.room, entry.top)))
+      ∙ up_k
+  saved_fp : load 8 (s.registers.sp - 16) m19 ≡ s.registers.x 29
+  saved_fp =
+      keep (s.registers.sp - 16) (s.registers.sp - 192 + 0) (k % 2 ^ 32) m18
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16) (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+              (inl (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16) (s.registers.x 29) ((s.registers.x_small 29)) s.bytes
+  saved_lr : load 8 (s.registers.sp - 16 + 8) m19 ≡ s.registers.x 30
+  saved_lr =
+      keep (s.registers.sp - 16 + 8) (s.registers.sp - 192 + 0) (k % 2 ^ 32) m18
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (entry.room, entry.top)))
+      ∙ keep (s.registers.sp - 16 + 8) (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (entry.room, entry.top)))
+      ∙ got (s.registers.sp - 16 + 8) (s.registers.x 30) ((s.registers.x_small 30)) m01
+  passed : load 8 (s.registers.sp - 192 + 0) m19 ≡ k % 2 ^ 32
+  passed =
+      got (s.registers.sp - 192 + 0) (k % 2 ^ 32) ((narrow k)) m18
+
+  above_frame : (address : ℕ) → s.registers.sp ≤ address → load 8 address q30.bytes ≡ load 8 address s.bytes
+  above_frame address above =
+      keep address (s.registers.sp - 192 + 0) (k % 2 ^ 32) m18
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 40) (read_scalar 64 V7 (state_of s)) m17
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 48) (read_scalar 64 V6 (state_of s)) m16
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 56) (read_scalar 64 V5 (state_of s)) m15
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 64) (read_scalar 64 V4 (state_of s)) m14
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 72) (read_scalar 64 V3 (state_of s)) m13
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 80) (read_scalar 64 V2 (state_of s)) m12
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 88) (read_scalar 64 V1 (state_of s)) m11
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 96) (read_scalar 64 V0 (state_of s)) m10
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 112 + 8) (s.registers.x 7) m09
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 112) (s.registers.x 6) m08
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 128 + 8) (s.registers.x 5) m07
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 128) (s.registers.x 4) m06
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 144 + 8) (s.registers.x 3) m05
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 144) (s.registers.x 2) m04
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 160 + 8) (s.registers.x 1) m03
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 - 160) (s.registers.x 0) m02
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16 + 8) (s.registers.x 30) m01
+              (inr (omega only (above, entry.room)))
+      ∙ keep address (s.registers.sp - 16) (s.registers.x 29) s.bytes
+              (inr (omega only (above, entry.room)))
+
+  low_mod : (s.registers.sp - 192) % 16 ≡ 0
+  low_mod = omega only (entry.aligned, entry.room)
+
+  fp_mod : (s.registers.sp - 16) % 16 ≡ 0
+  fp_mod = omega only (entry.aligned, entry.room)
+
+  low_aligned : (s.registers.sp - 192) % 16 ≡ 0
+  low_aligned = low_mod
+
+  fp_aligned : (s.registers.sp - 16) % 16 ≡ 0
+  fp_aligned = fp_mod
+
+  back_aligned : (back : Cpu Registers) → Returned back → back.registers.sp % 16 ≡ 0
+  back_aligned back returned = ap (λ n. n % 16) returned.sp ∙ low_mod
+
+  returned_at : (back : Cpu Registers) → Returned back → (i : ℕ) → back.registers.pc ≡ s.registers.pc + 124
+  returned_at back returned _ = returned.pc
+
+  saved_link : (back : Cpu Registers) → Returned back
+      → load 8 (s.registers.sp - 16 + 8) back.bytes ≡ s.registers.x 30
+  saved_link back returned =
+      ap (λ a. load 8 a back.bytes)
+          (let e : s.registers.sp - 16 + 8 ≡ s.registers.sp - 8 = omega only entry.room in e)
+        ∙ returned.kept_lr
+
+  lands : wrap (target_of 88 (state_of q29)) ≡ to
+  lands = omega only (entry.target, entry.target_fits)
+
+  w00 : Next s q00
+  unfolding A64.Insn.Atomic.first
+  w00 = record {
+    word = 0xa9bf7bfd;
+    fetches = code.w00;
+    instruction = StorePair PreIndex X29 X30 (record { base = Sp; offset = negsuc 15 });
+    decodes = refl;
+    aligned = entry.aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 16)) (sym (down s.registers.sp 16 (omega only entry.room) s.registers.sp_small))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (fine s.registers.sp entry.aligned, down s.registers.sp 16 (omega only entry.room) s.registers.sp_small)
+          (ap₂ (λ v p. stepped (record (state_of q00) { sp = v; pc = p })) (same (s.registers.sp - 16) (omega only s.registers.sp_small)) (adv (s.registers.pc) (s.registers.pc + 4) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w01 : Next q00 q01
+  unfolding A64.Insn.Atomic.first
+  w01 = record {
+    word = 0x910003fd;
+    fetches = code.w01;
+    instruction = AluImm Add X29 Sp 0 false;
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p. stepped (record (state_of q01) { x = update q00.registers.x 29 v; pc = p }))
+          (omega only (entry.room, s.registers.sp_small)) (adv (q00.registers.pc) (s.registers.pc + 8) (omega only (entry.room)) (omega only entry.fits));
+  }
+  w02 : Next q01 q02
+  unfolding A64.Insn.Atomic.first
+  w02 = record {
+    word = 0xd102c3f1;
+    fetches = code.w02;
+    instruction = AluImm Sub X17 Sp 176 false;
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p. stepped (record (state_of q02) { x = update q01.registers.x 17 v; pc = p }))
+          (omega only (entry.room, s.registers.sp_small)) (adv (q01.registers.pc) (s.registers.pc + 12) (omega only (entry.room)) (omega only entry.fits));
+  }
+  w03 : Next q02 q03
+  unfolding A64.Insn.Atomic.first
+  w03 = record {
+    word = 0xeb1b023f;
+    fetches = code.w03;
+    instruction = Alu SubFlags Zr X17 X27;
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap (λ p. stepped (record (state_of q03) { pc = p })) (adv (q02.registers.pc) (s.registers.pc + 16) (omega only (entry.room)) (omega only entry.fits));
+  }
+  w04 : Next q03 q04
+  unfolding A64.Insn.Atomic.first
+  w04 = record {
+    word = 0x5400004a;
+    fetches = code.w04;
+    instruction = Relative (BranchIf GreaterOrEqual) 8;
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        rw (entry.passes)
+          (ap (λ p. stepped (record (state_of q04) { pc = p }))
+            (let e : wrap (target_of 8 (state_of q03)) ≡ s.registers.pc + 24 = omega only entry.fits in e));
+  }
+  w06 : Next q04 q06
+  unfolding A64.Insn.Atomic.first
+  w06 = record {
+    word = 0x9100023f;
+    fetches = code.w06;
+    instruction = AluImm Add Sp X17 0 false;
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂ (λ v p. stepped (record (state_of q06) { sp = v; pc = p })) (omega only (entry.room, s.registers.sp_small)) (adv (q04.registers.pc) (s.registers.pc + 28) (omega only (entry.room)) (omega only entry.fits));
+  }
+  w07 : Next q06 q07
+  unfolding A64.Insn.Atomic.first
+  w07 = record {
+    word = 0xa93607a0;
+    fetches = code.w07;
+    instruction = StorePair Offset X0 X1 (record { base = X29; offset = negsuc 159 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 16)) (sym (down (s.registers.sp - 16) 160 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 160 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q07) { pc = p })) (adv (q06.registers.pc) (s.registers.pc + 32) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w08 : Next q07 q08
+  unfolding A64.Insn.Atomic.first
+  w08 = record {
+    word = 0xa9370fa2;
+    fetches = code.w08;
+    instruction = StorePair Offset X2 X3 (record { base = X29; offset = negsuc 143 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 16)) (sym (down (s.registers.sp - 16) 144 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 144 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q08) { pc = p })) (adv (q07.registers.pc) (s.registers.pc + 36) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w09 : Next q08 q09
+  unfolding A64.Insn.Atomic.first
+  w09 = record {
+    word = 0xa93817a4;
+    fetches = code.w09;
+    instruction = StorePair Offset X4 X5 (record { base = X29; offset = negsuc 127 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 16)) (sym (down (s.registers.sp - 16) 128 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 128 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q09) { pc = p })) (adv (q08.registers.pc) (s.registers.pc + 40) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w10 : Next q09 q10
+  unfolding A64.Insn.Atomic.first
+  w10 = record {
+    word = 0xa9391fa6;
+    fetches = code.w10;
+    instruction = StorePair Offset X6 X7 (record { base = X29; offset = negsuc 111 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 16)) (sym (down (s.registers.sp - 16) 112 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 112 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q10) { pc = p })) (adv (q09.registers.pc) (s.registers.pc + 44) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w11 : Next q10 q11
+  unfolding A64.Insn.Atomic.first
+  w11 = record {
+    word = 0xfc1a03a0;
+    fetches = code.w11;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 95 }) V0;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 96 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 96 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q11) { pc = p })) (adv (q10.registers.pc) (s.registers.pc + 48) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w12 : Next q11 q12
+  unfolding A64.Insn.Atomic.first
+  w12 = record {
+    word = 0xfc1a83a1;
+    fetches = code.w12;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 87 }) V1;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 88 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 88 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q12) { pc = p })) (adv (q11.registers.pc) (s.registers.pc + 52) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w13 : Next q12 q13
+  unfolding A64.Insn.Atomic.first
+  w13 = record {
+    word = 0xfc1b03a2;
+    fetches = code.w13;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 79 }) V2;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 80 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 80 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q13) { pc = p })) (adv (q12.registers.pc) (s.registers.pc + 56) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w14 : Next q13 q14
+  unfolding A64.Insn.Atomic.first
+  w14 = record {
+    word = 0xfc1b83a3;
+    fetches = code.w14;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 71 }) V3;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 72 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 72 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q14) { pc = p })) (adv (q13.registers.pc) (s.registers.pc + 60) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w15 : Next q14 q15
+  unfolding A64.Insn.Atomic.first
+  w15 = record {
+    word = 0xfc1c03a4;
+    fetches = code.w15;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 63 }) V4;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 64 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 64 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q15) { pc = p })) (adv (q14.registers.pc) (s.registers.pc + 64) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w16 : Next q15 q16
+  unfolding A64.Insn.Atomic.first
+  w16 = record {
+    word = 0xfc1c83a5;
+    fetches = code.w16;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 55 }) V5;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 56 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 56 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q16) { pc = p })) (adv (q15.registers.pc) (s.registers.pc + 68) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w17 : Next q16 q17
+  unfolding A64.Insn.Atomic.first
+  w17 = record {
+    word = 0xfc1d03a6;
+    fetches = code.w17;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 47 }) V6;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 48 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 48 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q17) { pc = p })) (adv (q16.registers.pc) (s.registers.pc + 72) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w18 : Next q17 q18
+  unfolding A64.Insn.Atomic.first
+  w18 = record {
+    word = 0xfc1d83a7;
+    fetches = code.w18;
+    instruction = StoreFp Double (record { base = X29; offset = negsuc 39 }) V7;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (down (s.registers.sp - 16) 40 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 40 (omega only entry.room) (omega only s.registers.sp_small))
+          (ap (λ p. stepped (record (state_of q18) { pc = p })) (adv (q17.registers.pc) (s.registers.pc + 76) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w19 : Next q18 q19
+  unfolding A64.Insn.Atomic.first
+  w19 = record {
+    word = 0xf85603a0;
+    fetches = code.w19;
+    instruction = Load Bits64 X0 (record { base = X29; offset = negsuc 159 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 160 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 160 (omega only entry.room) (omega only s.registers.sp_small), loads0, mod-eq_of_lt (s.registers.x_small 0))
+          (ap (λ p. stepped (record (state_of q19) { pc = p })) (adv (q18.registers.pc) (s.registers.pc + 80) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w20 : Next q19 q20
+  unfolding A64.Insn.Atomic.first
+  w20 = record {
+    word = 0xf85683a1;
+    fetches = code.w20;
+    instruction = Load Bits64 X1 (record { base = X29; offset = negsuc 151 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 152 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 152 (omega only entry.room) (omega only s.registers.sp_small), loads1, mod-eq_of_lt (s.registers.x_small 1))
+          (ap (λ p. stepped (record (state_of q20) { pc = p })) (adv (q19.registers.pc) (s.registers.pc + 84) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w21 : Next q20 q21
+  unfolding A64.Insn.Atomic.first
+  w21 = record {
+    word = 0xf85703a2;
+    fetches = code.w21;
+    instruction = Load Bits64 X2 (record { base = X29; offset = negsuc 143 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 144 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 144 (omega only entry.room) (omega only s.registers.sp_small), loads2, mod-eq_of_lt (s.registers.x_small 2))
+          (ap (λ p. stepped (record (state_of q21) { pc = p })) (adv (q20.registers.pc) (s.registers.pc + 88) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w22 : Next q21 q22
+  unfolding A64.Insn.Atomic.first
+  w22 = record {
+    word = 0xf85783a3;
+    fetches = code.w22;
+    instruction = Load Bits64 X3 (record { base = X29; offset = negsuc 135 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 136 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 136 (omega only entry.room) (omega only s.registers.sp_small), loads3, mod-eq_of_lt (s.registers.x_small 3))
+          (ap (λ p. stepped (record (state_of q22) { pc = p })) (adv (q21.registers.pc) (s.registers.pc + 92) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w23 : Next q22 q23
+  unfolding A64.Insn.Atomic.first
+  w23 = record {
+    word = 0xf85803a4;
+    fetches = code.w23;
+    instruction = Load Bits64 X4 (record { base = X29; offset = negsuc 127 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 128 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 128 (omega only entry.room) (omega only s.registers.sp_small), loads4, mod-eq_of_lt (s.registers.x_small 4))
+          (ap (λ p. stepped (record (state_of q23) { pc = p })) (adv (q22.registers.pc) (s.registers.pc + 96) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w24 : Next q23 q24
+  unfolding A64.Insn.Atomic.first
+  w24 = record {
+    word = 0xf85883a5;
+    fetches = code.w24;
+    instruction = Load Bits64 X5 (record { base = X29; offset = negsuc 119 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (down (s.registers.sp - 16) 120 (omega only entry.room) (omega only s.registers.sp_small)))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (down (s.registers.sp - 16) 120 (omega only entry.room) (omega only s.registers.sp_small), loads5, mod-eq_of_lt (s.registers.x_small 5))
+          (ap (λ p. stepped (record (state_of q24) { pc = p })) (adv (q23.registers.pc) (s.registers.pc + 100) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w25 : Next q24 q25
+  unfolding A64.Insn.Atomic.first
+  w25 = record {
+    word = 0xf9400ba6;
+    fetches = code.w25;
+    instruction = Load Bits64 X6 (record { base = X29; offset = pos 16 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (up (s.registers.sp - 16) 16 (omega only (entry.room, entry.top))))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (up (s.registers.sp - 16) 16 (omega only (entry.room, entry.top)), loads6, mod-eq_of_lt entry.g_small)
+          (ap (λ p. stepped (record (state_of q25) { pc = p })) (adv (q24.registers.pc) (s.registers.pc + 104) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w26 : Next q25 q26
+  unfolding A64.Insn.Atomic.first
+  w26 = record {
+    word = 0xf9400fa7;
+    fetches = code.w26;
+    instruction = Load Bits64 X7 (record { base = X29; offset = pos 24 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (up (s.registers.sp - 16) 24 (omega only (entry.room, entry.top))))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (up (s.registers.sp - 16) 24 (omega only (entry.room, entry.top)), loads7, mod-eq_of_lt entry.h_small)
+          (ap (λ p. stepped (record (state_of q26) { pc = p })) (adv (q25.registers.pc) (s.registers.pc + 108) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w27 : Next q26 q27
+  unfolding A64.Insn.Atomic.first
+  w27 = record {
+    word = 0xf94013b0;
+    fetches = code.w27;
+    instruction = Load Bits64 X16 (record { base = X29; offset = pos 32 });
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass readable (range a 8)) (sym (up (s.registers.sp - 16) 32 (omega only (entry.room, entry.top))))
+          (record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (up (s.registers.sp - 16) 32 (omega only (entry.room, entry.top)), loads16, mod-eq_of_lt entry.k_small)
+          (ap (λ p. stepped (record (state_of q27) { pc = p })) (adv (q26.registers.pc) (s.registers.pc + 112) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w28 : Next q27 q28
+  unfolding A64.Insn.Atomic.first
+  w28 = record {
+    word = 0x2a1003f0;
+    fetches = code.w28;
+    instruction = Alu32 Or X16 Zr X16;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p. stepped (record (state_of q28) { x = update q27.registers.x 16 v; pc = p }))
+          (copied (k % 2 ^ 32) (narrow k)) (adv (q27.registers.pc) (s.registers.pc + 116) (omega only (entry.room)) (omega only entry.fits));
+  }
+  w29 : Next q28 q29
+  unfolding A64.Insn.Atomic.first
+  w29 = record {
+    word = 0xf90003f0;
+    fetches = code.w29;
+    instruction = Store Bits64 (record { base = Sp; offset = pos 0 }) X16;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = subst (λ a. AllPass writable (range a 8)) (sym (up (s.registers.sp - 192) 0 (omega only (entry.room, entry.top))))
+          (record {
+          each = λ address from until. may_write address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        });
+    executed =
+        rw (fine (s.registers.sp - 192) low_mod, up (s.registers.sp - 192) 0 (omega only (entry.room, entry.top)))
+          (ap (λ p. stepped (record (state_of q29) { pc = p })) (adv (q28.registers.pc) (s.registers.pc + 120) (omega only (entry.room)) (omega only entry.fits)));
+  }
+  w30 : Next q29 q30
+  unfolding A64.Insn.Atomic.first
+  w30 = record {
+    word = 0x94000016;
+    fetches = code.w30;
+    instruction = Relative BranchLink 88;
+    decodes = refl;
+    aligned = low_aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂ (λ v p. stepped (record (state_of q30) { x = update q29.registers.x 30 v; pc = p }))
+          (let e : wrap (wrap (q29.registers.pc + 4)) ≡ s.registers.pc + 124 = omega only entry.fits in e)
+          lands;
+  }
+  w31 : (back : Cpu Registers) → Returned back → Next back (q31 back)
+  unfolding A64.Insn.Atomic.first
+  w31 back returned = record {
+    word = 0xaa0003e9;
+    fetches = subst⁻¹ (λ n. Fetches image n 0xaa0003e9) returned.pc code.w31;
+    instruction = Alu Or X9 Zr X0;
+    decodes = refl;
+    aligned = back_aligned back returned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂
+          (λ v p. stepped (record (state_of (q31 back)) { x = update back.registers.x 9 v; pc = p }))
+          (copied (back.registers.x 0) (back.registers.x_small 0))
+          (adv (back.registers.pc) (s.registers.pc + 128) (omega only (entry.room, returned.pc)) (omega only entry.fits));
+  }
+  w32 : (back : Cpu Registers) → Returned back → Next (q31 back) (q32 back)
+  unfolding A64.Insn.Atomic.first
+  w32 back returned = record {
+    word = 0x910003bf;
+    fetches = code.w32;
+    instruction = AluImm Add Sp X29 0 false;
+    decodes = refl;
+    aligned = back_aligned back returned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap₂ (λ v p. stepped (record (state_of (q32 back)) { sp = v; pc = p }))
+          (ap (λ n. wrap (wrap (n + 0))) returned.frame_pointer ∙ omega only (entry.room, s.registers.sp_small))
+          (adv ((q31 back).registers.pc) (s.registers.pc + 132) (omega only (entry.room, returned.pc)) (omega only entry.fits));
+  }
+  w33 : (back : Cpu Registers) → Returned back → Next (q32 back) (q33 back)
+  unfolding A64.Insn.Atomic.first
+  w33 back returned = record {
+    word = 0xa8c17bfd;
+    fetches = code.w33;
+    instruction = LoadPair PostIndex X29 X30 (record { base = Sp; offset = pos 16 });
+    decodes = refl;
+    aligned = fp_aligned;
+    suitable = tt;
+    allowed = record {
+          each = λ address from until. may_read address (omega only (from, until, entry.room))
+            (omega only (from, until, entry.room));
+          is_low = omega only (entry.room, entry.top);
+        };
+    executed =
+        rw (fine (s.registers.sp - 16) fp_mod, returned.kept_fp, saved_link back returned,
+            mod-eq_of_lt (s.registers.x_small 29), mod-eq_of_lt (s.registers.x_small 30))
+          (ap₂ (λ v p. stepped (record (state_of (q33 back)) { sp = v; pc = p })) (back_up s.registers.sp (omega only entry.room) s.registers.sp_small)
+            (adv ((q32 back).registers.pc) (s.registers.pc + 136) (omega only (entry.room, returned.pc)) (omega only entry.fits)));
+  }
+  w34 : (back : Cpu Registers) → Returned back → Next (q33 back) (q34 back)
+  unfolding A64.Insn.Atomic.first
+  w34 back returned = record {
+    word = 0xd65f03c0;
+    fetches = code.w34;
+    instruction = Ret;
+    decodes = refl;
+    aligned = entry.aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        ap (λ p. stepped (record (state_of (q34 back)) { pc = p })) (same (s.registers.x 30) (s.registers.x_small 30));
+  }
+
+  -- What holds at the first word of `nine`'s stub.
+  pub record AtCallee (now : Cpu Registers) : Type 0 where
+    pub pc : now.registers.pc ≡ to
+    pub a : now.registers.x 0 ≡ s.registers.x 0
+    pub b : now.registers.x 1 ≡ s.registers.x 1
+    pub c : now.registers.x 2 ≡ s.registers.x 2
+    pub d : now.registers.x 3 ≡ s.registers.x 3
+    pub e : now.registers.x 4 ≡ s.registers.x 4
+    pub f : now.registers.x 5 ≡ s.registers.x 5
+    pub seventh : now.registers.x 6 ≡ g
+    pub eighth : now.registers.x 7 ≡ h
+    pub ninth : load 8 now.registers.sp now.bytes ≡ k % 2 ^ 32
+    pub aligned : now.registers.sp % 16 ≡ 0
+    pub return_to : now.registers.x 30 ≡ s.registers.pc + 124
+    pub callers_memory : (address : ℕ) → s.registers.sp ≤ address
+        → load 8 address now.bytes ≡ load 8 address s.bytes
+
+  pub at_callee : AtCallee q30
+  at_callee = record {
+    pc = refl; a = refl; b = refl; c = refl; d = refl; e = refl; f = refl; seventh = refl;
+    eighth = refl; ninth = ap (λ a. load 8 a q30.bytes) (let e : s.registers.sp - 192 ≡ s.registers.sp - 192 + 0 = omega only entry.room in e) ∙ passed; aligned = low_mod; return_to = refl;
+    callers_memory = above_frame;
+  }
+
+  pub enters : Always image rights (λ t. state_of t ≡ state_of q30) s
+  enters =
+      by_known s q00 s w00 refl λ s00 e00.
+      (by_known q00 q01 s00 w01 e00 λ s01 e01.
+      (by_known q01 q02 s01 w02 e01 λ s02 e02.
+      (by_known q02 q03 s02 w03 e02 λ s03 e03.
+      (by_known q03 q04 s03 w04 e03 λ s04 e04.
+      (by_known q04 q06 s04 w06 e04 λ s06 e06.
+      (by_known q06 q07 s06 w07 e06 λ s07 e07.
+      (by_known q07 q08 s07 w08 e07 λ s08 e08.
+      (by_known q08 q09 s08 w09 e08 λ s09 e09.
+      (by_known q09 q10 s09 w10 e09 λ s10 e10.
+      (by_known q10 q11 s10 w11 e10 λ s11 e11.
+      (by_known q11 q12 s11 w12 e11 λ s12 e12.
+      (by_known q12 q13 s12 w13 e12 λ s13 e13.
+      (by_known q13 q14 s13 w14 e13 λ s14 e14.
+      (by_known q14 q15 s14 w15 e14 λ s15 e15.
+      (by_known q15 q16 s15 w16 e15 λ s16 e16.
+      (by_known q16 q17 s16 w17 e16 λ s17 e17.
+      (by_known q17 q18 s17 w18 e17 λ s18 e18.
+      (by_known q18 q19 s18 w19 e18 λ s19 e19.
+      (by_known q19 q20 s19 w20 e19 λ s20 e20.
+      (by_known q20 q21 s20 w21 e20 λ s21 e21.
+      (by_known q21 q22 s21 w22 e21 λ s22 e22.
+      (by_known q22 q23 s22 w23 e22 λ s23 e23.
+      (by_known q23 q24 s23 w24 e23 λ s24 e24.
+      (by_known q24 q25 s24 w25 e24 λ s25 e25.
+      (by_known q25 q26 s25 w26 e25 λ s26 e26.
+      (by_known q26 q27 s26 w27 e26 λ s27 e27.
+      (by_known q27 q28 s27 w28 e27 λ s28 e28.
+      (by_known q28 q29 s28 w29 e28 λ s29 e29.
+      (by_known q29 q30 s29 w30 e29 λ s30 e30. here e30)))))))))))))))))))))))))))))
+
+  -- A callee that does nothing but come back meets `Returned`.
+  abbrev pub came_back : Cpu Registers
+  came_back = record q30 { registers.pc = s.registers.pc + 124 }
+
+  pub can_return : Returned came_back
+  can_return = record {
+    pc = refl; sp = refl; frame_pointer = refl; kept_fp = saved_fp;
+    kept_lr = ap (λ a. load 8 a q30.bytes)
+          (let e : s.registers.sp - 8 ≡ s.registers.sp - 16 + 8 = omega only entry.room in e)
+        ∙ saved_lr;
+  }
+
+  -- What holds once the adapter has returned.
+  pub record Done (back now : Cpu Registers) : Type 0 where
+    pub pc : now.registers.pc ≡ s.registers.x 30
+    pub result : now.registers.x 9 ≡ back.registers.x 0
+    pub sp : now.registers.sp ≡ s.registers.sp
+    pub frame_pointer : now.registers.x 29 ≡ s.registers.x 29
+    pub link : now.registers.x 30 ≡ s.registers.x 30
+    pub memory : now.bytes ≡ back.bytes
+
+  pub done : (back : Cpu Registers) → Done back (q34 back)
+  done back = record {
+    pc = refl; result = refl; sp = refl; frame_pointer = refl; link = refl; memory = refl;
+  }
+
+  pub leaves : (back : Cpu Registers) → Returned back
+      → Always image rights (λ t. state_of t ≡ state_of (q34 back)) back
+  leaves back returned =
+      by_known back (q31 back) back (w31 back returned) refl λ s31 e31.
+      (by_known (q31 back) (q32 back) s31 (w32 back returned) e31 λ s32 e32.
+      (by_known (q32 back) (q33 back) s32 (w33 back returned) e32 λ s33 e33.
+      (by_known (q33 back) (q34 back) s33 (w34 back returned) e33 λ s34 e34. here e34)))
