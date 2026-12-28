@@ -3,6 +3,15 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <errno.h>
+#include <stdlib.h>
+/* How many allocations of the shim still succeed, or -1 for all. */
+static int allocations = -1;
+static void *test_malloc(size_t n) {
+    if (allocations == 0) return NULL;
+    if (allocations > 0) --allocations;
+    return malloc(n);
+}
+#define malloc test_malloc
 #ifdef TEST_OLD_SDK
 #undef MADV_ZERO
 #endif
@@ -101,6 +110,28 @@ static int mapped(const void *p) {
                           &count, &object) == KERN_SUCCESS && at <= (mach_vm_address_t)p;
 }
 
+/* A call that finds no room for its own tables changes nothing. */
+static void no_room(size_t page) {
+    size_t n = 3 * page;
+    unsigned char *p = reserve(n, RW);
+    memset(p, 0x4d, n);
+    allocations = 0;
+    CHECK(CALL(222, 0, page, RW, 0x22, UINT64_MAX) == -12);
+    CHECK(CALL(215, (uint64_t)(p + page + 4096), 4096) == -12);
+    for (allocations = 0; allocations < 2; ++allocations) {
+        int room = allocations;
+        CHECK(CALL(222, (uint64_t)(p + page), page, RW, 0x32, UINT64_MAX) == -12);
+        allocations = room;
+    }
+    allocations = -1;
+    for (size_t i = 0; i < n; ++i) CHECK(p[i] == 0x4d);
+    /* The tail behind the page that couldn't go is still the guest's, so its host page stays. */
+    RELEASE(p + page, 4096);
+    for (size_t i = page + 4096; i < n; ++i) CHECK(p[i] == 0x4d);
+    CHECK(DROP(p + page + 4096, n - page - 4096) == 0 && p[n - 1] == 0);
+    RELEASE(p, n);
+}
+
 /* A host page goes with the last guest page in it, and not before. */
 static void partial_pages(size_t page) {
     /* A thread's stack: whole host pages and one guest page more. */
@@ -174,6 +205,7 @@ int main(void) {
     edges(page);
     ownership(page);
     partial_pages(page);
+    no_room(page);
     sparse();
 #ifdef MADV_ZERO
     reject_advice = EINVAL;

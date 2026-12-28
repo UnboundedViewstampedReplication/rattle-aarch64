@@ -161,19 +161,21 @@ static int guest_end(uint64_t at, uint64_t length, uint64_t *end) {
     return 1;
 }
 
-static void forget(uint64_t low, uint64_t high) {
+/* A range that loses its middle becomes two. `spare` is the room for the second, which the caller
+   gets before it changes anything, so that no call half succeeds. */
+static struct guest_range *spare_range(void) { return malloc(sizeof(struct guest_range)); }
+
+static void forget(uint64_t low, uint64_t high, struct guest_range *spare) {
     struct guest_range **link = &ranges;
     while (*link) {
         struct guest_range *r = *link;
         if (r->low < high && low < r->high) {
             if (r->low < low) {
                 if (high < r->high) {
-                    /* On allocation failure, deny future discards of the tail. */
-                    struct guest_range *tail = malloc(sizeof *tail);
-                    if (tail) {
-                        *tail = (struct guest_range){high, r->high, r->prot, r->next};
-                        r->next = tail;
-                    }
+                    /* Ranges never overlap, so only one can reach over both ends. */
+                    *spare = (struct guest_range){high, r->high, r->prot, r->next};
+                    r->next = spare;
+                    spare = NULL;
                 }
                 r->high = low;
             } else if (high < r->high) {
@@ -186,6 +188,7 @@ static void forget(uint64_t low, uint64_t high) {
         }
         link = &r->next;
     }
+    free(spare);
 }
 
 static int64_t map(uint64_t *x) {
@@ -199,13 +202,25 @@ static int64_t map(uint64_t *x) {
     if (!x[1] || x[1] > UINT64_MAX - page ||
         ((flags & MAP_FIXED) && ((x[0] & (page - 1)) || x[0] > UINT64_MAX - x[1] - page)))
         return -22;
+    int tracks = (flags & MAP_PRIVATE) && (flags & MAP_ANON);
+    struct guest_range *r = tracks ? spare_range() : NULL;
+    struct guest_range *spare = flags & MAP_FIXED ? spare_range() : NULL;
+    if ((tracks && !r) || ((flags & MAP_FIXED) && !spare)) {
+        free(r);
+        free(spare);
+        return -12;
+    }
     void *p = map_ordered((void *)x[0], x[1], (int)x[2], flags, (int)x[4], (off_t)x[5]);
-    if (p == MAP_FAILED) return fail();
+    if (p == MAP_FAILED) {
+        int64_t failure = fail();
+        free(r);
+        free(spare);
+        return failure;
+    }
     uint64_t low = (uint64_t)p, high;
-    if (flags & MAP_FIXED) forget(low, (low + x[1] + page - 1) & -page);
-    if ((flags & MAP_PRIVATE) && (flags & MAP_ANON)) {
-        struct guest_range *r = malloc(sizeof *r);
-        if (!r || !guest_end(low, x[1], &high)) {
+    if (flags & MAP_FIXED) forget(low, (low + x[1] + page - 1) & -page, spare);
+    if (tracks) {
+        if (!guest_end(low, x[1], &high)) {
             free(r);
             unmap_ordered(p, x[1]);
             return -12;
@@ -233,11 +248,17 @@ static int emptied(uint64_t host, uint64_t page, uint64_t at, uint64_t end) {
 static int64_t unmap(uint64_t at, uint64_t length) {
     uint64_t end, page = getpagesize();
     if (!length || !guest_end(at, length, &end) || end > UINT64_MAX - page) return -22;
+    struct guest_range *spare = spare_range();
+    if (!spare) return -12;
     uint64_t low = at & -page, high = (end + page - 1) & -page;
     if (low < at && !emptied(low, page, at, end)) low += page;
     if (low < high && end < high && !emptied(high - page, page, at, end)) high -= page;
-    if (low < high && unmap_ordered((void *)low, high - low) != 0) return fail();
-    forget(at, end);
+    if (low < high && unmap_ordered((void *)low, high - low) != 0) {
+        int64_t failure = fail();
+        free(spare);
+        return failure;
+    }
+    forget(at, end, spare);
     return 0;
 }
 
