@@ -138,7 +138,8 @@ def isolated(code, data, words, timeout):
                 return pump(proc, data, timeout)
             except BaseException:
                 if proc.poll() is None:
-                    with suppress(ProcessLookupError):
+                    # macOS says EPERM for a group whose processes have ended.
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
                 raise
 

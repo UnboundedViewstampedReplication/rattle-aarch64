@@ -107,7 +107,7 @@ def _communicate(program, words, timeout, streams, given, room, rattle, panic):
         except BaseException as exc:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group whose processes have ended.
                 pass
             if isinstance(exc, subprocess.TimeoutExpired):
                 raise CallTimeout(f"call exceeded {timeout} seconds") from exc

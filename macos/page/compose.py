@@ -7,6 +7,7 @@ proof in progress. A contributor that does not merge, or that fails the proof,
 is left out. What is left becomes active only when the owner approves exactly
 that revision, and only once it is proved.
 """
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -24,6 +25,13 @@ HERE = Path(__file__).resolve().parent
 
 class Cancelled(Exception):
     pass
+
+
+def end(process):
+    """End a proof with all that it started."""
+    # macOS says EPERM for a group whose processes have ended.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 class Composer:
@@ -49,7 +57,7 @@ class Composer:
         self.revision += 1
         self.status, self.tree = "proving" if self.members else "empty", None
         if self.proof is not None:
-            os.killpg(self.proof.pid, signal.SIGKILL)  # Our own proof, now obsolete.
+            end(self.proof)  # Our own proof, now obsolete.
             self.cancelled += 1
             self.proof = None
         if self.thread is None:
@@ -113,7 +121,7 @@ class Composer:
                 try:
                     status = process.wait(self.timeout)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    end(process)
                     status, late = process.wait(), True
                 with self.ready:
                     if revision != self.revision:

@@ -229,7 +229,7 @@ def execute(command, cwd, out, err, deadline):
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group whose processes have ended.
                     pass
             raise
 

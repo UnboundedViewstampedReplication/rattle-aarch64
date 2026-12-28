@@ -76,6 +76,12 @@ class Voted(unittest.TestCase):
                     self.assertIsInstance(bad[1], {"corrupt": bytes, "crash": runtime.RattleCrash,
                                                    "late": runtime.CallTimeout}[fault])
 
+    def test_a_copy_that_ends_as_its_time_runs_out(self):
+        ended = patch.object(runtime.os, "killpg", side_effect=PermissionError(1, "its processes have ended"))
+        with ended as kill, self.assertRaises(rattle_py.CallTimeout):
+            REAL("/usr/bin/true", [], 1e-9)
+        kill.assert_called_once()
+
     def test_no_two_agree(self):
         dot = self.dot(corrections=1)
         injected, _ = faults("corrupt", "crash", "good")

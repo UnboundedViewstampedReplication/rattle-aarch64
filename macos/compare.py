@@ -52,7 +52,8 @@ def run(label, command, data, timeout, executable=None, cwd=None, env=None):
                 status = proc.wait(timeout=max(0, deadline - time.monotonic()))
                 return Result(status, bytes(out), bytes(err))
             except BaseException as exc:
-                with contextlib.suppress(ProcessLookupError):
+                # macOS says EPERM for a group whose processes have ended.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 if isinstance(exc, subprocess.TimeoutExpired):
                     raise RuntimeError(f"{label} timed out after {timeout:g}s") from exc
