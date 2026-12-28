@@ -8,7 +8,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleLanguage.Options use ◌>>=◌
 from native.Bool use eqb, leb
 from native.List use drop, get_elem?, length
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
@@ -21,6 +21,7 @@ pub record Group : Type 0 where
 pub data Part : Type 0 where
   group : Group → Part
   tables : (words : List ℕ) → Part  -- offset and size of each of the loader's five tables
+  dylib : Part  -- a dynamic library that the image loads
   passed : Part
 
 unfoldable pub section_of : List ℕ → Option Section
@@ -68,7 +69,7 @@ part k bytes =
       (do read ← M.values [ 16, 8, 8, 8, 8, 4, 4, 4, 4 ] bytes; group_of read.0 read.1)
       (cond (eqb k 0x80000022)
         (do read ← M.values [ 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 ] bytes; some (tables read.0))
-        (some passed))
+        (some (cond (eqb k 0xC) dylib passed)))
 
 unfoldable pub parts : (count : ℕ) → List ℕ → Option (List Part)
 parts zero _ = some []
@@ -92,13 +93,22 @@ unfoldable pub groups : List Part → List Group
 groups [] = []
 groups (group g ∷ rest) = g ∷ groups rest
 groups (tables _ ∷ rest) = groups rest
+groups (dylib ∷ rest) = groups rest
 groups (passed ∷ rest) = groups rest
 
 unfoldable pub table_words : List Part → List ℕ
 table_words [] = []
 table_words (group _ ∷ rest) = table_words rest
 table_words (tables words ∷ rest) = words ++ table_words rest
+table_words (dylib ∷ rest) = table_words rest
 table_words (passed ∷ rest) = table_words rest
+
+unfoldable pub libraries : List Part → ℕ
+libraries [] = 0
+libraries (group _ ∷ rest) = libraries rest
+libraries (tables _ ∷ rest) = libraries rest
+libraries (dylib ∷ rest) = suc (libraries rest)
+libraries (passed ∷ rest) = libraries rest
 
 -- ## Sections
 
@@ -155,50 +165,87 @@ uleb [] = (0, [])
 uleb (b ∷ rest) =
     cond (leb 128 b) (b - 128 + 128 * (uleb rest).0, (uleb rest).1) (b, rest)
 
-unfoldable pub after_name : List ℕ → List ℕ
-after_name [] = []
-after_name (b ∷ rest) = cond (eqb b 0) rest (after_name rest)
+-- A symbol's name and the bytes behind it. There is none without the ending zero.
+unfoldable pub named : List ℕ → Option (List ℕ × List ℕ)
+named [] = none
+named (b ∷ rest) =
+    cond (eqb b 0) (some ([], rest)) (do found ← named rest; some (b ∷ found.0, found.1))
 
 -- A pointer that the loader writes: the number of its segment, and its place in it.
 abbrev pub Slot : Type 0
 Slot = ℕ × ℕ
 
-unfoldable pub repeated : (segment place step count : ℕ) → List Slot
-repeated _ _ _ zero = []
-repeated segment place step (suc count) =
-    (segment, place) ∷ repeated segment (place + step) step count
+-- A pointer, the library that has its symbol, counted from one, and the symbol's name.
+pub record Bound : Type 0 where
+  pub slot : Slot
+  pub library : ℕ
+  pub name : List ℕ
+
+unfoldable pub bound : (segment place library : ℕ) → List ℕ → Bound
+bound segment place library name =
+    record { slot = (segment, place); library = library; name = name; }
+
+unfoldable pub repeated : (segment place library : ℕ) → (name : List ℕ) → (step count : ℕ)
+    → List Bound
+repeated _ _ _ _ _ zero = []
+repeated segment place library name step (suc count) =
+    bound segment place library name ∷ repeated segment (place + step) library name step count
+
+-- A pointer is bound only with a name and with one of the image's libraries.
+unfoldable pub named_of : (libraries library : ℕ) → (name : List ℕ) → Bool
+named_of libraries library name = leb 1 library && leb library libraries && leb 1 (length name)
 
 -- The opcodes of `<mach-o/loader.h>`, by their high half. `fuel` is at least the number of bytes.
-unfoldable pub binds : (fuel segment place : ℕ) → List ℕ → Option (List Slot)
-binds _ _ _ [] = some []
-binds zero _ _ (_ ∷ _) = none
-binds (suc fuel) segment place (b ∷ rest) =
-    cond (eqb (b / 16) 0 || eqb (b / 16) 1 || eqb (b / 16) 3 || eqb (b / 16) 5)
-      (binds fuel segment place rest)
-      (cond (eqb (b / 16) 2 || eqb (b / 16) 6) (binds fuel segment place (uleb rest).1)
-        (cond (eqb (b / 16) 4) (binds fuel segment place (after_name rest))
-          (cond (eqb (b / 16) 7) (binds fuel (b % 16) (uleb rest).0 (uleb rest).1)
-            (cond (eqb (b / 16) 8)
-              (binds fuel segment ((place + (uleb rest).0) % 2 ^ 64) (uleb rest).1)
-              (cond (eqb (b / 16) 9)
-                (do more ← binds fuel segment (place + 8) rest; some ((segment, place) ∷ more))
-                (cond (eqb (b / 16) 10)
-                  (do
-                    more ← binds fuel segment ((place + 8 + (uleb rest).0) % 2 ^ 64) (uleb rest).1
-                    some ((segment, place) ∷ more))
-                  (cond (eqb (b / 16) 11)
-                    (do
-                      more ← binds fuel segment (place + 8 + b % 16 * 8) rest
-                      some ((segment, place) ∷ more))
-                    (cond (eqb (b / 16) 12)
-                      (do
-                        more ← binds fuel segment
-                          (place + (uleb rest).0 * (8 + (uleb (uleb rest).1).0))
-                          (uleb (uleb rest).1).1
-                        some (
-                          repeated segment place (8 + (uleb (uleb rest).1).0) (uleb rest).0
-                          ++ more))
-                      none))))))))
+-- The special libraries, which have no number, are refused.
+unfoldable pub binds : (libraries fuel segment place library : ℕ) → (name : List ℕ) → List ℕ
+    → Option (List Bound)
+binds _ _ _ _ _ _ [] = some []
+binds _ zero _ _ _ _ (_ ∷ _) = none
+binds libraries (suc fuel) segment place library name (b ∷ rest) =
+    cond (eqb (b / 16) 0 || eqb (b / 16) 5)
+      (binds libraries fuel segment place library name rest)
+      (cond (eqb (b / 16) 1) (binds libraries fuel segment place (b % 16) name rest)
+      (cond (eqb (b / 16) 2)
+        (binds libraries fuel segment place (uleb rest).0 name (uleb rest).1)
+      (cond (eqb (b / 16) 6) (binds libraries fuel segment place library name (uleb rest).1)
+      (cond (eqb (b / 16) 4)
+        (do found ← named rest; binds libraries fuel segment place library found.0 found.1)
+      (cond (eqb (b / 16) 7)
+        (binds libraries fuel (b % 16) (uleb rest).0 library name (uleb rest).1)
+      (cond (eqb (b / 16) 8)
+        (binds libraries fuel segment ((place + (uleb rest).0) % 2 ^ 64) library name
+          (uleb rest).1)
+      (cond (not (named_of libraries library name)) none
+      (cond (eqb (b / 16) 9)
+        (do
+          more ← binds libraries fuel segment (place + 8) library name rest
+          some (bound segment place library name ∷ more))
+      (cond (eqb (b / 16) 10)
+        (do
+          more ← binds libraries fuel segment ((place + 8 + (uleb rest).0) % 2 ^ 64) library name
+            (uleb rest).1
+          some (bound segment place library name ∷ more))
+      (cond (eqb (b / 16) 11)
+        (do
+          more ← binds libraries fuel segment (place + 8 + b % 16 * 8) library name rest
+          some (bound segment place library name ∷ more))
+      (cond (eqb (b / 16) 12)
+        (do
+          more ← binds libraries fuel segment
+            (place + (uleb rest).0 * (8 + (uleb (uleb rest).1).0)) library name
+            (uleb (uleb rest).1).1
+          some (
+            repeated segment place library name (8 + (uleb (uleb rest).1).0) (uleb rest).0
+            ++ more))
+        none)))))))))))
+
+unfoldable pub read_binds : (libraries : ℕ) → List ℕ → Option (List Bound)
+read_binds libraries table = binds libraries (length table) 0 0 0 [] table
+
+-- Whether a table can be read at all.
+unfoldable pub readable : (libraries : ℕ) → List ℕ → Bool
+readable libraries table =
+    elim (read_binds libraries table) [ some _ ↦ true | none ↦ false ]
 
 -- All eight bytes of the pointer are in this section, which has bytes in the file.
 unfoldable pub holds_pointer : (address : ℕ) → List Section → Bool
@@ -216,13 +263,13 @@ slot_fits all slot =
       | none ↦ false
     ]
 
-unfoldable pub slots_fit : List Group → List Slot → Bool
+unfoldable pub slots_fit : List Group → List Bound → Bool
 slots_fit _ [] = true
-slots_fit all (slot ∷ rest) = slot_fits all slot && slots_fit all rest
+slots_fit all (first ∷ rest) = slot_fits all first.slot && slots_fit all rest
 
-unfoldable pub imports_fit : List Group → (table : List ℕ) → Bool
-imports_fit all table =
-    elim (binds (length table) 0 0 table) [ some found ↦ slots_fit all found | none ↦ false ]
+unfoldable pub imports_fit : List Group → (libraries : ℕ) → (table : List ℕ) → Bool
+imports_fit all libraries table =
+    elim (read_binds libraries table) [ some found ↦ slots_fit all found | none ↦ false ]
 
 -- ## The whole
 
@@ -240,7 +287,7 @@ layout_ok file_size header bind lazy_bind =
           all_sections_fit (groups found)
           && sizes_agree bind lazy_bind (table_words found)
           && tables_in_last (groups found) (table_words found)
-          && imports_fit (groups found) bind
-          && imports_fit (groups found) lazy_bind
+          && imports_fit (groups found) (libraries found) bind
+          && imports_fit (groups found) (libraries found) lazy_bind
       | none ↦ false
     ]

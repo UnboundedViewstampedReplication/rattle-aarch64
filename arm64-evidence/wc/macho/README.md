@@ -58,7 +58,11 @@ and import tables of `hello.rt` as `rattle-native` of the kit 0.3.2 wrote it.
 [NativeCheck](../src/NativeCheck.antt) states that the loader takes it, that each section is in its
 segment at the same place in memory and file, without overlap, that the dyld tables lie in
 `__LINKEDIT` one after another, and that each imported pointer is inside a section of a writable
-segment. A section moved by one page and an import past its section are refused. The signature is
+segment. It reads each imported pointer with its symbol and library: they are the 6 and the 133
+that [NativeHello](../src/NativeHello.antt) lists by name, all from the one library that the image
+loads, and the entry is in `__TEXT`. Refused: a section moved by one page, an import past its
+section, a file one byte short of its last segment, a name without its ending zero and a library
+that is not loaded. The signature is
 not looked at, and that macOS loads what the header says is trusted.
 
 [NativeWriter](../src/NativeWriter.antt) states where the C writer puts the program's segments and
@@ -67,7 +71,7 @@ fit its four bytes are refused. The C code itself is in no theorem.
 
 **Checked** on a Mac (Apple Silicon) with the elaborator of the installed kit 0.3.2, by
 [check-kit.sh](check-kit.sh) through [check_antt.py](check_antt.py): the five files as published,
-on the three libraries that `MachO.antt` imports, and three false claims refused. The full run,
+on the three libraries that `MachO.antt` imports, and every false claim of that script refused. The full run,
 [check.sh](check.sh) with `antt` itself, is **not yet run**.
 
 ```sh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Usage: check-kit.sh PREFIX. Checks the native writer's fixture with the elaborator of the installed
-# kit at PREFIX, then that three false claims are refused. No antt binary is needed.
+# kit at PREFIX, then that false claims are refused. No antt binary is needed.
 set -euo pipefail
 [ "$#" = 1 ] || { echo "usage: check-kit.sh PREFIX" >&2; exit 2; }
 kit=$1
@@ -52,3 +52,6 @@ check "$work/true"
 plant shifted NativeCheck shifted_section_refused
 plant past NativeCheck import_past_end_refused
 plant overlap NativeWriter overlap_refused
+plant short NativeCheck short_file_refused
+plant name NativeCheck open_name_refused
+plant library NativeCheck second_library_refused

@@ -40,6 +40,41 @@ def listed(name, data):
     return f"abbrev pub {name} : List ℕ\n" + "\n".join(lines) + "\n"
 
 
+def names(table):
+    """The symbols of a binding table, in the order in which it binds them."""
+    found, at, name = [], 0, None
+    while at < len(table):
+        high, low = table[at] >> 4, table[at] & 15
+        at += 1
+        if high == 4:
+            end = table.index(0, at)
+            name, at = table[at:end], end + 1
+        elif high in (2, 6, 7, 8):
+            while table[at] & 128:
+                at += 1
+            at += 1
+        elif high == 9:
+            found.append(name)
+        elif high not in (0, 1, 5):
+            raise ValueError(f"unexpected opcode {high}")
+    return found
+
+
+def named(label, table):
+    items = names(table)
+    text = f"-- {len(items)} names.\nabbrev pub {label} : List (List ℕ)\n{label} = [\n"
+    for i, name in enumerate(items):
+        row = "    ["
+        for byte in name:
+            item = f" 0x{byte:02X},"
+            if len(row) + len(item) > 99:
+                text += row + "\n"
+                row = "     "
+            row += item
+        text += row.rstrip(",") + (" ]," if i + 1 < len(items) else " ]") + "\n"
+    return text + "  ]\n"
+
+
 def module(data):
     text = (
         "-- SPDX-License-Identifier: Apache-2.0\n"
@@ -48,7 +83,11 @@ def module(data):
         "from Prim.Native.Nat use ℕ\nfrom std.List use List, [], ◌∷◌\n\n"
         f"abbrev pub file_size : ℕ\nfile_size = {len(data)}\n"
     )
-    return text + "".join("\n" + listed(name, part) for name, part in parts(data).items())
+    tables = parts(data)
+    text += "".join("\n" + listed(name, part) for name, part in tables.items())
+    return text + "".join(
+        "\n" + named(label, tables[key])
+        for label, key in (("bound_names", "bind"), ("lazy_names", "lazy_bind")))
 
 
 if __name__ == "__main__":
