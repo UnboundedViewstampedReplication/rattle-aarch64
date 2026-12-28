@@ -3,6 +3,7 @@
 """Find the stage at which each toy fault is caught, in Rattle and in Rust, on Apple Silicon."""
 import argparse
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,21 @@ def answers(name, version):
     return text
 
 
+def check_driver(build, proof):
+    """Some review kits carry the release number but an older proof driver."""
+    missing = []
+    try:
+        inspect.signature(proof.verify).bind(None, None, None, None, projects={})
+    except (AttributeError, TypeError, ValueError):
+        missing.append("proof.verify accepting projects=")
+    emitter = getattr(build, "EMITTER", None)
+    if not emitter or not Path(emitter).is_file() or not os.access(emitter, os.X_OK):
+        missing.append("an executable build.EMITTER")
+    if missing:
+        raise SystemExit(f"Incompatible Rattle kit, missing {' and '.join(missing)}. "
+                         "Use the published parasxos/tap/rattle-arm64 0.3.2 kit.")
+
+
 class Checker:
     def __init__(self, prefix, work):
         self.prefix, self.work = prefix, work
@@ -128,6 +144,7 @@ class Checker:
         os.environ.update(RATTLE_MACOS_MIN="26.0", MACOSX_DEPLOYMENT_TARGET="26.0")
         import build
         import proof
+        check_driver(build, proof)
         self.driver, self.proof, self.compiler = build, proof, prefix / "bin/rattle-host"
         self.core = self.share / "library/core/src/lib.rt"
         self.watcher = work / "watch"

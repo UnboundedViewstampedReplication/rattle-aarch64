@@ -6,14 +6,26 @@ and in Rust. Each has a [faulty](faulty) version and a [repaired](repaired) one
 that differs in one place. `diff -r macos/faults/faulty macos/faults/repaired`
 shows all the faults.
 
-Run from the repository root on Apple Silicon, with the Xcode command line
-tools, rustc, and an installation of Rattle 0.3.2 or newer.
+Run from the repository root on Apple Silicon with macOS 26 or newer,
+the Xcode command line tools, rustc and the [Homebrew kit](../package/dev/README.md#hosted-compiler).
+The first compatible formula is [0.3.2](https://github.com/parasxos/homebrew-tap/blob/c15f8860fa5a0c0d3efc823d4cb10d2a957d8baa/Formula/rattle-arm64.rb).
+It reads project proof files and emits code from the MIR that was checked.
+
+Check the installed driver if you unpacked a kit by hand. The 0.3.0
+driver lacks both `proof.verify(..., projects=...)` and `build.EMITTER`.
+The 0.3.1 driver has the emitter but lacks the project argument.
+The checker tests both capabilities before compiling. The compiler source
+revision alone cannot tell you which driver is installed.
 
 ```sh
 kit="$(brew --prefix rattle-arm64)/libexec"
 python3 -B macos/faults/test_faults.py
 "$kit/tools/python3" -B macos/faults/check.py "$kit" "$PWD/faults"
 ```
+
+For a single case, append `--only add` to the last command and use a
+fresh output directory. This still proves the core library, checks the
+faulty addition and runs the repaired program.
 
 ## Results
 
@@ -112,6 +124,20 @@ for `core`, and 3.7 GiB of disk.
   executable, and all 66 were run.
 * The other 26 were refused at the theorem, each for the expected reason, and
   left no program.
+
+## Homebrew compatibility check
+
+On 28 December 2026 the single case `--only add` passed on an M2 Max
+running macOS 27.3. The compiler and emitter hashes and the entire
+`cases.add` entry matched [results.json](results.json). Both repaired
+variants returned 255. The proof rejected the faulty plain addition.
+The Rust dialect caught the overflow at run time, or at proof time
+with the no-panic promise.
+
+This used the published 0.3.2 formula in an isolated Homebrew prefix,
+with `--ignore-dependencies` and an existing Homebrew Python 3.13.3.
+It checked the installed driver and emitter. The full 14-case record
+above is from the earlier run.
 
 ## Limits
 

@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import check
 
@@ -53,6 +54,20 @@ def record():
 
 
 class Controls(unittest.TestCase):
+    def test_driver_capabilities(self):
+        build = SimpleNamespace()
+        proof = SimpleNamespace(verify=lambda compiler, share, crates, work: None)
+        with self.assertRaisesRegex(SystemExit, r"projects=.*build.EMITTER.*parasxos/tap/rattle-arm64"):
+            check.check_driver(build, proof)
+        proof.verify = lambda compiler, share, crates, work, *, projects: None
+        with tempfile.TemporaryDirectory() as work:
+            build.EMITTER = Path(work) / "rattle-emit"
+            build.EMITTER.touch(mode=0o600)
+            with self.assertRaisesRegex(SystemExit, "executable build.EMITTER"):
+                check.check_driver(build, proof)
+            build.EMITTER.chmod(0o700)
+            check.check_driver(build, proof)
+
     def test_a_repair_changes_one_place(self):
         for version in ("faulty", "repaired"):
             self.assertEqual({it.stem for it in (check.HERE / version).iterdir()}, set(check.CASES))
