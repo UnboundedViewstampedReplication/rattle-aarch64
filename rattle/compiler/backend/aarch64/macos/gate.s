@@ -127,10 +127,28 @@ L_restore:
     br x17
 
 // void rat_resume(struct frame *): a new thread's side of clone. It gets the parent's registers,
-// 0 in x0 and the stack that clone was given, and goes on after the call.
+// its vector registers, 0 in x0 and the stack that clone was given, and goes on after the call.
 .globl _rat_resume
 _rat_resume:
     mov x16, x0
+    add x17, x16, #160
+    ldp q0, q1, [x17, #0]
+    ldp q2, q3, [x17, #32]
+    ldp q4, q5, [x17, #64]
+    ldp q6, q7, [x17, #96]
+    ldp q8, q9, [x17, #128]
+    ldp q10, q11, [x17, #160]
+    ldp q12, q13, [x17, #192]
+    ldp q14, q15, [x17, #224]
+    add x17, x17, #256
+    ldp q16, q17, [x17, #0]
+    ldp q18, q19, [x17, #32]
+    ldp q20, q21, [x17, #64]
+    ldp q22, q23, [x17, #96]
+    ldp q24, q25, [x17, #128]
+    ldp q26, q27, [x17, #160]
+    ldp q28, q29, [x17, #192]
+    ldp q30, q31, [x17, #224]
     add x17, x16, #688
     ldp x19, x20, [x17, #0]
     ldp x21, x22, [x17, #16]

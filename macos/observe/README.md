@@ -227,3 +227,29 @@ it, and nothing here ran it. "Partial" is read from the runtime's source and fin
 that stop the program for other arguments, not those that return an error. Tests are matched by the
 names in their source, so a call that a test reaches through the standard library counts as
 untested.
+
+## gate
+
+The [proof](../../rattle/compiler/backend/aarch64/proofs/refinement/linux) takes a system call to
+change `x0` and nothing else, and a new thread to start with its parent's registers, but for `x0`
+and the stack. On a Mac, a stub and [the gate](../../rattle/compiler/backend/aarch64/macos/gate.s)
+do the call. This check reads the instructions of every stub and of the gate from two linked
+programs, one by each linker, and runs them on names instead of values. It lets each C function
+overwrite everything that Arm's procedure call standard lets it, and compares.
+
+After the six identity calls, after every other call, and in a new thread, `x0` to `x15`, `x19` to
+`x30`, the stack pointer, the flags and all 128 bits of `v0` to `v31` are as Linux would leave them,
+and C finds the call's number and arguments in the thread's frame. The gate reads and writes only
+that frame, nothing of the program's memory or stack. It refuses a copy of the program with one
+restore removed. Until this check, a new thread did not get its parent's vector registers.
+
+**Not covered:**
+
+- `x16`, `x17` and `x18` are not kept. `x16` and `x17` hold nothing at a system call, and the
+  compiler doesn't use `x18`, which macOS may clear at any moment.
+- The C functions are taken to follow the procedure call standard and to write nothing in the frame
+  but the result.
+- The frame's address: that the thread's slot holds it is checked by the runtime as a thread starts.
+- A call that doesn't come back (`exit`, a thread's end), a library's first call on a thread
+  (`rat_adopt`), and signals.
+- This reads two programs built by one compiler on one Mac. It isn't a proof in the proof system.
