@@ -56,6 +56,7 @@ class Keyed:
     def __init__(self, database, timeout=5, effects=False, confine=False):
         self.database, self.timeout, self.effects = Path(database), timeout, effects
         self.keys, self.guard, self.sending = {}, threading.Lock(), threading.Lock()
+        self.writing = threading.Lock()  # SQLite's own wait sleeps between tries and can starve one.
         self.fault = lambda stage: None  # for tests that interrupt or slow it
         self.database.touch(mode=0o600, exist_ok=True)
         self.confine = live.confined(self.database) or confine
@@ -74,7 +75,7 @@ class Keyed:
 
     @contextmanager
     def transaction(self):
-        with closing(sqlite3.connect(str(self.database), timeout=30)) as db, db:
+        with self.writing, closing(sqlite3.connect(str(self.database), timeout=30)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             yield db

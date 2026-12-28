@@ -272,6 +272,8 @@ shows what it notices and what it leaves out.
   update commands outside this separate tool still require trusted programs.
 * [Kill the live hosts](recovery/README.md) in every phase, on slow storage and
   with concurrent edits, and compare what is left with what they acknowledged.
+* [Time the clicks during a swap](pauses/README.md), an undo and a restart, with
+  10 to 20,000 keys.
 * [Use the C and Rust callback bridge](ffi/README.md) with a static library
   or dylib. The worker runs in a separate process. The host can catch a Rust
   callback panic. No Rattle stack is unwound through a C function.

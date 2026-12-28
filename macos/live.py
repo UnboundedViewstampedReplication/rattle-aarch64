@@ -26,6 +26,7 @@ Use --editor NAME to stage a proposal instead of activating a build.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -59,6 +60,19 @@ def event(name, **details):
     print(encode({"event": name, **details}), flush=True)
 
 
+def started(command, data, timeout, executable):
+    """Run a file that was just written. Linux refuses that while any process has it open for
+    writing, as another thread's child does between its fork and its exec."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            return run("action", command, data, timeout, executable)
+        except OSError as error:
+            if error.errno != errno.ETXTBSY or time.monotonic() > end:
+                raise
+            time.sleep(0.001)
+
+
 def transition(code, state, words, timeout, confine=False):
     if confine:
         sandbox.probe()  # Raises rather than run without the policy.
@@ -72,7 +86,7 @@ def transition(code, state, words, timeout, confine=False):
             result = run("action", sandbox.invocation(str(executable), list(words)), data,
                          timeout, cwd="/", env={})
         else:
-            result = run("action", ["app", *words], data, timeout, str(executable))
+            result = started(["app", *words], data, timeout, str(executable))
     if result.status:
         raise ValueError(f"action failed with status {result.status}")
     try:

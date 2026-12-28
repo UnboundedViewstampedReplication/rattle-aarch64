@@ -36,6 +36,7 @@ for script in \
     macos/live/test_mcp.py \
     macos/live/test_step.py \
     macos/page/test_keep.py \
+    macos/pauses/test_measure.py \
     macos/package/test_package.py \
     macos/test_validate.py \
     macos/rebuild/test_rebuild.py \

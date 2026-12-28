@@ -17,6 +17,7 @@ import hmac
 import json
 from pathlib import Path
 import secrets
+from socketserver import TCPServer
 import sys
 import threading
 import time
@@ -212,7 +213,8 @@ class App:
         """The active version, its state and the view it draws of that state."""
         if self.current() is None:
             raise ValueError(self.problem or "no version yet")
-        status = live.operate(self.arguments("status", show_state=True))
+        with self.lock:  # Waiting in SQLite instead can take seconds while others click.
+            status = live.operate(self.arguments("status", show_state=True))
         code = self.program(status["version"])
         view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout,
                                           live.confined(self.database)))
@@ -236,9 +238,16 @@ class App:
                 live.operate(self.arguments("send", action=name, words=[]))
 
 
-class Server(ThreadingHTTPServer):
+class Local(ThreadingHTTPServer):
     daemon_threads = True
 
+    def server_bind(self):
+        # HTTPServer also looks up the name of 127.0.0.1, which took 35 seconds on some Macs.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
+class Server(Local):
     def __init__(self, app, port=0):
         super().__init__(("127.0.0.1", port), Handler)
         self.app, self.token = app, secrets.token_urlsafe(32)
