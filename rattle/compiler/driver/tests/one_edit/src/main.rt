@@ -1,0 +1,151 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Changes one body in a crate of 1,024 functions, says which bodies the next build processed again,
+//! and compares all its MIR with a clean build's. Then undoes the change and does the same.
+//!
+//! `bazel run //compiler/driver/tests/one_edit -- $PWD/library`
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![total(derives)]
+
+use codegen::Unit;
+use driver::{Key, KeptBodies, Session};
+use engine::Mode;
+use files::{Disk, Memory};
+use limits::{CompilationConfig, EffortConfig};
+use mir_library::Bodies;
+use pool::Pool;
+use resolve::Interface;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const LIBRARY: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
+
+const FUNCTIONS: u64 = 1024;
+
+/// The function whose body changes.
+const EDITED: u64 = 512;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().collect();
+    let [_, folder] = words.as_slice() else {
+        eprintln!("usage: one_edit LIBRARY_FOLDER");
+        return ExitCode::FAILURE;
+    };
+
+    let pool = Pool::new(1);
+    let (interfaces, units) = library(folder.as_str(), &pool);
+
+    let (original, changed) = (fixture(EDITED), fixture(FUNCTIONS));
+    let mut session = open(Mode::Incremental, &interfaces, &units);
+    let mut kept = KeptBodies::new();
+
+    let (first, processed) = build(&mut session, &mut kept, &original, &pool);
+    assert!(first == clean(&interfaces, &units, &original, &pool));
+    assert!(processed as u64 == FUNCTIONS);
+
+    let mut before = first.clone();
+    for (what, files) in [("changed", &changed), ("rolled back", &original)] {
+        let (mir, processed) = build(&mut session, &mut kept, files, &pool);
+        let fresh = clean(&interfaces, &units, files, &pool);
+        // The comparison tells the two versions apart.
+        assert!(before != fresh);
+        assert!(mir == fresh, "the MIR differs from a clean build's");
+        println!(
+            "{what}: {processed} of {FUNCTIONS} bodies processed again ({} rechecked); MIR equals a \
+             clean build's, {} bytes",
+            rechecked(&session),
+            mir.len(),
+        );
+        before = mir;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Each function returns its number, but `EDITED` returns this.
+fn fixture(value: u64) -> Memory {
+    let mut text = String::new();
+    for index in 0..FUNCTIONS {
+        let result = if index == EDITED { value } else { index };
+        text.push_str(&format!("pub fn f{index}() -> u64 {{ {result} }}\n"));
+    }
+    let mut files = Memory::new();
+    files.insert("lib.rt", text.into_bytes());
+    files
+}
+
+#[unconfined]
+fn library(folder: &str, pool: &Pool) -> (Vec<Interface>, Vec<Arc<Unit>>) {
+    let (mut interfaces, mut units) = (Vec::new(), Vec::new());
+    for name in LIBRARY {
+        let mut session = Session::new(
+            Mode::OneShot,
+            name,
+            CompilationConfig::default(),
+            EffortConfig::default(),
+            interfaces.clone(),
+            &units,
+        );
+        let root = format!("{folder}/{name}/src/lib.rt");
+        assert!(session.load(&Disk, &root, pool).is_ok());
+
+        let interface = session.interface(pool).expect("the library compiles");
+        let unit = session
+            .codegen_interface(pool)
+            .expect("the library compiles");
+        interfaces.push(interface);
+        units.push(unit);
+    }
+    (interfaces, units)
+}
+
+fn open(mode: Mode, interfaces: &[Interface], units: &[Arc<Unit>]) -> Session {
+    Session::new(
+        mode,
+        "app",
+        CompilationConfig::default(),
+        EffortConfig::default(),
+        interfaces.to_vec(),
+        units,
+    )
+}
+
+/// The bytes of the crate's functions and declarations, and how many functions were processed.
+#[unconfined]
+fn build(session: &mut Session, kept: &mut KeptBodies, files: &Memory, pool: &Pool) -> (Vec<u8>, usize) {
+    assert!(session.load(files, "lib.rt", pool).is_ok());
+    let Ok(edited) = session.bodies_again(kept, pool) else {
+        panic!("the crate compiles");
+    };
+    let (functions, declarations) = kept.items();
+    let all = Bodies::new(functions, declarations, Vec::new());
+    (encoding::to_bytes(&all), edited.added.functions().len())
+}
+
+#[unconfined]
+fn clean(interfaces: &[Interface], units: &[Arc<Unit>], files: &Memory, pool: &Pool) -> Vec<u8> {
+    let mut session = open(Mode::OneShot, interfaces, units);
+    assert!(session.load(files, "lib.rt", pool).is_ok());
+    let Ok(bodies) = session.bodies(pool) else {
+        panic!("the crate compiles");
+    };
+    let all = Bodies::new(
+        bodies.functions().to_vec(),
+        bodies.declarations().to_vec(),
+        Vec::new(),
+    );
+    encoding::to_bytes(&all)
+}
+
+/// How many bodies' MIR was built again.
+fn rechecked(session: &Session) -> usize {
+    let mut count = 0usize;
+    for key in session.executed() {
+        if let Key::Mir(_) = *key {
+            count += 1;
+        }
+    }
+    count
+}
