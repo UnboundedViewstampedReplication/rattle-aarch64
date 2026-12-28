@@ -14,15 +14,18 @@ compiler that takes `--target aarch64-macos`, such as `rattle-host` from the
 [developer package](../package/dev/README.md).
 
 [Our results](results.json) are from an Apple M2 Max with macOS 27.3. All 21 crates built, and
-every picture was the independent build's, byte for byte. This check measures no speed.
+every picture was the independent build's, byte for byte. [Two larger pictures](#two-larger-pictures-and-their-speed)
+have times, processor time and memory at each level of optimization.
 
 ## What it builds
 
 [demo.py](demo.py) reads the crates, their dependencies and the options from the example's
 [BUILD.bazel files](../../rattle/examples/ray_tracer/demo/BUILD.bazel), and refuses an attribute
-that it has no compiler option for. That gives 21 crates from this checkout, seven of them the
+that it has no compiler option for. `--level baseline` and `--level quick` take that generator's
+options instead. That gives 21 crates from this checkout, seven of them the
 standard library, and `-O3 --whole-program --no-fallback`. `build.json` lists them with the
-digests of the compiler, the sources and the program.
+digests of the compiler, the sources and the program. The program holds the full paths of its
+source files, so another checkout folder gives it another digest.
 
 The kernel for large scenes is x86 machine code upstream. On ARM64 an unproved build runs its
 [reference in Rattle](../../rattle/examples/ray_tracer/kernel/src/reference.rt) instead.
@@ -66,7 +69,74 @@ python3 -B macos/raytracer/check.py tracer/demo --desk --claim reference/claim
 ```
 
 `pictures.json` has the digests of that scene file and picture. After a change to the example,
-`check.py --record` writes the other digests from a reference build.
+`check.py --record --full` writes the other digests from a reference build.
+
+## Two larger pictures and their speed
+
+![A town on a hill, a bridge and a train that blows bubbles](town.png)
+![Stairs](stairs.png)
+
+[measure.py](measure.py) builds the demo three times at each level, and renders the town at 480×270
+and the stairs at 640×360 three times with each program, in turns. Every picture has to be the
+independent build's, and every build of a level has to give the same assembly.
+
+```sh
+python3 -B macos/raytracer/measure.py run /path/to/rattle-host speed.json --rustc reference/demo
+python3 -B macos/raytracer/measure.py show speed.json
+```
+
+**The pictures don't differ.** Baseline, Quick, O3 and rustc gave the same bytes in all 60 runs, on
+both Macs, so there is no deviation to explain.
+[xymoxy's port](https://github.com/xymoxy/rattle/blob/35ec6e7190974e0bff0e7839f638e1b4d9e02a2b/rattle/bootstrap/macos/README.md#L61-L67)
+publishes the same two pictures, and they have the same pixels too, all 129,600 and 230,400. The
+example's sources are the same there.
+
+**The compiler's version matters more than the Mac.** The published compiler (0.3.2) renders at O3 with
+1.4 and 1.5 times the cycles of rustc's build, which is `-O` with overflow checks. The compiler of main at e3ab09d58e28 needs 44 and 68
+times as many cycles as the published one. Its O3 leaves 11 of 435 functions to the baseline
+generator, ten of them in `fast`, such as the loops that test boxes and balls. The published O3 leaves
+none. Since 0e862899b, O3 declines a vector operation that has no proof yet (`is_declined` in
+[walk.rt](../../rattle/compiler/backend/aarch64/o3/assemble/src/walk.rt)). The compiler's note gives
+only a general reason, so that this is the cause here is our inference.
+
+| Picture | Level | Seconds, M1 | Processor s, M1 | Seconds, M2 Max | Processor s, M2 Max | Billion cycles, M2 Max | Memory, MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| town | baseline | 567 | 1,606 | 307 | 1,370 | 4,085 | 326 |
+| town | Quick | 319 | 902 | 172 | 759 | 2,252 | 325 |
+| town | **O3** | **3.0** | **8.6** | 1.8 | 8.2 | 24.4 | 164 |
+| town | O3, main | | | 66 | 361 | 1,079 | 174 |
+| town | rustc | 2.5 | 7.2 | 1.1 | 5.8 | 17.6 | 64 |
+| stairs | baseline | 544 | 1,542 | 287 | 1,298 | 3,855 | 328 |
+| stairs | Quick | 297 | 846 | 154 | 698 | 2,091 | 327 |
+| stairs | **O3** | **2.5** | **7.2** | 1.4 | 6.2 | 18.6 | 164 |
+| stairs | O3, main | | | 78 | 427 | 1,269 | 176 |
+| stairs | rustc | 1.9 | 5.4 | 0.9 | 4.2 | 12.5 | 56 |
+
+And the builds, with four compiler threads:
+
+| Level | Seconds, M1 | Processor s, M1 | Seconds, M2 Max | Processor s, M2 Max | Memory, MB | Program, MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 28.9 | 63 | 51.6 | 51 | 290 | 1.8 |
+| Quick | 26.3 | 59 | 29.1 | 49 | 261 | 1.5 |
+| **O3** | 52.2 | 115 | 45.2 | 90 | 366 | 1.0 |
+| O3, main | | | 83.7 | 217 | 453 | 1.2 |
+
+Linking takes one to three seconds more. Each number is the median of three. The memory is the M2 Max's.
+
+- **M1:** [speed-m1.json](speed-m1.json), one of GitHub's virtual Macs with 3 cores and macOS 26.7.3. It ran
+  nothing else, so its seconds count. It counts no cycles.
+  [This workflow](../../.github/workflows/mac-raytracer.yml) repeats it.
+- **M2 Max:** [speed-m2.json](speed-m2.json) and, for main, [speed-m2-main.json](speed-m2-main.json), 12
+  cores and macOS 27.3. Other work kept that Mac very busy, so its seconds are only a rough guide.
+  Processor time and cycles depend less on that. Cycles moved by at most 5 % between rounds.
+- **Load:** the records have it before each run, and it includes the demo's own 256 threads.
+
+Baseline and Quick are slow here because almost all the work is on vectors. Quick leaves 54 functions to
+the baseline generator, all with the note that it has no code for one of their operations on vectors.
+
+xymoxy gives 9.8 s for the town and 9.9 s for the stairs with our O3 options, and for an earlier version
+59.3 s and 53.5 s with about ten cores busy. It names neither the Mac nor the processor time of the
+newer figures, so they can't be set against ours as a measure of the compilers.
 
 ## Test the check
 
@@ -76,4 +146,5 @@ RATTLE_RAYTRACER_RUSTC=rustc python3 -B macos/raytracer/test_check.py -v
 
 It runs the check on substitute programs, and expects it to find each of 15 planted faults, such
 as a missing byte, a changed pixel and a renderer without threads. It needs no Rattle compiler. With
-the variable it also builds the reference and checks its pictures.
+the variable it also builds the reference and checks its pictures. For `measure.py` it uses a substitute
+for Apple's `time`, and expects a wrong picture, a failed run and an unknown report to be found.

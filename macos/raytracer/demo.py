@@ -22,6 +22,8 @@ import macho
 
 DEMO = "//examples/ray_tracer/demo"
 RULES = ("rattle_library", "rattle_binary", "alias")
+# The example's own options are for O3, so None leaves them to its BUILD.bazel file.
+LEVELS = {"baseline": ["--baseline"], "quick": [], "O3": None}
 # What says how to prove a crate, or which steps Bazel runs first. A build from source has no use for it.
 NOT_CODE = {"const_eval", "large", "needs_type_depth", "sliced", "tags", "target_compatible_with",
             "unproved", "visibility"}
@@ -81,18 +83,18 @@ def crates(label=DEMO):
     return found
 
 
-def options(attributes):
-    """The words that rattle/bazel/rules.bzl makes of a program's attributes."""
+def options(attributes, level="O3"):
+    """The words that rattle/bazel/rules.bzl makes of a program's attributes, unless the level has its own."""
     rest = dict(attributes)
     words = ["-O3"] if rest.pop("o3", False) else []
     words += ["--whole-program"] if rest.pop("whole_program", False) else []
     words += [] if rest.pop("fallback", True) else ["--no-fallback"]
     if rest.pop("processor", "") or rest:
         raise ValueError(f"no known option for {attributes}")
-    return words
+    return words if LEVELS[level] is None else LEVELS[level]
 
 
-def command(compiler, output, threads):
+def command(compiler, output, threads, level="O3"):
     found = crates()
     name = list(found)[-1]
     roots = []
@@ -103,7 +105,8 @@ def command(compiler, output, threads):
         roots.append(f"{crate}=" + ",".join([str(ROOT / package / "src" / main), *deps]))
     library = [crate for crate, (package, _, _) in found.items() if package.startswith("library/")]
     return [compiler, "build", "--unproved", "--target", "aarch64-macos", "--threads", str(threads),
-            "--library-crates", ",".join(library), "--crate-name", name, *options(found[name][2]),
+            "--library-crates", ",".join(library), "--crate-name", name,
+            *options(found[name][2], level),
             "--output", output, *roots]
 
 
@@ -120,7 +123,12 @@ def sources():
     return total.hexdigest()
 
 
-def build(compiler, destination, threads):
+def call(words):
+    subprocess.run(words, check=True, stdin=subprocess.DEVNULL, timeout=3600)
+
+
+def build(compiler, destination, threads, level="O3", call=call):
+    """`call` runs the compiler, then the linker."""
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("use an Apple Silicon Mac")
     if destination.exists() or destination.is_symlink():
@@ -133,16 +141,15 @@ def build(compiler, destination, threads):
         work = Path(tmp).resolve()
         image, made = work / "demo.s", work / "made"
         made.mkdir()
-        words = command(compiler, image, threads)
-        subprocess.run(words, check=True, stdin=subprocess.DEVNULL, timeout=3600)
+        call(command(compiler, image, threads, level))
         cross.check_image(image)
-        subprocess.run(["/bin/sh", cross.LINK, image, made / "demo"], check=True, stdin=subprocess.DEVNULL)
+        call(["/bin/sh", cross.LINK, image, made / "demo"])
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", made / "demo"], check=True)
         macho.layout(made / "demo", 2)
         if sources() != before:
             raise ValueError("a source changed during the build")
         report = {"proved": False, "compiler_sha256": digest(compiler), "sources_sha256": before,
-                  "options": options(found["demo"][2]),
+                  "options": options(found["demo"][2], level),
                   "crates": {name: deps for name, (_, deps, _) in found.items()},
                   "assembly_sha256": digest(image), "sha256": digest(made / "demo")}
         (made / "build.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -155,12 +162,13 @@ def main():
     parser.add_argument("compiler", type=Path, help="trusted native hosted rattle executable")
     parser.add_argument("output", type=Path, help="new folder for the program")
     parser.add_argument("--threads", type=int, default=4, help="of the compiler (default: 4)")
+    parser.add_argument("--level", choices=LEVELS, default="O3", help="of optimization (default: O3)")
     args = parser.parse_args()
     try:
-        report = build(args.compiler.resolve(strict=True), args.output.absolute(), args.threads)
+        report = build(args.compiler.resolve(strict=True), args.output.absolute(), args.threads, args.level)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native build: {error}\n")
-    print(f"PASS {len(report['crates'])} crates with {' '.join(report['options'])}")
+    print(f"PASS {len(report['crates'])} crates with {' '.join(report['options']) or 'the options of a dev build'}")
 
 
 if __name__ == "__main__":

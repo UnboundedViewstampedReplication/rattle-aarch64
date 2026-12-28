@@ -18,6 +18,8 @@ PICTURES = Path(__file__).with_name("pictures.json")
 # The plain renderer tries all 6,251 shapes of the town for each ray.
 CASES = (("fast", "town", 16, 9, 5), ("fast", "stairs", 16, 9, 5), ("plain", "stairs", 16, 9, 5),
          ("fast", "town", 64, 36, 5), ("fast", "stairs", 64, 36, 5), ("plain", "town", 16, 9, 1))
+# The sizes that measure.py takes.
+FULL = (("fast", "town", 480, 270, 1), ("fast", "stairs", 640, 360, 1))
 WIDE = 64 * 36   # pixels enough that several threads are seen at once
 WAIT = 900       # seconds for one picture
 
@@ -120,6 +122,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path, help="the demo")
     parser.add_argument("--desk", action="store_true", help="also a scene of 5.2 million shapes, which takes 1 GB")
+    parser.add_argument("--full", action="store_true", help="also the two large pictures that measure.py takes")
     parser.add_argument("--claim", type=Path, help="with --desk, the claim of reference.py, to render the same scene")
     parser.add_argument("--record", action="store_true",
                         help="write the digests of all but the desk to pictures.json, from a trusted independent build")
@@ -130,11 +133,11 @@ def main():
         program = args.program.resolve(strict=True)
         claim = args.claim and args.claim.resolve(strict=True)
         wanted = json.loads(PICTURES.read_text())
-        found = check(program, None if args.record else wanted["pictures"])
+        found = check(program, None if args.record else wanted["pictures"], CASES + (FULL if args.full else ()))
         if args.desk:
             found["fast desk 16x9"] = check_desk(program, wanted["desk"], claim)
         if args.record:
-            wanted["pictures"] = {name: it["sha256"] for name, it in found.items()}
+            wanted["pictures"].update({name: it["sha256"] for name, it in found.items()})
             PICTURES.write_text(json.dumps(wanted, indent=2) + "\n")
     except (ValueError, KeyError, OSError) as error:
         parser.exit(1, f"ray tracer check: {error}\n")
