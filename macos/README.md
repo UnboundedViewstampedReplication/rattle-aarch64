@@ -216,6 +216,10 @@ It takes each function's place and size from the ELF symbols, so a wrong
 symbol can shorten the comparison. [Flipping bits](../arm64-evidence/sensitivity/README.md)
 shows what it notices and what it leaves out.
 
+## A program as an app
+
+[app](app/) wraps a program in a signed app bundle with its own identifier, version and icon.
+
 ## Further checks
 
 * [Install the Python integration](python/README.md) to load scalar functions
