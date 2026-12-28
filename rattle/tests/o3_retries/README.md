@@ -9,7 +9,8 @@ first one, two, three and four tries of a copy of the compiler fail at the link,
 and reruns the Bazel verdict action of a small program with each. It checks that
 one to three failures still give a verdict and the right output, from the second,
 third and fourth try, that four leave no executable, and that `--no-fallback`
-leaves none after one.
+leaves none after one. It also has each verdict write its `--transformed` MIR, and checks that
+the file after three failed tries differs from the first try's.
 
 Limits: only a link failure is injected, so the ladder for a failed copy of a
 function (`UnusableCopy`) isn't run. The theorem files are those of the unchanged

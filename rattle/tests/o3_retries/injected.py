@@ -9,6 +9,7 @@ that it is the first one, whose library proofs it reads. The checkout isn't chan
 
     python3 tests/o3_retries/injected.py NEW_FOLDER [BAZEL_OPTION]...
 """
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -87,10 +88,12 @@ def main(argv):
         command[command.index("--output") + 1] = output
         return run(execroot, *command), output
 
+    mirs = []
     for count in range(len(NOTES) + 2):
         inject(tree, originals, count)
         bazel(tree, options, "build", COMPILER)
-        result, output = verdict(f"try-{count}")
+        mir = tree / f"try-{count}.mir"
+        result, output = verdict(f"try-{count}", "--transformed", mir)
         if count <= len(NOTES):
             if result.returncode or not output.is_file():
                 raise ValueError(f"{count} failed tries: no verdict\n{result.stderr[-4000:]}")
@@ -101,8 +104,13 @@ def main(argv):
             if ran.returncode or ran.stdout != "42\n":
                 raise ValueError(f"{count} failed tries: wrong output {ran.stdout!r}")
             print(f"{count} failed: verdict, try {count + 1} supplied the objects, output 42")
+            mirs.append(mir.read_bytes())
+            print(f"  transformed MIR {hashlib.sha256(mirs[-1]).hexdigest()}")
+            # With no rewrites left, the generator is given another MIR than on the first try.
+            if count == len(NOTES) and mirs[-1] == mirs[0]:
+                raise ValueError("the transformed MIR isn't that of the try that succeeded")
         else:
-            if not result.returncode or output.exists():
+            if not result.returncode or output.exists() or mir.exists():
                 raise ValueError("every try failed, and there is still an executable")
             print(f"{count} failed: refused, no executable")
         if count == 1:
