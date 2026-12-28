@@ -21,7 +21,7 @@ LAUNCHER = "bin/rattle-mac"
 RUNTIME = "rattle/compiler/backend/aarch64/macos"
 SUPPORT = ("macos/bootstrap/build.py", "macos/bootstrap/cache.py", "macos/cross.py", "macos/macho.py",
            "macos/doctor.py", "macos/probe.s", *(
-    f"{RUNTIME}/{name}" for name in ("gate.s", "link.sh", "shim.c", "linux-error.h",
+    f"{RUNTIME}/{name}" for name in ("gate.s", "link.sh", "shim.c", "linux-error.h", "placed.h",
                                     "fs.h", "epoll.h", "io.h", "signals.h", "net.h", "process.h")))
 LIBRARY = tuple(f"lib/{name}.{kind}"
                 for name in ("core", "os", "access", "heap", "global", "alloc", "std")
@@ -30,7 +30,7 @@ REQUIRED = {COMPILER, LAUNCHER, *LIBRARY, "LICENSE", "NOTICE", "SOURCE", "BUILDI
             "inputs.txt", "handoff.sha256", "examples/hello.rt", "examples/hello.crates",
             *("libexec/" + name for name in SUPPORT)}
 # Newer than published packages, which are still installed. Their runtime doesn't include it.
-OPTIONAL = {f"libexec/{RUNTIME}/epoll.h"}
+OPTIONAL = {f"libexec/{RUNTIME}/{name}" for name in ("epoll.h", "placed.h")}
 REQUIRED -= OPTIONAL
 EXECUTABLES = {COMPILER, LAUNCHER, f"libexec/{RUNTIME}/link.sh"}
 

@@ -55,6 +55,7 @@ static int unmap_ordered(void *at, size_t length) {
 #include "net.h"
 #include "signals.h"
 #include "process.h"
+#include "placed.h"
 
 /* What gate.s keeps of one thread. The offsets are fixed there. */
 struct frame {
@@ -219,12 +220,13 @@ static int64_t map(uint64_t *x) {
     }
     uint64_t low = (uint64_t)p, high;
     if (flags & MAP_FIXED) forget(low, (low + x[1] + page - 1) & -page, spare);
+    /* What macOS chose is checked before the guest gets it. A fixed address was checked above. */
+    if ((!(flags & MAP_FIXED) && !placed(low, x[1], page)) || (tracks && !guest_end(low, x[1], &high))) {
+        free(r);
+        unmap_ordered(p, x[1]);
+        return -12;
+    }
     if (tracks) {
-        if (!guest_end(low, x[1], &high)) {
-            free(r);
-            unmap_ordered(p, x[1]);
-            return -12;
-        }
         *r = (struct guest_range){low, high, (int)x[2], ranges};
         ranges = r;
     }
@@ -423,7 +425,8 @@ void rat_linux_call(struct frame *f) {
 int main(int argc, char **argv, char **envp) {
     stack_low = map_ordered(NULL, STACK_REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1,
                             0);
-    if (stack_low == MAP_FAILED) return 125;
+    if (stack_low == MAP_FAILED || !placed((uint64_t)stack_low, STACK_REGION, getpagesize()))
+        return 125;
     mprotect(stack_low, getpagesize(), PROT_NONE);
     int envc = 0;
     while (envp[envc]) envc++;

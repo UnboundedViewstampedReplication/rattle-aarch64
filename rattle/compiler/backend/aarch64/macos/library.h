@@ -19,7 +19,7 @@ static void drop_frame(void *p) {
 struct frame *rat_adopt_frame(void) {
     struct frame *f = calloc(1, sizeof *f);
     char *stack = mmap(NULL, SYSCALL_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (!f || stack == MAP_FAILED || pthread_setspecific(key, f) != 0 || rat_frame_here() != f) {
+    if (!f || stack == MAP_FAILED || !placed((uintptr_t)stack, SYSCALL_STACK, getpagesize()) || pthread_setspecific(key, f) != 0 || rat_frame_here() != f) {
         fprintf(stderr, "rattle library: a thread's frame can't be set up\n");
         abort();
     }
