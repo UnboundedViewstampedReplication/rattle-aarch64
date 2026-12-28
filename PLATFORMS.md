@@ -29,7 +29,8 @@ brew test parasxos/tap/rattle-arm64
 ```
 
 [Use the developer package](macos/package/dev/README.md) to compile a
-single file with the native linker or open the [live score keeper](macos/package/dev/live/README.md)
+single file with the native linker. To edit a running example,
+[open the Homebrew scorekeeper with `rattle-live`](macos/package/dev/live/README.md)
 and click through to its Rattle source.
 
 For the earlier baseline version, [install the standalone compiler preview](macos/package/PREVIEW.md) on an
@@ -39,7 +40,7 @@ the Xcode command line tools. On macOS 15 the launcher also needs Darwin LLD.
 The compiler uses the baseline backend and builds unproved programs.
 See [build inputs](macos/rebuild/SEED.md) and [measured performance](macos/bench/README.md#baseline-measurement-on-apple-m2-max).
 
-On Apple Silicon, [run a live score keeper](macos/live/README.md#start-locally-without-a-compiler-bootstrap),
+From a source checkout, [run the LLVM scorekeeper](macos/live/README.md#start-locally-without-a-compiler-bootstrap),
 [import a Rattle module in Python](macos/python/README.md) or
 [call a Rust crate and C callbacks](macos/ffi/llvm/README.md).
 These examples use an independent LLVM backend for a limited `u32` subset.
