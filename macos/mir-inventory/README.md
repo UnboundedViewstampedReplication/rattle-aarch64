@@ -1,0 +1,56 @@
+# The compiler's MIR, pinned, for two hosts
+
+`export.py` unpacks one commit, writes the MIR of every crate of the compiler with one compiler
+binary, and records each crate's source files, MIR file and digest, the target and the host in
+`manifest.json`. It prints the manifest's SHA-256, the pin. Keep the pin apart from the inventory:
+nothing is signed, so the pin is all that ties the files to who made them.
+
+```sh
+python3 -B macos/mir-inventory/export.py --compiler KIT/bin/rattle-host --generated TREE \
+  --commit COMMIT --out NEW
+python3 -B macos/mir-inventory/compare.py verify NEW --pin PIN --commit COMMIT --tree TREE/rattle
+python3 -B macos/mir-inventory/compare.py compare MAC LINUX --pin-first PIN1 --pin-second PIN2
+python3 -B macos/mir-inventory/compare.py against macos/mir-inventory/pinned.json LINUX \
+  --pin-manifest PIN1 --pin PIN2
+```
+
+`--generated` is a tree whose `build/` holds the generated table listings and logic hashes, which
+need AnTT to make. The inventory keeps a copy under `generated/`, which the other host gives to
+`--generated`, and their digests are in the manifest like every source's. The compiler binary has to
+be built from the commit's compiler sources, since a MIR file's first line names the compiler that
+wrote it. On Linux, run `export.py` with the Linux compiler built from the same commit, then compare.
+A comparison refuses inventories of two commits or of other sources, and names the first function or
+declaration that differs in each crate, as a difference of the host, or of the target when the two
+targets differ.
+
+`check.py` runs the refusals on copies of an inventory: a changed byte, a missing file, another
+commit's inventory, a changed function, which has to be named, and a changed source.
+
+On macOS 27.3 (M2 Max), with the compiler of commit 7114c5508 and the logic hashes that the
+installed package ships: 214 crates, 52 MB of MIR. An earlier run with an empty stand-in for those
+hashes gave the same bytes for both targets from two different folders, which wasn't repeated.
+[pinned.json](pinned.json) is the manifest of that
+inventory, and `against` compares another host's inventory with it where the Mac's MIR files aren't
+at hand. A MIR file's first line names its compiler's sources, so `against` also says whether each
+file's functions and declarations alone are equal.
+
+## A Linux compiler from the Mac's saved MIR
+
+`bodies` writes a crate's MIR, and `object` writes code from that alone. `seed.py export` runs
+`bodies` for the Linux target over every crate of the compiler and pins the files. `seed.py build`
+checks every digest, refuses a copy with one byte changed, runs `object` over the saved files and no
+source, links them with the image of a native build, and compares the result with the native
+compiler, naming the first crate whose saved MIR or object differs.
+
+```sh
+python3 -B macos/mir-inventory/seed.py export --compiler KIT/bin/rattle-host --generated TREE \
+  --commit COMMIT --out SEED
+python3 -B macos/mir-inventory/seed.py build SEED --pin PIN --compiler STAGE2 --native BUILD --out NEW
+```
+
+`BUILD` is what [linux-arm64/ci/build.sh](../../linux-arm64/ci/build.sh) writes. The image, which is
+AnTT in Rust and the names of the foreign functions, comes from that native build, so it isn't
+seeded. On macOS 27.3 the 214 crates of 7114c5508 give 76 MB of saved MIR, 13 MB with `xz`.
+
+Limits: not yet run on Linux. The generated listings and hashes are taken as given. No
+theorem says that equal MIR means equal programs.

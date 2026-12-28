@@ -10,6 +10,16 @@ theorem covers these executables. They are tests, not proofs.
 The results below are from kernel 7.0.14 with 4,096-byte pages, glibc 2.39 and gcc 13.3, in a
 container in a virtual machine on an Apple Silicon Mac, with the compiler of commit d30c09d41e.
 
+## All of them on GitHub
+
+[The workflow](../.github/workflows/linux-arm64.yml), started by hand,
+builds the compiler of a pinned revision on an ARM64 Linux machine, without proofs
+([ci/build.sh](ci/build.sh)), and runs the checks added since the results below as steps of their own,
+so that one failure doesn't hide another, with the hour of mixed work as a job by itself. It also runs
+the proof checks listed in [ci/proofs.txt](ci/proofs.txt) with the pinned revision's AnTT, each as a job
+of its own over an AArch64 view of the checkout ([ci/view.sh](ci/view.sh)); a new check is one line
+there. Its reports list each outcome. Not yet run on Linux.
+
 ## Processes
 
 ```sh
@@ -97,6 +107,39 @@ are each refused by the loader.
 
 Limits: the paths are given to the C compiler, since the program is linked by it. A set-user-ID
 program ignores `$ORIGIN` in some cases, which isn't tested.
+
+## A shared library for C
+
+```sh
+python3 -B linux-arm64/c-libraries/check.py --rattle PATH
+```
+
+[sums.rt](c-libraries/sums.rt) exports two C functions, one over a table of pointers. The C compiler
+links the generated `imports.o` into a shared object, and `rattle link --image` adds the Rattle code.
+The check wants the same bytes from a second build, the soname, exactly the two exports, no segment
+both writable and executable and no text relocation. A C program linked against the library calls it
+from five threads, and another loads it with `dlopen` and `dlsym`. The shared object without the
+Rattle link must not work.
+
+Limits: not yet run on Linux, only the library's compile step has been tried, on a Mac. The library
+can't be unloaded, the file holds one Rattle library, and there is no static archive. No proof is
+checked.
+
+## The C calling convention
+
+```sh
+python3 -B linux-arm64/c-abi/check.py --rattle PATH
+```
+
+[shapes.rt](c-abi/shapes.rt) exports the functions of [abi.h](c-abi/abi.h) and also has C compute
+each of them. They cover narrow and stack integers, floating-point and mixed registers running out,
+floating-point structs, large and odd structs, `u128`, `bool`, slices and the preserved registers.
+The reference is the same C program with every function written in C, and the output must be equal
+at the baseline, dev and `-O3 --no-fallback` levels. A copy that swaps two struct fields must differ.
+
+Limits: not yet run on Linux, only the compile and link steps have been tried, on a Mac. No
+callbacks through function pointers, variadic functions or unwinding, and one thread. No proof is
+checked.
 
 ## A static Linux program built on a Mac
 
