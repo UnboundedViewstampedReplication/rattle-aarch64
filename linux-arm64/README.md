@@ -27,3 +27,24 @@ check refuses the child's answer.
 Limits: the calls are glibc's, not the library's own system calls, and the standard library has no
 way to start a process. The parent has one thread. A child that Rattle starts inherits an ignored
 `SIGPIPE`, which the program here doesn't test.
+
+## A static executable's memory
+
+```sh
+python3 -B linux-arm64/elf-mapping/check.py --rattle PATH
+```
+
+A program built without foreign code is a static position-independent executable that relocates
+itself. [check.py](elf-mapping/check.py) reads the file, derives the pages that each segment should
+have, then reads the maps and the memory of the running program once it is waiting. Every page of
+the three segments has its segment's rights and backing. Code and constants equal the file byte for
+byte. Each `R_AARCH64_RELATIVE` word equals the load address plus its addend. Every other word of
+writable memory that differs from the file, or from zero, lies in an object of the symbol table, and
+the check lists those objects with their counts, as what startup wrote. No page is both writable and
+executable, and the stack isn't executable. It does this at the baseline, dev and
+`-O3 --no-fallback` levels. A changed code byte, a writable code segment, a changed addend and an
+unnamed write are each refused.
+
+Limits: one program, at one moment after startup, so a write that restored a value doesn't show.
+Memory that the runtime maps elsewhere isn't compared, only checked for writable and executable
+pages. The file has no `PT_GNU_RELRO`, so relocated words stay writable.
