@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run proof targets with their cost measured, plan them, and give one verdict over the records.
 
-  plan --timing RECORD.json... --jobs N [--out plan.json] [TARGET...]
+  plan --timing RECORD.json|PROFILE.gz... --jobs N [--out plan.json] [TARGET...]
       deals each target to exactly one of N jobs, the slowest first. Without TARGETs: every proof target.
       A job's predicted time is the sum of its steps' times: Bazel runs steps side by side, so it is an upper bound.
   run --revision REV --out DIR [--fresh] [--plan plan.json --job K] [--kill-over MB] [TARGET...]
@@ -323,6 +323,15 @@ def read(paths):
     return [json.loads(path.read_text()) for path in paths]
 
 
+def timing(path):
+    """A record, or a Bazel profile (.gz) of a run that the caller accepts as one."""
+    if path.suffix != ".gz":
+        return read([path])[0]
+    seconds = durations(path)
+    return dict(passed=True, steps=[dict(step=s, target=t, how=how, seconds=seconds.get((s, t)))
+                                    for s, t, how in proof_run.steps(path)])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="do", required=True)
@@ -352,10 +361,11 @@ def main(argv=None):
     if args.do == "run":
         return run(args)
     if args.do == "plan":
-        timing = read(args.timing)
-        if not all(record.get("passed") for record in timing):
+        records = [timing(path) for path in args.timing]
+        if not all(record.get("passed") for record in records):
             sys.exit("plan: a timing record is of a run that did not pass")
-        result = plan(timing, args.targets or proof_run.declared(), args.jobs)
+        result = plan(records, args.targets or proof_run.declared(), args.jobs)
+        result["timing_from"] = [path.name for path in args.timing]
     else:
         tooling = subprocess.run([sys.executable, "-B", str(HERE / "proof_runner_test.py")],
                                  capture_output=True, text=True)
