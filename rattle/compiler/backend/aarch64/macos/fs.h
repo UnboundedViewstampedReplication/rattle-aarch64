@@ -2,6 +2,7 @@
 // Included by shim.c after fail(). The gate sees Linux AArch64 registers.
 #ifndef RATTLE_MACOS_FS_H
 #define RATTLE_MACOS_FS_H
+#include "epoll.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -140,6 +141,7 @@ static int rat_private_fd(int fd) {
 }
 
 static void rat_forget(int fd) {
+    rat_epoll_forget(fd);
     struct rat_alias **slot = &rat_aliases;
     while (*slot && (*slot)->fd != fd) slot = &(*slot)->next;
     struct rat_alias *p = *slot;

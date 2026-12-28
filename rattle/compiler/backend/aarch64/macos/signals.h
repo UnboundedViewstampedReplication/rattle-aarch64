@@ -3,6 +3,7 @@
 #define RATTLE_MACOS_SIGNALS_H
 
 #include "linux-error.h"
+#include "epoll.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -69,6 +70,8 @@ static int64_t rat_read(int fd, void *p, size_t n) {
     int type;
     socklen_t size = sizeof type;
     if (!n && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return 0;
+    /* A kqueue that stands for an epoll set has no signals to give. */
+    if (rat_is_epoll(fd)) return -22;
     ssize_t r = read(fd, p, n);
     if (r >= 0) return r;
     int64_t error = fail();

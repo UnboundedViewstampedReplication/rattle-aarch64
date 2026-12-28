@@ -213,13 +213,13 @@ Mac runtime of this checkout doesn't answer. It requires the table to be what it
 | --- | ---: | ---: |
 | Supported: answered, and a test program calls it by name | 52 | 35 |
 | Partial: answered for some arguments only | 0 | 1 |
-| Unavailable | 0 | 126 |
-| Untested: answered or has a routine, and no test program calls it by name | 237 | 127 |
+| Unavailable | 0 | 122 |
+| Untested: answered or has a routine, and no test program calls it by name | 237 | 131 |
 
 **What an unavailable call costs:** the program ends at once with status 125 and one line on standard
 error. It gets no error number, so it can't try another way. In the standard library only `chown`,
-`fchown` and `lchown` of `std::os::unix::fs` lead to one. `fchownat`, `gettimeofday` and
-`epoll_create1` are checked to be unavailable.
+`fchown` and `lchown` of `std::os::unix::fs` lead to one. `fchownat` and `gettimeofday` are
+checked to be unavailable.
 
 Limits: "answered" means that the runtime has a case for the call, not that its answer is Linux's.
 On Linux it means that the ARM64 runtime has a routine for the name. The kernel may still refuse
@@ -253,3 +253,17 @@ restore removed. Until this check, a new thread did not get its parent's vector 
 - A call that doesn't come back (`exit`, a thread's end), a library's first call on a thread
   (`rat_adopt`), and signals.
 - This reads two programs built by one compiler on one Mac. It isn't a proof in the proof system.
+
+## epoll
+
+`epoll_create1`, `epoll_ctl` and `epoll_wait` of sockets now work in a Mac program, on a kqueue
+([epoll.h](../../rattle/compiler/backend/aarch64/macos/epoll.h)). This check builds
+[one program](epoll.rt), runs it on the Mac and compares 34 answers with
+[what it printed on ARM64 Linux](epoll-linux.txt): add, modify and delete, the errors of a missing or
+doubled registration, level, edge and one-shot events, timeouts, a wait ended by another thread and a
+peer that goes away. A copy of the runtime whose one-shot stays armed is refused.
+
+**Limits:** sockets only (a pipe or another epoll set gets `EPERM`, as a regular file does on Linux);
+a signal mask for the wait gets `ENOSYS`, and `epoll_pwait2` isn't there; `EPOLLPRI`, `EPOLLEXCLUSIVE`
+and `EPOLLWAKEUP` get `EINVAL`; a set can't be duplicated or passed on; a registration goes with the
+number that is closed, not with the last copy of the file; each wait asks every registration.

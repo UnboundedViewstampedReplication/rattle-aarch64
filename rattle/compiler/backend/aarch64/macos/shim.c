@@ -309,6 +309,7 @@ void rat_linux_call(struct frame *f) {
     case 198: case 199: case 200: case 201: case 202: case 203: case 204: case 205:
     case 206: case 207: case 208: case 209: case 210: case 211: case 212: case 242:
         r = rat_net_call(x); break;
+    case 20: case 21: case 22: r = rat_epoll_call(x); break;
     case 63: r = rat_read((int)x[0], (void *)x[1], x[2]); break;
     case 74: r = rat_signal_call(x); break;
     case 101: r = result(nanosleep((void *)x[0], (void *)x[1])); break;
