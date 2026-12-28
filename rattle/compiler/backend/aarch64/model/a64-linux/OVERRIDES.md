@@ -68,4 +68,4 @@ Left out of `user/`: `Proofs/Plain`, `Proofs/Subset`, `Proofs/Tidy`, `Proofs/Pro
 - `Proofs/ValidHost`: a host whose processor reports nothing, with every choice of the memory model, the usual
   settings and no vDSO, as x86-64's host has none.
 - `Proofs/Interp`, `Proofs/Fair`: no MSR read, no XFD, no emulated access; `UserMode` is EL0 alone.
-- `Proofs/Load`: `sp`, 48 bits, arm64's layout numbers, a platform name of 8 bytes, a vDSO below the stack.
+- `Proofs/Load`: `sp`, 48 bits, arm64's layout numbers, a platform name of 8 bytes, a vDSO below the stack. `loadedLow` says where a movable file starts.

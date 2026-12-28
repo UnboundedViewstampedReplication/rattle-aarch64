@@ -27,10 +27,64 @@ Run `rattle-bazel test --define=a64_logic=on --define=a64_assembler=on
 //compiler/backend/aarch64/proofs/refinement/macrun_theorem:macrun_theorem_test`, and the same
 for `refinement/macrun:macrun_test`.
 
+## `write` and `read`
+
+`MacIoStep` adds the two calls that move bytes. `mac_io_follows` (`../macrun_theorem`) is
+`mac_follows` over such chains, and `specs/Lemmas/Events.antt` proves that the trace is what the
+turns added, one turn after another, each event under the number of its thread. A reply longer than
+the count is not allowed (`no_longer_write`, `no_longer_read`). A buffer's address is the call's own
+(`it.sent`, `it.filled`), which the trace doesn't show. Global order between threads, `join` and
+exit are not claimed.
+
+What is believed about macOS, in plain words:
+
+1. A `write` changes nothing in the program's memory, and answers with a number of bytes up to the
+   count, or a Linux error number.
+2. A `read` changes bytes only inside the buffer you gave it, and answers likewise.
+3. A call answers or never returns. It is never dropped half way, and nothing says that one returns.
+4. A closed pipe gives an error, not a killing signal, as the program's start code asks.
+
+    xcrun clang -arch arm64 -O1 -Wall io_probe.c ../../../macos/gate.s -o io_probe
+    ./io_probe && ! ./io_probe --plant
+
+The probe tries full, short, empty, closed and negative-count calls on a Mac, with guard bytes
+around the buffer. It passed on 28 December 2026, and its planted wrong expectation failed. It is a
+test, not a proof.
+
+## What the O3 driver builds
+
+`mac_follows_built` (`../macrun_theorem`) is `mac_follows` for a file that a driver built. The
+`holds_form` clause of the drivers' `executable` gives `HasCompiledForm`: the objects, which are the
+program's code by O3 or by the baseline generator function by function, and the layout of the very
+file returned, every object in it. The theorem takes that, so under `MacLaunch` of the file's words
+every state of a `MacStep` chain shows only what the source does, with one thread or more as above.
+It asks that the program is plain (`IsPlain`), and the clause that its functions call only each
+other (`IsClosed`). The writer of the Mach-O, dyld, the OS and the CPU stay the premises listed
+below; foreign code is not covered.
+
+Run `rattle-bazel test --define=a64_logic=on --define=a64_assembler=on
+//compiler/backend/aarch64/proofs/refinement/macrun_theorem:macrun_theorem_test
+//compiler/backend/aarch64/o3_driver:o3_driver_test`.
+
+## Fair runs
+
+`mac_fair_built` (`../macrun_theorem`) says that each fair run of such a file is allowed by the
+source (`Allows`). Its premises, besides those above:
+
+- startup: `MacLaunch`, and the run's first state is the loaded process;
+- scheduling: from each time on, each thread takes a turn unless it may stay in its call, and each
+  buffered store lands (`FairMacRun`, `../macfair`);
+- system calls: the turns are those of `MacStep`. A run that reaches a call off the list is no such
+  run.
+
+With a record of runs that only takes turns, the checker refuses the theorem. A refused proof shows
+that our proof needs fairness, not that the claim is false without it: no unfair run that the source
+forbids is shown. Termination is not claimed, and nothing shows that a fair run exists.
+
 ## Trusted
 
-`specs/Trusted.antt`: `MacLaunch`, what a process is when the program gets control, and `MacStep`, the
-turns a Mac run is made of. `Stands` of the runtime theory is part of its meaning. A run is followed
+`specs/Trusted.antt`: `MacLaunch`, what a process is when the program gets control, `MacStep`, the
+turns a Mac run is made of, and `MacIoStep`. `Stands` of the runtime theory is part of its meaning. A run is followed
 up to the first moment that a thread gets past a call off the list.
 
 ## The check on a Mac
@@ -110,10 +164,10 @@ The stack's top is the 4 KiB boundary next above the argument strings' end, 12 K
 | reads a size | tells it | `rat_linux_call`, 163, 179 | always |
 | claims the stack | grants, refuses | `rat_linux_call`, 135 | always |
 
-Every other call is off the list, transfers and wakes among them.
+`write` and `read` are served by `MacIoStep`. Every other call is off the list, wakes among them.
 
 ## Not claimed
 
-Input and output, the exit status, termination, optimized code, any call off the list, a real sleep
+Any input or output but `write` and `read`, the exit status, termination, any call off the list, a real sleep
 in a wait, and anything after a thread gets past a call off the list. A trap ends the process by a
 signal. Whether the runtime's unmaps in a threaded program have the listed shape is not checked.
