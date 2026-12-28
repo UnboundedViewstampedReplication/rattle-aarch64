@@ -26,10 +26,10 @@ CONDITIONAL = "this verdict is conditional: the program's MIR keeps `main`'s con
 EXPECTED = ["1004000000197", "true false false false", "12345678"]
 # The accepted program with one edit each.
 FALSE_CONTRACT = (
-    ("pub safe fn getpgid(pid: i32) -> i32;", "pub safe fn getpgid(pid: i32) -> i32\n        ensures { result ≡ 0 };"),
-    ("#[unconfined]\nfn main() {\n    println!(\"{}\", getpgid(0));",
-     "fn group() -> i32\n    ensures { result ≡ 0 }\n{\n    getpgid(0)\n}\n\n"
-     "#[unconfined]\nfn main() {\n    println!(\"{}\", group());"),
+    ("d: u64) -> u64;", "d: u64) -> u64\n        ensures { result ≡ 0 };"),
+    ("#[unconfined]\nfn main() {", "fn sum() -> u64\n    ensures { result ≡ 0 }\n{\n"
+     "    declared_widths(200, -3, 4000000000, 1000000000000)\n}\n\n#[unconfined]\nfn main() {"),
+    ("println!(\"{}\", declared_widths(200, -3, 4000000000, 1000000000000));", "println!(\"{}\", sum());"),
 )
 WRONG_BODY = (("ensures { result ≡ false }", "ensures { result ≡ true }"),)
 THREAD = (("    println!(\"{}\", getpgid(0));",
@@ -94,17 +94,17 @@ def check(kit, cache):
                         "-c", HERE / "callee.c", "-o", callee], check=True)
         programs = []
         for name, edits, names in (("accepted", (), ("declared_both",)),
-                                   ("false", FALSE_CONTRACT, ("declared_both", "getpgid"))):
+                                   ("false", FALSE_CONTRACT, ("declared_both", "declared_widths"))):
             assembly, said = verdict(kit, folder, cache, name, edits)
             if not assembly:
-                sys.exit(f"FAIL: {name}: no verdict:\n{said[-3000:]}")
+                sys.exit(f"FAIL: {name}: no verdict:\n{said.split('Traceback')[0][-3000:]}")
             if CONDITIONAL not in said or any(f"axiom app::{n}," not in said for n in names):
                 sys.exit(f"FAIL: {name}: not said to be conditional on {names}:\n{said[-3000:]}")
             programs.append(folder / f"{name}-program")
             linked(assembly, programs[-1], callee)
             group = ran(programs[-1])
             print(f"{name}: a conditional verdict that names {', '.join(names)}; the program printed group {group}"
-                  + (", which its false contract says is 0" if edits else ""))
+                  + (f" and the sum {EXPECTED[0]}, which a false contract says is 0" if edits else ""))
         for name, edits, wanted in (("body", WRONG_BODY, "neither"), ("thread", THREAD, "second thread")):
             assembly, said = verdict(kit, folder, cache, name, edits)
             if assembly or wanted not in said or CONDITIONAL in said:
