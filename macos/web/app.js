@@ -160,29 +160,32 @@ if (active && ctx) {
   byId("still").hidden = true;
 }
 
-// Keep the command readable even when the clipboard is unavailable.
-const copy = byId("copy");
-if (copy && navigator.clipboard) {
+// Keep each command readable even when the clipboard is unavailable.
+for (const block of document.querySelectorAll(".command")) {
+  if (!navigator.clipboard) break;
+  const copy = block.querySelector("button");
+  const code = block.querySelector("code");
+  const status = block.querySelector('[role="status"]');
   copy.hidden = false;
   let timer;
   copy.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(byId("brew").textContent);
+      await navigator.clipboard.writeText(code.textContent);
       copy.textContent = "Copied";
-      byId("copied").textContent = "Install command copied.";
+      status.textContent = "Copied to clipboard.";
     } catch {
       const range = document.createRange();
-      range.selectNodeContents(byId("brew"));
+      range.selectNodeContents(code);
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
       copy.textContent = "Selected";
-      byId("copied").textContent = "Copy the selected command using your device.";
+      status.textContent = "Copy the selection using your device.";
     }
     clearTimeout(timer);
     timer = setTimeout(() => {
       copy.textContent = "Copy";
-      byId("copied").textContent = "";
+      status.textContent = "";
     }, 2500);
   };
 }
