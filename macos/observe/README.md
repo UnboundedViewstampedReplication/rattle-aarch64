@@ -17,9 +17,11 @@ A program reaches Darwin's services by name, through the runtime's calls into `l
 check reads the imported names of a built program, resolves each on the Mac as the loader would,
 and fails on a missing name or on two names with one address. It found 136 names, all present and
 all at distinct addresses. It refuses `_memmove` added to the list, which has the address of
-`_memcpy`, and a name that nothing exports.
+`_memcpy`, and a name that nothing exports. The names that the [gate's model](../../arm64-evidence/wc/src/SystemGate.antt)
+gives to a call, so far `getpid`, have to be among them, and a second name at such an address is
+refused.
 
-Limits: the names are those of the built file, since no model in this repository names symbols.
+Limits: the model names one call. The others are read from the built file.
 `dyld_stub_binder` belongs to the loader and is not resolved. Addresses hold for one run of one
 build of macOS.
 
