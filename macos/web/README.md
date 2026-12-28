@@ -78,3 +78,8 @@ reproduces the smaller web file with the same RGB pixels.
 uses JavaScript to encode a store at 40 aligned distances below X29.
 The two sample offsets come from the [Linux experiment](../../community/stack).
 The browser displays the encodings without executing ARM64 code.
+
+The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
+links to the standalone demonstrations. To add an entry, give it the
+canonical page URL as its permanent ID, include a short summary and
+update the feed date. The [host card](host.html) can be printed directly.
