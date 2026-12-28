@@ -15,6 +15,9 @@ Rust dialect. Use the bootstrap or cross compiler for general programs.
 The cross compiler runs on ARM64 Linux. Apple's tools then assemble and sign
 the program for a Mac. The runtime implements a subset of the Linux interface
 using Darwin calls. **No proof covers a Mac executable.**
+One theorem follows the [linked words of a baseline program](../rattle/compiler/backend/aarch64/proofs/refinement/macrun/README.md)
+through its first supported calls, under a trusted description of macOS, the gate
+and the shim. It says nothing of the Mach-O file or of Apple's tools.
 Use trusted sources, compilers and images only.
 
 [Build the experimental bootstrap compiler](bootstrap/README.md) to try the

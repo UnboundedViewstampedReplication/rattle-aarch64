@@ -1,0 +1,119 @@
+# Baseline images on macOS
+
+This relates the baseline words of a linked program to turns of the thread model, as `macos/shim.c`
+and `macos/gate.s` run them. It is not the Linux theorem. Nothing here is about `macos.rt`, Apple's
+tools, or the Mach-O file.
+
+## Proved
+
+`mac_follows` (`../macrun_theorem`) is the theorem for the linked words. It takes the premises that
+the Linux theorem takes of the program and of the linker's layout of the generator's objects
+(`IsLinkedBody`; the driver's published record doesn't carry this yet), a safe source, and a Mac
+process that `MacLaunch` describes. Then the loaded process is the thread machine's first state, and
+for every finite chain of `MacStep` from it that hasn't ended:
+
+- each thread is sound (`IsSound`), so it has not come to an instruction or a call that the model
+  has no step for,
+- what a state of the chain looks like is shown by the source (`IsShown`).
+
+A thread stops at its first call that is off the list: `MacStep` has no turn for it. A call on the
+list may fail with an error that the model has a step for, and the thread goes on with that error.
+Any other failure is no turn either. No debugger, simulator or run of the program takes part.
+
+A planted `MacStep` that lets a thread take a turn past a `write` (`transfers`) is refused: the
+checker reports that `is_served now.task_count (transfers it)` is `false`, not `true`.
+
+Run `rattle-bazel test --define=a64_logic=on --define=a64_assembler=on
+//compiler/backend/aarch64/proofs/refinement/macrun_theorem:macrun_theorem_test`, and the same
+for `refinement/macrun:macrun_test`.
+
+## Trusted
+
+`specs/Trusted.antt`: `MacLaunch`, what a process is when the program gets control, and `MacStep`, the
+turns a Mac run is made of. `Stands` of the runtime theory is part of its meaning. A run is followed
+up to the first moment that a thread gets past a call off the list.
+
+## The check on a Mac
+
+    python3 mac_check.py PROGRAM.elf PROGRAM.s
+    python3 mac_check.py PROGRAM.elf PROGRAM.s --plant word    # has to fail
+    python3 mac_check.py PROGRAM.elf PROGRAM.s --plant field   # has to fail
+
+`PROGRAM.elf` and `PROGRAM.s` are what the compiler writes of one program for `aarch64-linux` and
+`aarch64-macos`. The script makes the Mach-O with `macos/link.sh` and compares it with the linked
+file: the same words but each `svc`, which is a branch to a stub that goes back to the next word,
+stubs where the linked file has zeros after its code, and no instruction that names `x18`. Then the
+shipped `shim.c` and `gate.s` run `mac_probe.s`, which writes out `pc`, `sp` and the argument block
+as it finds them, and the script compares them with `MacLaunch`. It is a test of one program and one
+launch, not a proof.
+
+Run on 28 December 2026 with `examples/hello.rt` of the Mac kit: 24 calls, 13 checks of the launch,
+both planted changes refused. SHA-256 of the two files:
+
+    elf       185991828a4c0487fc7d1bc4c75bcaa871e7710b72cc01d812bc27ba7f84226e
+    assembly  a022058ef6e9c01e2f0956eaaccad7db6674f369eef123202df8f94f04cb707c
+
+## Premises
+
+- The theorem's host is a model. It has `vdsoFile` none and the boot of the process. Such a host
+  exists (`Hosts.antt` of `macrun_theorem`) when the program doesn't use AVX-512, the boot's settings
+  are valid with 48-bit addresses, no vDSO, no extended features and no `fsgsbase`, and the launch
+  blocks no `SIGPIPE`, is loose and has no system call filter.
+
+- The loader maps the file's segments as linked, above 4 GiB and below 2^47.
+- The Mach-O has the linked words, except each `svc`, which is a branch to its stub.
+- The stubs stand after the code, in the same segment, where the linked file has zeros, or in the
+  shim's own code segment where they don't fit. They too belong to the one `svc` step: the program
+  neither loads from those addresses nor jumps to them but through a gate.
+- No instruction of the file names `x18`.
+- The program is started with at least one argument, and the arguments fit what a loaded file may have.
+- No `mremap` finds the shim without room for its old range: it then leaves that range mapped and
+  still answers the new one. Any other refused allocation is a failed call or ends the process.
+- `mmap` gives fresh, zeroed pages, aligned to 16 KiB, above 4 GiB.
+- The words show no more on Arm's weak memory than on the model's store buffers, as for Linux.
+
+## The launch against the shim
+
+Names are of `macos/shim.c` unless said. "Premise" is about macOS or the loader. "Chosen" is a value of the proof's own.
+The stack's top is the 4 KiB boundary next above the argument strings' end, 12 KiB under the region's.
+
+| What `MacLaunch` asks | What gives it |
+| --- | --- |
+| The file and the launch: path `argv[0]`, arguments, environment, no auxiliary entries | chosen, `main` |
+| Segments of the file, mapped | premise |
+| 64 MiB of stack and more, read and write, above an unmapped page | `main` |
+| The argument block and its strings below the top, aligned | `main` |
+| The strings end within 9 KiB of the top | `main` |
+| `sp` | `main`, `rat_enter` of `macos/gate.s` |
+| Addresses above 4 GiB and below 2^47, the base aligned | premise |
+| The image's bytes | premise, the gates apart |
+| `pc` at the start routine | `main`, `_rat_entry` of `cli/src/macos.rt` |
+| Stack limit 64 MiB | `STACK_LIMIT`, `rat_linux_call` |
+| No vDSO | no auxiliary entries |
+
+`rat_enter` zeroes only `x29` and `x30`, and nothing is asked of the other registers.
+
+## The calls
+
+| Call | Steps of the model | Shim | Served |
+| --- | --- | --- | --- |
+| maps | reserves, grants, refuses | `map` | always |
+| unmaps | removes, keeps | `unmap` | one thread, or both ends on 16 KiB |
+| remaps | moves, refuses | `rat_linux_call`, 216 | one thread, 4 KiB aligned |
+| advises | takes, has advised | `rat_linux_call` | always |
+| starts a thread | grants, refuses | `spawn` | always |
+| ends a thread | the thread leaves | `rat_linux_call`, 93 | |
+| ends the process | ends | `rat_linux_call`, 94 | always |
+| waits | skips the sleep | `futex` | always |
+| yields | has yielded | `rat_linux_call`, 124 | always |
+| sets up | set up | `rat_linux_call`, 134 | one thread |
+| reads a size | tells it | `rat_linux_call`, 163, 179 | always |
+| claims the stack | grants, refuses | `rat_linux_call`, 135 | always |
+
+Every other call is off the list, transfers and wakes among them.
+
+## Not claimed
+
+Input and output, the exit status, termination, optimized code, any call off the list, a real sleep
+in a wait, and anything after a thread gets past a call off the list. A trap ends the process by a
+signal. Whether the runtime's unmaps in a threaded program have the listed shape is not checked.

@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- TRUSTED, both parts. A baseline image on a Mac, as `macos/shim.c` and `macos/gate.s` run it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌, ◌^◌, ◌<◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.link.specs.Internal.Sections use in_pages, locals_end, size_in, start_of
+from Rattle.link.specs.Internal.Elf use rights_in
+from Rattle.link.specs.Loading use HasBytes
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.types use section-Section as Section
+from Rattle.runtime_theory.specs.Lemmas.Stands use Stands
+from RattleLemmas.Lists use get_or_zero
+from native.List use length
+from RattleFunction.Processor use Processor
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use
+    Service, advises, claims_stack, ends_process, maps, reads_size, remaps, sets_up,
+    starts_thread, unmaps, waits, yields
+from RattleLanguage.Bytes use Range
+from native.Bool use eqb, leb
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use IsWithin, Patch, Store, assigned, no_patch, patched
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, Task, UserStep, answered, in_kernel, landing,
+    other_step, with_task
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+from X86.Base.Bits use ofNat, toNat
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch, ProcessImage
+from X86User.Linux.State use Boot
+
+-- ## The launch
+--
+-- What the loader, `main` of the shim and `rat_enter` leave. `file` is the linked ELF file, `body` its
+-- bytes from its first section on, and `entry` its start routine's place. `process` describes the Mac
+-- process as far as the program knows of it: which pages there are and what they hold. Of the registers
+-- only `pc` and `sp` (in `stands`) are asked. The stack's top, `process.stackTop`, is the 4 KiB
+-- boundary next above the end of the argument strings: 12 KiB under the end of the shim's region.
+pub record MacLaunch (sizes : Sizes) (entry : ℕ) (body : Bytes) (process : ProcessImage)
+    (boot : Boot) (file : File) (launch : Launch) : Type 0 where
+  -- The stack, with the arguments on it, and the image's segments.
+  pub stands : Stands process boot file launch
+  pub is_aligned :
+      (process.program.base % 4096 ≡ 0) × (process.program.base % sizes.align ≡ 0)
+  pub is_above_null : 4096 ≤ process.program.base
+  pub in_user_space : process.program.base + locals_end sizes ≤ 2 ^ 47
+  -- The process has the body, and zeros after it. In the Mach-O a gate stands where the linked file has
+  -- an `svc`, with a branch to its stub. The gate, the stub, `macos/gate.s` and the shim together are
+  -- the one `svc` step, and no load of the program reads a gate's word. So `body` has the `svc` there,
+  -- and both this field and `stands.segments` speak of the linked file's words.
+  -- The stubs stand after the code, in the same segment, where the linked file has zeros, or in the
+  -- shim's own code segment where they don't fit. They too belong to the one `svc` step: the program
+  -- neither loads from those addresses nor jumps to them but through a gate.
+  pub has_part : (section : Section) (start : ℕ) (part : Bytes)
+      → start_of sizes section ≤ start
+      → start + length part ≤ start_of sizes section + in_pages (size_in sizes section)
+      → ((i : ℕ) → i < length part → get_or_zero body (start - 4096 + i) ≡ get_or_zero part i)
+      → HasBytes process (process.program.base + start) (rights_in section) part
+  pub starts : process.regs.pc ≡ ofNat 64 (process.program.base + entry)
+  pub stack_limit : toNat launch.stackLimit ≡ 67108864  -- `STACK_LIMIT`
+  pub no_vdso : boot.vdsoFile ≡ none
+
+-- ## The turns
+--
+-- A Mac run, up to the first moment that a thread gets past a call off the list, is a chain of
+-- `MacStep`. At such a call the thread only waits, and the others go on: the cut is of the whole run.
+-- A turn is a step of the thread machine, as on Linux, except at a system call. A call on the list may
+-- fail as `KernelStep` allows. A new thread (`grants_thread`) has what `Forks` says of its registers.
+--
+-- A refused allocation of the shim is a failed call, where the thread stops. That a Mac run is such a
+-- chain holds as long as no `remaps` finds the shim without room for its old range, no instruction of
+-- the file names `x18`, which macOS may clear at any moment (`macos/smoke`'s scan), and the baseline
+-- words show no more on Arm's weaker memory than on this machine with its store buffers, assumed here
+-- as for Linux.
+--
+-- With one thread no program can tell whether its own store buffer was drained, so a `flushes` turn
+-- may be taken before any call. With more threads a call that asks for an empty buffer is listed only
+-- where the shim has a barrier. `threads` counts the threads that ever were.
+
+-- Both ends on a page of the Mac (16 KiB): then the shim calls `munmap`, between two barriers.
+abbrev pub is_on_mac_pages : Range → Bool
+is_on_mac_pages part =
+    eqb (part.start % 16384) 0 && eqb (part.size % 16384) 0 && leb (part.start + part.size) (2 ^ 47)
+
+abbrev pub is_served : (threads : ℕ) → Service → Bool
+is_served _ (maps _) = true
+is_served threads (unmaps part) = eqb threads 1 || is_on_mac_pages part
+-- The shim maps, copies `size` bytes and unmaps. The model moves whole 4 KiB pages at once.
+is_served threads (remaps part _) =
+    eqb threads 1 && eqb (part.start % 4096) 0 && eqb (part.size % 4096) 0
+is_served _ (advises _) = true
+is_served _ starts_thread = true
+-- A trap (`overflow`, `panic`) is no call: it ends the process by a signal, and the run with it.
+is_served _ (ends_process _) = true
+is_served _ (waits _ _ _) = true
+is_served _ yields = true
+is_served threads (sets_up _) = eqb threads 1
+is_served _ (reads_size _ _) = true
+is_served _ (claims_stack _) = true
+is_served _ _ = false
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor) (id : ThreadId)
+    where
+  -- `ProcessStep`, but for the condition of `calls`. `ends_thread` has no kernel step: the
+  -- thread leaves by `UserStep.leaves`.
+  pub data MacStep : Label → Process processor → Type 0 where
+    runs : {task : Task processor} {label : Label} {after : Process processor}
+        → now.tasks id ≡ task
+        → UserStep host now id task label after
+        → MacStep label after
+    calls :
+        {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → now.tasks id ≡ in_kernel registers service phase
+        → is_served now.task_count service ≡ true
+        → KernelStep host now id registers service phase next after
+        → MacStep other_step (with_task after id (in_kernel registers service next))
+    flushes : (oldest : Store) (rest : List Store)
+        → now.memory.buffers id ≡ oldest ∷ rest
+        → MacStep (landing id) (record now {
+          memory = record {
+            ram = patched oldest.patch now.memory.ram;
+            buffers = assigned now.memory.buffers id rest;
+          };
+        })
+    flushes_early : (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
+        → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+        → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+        → MacStep other_step (record now {
+          memory = record {
+            ram = patched patch now.memory.ram;
+            buffers = assigned now.memory.buffers id (
+                older
+                ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
+          };
+        })
+
+mod _ {processor : Processor} (host : Host processor) where
+  -- A chain of `MacStep`, as `ProcessSteps` is of `ProcessStep`.
+  pub data MacSteps : Process processor → List Label → Process processor → Type 0 where
+    stays : {now : Process processor} → MacSteps now [] now
+    then_steps :
+        {now next last : Process processor} {label : Label} {labels : List Label} (id : ThreadId)
+        → now.ended ≡ none
+        → MacStep host now id label next
+        → MacSteps next labels last
+        → MacSteps now (label ∷ labels) last

@@ -27,7 +27,7 @@ head = r'''-- Made by `python3 gen_fstat.py` in this folder: change that file an
 -- `Enter` to `Leave` (`o3/emit/README.md`).
 --
 -- That `x10` still holds the buffer after the call is the model's `Resumes.keeps_others`
--- (`refinement/linux`, `Lemmas/Services.antt`): a call changes `x0` alone. For `svc #n` the runtime
+-- (`refinement/linux`, `Lemmas/Services.antt`): a call changes `x0`, `x16`, `x17` and `x18` alone. For `svc #n` the runtime
 -- states it as `IsNamedLinux.resumes`, which has not been shown of the model.
 
 from A64.Base use load, stored, wrap
