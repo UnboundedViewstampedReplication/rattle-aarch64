@@ -174,9 +174,36 @@ The stack's top is the 4 KiB boundary next above the argument strings' end, 12 K
 
 `write` and `read` are served by `MacIoStep`. Every other call is off the list, wakes among them.
 
+## Calls with no buffer
+
+Beside `write`, `read` and a report, `MacIoStep` takes the calls that read and write no byte of the
+program (`is_plain` in `specs/Trusted.antt`), so the Mac theorem covers a run past them.
+
+| Number | Call | Name in the trace | Answered by |
+| --- | --- | --- | --- |
+| 57 | `close` | `close` | `shim.c` |
+| 23, 24 | `dup`, `dup3`, `dup2` | `dup`, `dup3`, `dup2` | `shim.c`; `dup2` is `dup3` to it |
+| 25 | `fcntl`: `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD` | `fcntl_dupfd`, `fcntl_dupfd_cloexec`, `fcntl_getfd`, `fcntl_setfd` | `shim.c` |
+| 32, 46, 62 | `flock`, `ftruncate`, `lseek` | the same | `shim.c` |
+| 50, 52, 166 | `fchdir`, `fchmod`, `umask` | the same | `shim.c` |
+| 82, 83 | `fsync`, `fdatasync` | the same | `shim.c` |
+| 172 to 177 | `getpid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid` | the same | `gate.s` itself |
+
+`specs/Lemmas/Calls.antt` has `answered_call`, the four turns of one of these calls, which add its
+request and its reply, and `unlisted_is_silent`: a call that `is_moved` doesn't name adds no event.
+`macrun_theorem/specs/Lemmas/Descriptors.antt` reads each call from the number in `x8`, with its
+arguments, and states that each name has a row for its replies. `fcntl` with a lock command, such as
+`F_GETLK`, writes memory and isn't listed. `F_GETFL` and `F_SETFL` aren't either. The shim swaps
+`lseek`'s 3 and 4 and masks `F_SETFD`'s argument; neither translation is modelled.
+
+The premise is `MacAnswers`: what macOS answers, translated by the gate and the shim, is a reply that
+the model's row allows, and nothing else happens to the program's memory (`no_other_effect`). It is
+assumed, not proved.
+
 ## Not claimed
 
-Any input or output but `write` and `read`, the exit status, termination, any call off the list, a real sleep
+In the Mac theorem, any input or output but `write`, `read` and the calls with no
+buffer, the exit status, termination, any call off the list, a real sleep
 in a wait, and anything after a thread gets past a call off the list. A trap ends the process by a
 signal. Whether the runtime's unmaps in a threaded program have the listed shape is not checked.
 
