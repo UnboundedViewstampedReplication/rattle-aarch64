@@ -21,7 +21,13 @@ all at distinct addresses. It refuses `_memmove` added to the list, which has th
 gives to a call, so far `getpid`, have to be among them, and a second name at such an address is
 refused.
 
-Limits: the model names one call. The others are read from the built file.
+It also reads the calls that the [thread model](../../rattle/compiler/backend/aarch64/proofs/refinement/macrun/specs/Trusted.antt)
+follows, places each on the `libSystem` names that the shim or the gate uses for it, and resolves
+those and their `$NOCANCEL` and `__` variants: each has to be imported and present, and no address
+may serve two of them. Names outside that set don't matter here. It prints the chip.
+
+Limits: the gate's model names one call. Which name serves which call of the thread model is a table
+in [symbols.py](symbols.py), written from the shim and not proved.
 `dyld_stub_binder` belongs to the loader and is not resolved. Addresses hold for one run of one
 build of macOS.
 
