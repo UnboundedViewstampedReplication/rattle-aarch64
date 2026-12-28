@@ -207,6 +207,20 @@ before. The error is the result in the thread's `x0`: macOS's `errno`, which the
 turns into that number, is inside `MacAnswers`. The words are written out, no program's file, and
 nothing here ran on a Mac.
 
+## Past a thread's last instruction
+
+`specs/Lemmas/Later.antt` goes from a turn of a thread to any later step of the chain: the whole
+chain (`carried_on`), a trace that is the one before the turn with each turn's events after it, and
+calls still decoded from their threads' registers (`still_decodes`). A thread that isn't there, with
+nothing buffered, takes no turn (`absent_takes_no_turn`): one that is started later has had none
+before its start.
+
+`mac_carried`, in `macrun_theorem/specs/Lemmas/Later.antt`, adds the Mac theorem's source there, under
+the theorem's own premises: the source shows what the process looks like at that step, and the thread
+is sound unless the process has ended. The same file has a chain on closed terms in which the thread's
+last instruction is a `nop`, and its `write` of two bytes puts the request and the reply on the trace
+after it. Those words are written out, no program's file.
+
 ## Not claimed
 
 In the Mac theorem, any input or output but `write`, `read` and the calls with no
