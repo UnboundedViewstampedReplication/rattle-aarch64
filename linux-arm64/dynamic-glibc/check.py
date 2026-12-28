@@ -1,10 +1,11 @@
 """A dynamic position-independent Rattle program with a local C library, under glibc."""
+import shutil
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from common import Kit, differences, fail, must, run  # noqa: E402
+from common import Kit, differences, fail  # noqa: E402
 
 BODY = """\
 argument 1: [one]
@@ -30,11 +31,11 @@ WAYS = {
 }
 
 
-def behaves(program):
+def behaves(kit, program):
     """The first thing that differs, or None."""
     for way, (status, wanted) in WAYS.items():
-        code, out, err = run([program, "one", "two words", ""], cwd="/",
-                             env={"GIVEN": "a value", "LEAVE": way}, timeout=60)
+        code, out, err = kit.command([program, "one", "two words", ""], cwd="/",
+                                     env={"GIVEN": "a value", "LEAVE": way}, timeout=60)
         if code != status or err:
             return f"leaving by {way}: ended with {code}, not {status}: {err[:500]}"
         wrong = differences(wanted, out)
@@ -45,14 +46,15 @@ def behaves(program):
 
 def library(kit, out, source):
     out.mkdir()
-    must([kit.cc, "-O2", "-Wall", "-fPIC", "-shared", "-pthread", source, "-Wl,-soname,libhost.so",
-          "-o", out / "libhost.so"])
+    shutil.copyfile(source, out / "host.c")
+    kit.c_compile(["-O2", "-Wall", "-fPIC", "-shared", "-pthread", "host.c", "-Wl,-soname,libhost.so",
+                   "-o", "libhost.so"], out, out / "libhost.so")
     return [f"-L{out}", "-lhost", "-pthread", f"-Wl,-rpath,{out}", "-pie"]
 
 
-def shape(program):
+def shape(kit, program):
     """A position-independent executable that glibc's loader starts, with no writable code."""
-    text = must(["readelf", "-hlWd", program])
+    text = kit.inside("readelf", "-hlWd", program)
     for part in ("DYN (Position-Independent", "ld-linux-aarch64.so.1", "[libhost.so]", "[libc.so.6]"):
         if part not in text:
             fail(f"{program.name}: readelf shows no `{part}`")
@@ -61,12 +63,12 @@ def shape(program):
 
 
 def main():
-    kit = Kit(__doc__)
+    kit = Kit(__doc__, cross=True)
     link = library(kit, kit.work / "lib", HERE / "host.c")
     for level in ("baseline", "O3"):
         program = kit.build(HERE / "hosted.rt", level, "hosted", link)
-        shape(program)
-        wrong = behaves(program)
+        shape(kit, program)
+        wrong = behaves(kit, program)
         if wrong:
             fail(f"{level}: {wrong}")
         print(f"{level}: dynamic PIE, {len(BODY.splitlines())} lines and both ways of leaving as expected")
@@ -79,7 +81,7 @@ def main():
     planted = kit.work / "planted.c"
     planted.write_text(text.replace(old, "static int counter = 100;"))
     program = kit.build(HERE / "hosted.rt", "O3", "planted", library(kit, kit.work / "planted", planted))
-    wrong = behaves(program)
+    wrong = behaves(kit, program)
     if not wrong or "thread 0" not in wrong:
         fail(f"the control was not refused for its reason: {wrong}")
     print("control refused:", wrong)

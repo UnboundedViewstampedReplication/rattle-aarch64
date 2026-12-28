@@ -63,9 +63,22 @@ from `main` and by `exit`, with C's `atexit` handler and destructor. It does thi
 compiled by the baseline generator and at `-O3 --no-fallback` as one whole program. With the
 library's counter shared between threads, the check refuses the counts.
 
-Limits: built on the ARM64 Linux machine itself, not cross-built from another one. `rattle build`
-refuses C imports, so [common.py](common.py) runs the steps and the C compiler links, as
-[the calling guide](../rattle/compiler/backend/abi/ffi/README.md#building) describes.
+The same check cross-builds on an Apple Silicon Mac, with a running ARM64 Linux container that has
+gcc, glibc and readelf:
+
+```sh
+python3 -B linux-arm64/dynamic-glibc/check.py --rattle KIT/bin/rattle-host --container NAME
+```
+
+`KIT` is the installed Mac package's folder. Its `rattle-host` runs on the Mac and writes Linux
+code: it compiles the library from this repository's sources, the program and the object that names
+its imports, the container's gcc makes the C library and the image, the Mac links, and the program
+runs in the container. Measured on macOS 27.3 with the compiler of kit 0.3.2. It leaves a folder in
+the container's `/tmp` and names it.
+
+Limits: `rattle build` refuses C imports, so [common.py](common.py) runs the steps and the C compiler
+links, as [the calling guide](../rattle/compiler/backend/abi/ffi/README.md#building) describes.
+Without a container the Mac has no AArch64 Linux C compiler or glibc here.
 
 ## Libraries beside a moved program
 
