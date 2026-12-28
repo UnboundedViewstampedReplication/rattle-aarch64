@@ -8,6 +8,7 @@ code in your own repository if you prefer.
 
 | If you have | Try | What to share |
 | --- | --- | --- |
+| A compiler | [Run seven maximum cases](community/maximum/README.md#try-another-compiler) | The instructions that pick the result, including when both inputs are equal |
 | Python and a model or emulator | [Compare a prediction](community/README.md#compare-another-model) | How many cases ran, which were skipped and the first difference |
 | A Linux ARM64 machine | [Record 35 instructions twice](community/README.md#record-on-linux-arm64) | CPU, kernel, both recordings and whether they agree |
 | An Apple Silicon Mac | [Repeat the Mac experiment](community/README.md#apple-silicon) | Chip, macOS version, observed outputs and any discrepancy |

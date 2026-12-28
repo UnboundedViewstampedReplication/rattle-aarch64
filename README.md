@@ -1,7 +1,7 @@
 <a id="rattle-arm64"></a>
 [![Rattle ARM64. Native compilers for Apple Silicon and Linux.](macos/web/share.png)](https://parasxos.github.io/rattle-arm64/)
 
-Rattle is a Rust-like systems language with contracts and proofs. This independent port brings it to Apple Silicon and ARM64 Linux.
+**Rattle ARM64** is an independent port of [Rattle](UPSTREAM.md), a Rust-like systems language with contracts and proofs.
 
 **[Try Bit Loom in your browser](https://parasxos.github.io/rattle-arm64/#demo)** · [Watch the 52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Contribute](CONTRIBUTING.md)
 
@@ -10,11 +10,14 @@ Rattle is a Rust-like systems language with contracts and proofs. This independe
 
 ## Run your first program
 
-On an Apple Silicon Mac with macOS 26 or newer, Homebrew and the Xcode Command Line Tools, run
+**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [check the sources with Python](ARM64.md#check-the-sources-without-building).
+
+**On Apple Silicon**, use macOS 26 or newer, Homebrew and the Xcode Command Line Tools.
 
 ```sh
 brew install parasxos/tap/rattle-arm64
-rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o "$(mktemp -d)/hello" --run
+sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
+rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
 
 Look for `Hello from ARM64`.
@@ -22,7 +25,7 @@ Look for `Hello from ARM64`.
 | Platform | Start here | Try next |
 | --- | --- | --- |
 | Apple Silicon | [Mac guide](macos/package/dev/README.md) | [Change a live scorekeeper](macos/package/dev/live/README.md) |
-| ARM64 Linux | [Build and run hello](ARM64.md#build-the-compiler-and-run-hello) | [Check the proof for `cat`](ARM64.md#the-proof-about-one-executable) |
+| ARM64 Linux | [Record 35 instructions](community/README.md#record-on-linux-arm64) | [Check the proof for `cat`](ARM64.md#the-proof-about-one-executable) |
 | Any browser with WebAssembly | [Change a function](https://parasxos.github.io/rattle-arm64/#demo) | [See how the demo works](macos/web/README.md) |
 
 Use trusted code only. Rattle has not been security audited. [Proofs for specific Linux executables](arm64-evidence/dr/cases/README.md) do not cover arbitrary builds or Mac binaries.

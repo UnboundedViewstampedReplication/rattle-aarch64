@@ -5,8 +5,11 @@ the Xcode Command Line Tools. Homebrew supplies Bash and Python.
 
 ```sh
 brew install parasxos/tap/rattle-arm64
-rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --run
+sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
+rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
+
+Look for `Hello from ARM64`. Each run writes to a fresh temporary directory.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.
 The aliases in this tap are `rattle` and `rattle-macos`. Prefer the full
