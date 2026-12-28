@@ -22,39 +22,89 @@ RUNTIME = HERE.parents[1] / "rattle/compiler/backend/aarch64/macos"
 SCALARS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
            "usize": "size_t", "i8": "int8_t", "i16": "int16_t", "i32": "int32_t",
            "i64": "int64_t", "isize": "ptrdiff_t", "bool": "bool", "f32": "float", "f64": "double"}
-EXPORT = re.compile(r'#\[(?:unsafe\()?no_mangle\)?\]\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)'
-                    r'\s*\(([^)]*)\)\s*(?:->\s*([^{;]+?))?\s*(?:\{|\n\s*(?:requires|ensures))')
+FUNCTION = re.compile(
+    r'#\[(?:unsafe\()?no_mangle\)?\]\s*pub\s+(unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)'
+    r'\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*(\{|\brequires\b|\bensures\b)')
+STRUCT = re.compile(r"#\[repr\(C\)\]\s*(?:#\[derive\([^)]*\)\]\s*)?pub\s+struct\s+(\w+)\s*\{([^}]*)\}")
+CONSTANT = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*(\w+)\s*=\s*(-?\d[\d_]*|0x[\da-fA-F_]+|true|false)\s*;")
 
 
-def c_type(spelled):
+def c_type(spelled, structs):
+    """The C spelling of one Rattle type that is passed as one value."""
     spelled = spelled.strip()
     if spelled in SCALARS:
-        return SCALARS[spelled] + " "
-    if found := re.fullmatch(r"\*(const|mut) +(\w+)", spelled):
-        return ("const " if found[1] == "const" else "") + SCALARS.get(found[2], "void") + " *"
-    raise ValueError(f"no C declaration for the type {spelled!r}")
+        return SCALARS[spelled]
+    if spelled in structs:
+        return spelled
+    if found := re.fullmatch(r"(\*const|\*mut|&mut|&)\s*(\w+)", spelled):
+        constness = "const " if found[1] in ("*const", "&") else ""
+        return f"{constness}{c_type(found[2], structs)} *"
+    raise ValueError(f"no declaration for the type {spelled!r}")
+
+
+def c_named(spelled, name):
+    return spelled + ("" if spelled.endswith("*") else " ") + name
+
+
+def split(listed):
+    for one in filter(str.strip, listed.split(",")):
+        label, colon, spelled = one.partition(":")
+        if not colon:
+            raise ValueError(f"expected a name and a type, found {one.strip()!r}")
+        yield label.strip().removeprefix("pub ").removeprefix("mut ").strip(), spelled.strip()
 
 
 def declarations(sources):
-    found = []
-    for source in sources:
-        text = re.sub(r"//[^\n]*", "", source.read_text(encoding="utf-8"))
-        for name, listed, returned in EXPORT.findall(text):
-            parameters = []
-            for one in filter(str.strip, listed.split(",")):
-                label, _, spelled = one.partition(":")
-                label = label.strip().removeprefix("mut ")
-                if slice_of := re.fullmatch(r"\s*&\s*(mut +)?\[(\w+)\]\s*", spelled):
-                    element = c_type(slice_of[2])
-                    parameters.append(("" if slice_of[1] else "const ") + f"{element}*{label}")
-                    parameters.append(f"size_t {label}_length")
+    """The C header's lines and the Rust bindings of the public constants, `#[repr(C)]` structs and
+    exported functions of the sources."""
+    texts = [re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8")) for path in sources]
+    records = [found for text in texts for found in STRUCT.findall(text)]
+    structs = {name for name, _ in records}
+    header, rust, raw, wrappers = [], [], [], []
+    for text in texts:
+        for name, kind, value in CONSTANT.findall(text):
+            if kind in SCALARS:
+                header.append(f"#define {name} (({SCALARS[kind]}){value.replace('_', '')})")
+                rust.append(f"pub const {name}: {kind} = {value};")
+    for name, fields in records:
+        listed = list(split(fields))
+        header.append("typedef struct { "
+                      + " ".join(c_named(c_type(t, structs), f) + ";" for f, t in listed)
+                      + f" }} {name};")
+        rust.append("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\n"
+                    f"pub struct {name} {{ " + " ".join(f"pub {f}: {t}," for f, t in listed) + " }")
+    for text in texts:
+        for unsafe, name, listed, returned, opening in FUNCTION.findall(text):
+            c_parameters, raw_parameters, parameters, arguments = [], [], [], []
+            # A caller has to meet what the function assumes, which Rust can't check.
+            assumes = bool(unsafe) or opening == "requires"
+            for label, spelled in split(listed):
+                if found := re.fullmatch(r"&\s*(mut\s+)?\[(\w+)\]", spelled):
+                    mutable = "mut " if found[1] else ""
+                    pointer = f"*{mutable or 'const '}{found[2]}"
+                    c_parameters += [c_named(c_type(pointer, structs), label),
+                                     f"size_t {label}_length"]
+                    raw_parameters += [f"{label}: {pointer}", f"{label}_length: usize"]
+                    parameters.append(f"{label}: &{mutable}[{found[2]}]")
+                    arguments += [f"{label}.as_{'mut_' if mutable else ''}ptr()", f"{label}.len()"]
                 else:
-                    parameters.append(c_type(spelled) + label)
-            result = c_type(returned) if returned else "void "
-            found.append(f"{result}{name}({', '.join(parameters) or 'void'});")
-    if not found:
+                    assumes |= spelled.startswith("*")
+                    c_parameters.append(c_named(c_type(spelled, structs), label))
+                    raw_parameters.append(f"{label}: {spelled}")
+                    parameters.append(f"{label}: {spelled}")
+                    arguments.append(label)
+            returned = returned.strip()
+            result = c_type(returned, structs) if returned else "void"
+            arrow = f" -> {returned}" if returned else ""
+            header.append(c_named(result, name) + f"({', '.join(c_parameters) or 'void'});")
+            raw.append(f"        pub fn {name}({', '.join(raw_parameters)}){arrow};")
+            wrappers.append(f"pub {'unsafe ' if assumes else ''}fn {name}({', '.join(parameters)})"
+                            f"{arrow} {{\n    unsafe {{ raw::{name}({', '.join(arguments)}) }}\n}}")
+    if not raw:
         raise ValueError('the crates export no `#[unsafe(no_mangle)] pub extern "C" fn`')
-    return found
+    rust += ["mod raw {", "    #[allow(unused_imports)]", "    use super::*;", '    extern "C" {',
+             *raw, "    }", "}", *wrappers]
+    return header, "\n".join(rust) + "\n"
 
 
 def plain_text_section(path):
@@ -76,21 +126,19 @@ def plain_text_section(path):
     path.write_bytes(data)
 
 
-def library(manifest, compiler, assembly, name, output):
+def library(manifest, compile_command, assembly, name, output):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("the library's name takes lower case letters, digits and _")
     if output.exists():
         raise ValueError(f"choose a new output directory, found {output}")
     units = cross.project(manifest)
     roots = [manifest.parent / root for _, root, _ in units]
-    header = declarations(sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
+    header, bindings = declarations(sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         if assembly is None:
             assembly = work / "image.s"
-            subprocess.run([sys.executable, "-B", HERE.parent / "cross.py", "--baseline", *compiler,
-                            manifest,
-                            "-o", assembly], check=True)
+            subprocess.run([*compile_command, manifest, "-o", assembly], check=True)
         cross.check_image(assembly)
         link = next((line for line in assembly.read_text().splitlines()
                      if line.startswith("// link:")), None)
@@ -110,6 +158,7 @@ def library(manifest, compiler, assembly, name, output):
         (output / f"{name}.h").write_text("\n".join(
             [f"#ifndef {guard}", f"#define {guard}", "#include <stdbool.h>", "#include <stddef.h>",
              "#include <stdint.h>", *header, "#endif", ""]))
+        (output / f"{name}.rs").write_text(bindings)
         (output / "link-flags").write_text("\n".join(link.removeprefix("// link:").split()) + "\n")
 
 
@@ -120,19 +169,23 @@ def main():
     made = parser.add_mutually_exclusive_group(required=True)
     made.add_argument("--compiler", help="a Linux ARM64 compiler, as `cross.py --compiler`")
     made.add_argument("--image", help="a local Docker image with one, as `cross.py --image`")
+    made.add_argument("--compile-with",
+                      help="a command that takes `MANIFEST -o FILE` in place of such a compiler")
     made.add_argument("--assembly", type=Path, help="what such a compiler already wrote")
     parser.add_argument("-o", "--output", type=Path, required=True, help="a directory to create")
     parser.add_argument("--name", default="rattle_exports", help="the library's name")
     args = parser.parse_args()
     try:
-        compiler = (["--compiler", args.compiler] if args.compiler
-                    else ["--image", args.image] if args.image else [])
+        cross_py = [sys.executable, "-B", str(HERE.parent / "cross.py"), "--baseline"]
+        command = (shlex.split(args.compile_with) if args.compile_with
+                   else [*cross_py, "--compiler", args.compiler] if args.compiler
+                   else [*cross_py, "--image", args.image] if args.image else [])
         assembly = args.assembly.resolve(strict=True) if args.assembly else None
-        library(args.manifest.resolve(strict=True), compiler, assembly, args.name,
+        library(args.manifest.resolve(strict=True), command, assembly, args.name,
                 args.output.absolute())
     except subprocess.CalledProcessError as error:
         words = [str(word) for word in error.cmd]
-        step = Path(words[2] if words[0] == sys.executable else words[0]).name
+        step = shlex.join(words[:4])
         parser.exit(1, f"library: {step} failed with status {error.returncode}\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"library: {error}\n")
