@@ -141,3 +141,18 @@ and compares it with the native build. The second runs the compiler's 144 test
 programs through LLVM: 109 match, none is wrong, and 35 are refused by name (29
 with threads, 6 with system calls that runtime.c lacks). Measured on macOS 27.3
 with compiler 0.3.2 and Homebrew LLVM 23. These are tests, not a proof.
+
+### A checked program at -O3
+
+```sh
+node macos/mir/test-llvm-checked.mjs
+python3 macos/mir/checked.py project.crates -o program
+```
+
+[checked.py](checked.py) proves a project with the installed compiler and hands
+the MIR that the verdict accepted, as bytes, to LLVM at -O3. No source is read
+again. The test proves the two crates of [fixtures/checked](fixtures/checked),
+compares the result with the baseline build, then makes the library's contract
+false: the checker refuses, `clang` isn't run and no file is written. The
+theorem is about the MIR. This back end, LLVM, clang and runtime.c are outside
+it. The first proof of the library takes minutes; later ones use the cache.
