@@ -6,13 +6,15 @@ words are Linux's, under the arm64 view. `results.tsv` has each group and its to
 
 | host | groups run | cases passed | failed | not run |
 | --- | --- | --- | --- | --- |
-| ARM64 Linux | 75 | 1049 | 2 | none |
-| macOS 27.3, M2 Max | 73 | 1032 | 2 | 2 groups, 17 cases |
+| ARM64 Linux | 75 | 1051 | 0 | none |
+| macOS 27.3, M2 Max | 73 | 1034 | 0 | 2 groups, 17 cases |
 
-The two hosts pass and fail the same cases by name in the 73 groups.
+The two hosts pass the same cases by name in the 73 groups.
 
-- Failed on both, in `flat_branches_run`: `bytes_in_a_row_are_loaded_at_once` and
-  `so_are_those_behind_an_object_that_holds_no_address_of_the_frame`, each with a panic.
+- The first run had two failures on both hosts, in `flat_branches_run`: `bytes_in_a_row_are_loaded_at_once` and
+  `so_are_those_behind_an_object_that_holds_no_address_of_the_frame`. The test was out of date: Quick writes a byte
+  load as LDARB, and the test looked for the other byte loads only. The values were right. With the test repaired,
+  that group ran again on both hosts and passed its 18 cases. The other totals are from the first run.
 - Not run on the Mac: `antt_tests_run` (7 cases) and `drafts_tests_run` (10). Their harnesses link Rust code
   through `//compiler/antt-facade`, and nothing here joins foreign code to a Mac image.
 - Control: with `assert_ne!` turned into `assert_eq!` in `an_id_depends_on_where_names_end`, both hosts report
