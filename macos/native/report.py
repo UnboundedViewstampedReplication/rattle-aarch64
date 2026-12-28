@@ -16,6 +16,36 @@ from pathlib import Path
 UNPROVED = ("the accepted MIR to the AArch64 image that the code generator wrote",
             "that image to the Mac file that the linker wrote",
             "that file running under the Mac runtime and macOS")
+# By level, what a report says of the theorem about a Mac run of its kind of build. It names
+# the theorem with the condition that no driver proves, and never as established.
+THEOREMS = {"quick": (
+    "mac_follows_quick (aarch64/proofs/refinement/macquick) applies if these bytes have a "
+    "HasQuickForm, which no driver proves; it relates a finite run to the specialized program, "
+    "and only mac_fair_quick a whole fair run to the source as written")}
+# The verdict options of the Quick build that the theorem is about. Any other, such as
+# --table-space or --stack-size, changes the layout that it was stated for.
+QUICK_SETTINGS = []
+TRUSTED = ("trusted between the driver's message and the written bytes: that the compiler's image "
+           "and transformed MIR are of one try, that the linker writes the image as the executable, "
+           "that no file changes after the driver hashes it, and that the objects, instances and link "
+           "of the successful try are what HasQuickForm asks for")
+# The hash of an empty file: the successful try's code wasn't made from a transformed MIR.
+NO_MIR = hashlib.sha256(b"").hexdigest()
+
+
+def loaded(record, reasons):
+    """The second line of a Quick build: what covers the loaded program."""
+    if record["settings"] != QUICK_SETTINGS:
+        reasons = reasons + [f"other layout or settings: {' '.join(record['settings'])}"]
+    if record["inputs"].get("transformed.mir") in (None, NO_MIR):
+        reasons = reasons + ["the successful try gave no transformed MIR"]
+    if record["thread_starts"]:
+        reasons = reasons + ["it starts a thread"]
+    if record["level"] not in THEOREMS:
+        reasons = reasons + ["no theorem is named for this kind of build"]
+    if reasons:
+        return "loaded program: not covered: " + "; ".join(reasons)
+    return "loaded program: " + THEOREMS[record["level"]]
 
 
 def report(record, executable, objects=(), mir=None):
@@ -23,14 +53,18 @@ def report(record, executable, objects=(), mir=None):
     with executable.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     inputs = record["inputs"]
+    reasons = ["it links a foreign object"] if objects else []
     if actual != inputs["output"]:
-        return lines + ["excluded: no record's successful try wrote this executable"]
+        lines.append("excluded: no record's successful try wrote this executable")
+        if record["level"] == "quick":
+            lines.append(loaded(record, reasons + ["no record's successful try wrote it"]))
+        return lines
     if mir and hashlib.sha256(mir.read_bytes()).hexdigest() != inputs["verdict.mir"]:
         return lines + ["excluded: this isn't the MIR that the record's verdict accepted"]
     lines.append(f"checked MIR {inputs['verdict.mir']}, image {inputs['image']}, "
                  f"writer {record['writer']} {inputs['linker']}")
     transformed = inputs.get("transformed.mir")
-    lines.append(f"transformed MIR {transformed}" if transformed else
+    lines.append(f"transformed MIR {transformed}" if transformed not in (None, NO_MIR) else
                  "the compiler didn't write the transformed MIR, so no claim names it")
     lines.append(f"compiler revision {record.get('compiler_revision') or 'not named by the kit'}, "
                  f"compiler {inputs['compiler']}")
@@ -39,8 +73,10 @@ def report(record, executable, objects=(), mir=None):
     lines.extend("retry: " + note for note in record["retries"])
     lines.extend(f"excluded: {caller} starts a thread" for caller in record["thread_starts"])
     lines.extend("unproved: " + step for step in UNPROVED)
-    lines.append(record["coverage"])
-    return lines
+    if record["level"] != "quick":
+        return lines + [record["coverage"]]
+    lines.append(f"MIR check: passed for MIR {inputs['verdict.mir']}, under the ARM64 Linux model")
+    return lines + [loaded(record, reasons), TRUSTED]
 
 
 def main():

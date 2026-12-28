@@ -113,14 +113,14 @@ def rebuilt(kit, cache, name, compiler):
     return place
 
 
-def retry(kit, work, cache, retrying, without):
+def retry(kit, work, cache, retrying, without, level="o3"):
     """The record of a retried build names the MIR of the try that succeeded."""
     source = work / "unused.rt"
     source.write_text(UNUSED)
     records = {}
     for name, compiler in (("first", None), ("retried", retrying), ("without", without)):
         own = rebuilt(kit, cache, name, compiler) if compiler else kit
-        record, program = driven(own, work / name, source, cache, "o3")
+        record, program = driven(own, work / name, source, cache, level)
         records[name] = record
         if record["inputs"]["output"] != digest(program):
             raise ValueError(f"the {name} build names another executable: {record}")
@@ -128,15 +128,18 @@ def retry(kit, work, cache, retrying, without):
         if ran.returncode or ran.stdout != b"42\n":
             raise ValueError(f"the {name} build's program: {ran}")
     first, retried, never = (records[n] for n in ("first", "retried", "without"))
+    lost = "the library isn't optimized" if level == "quick" else "unused statics keep their bytes"
     if (first["attempt"], retried["attempt"], never["attempt"]) != (1, 2, 1) \
-            or "unused statics keep their bytes" not in retried["retries"][0]:
+            or lost not in retried["retries"][0]:
         raise ValueError(f"attempts and retries: {records}")
     if len({r["inputs"]["verdict.mir"] for r in records.values()}) != 1:
         raise ValueError(f"the builds didn't check the same MIR: {records}")
-    hashes = [r["inputs"]["transformed.mir"] for r in (first, retried, never)]
+    # A retried Quick build leaves the library unoptimized and gives no transformed MIR.
+    bound = "image" if level == "quick" else "transformed.mir"
+    hashes = [r["inputs"][bound] for r in (first, retried, never)]
     if hashes[1] == hashes[0] or hashes[1] != hashes[2]:
-        raise ValueError(f"not the transformed MIR of the try that succeeded: {hashes}")
-    return hashes[1]
+        raise ValueError(f"not the {bound} of the try that succeeded: {hashes}")
+    return retried
 
 
 def check(prefix, cache, retrying, without):
@@ -189,7 +192,7 @@ def check(prefix, cache, retrying, without):
                 "excluded: no record's successful try wrote this executable"]:
             raise ValueError(f"the mixed build: {result} {refused}")
 
-        retried = retry(kit, work, cache, retrying, without)
+        retried = retry(kit, work, cache, retrying, without)["inputs"]["transformed.mir"]
 
         print(f"PASS eligible hello: {len(hello['fallbacks'])} fallbacks, try {hello['attempt']}; "
               f"{THEOREM}\nexcluded: threads started by {threads['thread_starts']}; it ran\n"

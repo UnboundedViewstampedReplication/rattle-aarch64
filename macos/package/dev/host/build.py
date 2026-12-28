@@ -78,9 +78,9 @@ def emit_mir(work, image, mir, checked):
 def link_verdict(work, program, crates, checked, fixture, projects, cache, level, strict):
     """Link the executable that the verdict compiled, with no assembly, C or Apple tool."""
     from proof import verify
-    notes = []
+    notes, settings = [], []
     mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects,
-                 cache=cache, executable="image.elf", level=level, strict=strict, notes=notes)
+                 cache=cache, executable="image.elf", level=level, strict=strict, notes=notes, settings=settings)
     if strict and notes:
         raise ValueError("--no-fallback: " + notes[0])
     checked[work / "program.mir"] = hashlib.sha256(mir).digest()
@@ -111,6 +111,7 @@ def link_verdict(work, program, crates, checked, fixture, projects, cache, level
             "writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
             "verified": "the program's MIR, under the ARM64 Linux model",
             "coverage": COVERAGE[level], "fallbacks": notes,
+            "level": level, "settings": [str(f) for f in settings],
             "attempt": len(retries) + 1, "retries": retries, "thread_starts": threads,
             "inputs": {name: digest(path).hex() for name, path in files.items()}}
 

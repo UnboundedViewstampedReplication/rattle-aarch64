@@ -151,7 +151,7 @@ def schedule(units, jobs, check):
 
 def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None,
            executable=None, library=False, level="baseline", strict=False, notes=None, jobs=None,
-           assuming=None):
+           assuming=None, settings=None):
     # A library has no program: each of its crates is checked, and no verdict makes a MIR.
     # Without a cache directory every step runs. The verdict is never cached.
     # With `executable`, a second run of the same verdict writes the compiler's
@@ -276,6 +276,9 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
             flags.extend(["--notes", *(["--no-fallback"] if strict else [])])
             if writes_transformed(compiler):
                 flags.extend(["--transformed", TRANSFORMED])
+        if settings is not None:
+            # What the level selects, not the hints that each build hands the generator.
+            settings.extend(LEVELS[level])
         cmd = command("verdict", main, executable, *options, *flags, *linked)
         print(f"Rattle verdict {main}, {level}", file=sys.stderr, flush=True)
         result = subprocess.run(cmd, cwd=work, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
