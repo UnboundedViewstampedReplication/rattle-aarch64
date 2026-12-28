@@ -37,6 +37,8 @@ The [mixed object check](hosted/MIXED.md) links one O3 dependency under
 baseline and O3 callers and tests which old objects are refused.
 The [mode check](hosted/MODES.md) runs every approved combination of steps
 and optimization options and refuses all others.
+The [fault check](faults/README.md) shows whether the compiler, the proof or a
+check at run time catches 14 toy faults, in Rattle and in Rust.
 The [smoke probes](smoke/README.md) are another port's 35 test sources, compiled
 and run at three levels, with a search for the reserved register X18.
 The [feature checks](features/README.md) compare dispatch, generics, arithmetic and
