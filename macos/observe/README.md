@@ -141,8 +141,10 @@ runtime therefore has a `dmb ish` on both sides of each `mmap` and `munmap`, and
 and reads the linked words. It finds every direct branch to the stubs of the three functions in the
 executable segments, requires each to be a call of the runtime's own code, and requires that each
 function is bound once, for its stub. Between a call and its barrier there may be no branch and no
-load or store. No direct branch may land behind the barrier and before the call. It refuses the file
-with any one of the barriers replaced by `nop`, and with a branch that skips one.
+load or store. No direct branch may land behind the barrier and before the call. The runtime
+has to make 3 calls of `mmap`, one of them for the initial stack, 3 of `munmap` and one of
+`pthread_create`. It refuses the file with any one of the barriers or calls replaced by `nop`, and
+with a branch that skips a barrier.
 
 It assumes two things that it doesn't check. Of incoming jumps: no `br`, `blr` or `ret` lands behind
 a barrier. Of execution: a processor that runs into the barrier runs the words up to the call, and

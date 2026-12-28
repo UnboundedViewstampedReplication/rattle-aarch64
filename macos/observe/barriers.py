@@ -13,6 +13,8 @@ BOTH = ("_mmap", "_munmap")
 BEFORE = ("_pthread_create",)
 FULL = (0xD5033BBF, 0xD5033FBF)  # dmb ish, dmb sy
 NOP = 0xD503201F
+# The calls in shim.c, whose two wrappers the compiler copies into each place that uses them.
+EXPECTED = {"_mmap": 3, "_munmap": 3, "_pthread_create": 1}
 
 
 def signed(value, bits):
@@ -88,8 +90,8 @@ def placed(program):
         for call, (name, before, _) in calls.items():
             common.need(to is None or not before < to <= call,
                         f"the jump at {at:#x} skips the barrier before {name}")
-    found = {name for name, _, _ in calls.values()}
-    common.need(found == set(stubs.values()), f"only {sorted(found)} are called")
+    found = {name: sum(name == call[0] for call in calls.values()) for name in EXPECTED}
+    common.need(found == EXPECTED, f"calls: {found}, not {EXPECTED}")
     return calls
 
 
@@ -100,8 +102,7 @@ def check(arguments):
         done = subprocess.run([program], capture_output=True, text=True, timeout=60)
         common.need((done.returncode, done.stdout) == (0, "100000\n"), f"the program: {done}")
         calls = placed(program)
-        for name in BOTH + BEFORE:
-            count = sum(call[0] == name for call in calls.values())
+        for name, count in EXPECTED.items():
             where = "on both sides" if name in BOTH else "before it"
             print(f"{name}: {count} calls, each with a full barrier {where}")
 
@@ -112,6 +113,9 @@ def check(arguments):
                     paths.refused(placed, paths.patched(program, folder / "out", barrier, NOP))
         count = sum(1 + (after is not None) for _, _, after in calls.values())
         print(f"control: refused without any one of the {count} barriers")
+        for call in calls:
+            paths.refused(placed, paths.patched(program, folder / "out", call, NOP))
+        print(f"control: refused without any one of the {len(calls)} calls")
         places, text = words(program)
         call = next(iter(calls))
         jump = next(at for at in text if places[at] >> 26 == 5 and at not in calls)
