@@ -51,6 +51,30 @@ every file of that length with this beginning, and `fetches` gives all
 
 [image.py](image.py) compares both modules with the files.
 
+## A file of the native writer
+
+[NativeHello](../src/NativeHello.antt) has the header, load commands
+and import tables of `hello.rt` as `rattle-native` of the kit 0.3.2 wrote it.
+[NativeCheck](../src/NativeCheck.antt) states that the loader takes it, that each section is in its
+segment at the same place in memory and file, without overlap, that the dyld tables lie in
+`__LINKEDIT` one after another, and that each imported pointer is inside a section of a writable
+segment. A section moved by one page and an import past its section are refused. The signature is
+not looked at, and that macOS loads what the header says is trusted.
+
+[NativeWriter](../src/NativeWriter.antt) states where the C writer puts the program's segments and
+that the four in this header are those. An overlapping segment and a section offset that does not
+fit its four bytes are refused. The C code itself is in no theorem.
+
+**Checked** on a Mac (Apple Silicon) with the elaborator of the installed kit 0.3.2, by
+[check-kit.sh](check-kit.sh) through [check_antt.py](check_antt.py): the five files as published,
+on the three libraries that `MachO.antt` imports, and three false claims refused. The full run,
+[check.sh](check.sh) with `antt` itself, is **not yet run**.
+
+```sh
+bash arm64-evidence/wc/macho/check-kit.sh PREFIX
+python3 -I arm64-evidence/wc/macho/native.py check ./hello
+```
+
 ## Changed files
 
 [AnswerChanges](../src/AnswerChanges.antt) changes a few bytes of the small
