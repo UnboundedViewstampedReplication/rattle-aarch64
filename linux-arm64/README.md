@@ -12,7 +12,7 @@ container in a virtual machine on an Apple Silicon Mac, with the compiler of com
 
 ## All of them on GitHub
 
-[The workflow](../.github/workflows/linux-arm64.yml), started by hand,
+[The workflow](../.github/workflows/linux-arm64.yml), started by hand with all jobs or one of them,
 builds the compiler of a pinned revision on an ARM64 Linux machine, without proofs
 ([ci/build.sh](ci/build.sh)), and runs the checks added since the results below as steps of their own,
 so that one failure doesn't hide another, with the hour of mixed work as a job by itself. It also runs

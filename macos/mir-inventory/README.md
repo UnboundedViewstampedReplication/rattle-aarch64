@@ -50,7 +50,11 @@ python3 -B macos/mir-inventory/seed.py build SEED --pin PIN --compiler STAGE2 --
 
 `BUILD` is what [linux-arm64/ci/build.sh](../../linux-arm64/ci/build.sh) writes. The image, which is
 AnTT in Rust and the names of the foreign functions, comes from that native build, so it isn't
-seeded. On macOS 27.3 the 214 crates of 7114c5508 give 76 MB of saved MIR, 13 MB with `xz`.
+seeded. On macOS 27.3 the 214 crates of 7114c5508 give 76 MB of saved MIR. The
+[workflow](../../.github/workflows/linux-arm64.yml) writes it on a GitHub Mac with the compiler that
+Homebrew installs, so none of it is in the repository.
+[seed.json](seed.json) is its pinned manifest, and `export --expect` names the first generated file or
+crate that differs from it.
 
 Limits: not yet run on Linux. The generated listings and hashes are taken as given. No
 theorem says that equal MIR means equal programs.

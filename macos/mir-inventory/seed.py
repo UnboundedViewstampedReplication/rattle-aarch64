@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from export import LIBRARIES, digest, plan, prepare
+from export import LIBRARIES, TAKEN, digest, plan, prepare
 
 
 class Refused(Exception):
@@ -40,7 +40,27 @@ def run(compiler, step, name, output, arguments, target, cwd):
         raise Refused(f"{step} of {name} failed:\n{done.stdout[-2000:]}{done.stderr[-2000:]}")
 
 
+def first_difference(expected, manifest):
+    """The first file, or other fact, in which `manifest` differs from the expected one."""
+    for name, value in expected["generated"].items():
+        if manifest["generated"].get(name) != value:
+            return f"the generated file {name}"
+    for key in ("format", "commit", "compiler"):
+        if key in manifest and manifest[key] != expected[key]:
+            return f"the {key}"
+    for theirs, ours in zip(expected["crates"], manifest.get("crates", [])):
+        if theirs != ours:
+            return f"{theirs['name']}.rtb" if theirs["name"] == ours["name"] else f"the order, at {theirs['name']}"
+    if "crates" in manifest and len(manifest["crates"]) != len(expected["crates"]):
+        return "the number of crates"
+    return None
+
+
 def export(args, work):
+    expected = json.loads(args.expect.read_text()) if args.expect else None
+    generated = {name: digest(args.generated / name) for name in TAKEN}
+    if expected and (differs := first_difference(expected, dict(generated=generated))):
+        raise Refused(f"not what the expected manifest was made from: {differs} differs")
     commit, tree = prepare(args.commit, args.generated, work)
     out = args.out
     (out / "mir").mkdir(parents=True)
@@ -61,11 +81,14 @@ def export(args, work):
         crates.append(dict(name=name, deps=unit["deps"], rtb=digest(out / "mir" / f"{name}.rtb")))
         if number % 20 == 0:
             print(f"{number} of {len(units)} crates", flush=True)
-    manifest = dict(format=1, commit=commit, compiler=digest(args.compiler), crates=crates)
+    manifest = dict(format=1, commit=commit, compiler=digest(args.compiler), generated=generated,
+                    crates=crates)
     (out / "seed.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
     size = sum(p.stat().st_size for p in (out / "mir").iterdir())
     print(f"{len(crates)} crates of {commit[:9]}, {size} bytes of saved MIR")
     print(f"pin {digest(out / 'seed.json')}")
+    if expected and (differs := first_difference(expected, manifest)):
+        raise Refused(f"not the expected seed: {differs} is the first that differs")
 
 
 def load(seed, pin):
@@ -149,6 +172,7 @@ def main():
     first.add_argument("--generated", required=True, type=Path)
     first.add_argument("--commit", required=True)
     first.add_argument("--out", required=True, type=Path)
+    first.add_argument("--expect", type=Path, help="a manifest that this one has to equal")
     second = commands.add_parser("build", help="write objects and the compiler from a pinned seed")
     second.add_argument("seed", type=Path)
     second.add_argument("--pin", required=True)
