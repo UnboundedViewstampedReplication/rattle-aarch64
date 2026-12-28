@@ -18,6 +18,15 @@ even if your run failed. A single reproducible disagreement is useful.
 Include a public link to the exact revision and commands. Remove credentials,
 machine names and private paths from logs before posting.
 
+### Contribute from your own repository
+
+A measurement, model result or proof does not need a fork or pull request.
+Publish the exact revision in your own repository, then open a result issue
+that links it and gives the smallest command needed to reproduce the claim.
+Your project keeps its own maintainers, release process and technical
+decisions. Linking a result here gives credit and comparability; it does not
+transfer ownership, assign a role or imply endorsement.
+
 For code changes, link a focused commit or patch from
 [an issue](https://github.com/parasxos/rattle-arm64/issues/new/choose).
 Describe the behavior before and after the change and include the smallest
