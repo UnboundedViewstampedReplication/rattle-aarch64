@@ -256,9 +256,9 @@ assembly runtime in `__TEXT` and foreign objects.
 
 ## A built Mac executable holds its linked image
 
-By the route of `--apple-link`, Apple's assembler and linker make the Mac
-file from the linked AArch64 image. The files that `rattle-native` writes,
-the default, are not compared yet. Nothing proves what they do, so the claim is about one file at a
+`rattle-native`, the default, writes the Mac file from the linked AArch64
+image; by `--apple-link`, Apple's assembler and linker do. Nothing proves
+what either does, so the claim is about one file at a
 time: the file they wrote holds the image. [Holds](relax/Holds.antt)
 states the comparison and proves what it gives, in the loader model of
 [WC04](macho/README.md), for any file that the model takes. No premise
@@ -272,7 +272,8 @@ bounds the size of the image or the file, or counts relocations.
 | `bytes_hold` | A segment with the image's bytes holds them in memory, with zeros behind them: read-only data, variables and thread locals' first values. |
 | `reach_of` | An accepted branch is within 128 MiB, so a stub further off is refused. |
 | `page_range` | `adrp` reaches any target in an image under 4 GiB, less a page. |
-| `keeps_alignment` | The image starts at 0x1_0100_0000, so an alignment up to 16 MiB, thread locals above 4 KiB too, survives. |
+| `entry_fetched` | Where the pointer that starts the program is a word of the code and the image has no `svc` there, the processor fetches the image's word at it, at any 16 KiB slide. |
+| `keeps_alignment`, `keeps_alignment_at` | By Apple's route the image starts at 0x1_0100_0000, so an alignment up to 16 MiB survives. `rattle-native` puts it at another multiple of 16 KiB, which keeps alignments up to 16 KiB. The language allows up to 4 KiB. |
 
 Distances are the image's, and the base is a multiple of 4096, so by
 [rebased](relax/Relax.antt) `bl`, `adrp` and `add` keep their fields. What
@@ -291,9 +292,22 @@ executable with it. For `macos/hello.rt` on macOS 27.3: 23,348 words of
 code, 24 system calls through their stubs, the data and the entry held,
 and four patched files were refused.
 
+For `rattle-native`, built from this checkout:
+
+```sh
+python3 -IB arm64-evidence/wc/relax/holds.py PREFIX macos/hello.rt --native
+```
+
+It checks the file of `macos/hello.rt`, with the stubs behind the code, and
+that of an image whose code reaches the variables, with the stubs in
+`__RSTUBS` before the guest. On macOS 27.3 both held. In each, five patched
+files were refused: the four above and a launcher that enters one word on.
+There the entry is read from the launcher's six words and the distance that
+it adds, not from a pointer to the image.
+
 Limits. The script is a second writing of the comparison, not extracted
 from it, and the kernel doesn't run it on the file. Only the script checks
-the program's entry, the pointer `_rat_entry`, and that no `svc` is left
+the premise of `entry_fetched`, from the pointer `_rat_entry`, and that no `svc` is left
 in a function; dyld's rebasing of that pointer is trusted. The host's
 runtime, its stubs' three references and libSystem are outside it.
 

@@ -6,6 +6,8 @@
   holds.py PREFIX SOURCE --controls   then check that four patched copies are refused
   holds.py PREFIX SOURCE --objects    then name the objects that were linked, and check that a changed
                                       one doesn't pass for them
+  holds.py PREFIX SOURCE --native     build rattle-native from this checkout and check its files, with
+                                      the stubs behind the code and before the image, and refusals
 
 SOURCE is a .rt file or a .crates list, PREFIX an installed bootstrap compiler. The comparison is the
 one that Holds.antt states (`words_hold`, `stub_holds`, the bytes of the data); this script is a second
@@ -23,6 +25,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 BASE = 0x1_0100_0000
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def number(data, at, width):
@@ -116,13 +119,42 @@ def stub_holds(data, segments, target, back):
             and w[8] == 0xF9004E11 and w[9] >> 26 == 5)
 
 
-def check(elf, data):
+def adrp_page(word, place):
+    pages = (word >> 5 & 0x7FFFF) * 4 + (word >> 29 & 3)
+    return (place & ~0xFFF) + (pages - (pages >> 20 << 21)) * 0x1000
+
+
+def launch_target(data, segments, at):
+    """Where rattle-native's launcher at `at` jumps: the image's address and the quad in the file."""
+    w = [number(data, offset_of(segments, at, 24) + 4 * i, 4) for i in range(6)]
+    if not (w[0] & 0x9F00001F == 0x90000010 and w[1] & 0xFFC003FF == 0x91000210
+            and w[2] & 0x9F00001F == 0x90000011 and w[3] & 0xFFC003FF == 0xF9400231
+            and w[4] == 0x8B110201 and w[5] == 0xD61F0020):
+        raise ValueError("_rat_entry is not the image's entry or the launcher's")
+    image = adrp_page(w[0], at) + (w[1] >> 10 & 0xFFF)
+    quad = adrp_page(w[2], at + 8) + (w[3] >> 10 & 0xFFF) * 8
+    return image, number(data, offset_of(segments, quad, 8), 8)
+
+
+def check(elf, data, native=False):
     loads, code, functions, entry = image_of(elf)
     segments, entry_at = mach(data)
     read, execute, write = loads
+    # rattle-native puts the image where its runtime's segments begin, and may put all stubs there
+    # first, which moves the image by whole pages.
+    before, region, base = segments.get("__RSTUBS"), BASE, BASE
+    if native:
+        first = before or segments.get("__RRO")
+        if first is None or first["address"] % 16384:
+            raise ValueError("the image is not on a 16 KiB boundary")
+        region = base = first["address"]
+    if before is not None:
+        if not native or before["size"] % 16384 or before["rights"] != 5:
+            raise ValueError("__RSTUBS is not at its place")
+        base += before["size"]
     for name, load, rights in (("__RRO", read, 1), ("__RTEXT", execute, 5), ("__RDATA", write, 3)):
         segment = segments.get(name)
-        if segment is None or segment["address"] != BASE + load["address"]:
+        if segment is None or segment["address"] != base + load["address"]:
             raise ValueError(f"{name} is not at its place")
         if segment["address"] % 16384 or segment["offset"] % 16384:
             raise ValueError(f"{name} is not on a 16 KiB boundary")
@@ -162,8 +194,20 @@ def check(elf, data):
     # Plain, or a chained rebase: the low 36 bits are the address, from 0 or from the file's start.
     pointer = number(data, offset_of(segments, entry_at, 8), 8)
     target, start = pointer % 2 ** 36, segments["__TEXT"]["address"]
-    if pointer >> 63 or BASE + entry not in (pointer, target, start + target):
-        raise ValueError("_rat_entry is not the image's entry")
+    values = (pointer, target, start + target)
+    if pointer >> 63:
+        raise ValueError("_rat_entry is not a plain or rebased pointer")
+    if not native:
+        if base + entry not in values:
+            raise ValueError("_rat_entry is not the image's entry")
+    else:
+        at = next((v for v in values if start <= v < start + segments["__TEXT"]["size"]), None)
+        if at is None:
+            raise ValueError("_rat_entry is not in the host's code")
+        image, distance = launch_target(data, segments, at)
+        # The runtime's image is where the stubs or else the guest begin.
+        if image != region or image + distance != base + entry:
+            raise ValueError("the launcher does not go to the image's entry")
     return code // 4, calls, segments
 
 
@@ -256,7 +300,52 @@ def patched(data, at, value, width=4):
     return bytes(out)
 
 
-def controls(elf, data, segments):
+def launcher_control(data, segments, native):
+    """For rattle-native's file: the launcher's distance to the entry, one word on."""
+    if not native:
+        return []
+    start, size = segments["__TEXT"]["address"], segments["__TEXT"]["size"]
+    pointer = number(data, offset_of(segments, mach(data)[1], 8), 8)
+    target = pointer % 2 ** 36
+    at = next(v for v in (pointer, target, start + target) if start <= v < start + size)
+    w = [number(data, offset_of(segments, at, 24) + 4 * i, 4) for i in range(4)]
+    quad = offset_of(segments, adrp_page(w[2], at + 8) + (w[3] >> 10 & 0xFFF) * 8, 8)
+    return [("a launcher that enters one word on",
+             patched(data, quad, number(data, quad, 8) + 4, 8), "does not go to the image's entry")]
+
+
+def native_linker(prefix, work):
+    """rattle-native from this checkout, beside links to the installed compiler and library."""
+    made = work / "native-prefix"
+    (made / "bin").mkdir(parents=True)
+    (made / "bin/rattle-bootstrap").symlink_to(prefix / "bin/rattle-bootstrap")
+    (made / "lib").symlink_to(prefix / "lib")
+    subprocess.run(["/bin/sh", ROOT / "macos/native/build.sh", made], check=True)
+    return made / "bin/rattle-native"
+
+
+def check_native(prefix, source, work):
+    """The files of `rattle-native --image`, with the stubs behind the code and before the image."""
+    sys.path.insert(0, str(ROOT / "macos/native"))
+    import boundary
+
+    built, _ = build(prefix, source, work)
+    linker = native_linker(prefix, work)
+    for name, elf, apart in ((source.name, built, False), ("code up to the variables",
+                                                            boundary.guest(0), True)):
+        image, out = work / f"{int(apart)}.elf", work / f"{int(apart)}.native"
+        image.write_bytes(elf)
+        subprocess.run([linker, "--image", image, "-o", out], check=True, capture_output=True)
+        data = out.read_bytes()
+        words, calls, segments = check(elf, data, native=True)
+        if ("__RSTUBS" in segments) != apart:
+            sys.exit(f"error: {name}: the stubs are not in the expected placement")
+        print(f"holds: {name}: {words} words of code, {calls} system calls through stubs "
+              f"{'before the image' if apart else 'behind the code'}, the data and the entry")
+        controls(elf, data, segments, native=True)
+
+
+def controls(elf, data, segments, native=False):
     loads, code = image_of(elf)[:2]
     made, execute = segments["__RTEXT"], loads[1]
     words = [(number(elf, execute["offset"] + 4 * i, 4), number(data, made["offset"] + 4 * i, 4))
@@ -277,9 +366,10 @@ def controls(elf, data, segments):
              "goes to no stub of its own"),
             ("a stub that returns one word on",
              patched(data, stub + 28, number(data, stub + 28, 4) + (4 << 10)),
-             "goes to no stub of its own")):
+             "goes to no stub of its own"),
+            *launcher_control(data, segments, native)):
         try:
-            check(elf, copy)
+            check(elf, copy, native)
         except ValueError as error:
             if expected not in str(error):
                 sys.exit(f"error: {name} was refused for another reason: {error}")
@@ -294,6 +384,10 @@ def main():
     prefix, source = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder).resolve()
+        if sys.argv[3:] == ["--native"]:
+            check_native(prefix, source, work)
+            print(f"(macOS {platform.mac_ver()[0]})")
+            return
         elf, data = build(prefix, source, work)
         words, calls, segments = check(elf, data)
         print(f"holds: {words} words of code, {calls} system calls through their stubs, the data and "
