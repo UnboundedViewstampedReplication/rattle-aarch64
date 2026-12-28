@@ -29,7 +29,7 @@ for `refinement/macrun:macrun_test`.
 
 ## `write` and `read`
 
-`MacIoStep` adds the two calls that move bytes. `mac_io_follows` (`../macrun_theorem`) is
+`MacIoStep` adds the two calls that move bytes, and a panic's report. `mac_io_follows` (`../macrun_theorem`) is
 `mac_follows` over such chains, and `specs/Lemmas/Events.antt` proves that the trace is what the
 turns added, one turn after another, each event under the number of its thread. A reply longer than
 the count is not allowed (`no_longer_write`, `no_longer_read`). A buffer's address is the call's own
@@ -43,9 +43,11 @@ What is believed about macOS, in plain words:
 2. A `read` changes bytes only inside the buffer you gave it, and answers likewise.
 3. A call answers or never returns. It is never dropped half way, and nothing says that one returns.
 4. A closed pipe gives an error, not a killing signal, as the program's start code asks.
+5. A panic's report reads only its list of one buffer and the message, changes nothing in memory,
+   and may never return. The model allows any result, so how much arrived is not claimed.
 
     xcrun clang -arch arm64 -O1 -Wall io_probe.c ../../../macos/gate.s -o io_probe
-    ./io_probe && ! ./io_probe --plant
+    ./io_probe && ! ./io_probe --plant && ! ./io_probe --plant-report
 
 The probe tries full, short, empty, closed and negative-count calls on a Mac, with guard bytes
 around the buffer. It passed on 28 December 2026, and its planted wrong expectation failed. It is a

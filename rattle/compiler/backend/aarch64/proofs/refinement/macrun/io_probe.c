@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* Compares what the shim's `write` and `read` do on a Mac with the replies that `MacIoStep` allows.
-   It runs the shipped `rat_linux_call` with the registers that a program's call would have.
+   It runs the shipped `rat_linux_call` with the registers that a program's call would have, a
+   panic's report among them.
 
        xcrun clang -arch arm64 -O1 -Wall io_probe.c ../../../macos/gate.s -o io_probe
        ./io_probe            # every case has to pass
        ./io_probe --plant    # has to fail: it expects a short read to change the whole buffer
+       ./io_probe --plant-report   # has to fail: it expects the wrong error from a report
 
    A test of these cases on one Mac, not a proof. */
 
@@ -50,12 +52,32 @@ static void check(const char *name, int64_t r, uint64_t count, int64_t expected,
     failed |= !ok;
 }
 
+/* A report as the program's routine makes it: `pwritev2(2, list, 1, -1, 0, 0)`. The list is in
+   `buffer`, the message after it. The descriptor 2 is `to` for this one call, closed if below zero. */
+static int64_t report(int to) {
+    static unsigned char message[8] = "panicked";
+    struct iovec list = {message, sizeof message};
+    memcpy(buffer, &list, sizeof list);
+    struct frame f = {0};
+    f.x[8] = 287, f.x[0] = 2, f.x[1] = (uint64_t)(uintptr_t)buffer, f.x[2] = 1, f.x[3] = UINT64_MAX;
+    fflush(stdout);
+    int saved = dup(2);
+    if (saved < 0) exit(2);
+    if (to < 0) close(2); else if (dup2(to, 2) != 2) exit(2);
+    rat_linux_call(&f);
+    if (dup2(saved, 2) != 2) exit(2);
+    close(saved);
+    int same = memcmp(buffer, &list, sizeof list) == 0 && memcmp(message, "panicked", 8) == 0;
+    return same ? (int64_t)f.x[0] : INT64_MIN;
+}
+
 static void plain_pipe(int p[2]) {
     if (pipe(p) != 0) exit(2);
 }
 
 int main(int argc, char **argv) {
     int plant = argc > 1 && strcmp(argv[1], "--plant") == 0;
+    int plant_report = argc > 1 && strcmp(argv[1], "--plant-report") == 0;
     int p[2];
     struct frame ignore = {0};
     ignore.x[8] = 134, ignore.x[0] = 13; /* the start code's `rt_sigaction` for SIGPIPE */
@@ -107,6 +129,18 @@ int main(int argc, char **argv) {
     close(p[0]);
     fill();
     check("read, closed descriptor", call(63, p[0], buffer, 8), 8, -9, kept(0));
+
+    plain_pipe(p);
+    fill();
+    int64_t sent = report(p[1]);
+    unsigned char text[8] = {0};
+    check("report, full", sent, 8, 8, read(p[0], text, 8) == 8 && memcmp(text, "panicked", 8) == 0);
+    fill();
+    check("report, closed descriptor", report(-1), 8, -9, 1);
+    close(p[0]);
+    fill();
+    check("report, closed pipe", report(p[1]), 8, plant_report ? -9 : -32, 1);
+    close(p[1]);
 
     puts(failed ? "FAILED" : "PASSED");
     return failed;
