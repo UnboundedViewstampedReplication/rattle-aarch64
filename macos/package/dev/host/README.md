@@ -292,6 +292,27 @@ the signature and exit status, then replaces `omega` with `8` in a temporary
 copy. The test requires an error at `proofs/Lib.antt:5:32` and no executable
 from the failing build. The ordinary command above uses the installed library.
 
+## Check a library while editing
+
+A `.crates` project that has no `main` can be checked as it is, with 0.3.2's compiler and this driver:
+
+```sh
+rattle-mac macos/package/dev/host/library-example/lib.crates --prove --library
+```
+
+Every crate gets its interface, contracts, theorem and typing checked. No verdict runs and no program is
+written, so this does not say that a program using the library will be accepted. A false contract is reported
+with its file and line, and unchanged crates below come from the cache.
+On an M2 Max with macOS 27.3 the example took 673 s and 6.3 GB of memory with an empty cache, `core`
+included, and 25 s to refuse an edited postcondition with `core` reused. The Mac was busy with other work.
+
+```sh
+python3 -B macos/package/dev/host/library_control.py "$PREFIX"
+```
+
+The test checks the example with the empty prelude, then changes the postcondition and requires a refusal at
+the proof term, and without that proof at the function. It is a test, not a proof.
+
 ## Prove an exit status
 
 The [example](exit-example/answer.rt) is a total program whose `main` promises

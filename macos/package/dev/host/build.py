@@ -168,10 +168,29 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
                 out.write("\n")
 
 
+def check_library(source, crates, *, fixture=False):
+    """Check every crate of a library project. No verdict runs and no program is written."""
+    from proof import project_files, verify
+    from proof_cache import directory
+    checked = inputs(source, crates)
+    projects = project_files(crates)
+    for specs, proofs in projects.values():
+        for path in (*specs.values(), *proofs.values()):
+            checked[path] = digest(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify(COMPILER, SHARE, crates, Path(tmp).resolve(), fixture=fixture, projects=projects,
+               cache=directory(), library=True)
+    require_unchanged(checked, "during proof check")
+    if projects != project_files(crates):
+        raise ValueError("project proof file list changed during the check")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="rattle-mac", description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument("-o", "--output", type=Path)
+    parser.add_argument("--library", action="store_true",
+                        help="with --prove, check a .crates project that has no main")
     parser.add_argument("--quick", action="store_true", help="use hosted Quick code generation")
     parser.add_argument("--prove", action="store_true", help="require a Rattle MIR verdict first")
     parser.add_argument("--o3", action="store_true",
@@ -187,12 +206,25 @@ def main(argv):
     args = parser.parse_args(argv[:at])
     if not (args.quick or args.prove) or (at < len(argv) and not args.run):
         parser.error("select --quick or --prove, and use --run before program arguments")
+    if args.library:
+        if not args.prove or any((args.output, args.quick, args.o3, args.no_fallback, args.record,
+                                  args.keep_image, args.run)):
+            parser.error("--library goes with --prove alone")
+    elif not args.output:
+        parser.error("the following arguments are required: -o/--output")
     if args.o3 and (args.quick or not args.prove):
         parser.error("--o3 goes with --prove, without --quick")
     level = "o3" if args.o3 else "quick" if args.quick else "baseline"
     if args.no_fallback and not (args.prove and level != "baseline"):
         parser.error("--no-fallback goes with --prove and --quick or --o3")
     try:
+        if args.library:
+            source = args.source.resolve(strict=True)
+            crates = roots(source)
+            check_library(source, crates)
+            print(f"Checked {crates[-1][0]} and the crates below it. No program or verdict.",
+                  file=sys.stderr, flush=True)
+            return
         output = args.output.absolute()
         build(args.source.resolve(strict=True), output, args.prove,
               args.record and args.record.absolute(), level, args.no_fallback,
