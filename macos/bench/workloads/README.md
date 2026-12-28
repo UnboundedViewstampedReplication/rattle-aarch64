@@ -134,3 +134,5 @@ alone, and the difference is the work. [seeds-m2.txt](seeds-m2.txt) gives CPU cy
 least and most of five runs. A row whose runs spread over more than a quarter of their median is
 marked: 62 of 135 were, mostly the small sizes, under this load. Small differences between
 builds, and any work figure near zero, say nothing. The largest sizes are the ones to read.
+[inputs](../inputs/README.md) is a later comparison on quiet machines, with Blood, and with the
+making of the input timed within the program.
