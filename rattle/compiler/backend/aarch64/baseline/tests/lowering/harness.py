@@ -11,7 +11,7 @@ import tempfile
 from lowering_model import *
 
 ROLES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
-random.seed(7)
+random.seed(int(os.environ.get('SEED', '7')))
 M32 = (1 << 32) - 1
 
 EDGE = [0, 1, 2, 3, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
@@ -430,7 +430,7 @@ def c_for(cases, MIDV):
     out = ['#include <stdint.h>', '#include <stdio.h>', '#include <string.h>', '#include <stdlib.h>',
            '#include <sys/mman.h>']
     for i, _ in enumerate(cases):
-        out.append(f'extern void t{i}(uint64_t*);')
+        out.append(f'extern void t{i}(uint64_t*) __asm__("t{i}");')
     out.append('static uint8_t *mid; static uint8_t saved[1024];')
     out.append('static uint8_t mb(long off){ return (uint8_t)((((unsigned long)off) * 0x9E3779B1UL) >> 5); }')
     out.append('int main(void){')
@@ -474,6 +474,7 @@ def c_for(cases, MIDV):
 
 
 WORK = os.environ.get('WORK') or tempfile.mkdtemp()
+FAILED = []  # (section, case, vector) of each result that differs
 
 
 def on_machine(tag):
@@ -527,6 +528,7 @@ def run_all(cases, tag):
                     why += f' mem@{w}: got {mem[:20]} want {exp[:20]};'
             if not ok:
                 bad += 1
+                FAILED.append((tag, c.name, k))
                 if bad <= 6:
                     print('FAIL', tag, c.name, 'init', {r: hex(v) for r, v in init.items()}, why)
     print(f'{tag}: {sum(len(c.inits) for c in cases)} vectors, {bad} failed')

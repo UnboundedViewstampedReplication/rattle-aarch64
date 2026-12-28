@@ -4,13 +4,15 @@
 """The cases for `x64_lower`, from `run.sh`. Each section is one program that is built and run, and prints a
 line of what came of it. The first argument names the sections to run, if there is one."""
 import itertools
+import os
 import random
 import struct
 import sys
 
 from harness import *
 
-random.seed(11)
+SEED = int(os.environ.get('SEED', '11'))
+random.seed(SEED)
 
 PTR, IDX = 6, 3      # rsi holds a base, rbx an index
 SRC, DST = 8, 0      # the registers that arithmetic reads and writes
@@ -427,7 +429,9 @@ def counts():
             cs.append(Case(f'{op} {s}', [('bits', op, s, DST, R(8))], inits, 'accept'))
             cs.append(Case(f'{op} {s} dst=src', [('bits', op, s, 8, R(8))], inits, 'accept'))
             for c in (['e', 'ne'] + (['s', 'ns'] if op in ('popcnt', 'blsi', 'blsr') else [])):
-                cs.append(Case(f'{op} {s} ; set {c}', [('bits', op, s, DST, R(8)), ('set', c, R(9))], inits, 'accept'))
+                # `lzcnt` and `tzcnt` leave no flags behind, so a test of one is refused.
+                must = 'refuse' if op in ('lzcnt', 'tzcnt') else 'accept'
+                cs.append(Case(f'{op} {s} ; set {c}', [('bits', op, s, DST, R(8)), ('set', c, R(9))], inits, must))
             cs.append(Case(f'~{op} {s} ; set e', [('~bits', op, s, DST, R(8)), ('set', 'e', R(9))], inits, 'refuse'))
             if op in ('blsi', 'blsr', 'tzcnt', 'lzcnt'):
                 cs.append(Case(f'{op} {s} ; set b', [('bits', op, s, DST, R(8)), ('set', 'b', R(9))], inits, 'refuse'))
@@ -789,10 +793,55 @@ def vmix():
     return cs
 
 
+@section
+def scalars():
+    cs = []
+    edges = [-(1 << 63), (1 << 63) - 1, -(1 << 31), (1 << 31) - 1, 0, 1, -1, (1 << 24) + 1, (1 << 53) + 1,
+             (1 << 63) - (1 << 38), (1 << 63) - (1 << 9)]
+    def any_float(n):
+        if random.random() < 0.7:
+            return (f32 if n == 32 else f64)(random.choice(FLOATS))
+        return random.getrandbits(n)
+    def vectors(*vs, n=64, count=10):
+        return [{100 + v: (random.getrandbits(128 - n) << n) | any_float(n) for v in vs} for _ in range(count)]
+    for f, n in (('f32', 32), ('f64', 64)):
+        for m in few_mems():
+            cs.append(Case(f'fload {f} {m}', [('fload', f, 3, m)], with_ptrs(m, vectors(3, n=n, count=4)), 'accept'))
+            cs.append(Case(f'fstore {f} {m}', [('fstore', f, m, 9)], with_ptrs(m, vectors(9, n=n, count=4)), 'accept'))
+        for d, first, sr in TRIPLES:
+            for op in ('add', 'sub', 'mul', 'div', 'sqrt', 'trunc', 'floor', 'ceil', 'round', 'roundeven'):
+                cs.append(Case(f'farith {op} {f} v{d} v{first} v{sr}', [('farith', op, f, d, first, ('v', sr))], vectors(d, first, sr, n=n), 'accept'))
+            cs.append(Case(f'fma {f} v{d} v{first} v{sr}', [('fma', f, d, first, ('v', sr))], vectors(d, first, sr, n=n, count=16), 'accept'))
+            cs.append(Case(f'f2f {f} v{d} v{sr}', [('f2f', f, d, first, ('v', sr))], vectors(d, first, sr, n=96 - n, count=12), 'accept'))
+        for m in few_mems()[:5]:
+            for op in ('add', 'sub', 'mul', 'div', 'sqrt'):
+                cs.append(Case(f'farith {op} {f} mem {m}', [('farith', op, f, 0, 1, m)], with_ptrs(m, vectors(0, 1, n=n, count=6)), 'accept'))
+            cs.append(Case(f'fma {f} mem {m}', [('fma', f, 0, 1, m)], with_ptrs(m, vectors(0, 1, n=n, count=6)), 'accept'))
+            cs.append(Case(f'f2f {f} mem {m}', [('f2f', f, 0, 1, m)], with_ptrs(m, vectors(0, 1, count=6)), 'accept'))
+        for s in ('s32', 's64'):
+            ints = [{8: v & M64} for v in edges] + [{8: rnd()} for _ in range(12)]
+            cs.append(Case(f'i2f {f} {s} reg', [('i2f', f, s, 2, 2, R(8))], ints, 'accept'))
+            for d in (0, 9):
+                cs.append(Case(f'f2i {f} {s} v{d}', [('f2i', f, s, DST, ('v', d))], vectors(d, n=n, count=40), 'accept'))
+            for m in few_mems()[:5]:
+                cs.append(Case(f'i2f {f} {s} mem {m}', [('i2f', f, s, 1, 1, m)], with_ptrs(m, [{} for _ in range(6)]), 'accept'))
+                cs.append(Case(f'f2i {f} {s} mem {m}', [('f2i', f, s, DST, m)], with_ptrs(m, [{} for _ in range(6)]), 'accept'))
+    for s in ('s32', 's64'):
+        for v in (0, 7, 15):
+            cs.append(Case(f'fromxmm {s} v{v}', [('fromxmm', s, DST, v)], vectors(v), 'accept'))
+    for d, sr in ((0, 1), (9, 8), (15, 15)):
+        cs.append(Case(f'movaps v{d} v{sr}', [('movaps', d, sr)], vectors(d, sr), 'accept'))
+    for m in few_mems():
+        cs.append(Case(f'vload {m}', [('vload', 2, m)], with_ptrs(m, vectors(2, count=4)), 'accept'))
+        cs.append(Case(f'vstore {m}', [('vstore', m, 12)], with_ptrs(m, vectors(12, count=4)), 'accept'))
+    return cs
+
+
 def main():
     names = sys.argv[1:] or list(SECTIONS)
     ok = True
     for name in names:
+        random.seed(f'{SEED}:{name}')  # a section makes the same cases alone and with the others
         cases = SECTIONS[name]()
         tally = run_all(cases, name)
         ok &= report(name, tally, cases)

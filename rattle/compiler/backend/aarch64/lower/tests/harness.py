@@ -12,6 +12,7 @@ The work goes in $WORK, by default a new directory."""
 import os
 import random
 import subprocess
+import sys
 import tempfile
 
 from reference import *
@@ -33,6 +34,8 @@ SHAPES = {
     'imul': 'S R O', 'imulimm': 'S R O V', 'wide': 'X S O', 'cdq': 'S', 'set': 'C O', 'cmov': 'C S R O',
     'bits': 'B S R O', 'three': 'T S R O R', 'rorx': 'S R O V', 'mulx': 'S R R O', 'bit': 'Y S R R', 'jcc': 'C',
     'toxmm': 'S Q R', 'ucomis': 'F Q Q', 'auto': '',
+    'fload': 'S Q M', 'fstore': 'S M Q', 'movaps': 'Q Q', 'vload': 'Q M', 'vstore': 'M Q', 'fromxmm': 'S R Q',
+    'farith': 'A S Q Q Z', 'fma': 'S Q Q Z', 'i2f': 'S S Q Q O', 'f2i': 'S S R Z', 'f2f': 'S Q Q Z',
     'shiftlanes': 'H W Q Q V', 'pshufd': 'Q Q V', 'signs': 'W R Q',
 }
 
@@ -67,6 +70,8 @@ def fmt(ins):
             out.append(fmt_o(field))
         elif letter == 'I':
             out.append(fmt_imm(field))
+        elif letter == 'Z':
+            out.append(fmt_xm(field))
         elif letter == 'Q':
             out.append(f'v{field}')
         elif letter == 'V':
@@ -190,15 +195,22 @@ def c_for(runs):
     """`runs` is a list of (index, inits, windows)."""
     out = ['#define _GNU_SOURCE', '#include <stdint.h>', '#include <stdio.h>', '#include <string.h>', '#include <stdlib.h>',
            '#include <sys/mman.h>']
+    if sys.platform == 'darwin':
+        out += ['#include <mach/mach.h>', '#include <mach/mach_vm.h>']
     for i, _, _ in runs:
-        out.append(f'extern void t{i}(uint64_t*);')
+        out.append(f'extern void t{i}(uint64_t*) __asm__("t{i}");')
     out.append(f'static uint8_t *mid = (uint8_t*){MID}UL;')
     out.append('static uint8_t mb(long off){ return (uint8_t)((((unsigned long)off) * 0x9E3779B1UL) >> 5); }')
     out.append('int main(void){')
     out.append('  long span = 80L << 20;')
-    out.append('  uint8_t *m = mmap(mid - span, 2*span, PROT_READ|PROT_WRITE, '
-               'MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE, -1, 0);')
-    out.append('  if (m == MAP_FAILED || m != mid - span) { perror("mmap"); return 1; }')
+    if sys.platform == 'darwin':  # fails on a mapping in the way, which mmap's MAP_FIXED doesn't
+        out.append('  mach_vm_address_t at = (mach_vm_address_t)(mid - span);')
+        out.append('  if (mach_vm_allocate(mach_task_self(), &at, 2*span, VM_FLAGS_FIXED)) '
+                   '{ fputs("no room at MID\\n", stderr); return 1; }')
+    else:
+        out.append('  uint8_t *m = mmap(mid - span, 2*span, PROT_READ|PROT_WRITE, '
+                   'MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE, -1, 0);')
+        out.append('  if (m == MAP_FAILED || m != mid - span) { perror("mmap"); return 1; }')
     out.append('  for (long o = -(1L<<24)-8192; o < (1L<<24)+8192; o++) mid[o] = mb(o);')
     for i, inits, wins in runs:
         n = len(inits)
@@ -304,7 +316,8 @@ def run_all(cases, tag):
                 real = int(g[16 + 2 * n], 16) | (int(g[17 + 2 * n], 16) << 64)
                 want = x.x.get(n, c.inits[k][16 + n])
                 skip = x.nan.get(n, 0)
-                if (real ^ want) & ~skip & ((1 << 128) - 1):
+                free = x.free.get(n, 0)  # above a scalar result, which no scalar step reads
+                if (real ^ want) & ~(skip | free) & ((1 << 128) - 1):
                     why += f' xmm{n}: got {real:#034x} want {want:#034x};'
                 elif skip:
                     bits = x.nan_bits[n]

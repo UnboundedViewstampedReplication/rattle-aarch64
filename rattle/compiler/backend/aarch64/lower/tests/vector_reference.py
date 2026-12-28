@@ -6,6 +6,7 @@
 A register holds 128 bits as a Python integer, lane 0 the lowest. A float lane that an arithmetic
 operation makes a NaN of is left to any NaN (`X86.nan`): AArch64's NaN has other bits."""
 import ctypes
+import sys
 import math
 import struct
 
@@ -117,13 +118,21 @@ def cvtt32(f):
 
 
 # `math.fma` is in Python 3.13. libm's is the same operation, and gives the NaN or the infinity itself.
-_libm = ctypes.CDLL('libm.so.6')
+_libm = ctypes.CDLL('libSystem.B.dylib' if sys.platform == 'darwin' else 'libm.so.6')
 _libm.fma.restype = ctypes.c_double
 _libm.fma.argtypes = [ctypes.c_double] * 3
 
 
 def fma(x, y, z):
     return _libm.fma(x, y, z)
+
+
+_libm.fmaf.restype = ctypes.c_float
+_libm.fmaf.argtypes = [ctypes.c_float] * 3
+
+
+def fma32(x, y, z):
+    return _libm.fmaf(x, y, z)
 
 
 def sat(v, lo, hi):

@@ -48,4 +48,10 @@ lower.set_state(joined); lower.forget();            // at a label; after a call
 
 The sections are `moves`, `alu` (each operation at each width with each operand form), `tests` (each state of the flags with each test), `carries` (`adc` and `sbb` after each other instruction), `stack`, `unary`, `shifts`, `counts`, `products`, `divides`, `choices` (`setcc`, `cmovcc`, `jcc` after each kind), `automatic` (the backward pass: an `imul` before a `cmp` makes no flags, one before a `set` does) and `floatflags` (`ucomis` with NaNs and zeros of both signs).
 
+### On a Mac
+
+`python3 -B tests/mac.py --kit KIT [--seed N] [--out FILE]` builds `lowering_words` with the Mac compiler
+and runs these cases and those of the emit layer on Apple silicon. It lists what ran for each form and
+the forms that have no case. [The last table](../../../../../arm64-evidence/lowering-mac).
+
 Not covered: the paths of `Lower::inst` that write no data (`Ret`, `JmpTo`, `CallTo`), and any instruction that traps (the division by 0 stops are written, and never run).
