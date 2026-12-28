@@ -85,7 +85,10 @@ static inline int64_t rat_epoll_create(int flags) {
     pthread_mutex_lock(&rat_watch_lock);
     int made = rat_watch_new(set, -1) != NULL;
     pthread_mutex_unlock(&rat_watch_lock);
-    if (!made) {
+    struct kevent next;
+    EV_SET(&next, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (!made || kevent(set, &next, 1, NULL, 0, NULL)) {
+        rat_epoll_forget(set);
         close(set);
         return -12;
     }
@@ -147,6 +150,7 @@ static inline uint32_t rat_watch_ready(struct rat_watch *w) {
 /* Notes what the filters saw. Only a change that was asked about counts for an edge. */
 static inline void rat_epoll_note(int set, const struct kevent *seen, int count) {
     for (int i = 0; i < count; i++) {
+        if (seen[i].filter == EVFILT_USER) continue; /* its ident is no descriptor */
         struct rat_watch *w = *rat_watch_find(set, (int)seen[i].ident);
         if (!w) continue;
         int read = seen[i].filter == EVFILT_READ, over = (seen[i].flags & EV_EOF) != 0;
@@ -155,8 +159,10 @@ static inline void rat_epoll_note(int set, const struct kevent *seen, int count)
     }
 }
 
-/* Fills the events, and moves each reported registration behind the others. */
-static inline int rat_epoll_collect(int set, struct rat_event *events, int most) {
+/* Fills the events, and moves each reported registration behind the others. `more` says that
+   another waiter may find something: a registration wasn't looked at, or a level one was reported
+   and stays ready. Linux wakes the next waiter then. */
+static inline int rat_epoll_collect(int set, struct rat_event *events, int most, int *more) {
     struct rat_watch **at = &rat_watches, *reported = NULL, **tail = &reported;
     int count = 0;
     while (*at && count < most) {
@@ -171,12 +177,16 @@ static inline int rat_epoll_collect(int set, struct rat_event *events, int most)
         }
         events[count++] = (struct rat_event){ready, 0, w->data};
         if (w->events & RAT_EPOLLONESHOT) w->spent = 1;
+        else if (!(w->events & RAT_EPOLLET)) *more = 1;
         *at = w->next;
         w->next = NULL;
         *tail = w;
         tail = &w->next;
     }
-    while (*at) at = &(*at)->next;
+    while (*at) {
+        if ((*at)->set == set && (*at)->fd >= 0) *more = 1;
+        at = &(*at)->next;
+    }
     *at = reported;
     return count;
 }
@@ -201,8 +211,14 @@ static inline int64_t rat_epoll_wait(int set, struct rat_event *events, int most
         if (n < 0) return fail();
         pthread_mutex_lock(&rat_watch_lock);
         rat_epoll_note(set, seen, n);
-        int count = rat_epoll_collect(set, events, most);
+        int more = 0;
+        int count = rat_epoll_collect(set, events, most, &more);
         pthread_mutex_unlock(&rat_watch_lock);
+        if (count && more) {
+            struct kevent next; /* the filters are EV_CLEAR, so wake the next waiter by hand */
+            EV_SET(&next, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+            kevent(set, &next, 1, NULL, 0, NULL);
+        }
         if (count || (!timeout && n < 64)) return count;
         if (timeout > 0) {
             clock_gettime(CLOCK_MONOTONIC, &now);

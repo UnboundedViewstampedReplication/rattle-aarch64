@@ -263,6 +263,10 @@ restore removed. Until this check, a new thread did not get its parent's vector 
 doubled registration, level, edge and one-shot events, timeouts, a wait ended by another thread and a
 peer that goes away. A copy of the runtime whose one-shot stays armed is refused.
 
+A second [program](epoll-waiters.rt) has two threads wait for one event each while one write makes two
+registrations ready: both return, and without the wake for the next waiter one is left waiting. Its
+lines haven't been run on Linux.
+
 **Limits:** sockets only (a pipe or another epoll set gets `EPERM`, as a regular file does on Linux);
 a signal mask for the wait gets `ENOSYS`, and `epoll_pwait2` isn't there; `EPOLLPRI`, `EPOLLEXCLUSIVE`
 and `EPOLLWAKEUP` get `EINVAL`; a set can't be duplicated or passed on; a registration goes with the
