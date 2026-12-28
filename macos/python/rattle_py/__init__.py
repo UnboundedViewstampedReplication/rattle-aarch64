@@ -447,8 +447,12 @@ def _build(raw, api, work, prefix, driver):
         raise ValueError("supply driver or set RATTLE_PY_DRIVER to this checkout's macos/bootstrap/build.py")
     root = _write(raw, api, work / "sources")
     program = work / "module"
+    env = dict(os.environ)
+    if int((platform.mac_ver()[0] or "0").split(".")[0]) >= 26:
+        # Else the program and its wheel are for this Mac's version and later.
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")
     subprocess.run([sys.executable, "-B", str(driver), str(prefix), str(root), "-o", str(program)],
-                   stdin=subprocess.DEVNULL, check=True, timeout=1800)
+                   stdin=subprocess.DEVNULL, check=True, timeout=1800, env=env)
     return program
 
 

@@ -7,7 +7,9 @@ Every `#[unsafe(no_mangle)] pub extern "C" fn` of the crates is exported. The ou
 `lib<name>.dylib` that exports those functions alone.
 """
 import argparse
+import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import struct
@@ -171,6 +173,9 @@ def library(manifest, compile_command, assembly, name, output, dylib=False):
                      if line.startswith("// link:")), None)
         if link is None:
             raise ValueError("this compiler doesn't write libraries")
+        # Else clang takes this Mac's version, and an earlier macOS refuses the library.
+        if int(platform.mac_ver()[0].split(".")[0]) >= 26:
+            os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")
         clang = ["/usr/bin/xcrun", "clang", "-arch", "arm64", "-O1", "-Wall", "-c"]
         sources = ((assembly, ["-Wa,-L", "-x", "assembler"]), (RUNTIME / "shim.c", ["-DRAT_LIBRARY"]),
                    (RUNTIME / "gate.s", []), (RUNTIME / "library.s", []))

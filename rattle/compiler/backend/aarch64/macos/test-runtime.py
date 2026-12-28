@@ -63,9 +63,12 @@ def main():
         host = int(platform.mac_ver()[0].split(".")[0])
         if host < 15:
             raise SystemExit("The runtime requires macOS 15 or newer")
-        for target in ("15.0", "26.0" if host >= 26 else "15.1"):
-            run("sh", "link.sh", "test-thread.s", exe,
-                env=dict(os.environ, MACOSX_DEPLOYMENT_TARGET=target))
+        chosen = [("15.0", "15.0")] + ([("26.0", "26.0"), (None, "26.0")] if host >= 26 else [("15.1", "15.1")])
+        for choice, target in chosen:
+            env = {name: value for name, value in os.environ.items() if name != "MACOSX_DEPLOYMENT_TARGET"}
+            if choice:
+                env["MACOSX_DEPLOYMENT_TARGET"] = choice
+            run("sh", "link.sh", "test-thread.s", exe, env=env)
             info = run("xcrun", "vtool", "-show-build", exe, stdout=subprocess.PIPE, text=True)
             if re.findall(r"\bminos\s+(\S+)", info.stdout) != [target]:
                 raise SystemExit(f"unexpected deployment target: {info.stdout}")

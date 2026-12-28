@@ -25,6 +25,11 @@ if [ -n "$flags" ] && [ -z "${PLANT:-}" ]; then
         *) echo "RATTLE_LINKER must be auto, lld or apple" >&2; exit 1 ;;
     esac
 fi
+# Without a choice clang takes this Mac's version, and an earlier macOS refuses the program.
+case ${MACOSX_DEPLOYMENT_TARGET:-$(sw_vers -productVersion)} in
+    1[0-9].*) ;;
+    *) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}" ;;
+esac
 # Keep the syscall return labels as symbols so a text offset past 8 MiB
 # does not overflow a relocation addend. Apply -Wa,-L to the image alone.
 tmp=$(mktemp -d)
