@@ -386,6 +386,9 @@ void rat_linux_call(struct frame *f) {
     x[0] = (uint64_t)r;
 }
 
+#ifdef RAT_LIBRARY
+#include "library.h"
+#else
 /* Builds what Linux puts on a new stack: argc, argv, 0, envp, 0, auxv, then the strings and the path,
    and above them the room that the start code expects. */
 int main(int argc, char **argv, char **envp) {
@@ -414,3 +417,4 @@ int main(int argc, char **argv, char **envp) {
     adopt(first);
     rat_enter(sp, rat_entry);
 }
+#endif

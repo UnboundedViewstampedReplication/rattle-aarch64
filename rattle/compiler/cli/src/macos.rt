@@ -18,6 +18,23 @@ const SVC: u32 = 0xD400_0001;
 const SVC_MASK: u32 = 0xFFE0_001F;
 
 const STUB_INSTRUCTIONS: u64 = 10;
+/// A library's stub also gives a thread of the host its frame.
+const LIBRARY_STUB_INSTRUCTIONS: u64 = 15;
+
+/// How the symbol of an export starts (`hosted`'s `export_symbol`).
+const EXPORT: &[u8] = b"export ";
+
+/// What a library's runtime calls in libSystem (`hosted`'s `LIBC`), and what the branch goes to.
+const LIBC: [(&str, &str); 8] = [
+    ("exit", "_exit"),
+    ("mprotect", "_rat_mprotect"),
+    ("pthread_create", "_pthread_create"),
+    ("pthread_detach", "_pthread_detach"),
+    ("pthread_getspecific", "_pthread_getspecific"),
+    ("pthread_key_create", "_pthread_key_create"),
+    ("pthread_self", "_pthread_self"),
+    ("pthread_setspecific", "_pthread_setspecific"),
+];
 
 /// A part of the file that is loaded.
 #[derive(Drop)]
@@ -155,6 +172,60 @@ fn put_code(
     Ok(sites)
 }
 
+/// The name of `symbol` in the string table `names`.
+#[unconfined]
+fn name_of<'a>(names: &'a [u8], symbol: &[u8]) -> Result<&'a [u8], String> {
+    let start = number(symbol, 0, 4)? as usize;
+    let rest = names.get(start..).unwrap_or(&[]);
+    let mut end = 0usize;
+    while end < rest.len() && rest[end] != 0 {
+        end += 1;
+    }
+    Ok(rest.get(..end).unwrap_or(&[]))
+}
+
+/// The string table of the symbol table.
+#[unconfined]
+fn strings(elf: &[u8]) -> Result<&[u8], String> {
+    let table = number(elf, 40, 8)?;
+    let count = number(elf, 60, 2)?;
+    let mut index = 1u64;
+    while index < count {
+        let at = table.wrapping_add(index.wrapping_mul(64));
+        if number(elf, at.wrapping_add(4), 4)? == 2 {
+            let link = number(elf, at.wrapping_add(40), 4)?;
+            let strings = table.wrapping_add(link.wrapping_mul(64));
+            let offset = number(elf, strings.wrapping_add(24), 8)?;
+            return part(elf, offset, number(elf, strings.wrapping_add(32), 8)?);
+        }
+        index += 1;
+    }
+    Err(String::from("error: missing or invalid symbol table"))
+}
+
+/// A library has exports.
+#[unconfined]
+fn is_library(symbols: &[u8], names: &[u8]) -> Result<bool, String> {
+    let mut at = 0u64;
+    while at < symbols.len() as u64 {
+        if name_of(names, part(symbols, at, 24)?)?.starts_with(EXPORT) {
+            return Ok(true);
+        }
+        at = at.wrapping_add(24);
+    }
+    Ok(false)
+}
+
+/// Where the branch for a function of libSystem goes.
+fn libc_target(name: &[u8]) -> Option<&'static str> {
+    for &(function, target) in &LIBC {
+        if function.as_bytes() == name {
+            return Some(target);
+        }
+    }
+    None
+}
+
 /// Rattle lists functions in address order. Process the data in the gaps verbatim.
 #[unconfined]
 fn put_text(
@@ -164,6 +235,7 @@ fn put_text(
     base: u64,
     section: u64,
     entry: u64,
+    names: Option<&[u8]>,
 ) -> Result<u64, String> {
     let mut sites = 0u64;
     let mut cursor = 0u64;
@@ -186,7 +258,21 @@ fn put_text(
             let function = part(code, start, length)?;
             let gap = part(code, cursor, start.wrapping_sub(cursor))?;
             sites = put_code(out, gap, sites, false)?;
-            sites = put_code(out, function, sites, true)?;
+            let name = match names {
+                Some(names) => name_of(names, symbol)?,
+                None => &[],
+            };
+            if let Some(export) = name.strip_prefix(EXPORT) {
+                let export = core::str::from_utf8(export)
+                    .map_err(|_| String::from("error: an export's name isn't text"))?;
+                out.push_str(&format!(".globl _{export}\n_{export}:\n"));
+            }
+            if let Some(target) = libc_target(name) {
+                out.push_str(&format!("b {target}\n"));
+                sites = put_code(out, part(function, 4, length.wrapping_sub(4))?, sites, false)?;
+            } else {
+                sites = put_code(out, function, sites, true)?;
+            }
             cursor = start.wrapping_add(length);
         }
         at = at.wrapping_add(24);
@@ -202,9 +288,21 @@ fn put_text(
 /// `x16` and `x17` hold nothing at a system call. It writes nothing on the stack, which a thread may
 /// have just unmapped.
 #[unconfined]
-fn put_stubs(out: &mut String, sites: u64) {
+fn put_stubs(out: &mut String, sites: u64, is_library: bool) {
     let mut site = 0u64;
     while site < sites {
+        // Only a library's stubs meet threads that have no frame yet.
+        let adopt = if is_library {
+            format!(
+                "cbnz x16, L_have{site}\n\
+                 stp x29, x30, [sp, #-16]!\n\
+                 bl _rat_adopt\n\
+                 ldp x29, x30, [sp], #16\n\
+                 L_have{site}:\n"
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
             "L_stub{site}:\n\
              mrs x16, TPIDRRO_EL0\n\
@@ -212,6 +310,7 @@ fn put_stubs(out: &mut String, sites: u64) {
              adrp x17, _rat_key_offset@PAGE\n\
              ldr x17, [x17, _rat_key_offset@PAGEOFF]\n\
              ldr x16, [x16, x17]\n\
+             {adopt}\
              str x0, [x16]\n\
              adrp x17, L_back{site}@PAGE\n\
              add x17, x17, L_back{site}@PAGEOFF\n\
@@ -258,16 +357,21 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
 
     out.push_str(".section __RRO,__const\n.globl _rat_image\n_rat_image:");
     put_bytes(&mut out, part(elf, read.offset, read.file_bytes)?);
+    let table = part(elf, symbols, bytes)?;
+    let names = strings(elf)?;
+    let is_library = is_library(table, names)?;
     out.push_str(".section __RTEXT,__text,regular,pure_instructions\n.p2align 2\n");
     let sites = put_text(
         &mut out,
         part(elf, execute.offset, code_bytes)?,
-        part(elf, symbols, bytes)?,
+        table,
         execute.address,
         section,
         entry,
+        if is_library { Some(names) } else { None },
     )?;
-    let stubs = sites.wrapping_mul(STUB_INSTRUCTIONS).wrapping_mul(4);
+    let per_stub = if is_library { LIBRARY_STUB_INSTRUCTIONS } else { STUB_INSTRUCTIONS };
+    let stubs = sites.wrapping_mul(per_stub).wrapping_mul(4);
     let code_end = execute.address.wrapping_add(code_bytes);
     if code_end > write.address {
         return Err(String::from("error: the code runs into the variables"));
@@ -276,7 +380,7 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
     if stubs > write.address.wrapping_sub(code_end) {
         out.push_str(".section __TEXT,__rat_stubs,regular,pure_instructions\n.p2align 2\n");
     }
-    put_stubs(&mut out, sites);
+    put_stubs(&mut out, sites, is_library);
     out.push_str(".section __RDATA,__data");
     put_bytes(&mut out, part(elf, write.offset, write.file_bytes)?);
     let zeros = write.memory_bytes.wrapping_sub(write.file_bytes);
