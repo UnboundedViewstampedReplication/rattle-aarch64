@@ -36,8 +36,10 @@ examples. That proof does not cover these modified functions.
 
 ## Try another compiler
 
-Compile unsigned maximum in your own project. For a tie and a pair with
-bit 63 set on only one input, [share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
-and the linked instructions that select the answer. A conditional select
-can also compute the maximum without a branch. Identify which facts you
-observed and which follow from a proof.
+Compile unsigned maximum in your own project. The [seven fixed input pairs](cases.tsv)
+are unsigned 64-bit hexadecimal values with the expected maximum. Run all
+seven, then [share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
+and the linked instructions that select the answer. If you record a path,
+say exactly what “taken” or “selected” means in your implementation. A
+conditional select can compute the maximum without a branch. Identify which
+facts you observed and which follow from a proof.
