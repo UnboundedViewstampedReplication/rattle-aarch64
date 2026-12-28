@@ -30,8 +30,8 @@ can have a different `origin`.
   and [the comparison recipe](https://github.com/openrattleorg/rattle/pull/1547)
   were merged upstream. Their upstream histories remain separate.
 * [The WebAssembly workflow](.github/workflows/wasm.yml) tests the demo
-  and publishes only the four site files and captioned movie from
-  `macos/web`. Deployment requires the main branch and the `github-pages`
+  and publishes the [listed site files](macos/web/public.txt) from
+  `macos/web`, including the captioned movie. Deployment requires the main branch and the `github-pages`
   environment. It checks the public files against the checkout.
 
 ## Reproducing earlier builds

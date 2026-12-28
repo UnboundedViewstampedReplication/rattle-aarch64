@@ -16,7 +16,7 @@ function draw() {
     const value = active.run(y);
     for (let x = 0; x < 32; x++) {
       const set = value & (1 << (31 - x));
-      ctx.fillStyle = y === row ? (set ? "#071947" : "white") : (set ? "#dbff41" : "#254bc4");
+      ctx.fillStyle = y === row ? (set ? "#071947" : "white") : (set ? "#ffd04b" : "#2350d4");
       ctx.fillRect(20*x+1, 10*y+1, 18, 8);
     }
   }
@@ -28,6 +28,9 @@ function report(text, error = false) {
   byId("status").textContent = text;
 }
 function reset() {
+  document.querySelectorAll("#examples button").forEach((button, i) => {
+    button.setAttribute("aria-pressed", String(source.value === presets[i]));
+  });
   active = null;
   if (url) URL.revokeObjectURL(url);
   url = null;
@@ -84,3 +87,30 @@ document.querySelectorAll("#examples button").forEach((button, i) => {
   button.onclick = () => { source.value = presets[i]; run(); };
 });
 run();
+
+// Keep the command readable even when the clipboard is unavailable.
+const copy = byId("copy");
+if (copy && navigator.clipboard) {
+  copy.hidden = false;
+  let timer;
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(byId("brew").textContent);
+      copy.textContent = "Copied";
+      byId("copied").textContent = "Install command copied.";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(byId("brew"));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copy.textContent = "Selected";
+      byId("copied").textContent = "Copy the selected command using your device.";
+    }
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      copy.textContent = "Copy";
+      byId("copied").textContent = "";
+    }, 2500);
+  };
+}

@@ -1,7 +1,7 @@
 # A first function in Bit loom
 
 [Watch the captioned walkthrough](https://parasxos.github.io/rattle-arm64/bit-loom.mp4)
-or [run the example](https://parasxos.github.io/rattle-arm64/). The video
+or [run the example](https://parasxos.github.io/rattle-arm64/#demo). The video
 shows how to read the bit grid, edit a wrapping operation and export a module.
 It illustrates the WebAssembly subset. It does not show the native compiler.
 
