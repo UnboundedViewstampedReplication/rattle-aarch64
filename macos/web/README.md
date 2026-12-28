@@ -56,3 +56,16 @@ It is distributed under the [SIL Open Font License 1.1](OFL.txt).
 For a project link, use the [landscape graphic](https://parasxos.github.io/rattle-arm64/rattle-arm64.png)
 at 1280 by 640 pixels or the [website card](https://parasxos.github.io/rattle-arm64/share.png)
 at 1200 by 630 pixels. Both show the Rattle ARM64 mark.
+
+## Give a demo offline
+
+Download the [meetup kit](https://parasxos.github.io/rattle-arm64/meetup.zip),
+extract it and open `meetup.html`. Ask the audience to choose between two
+sevens. Reveal the branches, then [compare seven pairs](../../community/maximum/README.md)
+with a compiler of their choice. The archive includes the browser compiler,
+two illustrated examples, the captioned movie and a foldable A4 sheet.
+
+The Pages workflow builds the ZIP from the public list plus the project
+license and notices. To create it locally, run
+`python3 -B macos/web/pack.py meetup.zip` at the repository root with a
+fresh output path. See the [print source](../walkthrough/handout.html).

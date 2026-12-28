@@ -42,6 +42,12 @@ three functions switching at input 42.
 
 ## Reproduce the media
 
+For the [foldable A4 question](https://parasxos.github.io/rattle-arm64/which-seven.pdf),
+use Python 3 with Playwright, its Chromium browser and ReportLab.
+Run `python3 -B handout.py` from this folder to render [the print layout](handout.html)
+and replace `../web/which-seven.pdf`. Fold the bottom half behind the top
+half before showing the question.
+
 From this directory, `node strip.js` regenerates both the GIF and the PNG
 using [the browser compiler](../web/compiler.js), the page's actual
 presets, `rsvg-convert` and FFmpeg. It replaces both files in `macos/web`.
