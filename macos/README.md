@@ -201,6 +201,9 @@ containing an intentional system call rewrite is rejected as incomparable.
 This checks selected instruction bytes only. It proves neither compiler
 correctness nor equality of program behavior. The test links two ARM64
 assembly fixtures and checks rejection of a single changed instruction.
+It takes each function's place and size from the ELF symbols, so a wrong
+symbol can shorten the comparison. [Flipping bits](../arm64-evidence/sensitivity/README.md)
+shows what it notices and what it leaves out.
 
 ## Further checks
 
