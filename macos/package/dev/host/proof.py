@@ -238,6 +238,7 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
     if library:
         if cache is not None:
             cache.publish()
+            cache.summary()
         return None
     step("verdict", main, "program.mir", *options, "--mir", *linked)
     path = work / "program.mir"
@@ -269,4 +270,5 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
                          if line.startswith("note: ") and not line.startswith(ALWAYS))
     if cache is not None:
         cache.publish()
+        cache.summary()
     return mir

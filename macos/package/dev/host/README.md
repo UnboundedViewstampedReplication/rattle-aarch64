@@ -114,6 +114,23 @@ read for it are unchanged, and no second module file has appeared. Its
 stored outputs have to match their SHA-256. The program's own theorem and
 the verdict run every time, and only a successful verdict stores records.
 
+Each record names the run that proved it, `RATTLE_PROOF_RUN` if it is set.
+A later run that reuses it keeps that name, and prints at its end how many
+crates and steps it reused and from which runs. A record is found by its
+crate and the crate's source path, and accepted by its key, so it does not
+matter how the crates are dealt to jobs or what the jobs are called.
+
+```sh
+python3 -B macos/package/dev/host/recover_control.py "$PREFIX"
+```
+
+The test proves four crates in one job, then splits them into two jobs with
+other names. Every job starts with an empty work folder, and both jobs have to
+fetch every crate and credit the first run. After a missing file, a changed
+postcondition or a flipped byte, only what it touches is proved again. A job
+that fails stores nothing. The library crates of the test are its own: splits
+of the real standard library are not tried. It is a test, not a proof.
+
 ```sh
 python3 -B macos/package/dev/host/cache_control.py "$PREFIX"
 ```

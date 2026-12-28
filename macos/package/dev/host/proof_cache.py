@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 
 from proof_inputs import tracked
 
@@ -71,21 +72,35 @@ def directory():
     return root / "v1"
 
 
+def within(command, crates):
+    """A command as it enters the key: of the library names, only those of this crate and below it.
+
+    A job names every library crate that it holds. The others change nothing for this one."""
+    words = list(map(str, command))
+    at = words.index("--library-crates") + 1
+    words[at] = ",".join(n for n in words[at].split(",") if n in crates)
+    return words
+
+
 def note(event, name, detail=""):
     print(f"Proof cache {event} {name} {detail}".rstrip(), file=sys.stderr, flush=True)
 
 
 class Cache:
-    def __init__(self, root, compiler, share, work):
+    def __init__(self, root, compiler, share, work, run=None):
         self.root, self.work = root, work
+        # The run that proves a record is named in it, and keeps the credit when others reuse it.
+        self.run = run or os.environ.get("RATTLE_PROOF_RUN") or f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        self.reused, self.proved, self.under, self.steps = {}, [], {}, {}
         self.context = environment(compiler, share)
         self.pins = (share / "logic/hashes").read_bytes()
         self.keys = {}
         self.pending = []
 
-    def recipe(self, deps, commands, policy):
+    def recipe(self, name, deps, commands, policy):
         parents = [(dep, self.keys[dep]) for dep in deps]
-        return identity([self.context, parents, [list(map(str, cmd)) for cmd in commands],
+        crates = self.under[name]
+        return identity([self.context, parents, [within(cmd, crates) for cmd in commands],
                          digest(policy) if policy else None])
 
     def record(self, folder, name, recipe):
@@ -103,6 +118,7 @@ class Cache:
         if manifest.stat().st_size > 8192:
             raise ValueError("invalid proof manifest")
         record = json.loads(manifest.read_bytes())
+        origin = record.pop("run", "unknown") if isinstance(record, dict) else None
         if not isinstance(record, dict) or record.get("recipe") != recipe:
             raise ValueError("dependency or options changed")
         # Work only on private copies. A crash or bad digest cannot leave
@@ -115,24 +131,28 @@ class Cache:
                 raise ValueError("inputs or artifacts changed")
             for path in paths:
                 (copy / path.name).rename(self.work / path.name)
-        return record
+        return record, origin
 
     def dependency(self, name, source, deps, commands, policy, run):
         entry = self.root / identity([name, str(source)])
         if any(dep not in self.keys for dep in deps):
             run(commands)
             return
-        recipe = self.recipe(deps, commands, policy)
+        self.under[name] = {name}.union(*(self.under[dep] for dep in deps))
+        self.steps[name] = len(commands)
+        recipe = self.recipe(name, deps, commands, policy)
         if os.path.lexists(entry):
             try:
-                record = self.restore(entry, name, recipe)
+                record, origin = self.restore(entry, name, recipe)
             except (OSError, ValueError, RecursionError) as error:
                 note("rejected", name, str(error))
             else:
                 self.keys[name] = identity(record)
-                note("hit", name)
+                self.reused[name] = origin
+                note("hit", name, f"proved by {origin}")
                 return
         note("miss", name)
+        self.proved.append(name)
         run(commands)
         try:
             record = self.record(self.work, name, recipe)
@@ -141,6 +161,12 @@ class Cache:
             return
         self.keys[name] = identity(record)
         self.pending.append((entry, name, record))
+
+    def summary(self):
+        kept = sum(self.steps[name] for name in self.reused)
+        origins = ", ".join(f"{name} by {run}" for name, run in self.reused.items())
+        note("reused", f"{len(self.reused)} of {len(self.reused) + len(self.proved)} crates, {kept} steps",
+             f"({origins})" if origins else "")
 
     def publish(self):
         # Install only complete records from a successful program verdict.
@@ -152,7 +178,7 @@ class Cache:
                     for ext in SUFFIXES:
                         file = f"{name}.{ext}"
                         shutil.copyfile(self.work / file, staged / file)
-                    (staged / "record.json").write_text(json.dumps(record, sort_keys=True))
+                    (staged / "record.json").write_text(json.dumps({**record, "run": self.run}, sort_keys=True))
                     with (self.root / ".lock").open("a") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX)
                         if os.path.lexists(entry):
