@@ -18,7 +18,7 @@ const value = html.match(/<textarea[^>]*id="source"[^>]*>([\s\S]+?)<\/textarea>/
 const group = html.match(/<div id="examples"[^>]*>([\s\S]+?)<\/div>/)[1];
 const names = [...group.matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(m => m[1]);
 const declaration = read("app.js").match(/^const presets\s*=[\s\S]+?;$/m)[0];
-const presets = runInNewContext(declaration + "\npresets", { source: { value } });
+const presets = runInNewContext(declaration + "\npresets", { source: { defaultValue: value } });
 const expected = { Folds: 4128831, Weave: 4111693578, Stairs: 2795520 };
 assert.deepEqual(names, Object.keys(expected));
 assert.equal(presets.length, names.length);

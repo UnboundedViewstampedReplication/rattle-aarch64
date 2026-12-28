@@ -1,5 +1,13 @@
 # Linux and Apple Silicon
 
+| I want to | Start here |
+| --- | --- |
+| Use an Apple Silicon Mac with macOS 26 or newer | [Install with Homebrew](#apple-silicon) |
+| Build on ARM64 Linux | [Run hello](ARM64.md#build-the-compiler-and-run-hello) |
+| Check sources with Python | [Run the consistency check](ARM64.md#check-the-sources-without-building) |
+| Replay the proof on Linux | [Check the `cat` executable](ARM64.md#repeat-the-cat-proof-and-the-other-checks) |
+| Reproduce Linux Preview 2 | [Download the tagged source](https://github.com/parasxos/rattle-arm64/releases/tag/v0.1.0-arm64-preview.2) |
+
 Both the Linux and Apple Silicon ports use [`main`](https://github.com/parasxos/rattle-arm64/tree/main). The [integration notes](INTEGRATION.md) cover existing checkouts, deployment and archived releases.
 
 This independent fork adds a native compiler, assembler, linker and runtime for ARM64 Linux. It includes AnTT proofs for parts of the backend and a proof about the bytes of a copy of `cat`. The [Linux certificates](arm64-evidence/dr/cases/README.md) connect specific source contracts to exact executables under a machine model. They give no general guarantee for `rattle build`.

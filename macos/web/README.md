@@ -6,6 +6,15 @@ dependencies or network connection are required. Edit the expression in
 square shows one bit of the result. The first example gives 4128831 for 42.
 The download link saves the actual WebAssembly binary.
 
+**Copy row link** shares a preset and its input, such as
+[Weave for 42](https://parasxos.github.io/rattle-arm64/?preset=weave&x=42#demo).
+It disappears when the function differs from the built-in examples.
+**Copy pair link** points to one [recorded pair](https://parasxos.github.io/rattle-arm64/?pair=max-max#contribute).
+Neither link includes editor text.
+
+For native programs, read [Hello](../hello.rt) or the [scorekeeper](../live/main.rt)
+and [run the examples on Apple Silicon](../package/dev/README.md).
+
 The independent JavaScript compiler accepts one pure Rust-dialect function
 called `pattern` taking and returning a `u32`. It emits a module with one
 export and no imports. It handles integer bit operations, fixed shifts,
@@ -41,3 +50,7 @@ publishes the files in [the public list](public.txt) from `main`.
 The self-hosted Latin variable font is [Space Grotesk](https://github.com/floriankarsten/space-grotesk)
 from [Fontsource 6.0.1](https://www.npmjs.com/package/@fontsource-variable/space-grotesk/v/6.0.1).
 It is distributed under the [SIL Open Font License 1.1](OFL.txt).
+
+For a project link, use the [landscape graphic](https://parasxos.github.io/rattle-arm64/rattle-arm64.png)
+at 1280 by 640 pixels or the [website card](https://parasxos.github.io/rattle-arm64/share.png)
+at 1200 by 630 pixels. Both show the Rattle ARM64 mark.
