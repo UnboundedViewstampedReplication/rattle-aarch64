@@ -4,7 +4,7 @@ An independent community for native Rattle compilers and verification on
 **Linux and Apple Silicon**. [Paris Moschovakos](https://github.com/parasxos)
 is the founder and technical lead of the ARM64 community.
 
-[Get involved](CONTRIBUTING.md) · [Compare 35 ARM64 cases](community/README.md) · [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
+[Get involved](CONTRIBUTING.md) · [Explore community experiments](community/README.md) · [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 
 **First shared experiment.** Do different processors and instruction models
 agree on the same 35 inputs? [Try the comparison](community/README.md#try-it)
