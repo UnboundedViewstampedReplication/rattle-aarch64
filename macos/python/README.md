@@ -163,6 +163,27 @@ docstring shows the exact Rattle types. An incorrect type raises `TypeError`
 and an integer outside its range raises `OverflowError`. A boolean cannot
 stand in for an integer.
 
+### Redundant calls
+
+```python
+dot = rattle_py.Redundant(module.dot, repeatable=True, corrections=1)
+```
+
+Each call runs in two separate processes, one after the other, and their replies
+must be equal. When they differ, or a copy crashes, times out or replies badly,
+a third copy settles it if two of the three agree; this happens at most
+`corrections` times, and with 0 a difference only raises `Disagreement`.
+`disagreements`, `corrected` and `last` report what happened. Buffers and
+output records are written only after an agreement. A panic in both copies is
+raised as usual. Opt in with `repeatable=True` only for a call that may safely
+run more than once; functions of a module with handles can't be wrapped. The
+copies share the machine and the program, so a wrong program, or the same fault
+twice, agrees with itself.
+
+```sh
+RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_redundant.py
+```
+
 ### Objects that stay in the program
 
 A `pub struct` without `#[repr(C)]` is opaque: its fields are never seen by

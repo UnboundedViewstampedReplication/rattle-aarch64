@@ -17,8 +17,8 @@ import tempfile
 import types
 import weakref
 
-from .runtime import (TYPES, CallTimeout, ProtocolError, RattleCrash,
-                      RattleError, RattlePanic, populate)
+from .runtime import (TYPES, CallTimeout, Disagreement, HandleError, ProtocolError,
+                      RattleCrash, RattleError, RattlePanic, Redundant, populate)
 
 
 class SignatureError(ValueError):

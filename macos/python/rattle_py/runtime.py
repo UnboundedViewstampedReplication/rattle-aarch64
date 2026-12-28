@@ -417,7 +417,7 @@ class Handle:
     __deepcopy__ = __reduce__ = __copy__
 
 
-def call(program, name, params, result, timeout, records, values, *, library=None, handles={}, **options):
+def call(program, name, params, result, timeout, records, values, *, library=None, handles={}, vote=None, **options):
     """One checked call. Nothing of the caller's is written unless the whole
     reply is well formed."""
     words, data, mutable, slices, written, moved = [name], b"", [], [], [], []
@@ -455,8 +455,10 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
     room = 65536 + 22 * sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
     guard = options.pop("panic", None)
     if library is None:
-        raw = execute(program, words, timeout, panic=guard if words[1:] == ["0"] else None,
-                      data=data, room=room, **options)
+        def once():
+            return execute(program, words, timeout, panic=guard if words[1:] == ["0"] else None,
+                           data=data, room=room, **options)
+        raw = once() if vote is None else vote(name, once)
     else:
         for value in moved:
             value._release.detach()
@@ -493,19 +495,92 @@ def binding(module, program, name, params, result, timeout, records, *, rattle=T
         [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation(kind, records, handles))
          for key, kind in params], return_annotation=annotation(result, records, handles))
 
-    def invoke(*args, **kwargs):
+    def run(vote, args, kwargs):
         bound = signature.bind(*args, **kwargs)
         return call(program, name, params, result, timeout, records,
                     [bound.arguments[key] for key, _ in params], rattle=rattle, panic=panic,
-                    library=library, handles=handles)
+                    library=library, handles=handles, vote=vote)
+
+    def invoke(*args, **kwargs):
+        return run(None, args, kwargs)
 
     invoke.__name__ = invoke.__qualname__ = name
     invoke.__module__ = module
     invoke.__signature__ = signature
+    if library is None:
+        invoke.__rattle_run__ = run
     invoke.__annotations__ = {**{k: annotation(t, records, handles) for k, t in params},
                               "return": annotation(result, records, handles)}
     invoke.__doc__ = "pub fn " + name + "(" + ", ".join(f"{k}: {spelled(t)}" for k, t in params) + ") -> " + result
     return invoke
+
+
+class Disagreement(RattleError):
+    """The copies of a redundant call didn't agree; nothing was written."""
+
+
+class Redundant:
+    """A call run in two separate processes, whose replies must be equal.
+
+    When they differ, or a copy crashes, times out or answers wrongly, a third
+    copy settles it if two of the three then agree. That is done at most
+    `corrections` times; with 0 a difference is only detected."""
+
+    def __init__(self, function, *, repeatable=False, corrections=0):
+        if repeatable is not True:
+            raise ValueError("pass repeatable=True for a call that may safely run more than once")
+        run = getattr(function, "__rattle_run__", None)
+        if run is None:
+            raise TypeError("expected a module's function; one that uses handles can't be repeated")
+        if type(corrections) is not int or corrections < 0:
+            raise ValueError("corrections is a whole number")
+        self.__wrapped__, self._run, self.limit = function, run, corrections
+        #: Differences seen, and how many a third copy settled.
+        self.disagreements = self.corrected = 0
+        #: What the copies of the last differing call did.
+        self.last = []
+        self._lock = threading.Lock()
+
+    def __call__(self, *args, **kwargs):
+        return self._run(self._agree, args, kwargs)
+
+    def _agree(self, name, once):
+        def copy():
+            try:
+                return "reply", once()
+            except RattlePanic as error:
+                return "panic", str(error)
+            except RattleError as error:
+                return "failure", error
+
+        def matching(one, other):
+            return one[0] != "failure" and one == other
+
+        def settled(outcome):
+            if outcome[0] == "panic":
+                raise RattlePanic(outcome[1])
+            return outcome[1]
+
+        first, second = copy(), copy()
+        if matching(first, second):
+            return settled(first)
+
+        def told(outcomes):
+            return "; ".join(f"{kind} {value!r}" for kind, value in outcomes)
+
+        with self._lock:
+            self.disagreements += 1
+            self.last = [first, second]
+            if self.corrected >= self.limit:
+                raise Disagreement(f"{name}: two copies differ and {self.corrected} of {self.limit} "
+                                   f"corrections are used: {told(self.last)}")
+            self.corrected += 1
+        third = copy()
+        self.last = [first, second, third]
+        for other in (first, second):
+            if matching(third, other):
+                return settled(third)
+        raise Disagreement(f"{name}: no two of three copies agree: {told(self.last)}")
 
 
 def populate(namespace, program, manifest, timeout):
