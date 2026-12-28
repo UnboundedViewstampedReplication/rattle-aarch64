@@ -71,10 +71,11 @@ bazel test --define=a64_logic=on --test_env=RATTLE_REVISION=$(git rev-parse HEAD
 |---|---|
 | `replay_baseline` | `baseline_driver`: the driver over the baseline generator's functions |
 | `replay_quick` | `proofs/flat`: the dev generator, whose `compile` ensures `is_compiled` |
-| `replay_o3` | `proofs/o3_emit`: O3's writing of bytes, not the whole of O3 |
+| `replay_o3` | `proofs/codegen/optimizing:o3`: the optimizing generator |
 | `replay_encode` | `quick/encode`: a small one, to try the test itself |
 
-Each takes the checked terms that Bazel built and has `antt-core` check them with `--kernel new` and with `--kernel proved`. It
+Each is one crate's theorem: its functions meet their contracts in any program where the crates below meet theirs, which are
+theorems of their own. Each takes the checked terms that Bazel built and has `antt-core` check them with `--kernel new` and with `--kernel proved`. It
 passes only if both pass and print the same statement and axioms, the theorem rests on no axiom but those that the target lists,
 and both refuse a claim that the theorem proves an empty type. Its outputs
 (`bazel-testlogs/compiler/backend/aarch64/proofs/cat/replay_NAME/test.outputs/`) are `manifest.json` (statement, target,

@@ -29,6 +29,17 @@ def conclusion(printed, item):
     return '\n'.join(lines) + '\n', lines[stated[0]], sorted(axioms)
 
 
+def resolved(caches, item):
+    """The name of the term itself. In a large crate, a module passes its theorem on from one of its pieces."""
+    module, name = item.rsplit('.', 1)
+    for path in (folder / f'{module}.oantt' for folder in caches):
+        if path.is_file():
+            found = re.search(rf'^--@ passes pub item {re.escape(name)} (\S+)$', path.read_text(errors='replace'), re.M)
+            if found:
+                return found[1]
+    return item
+
+
 def check(args, caches, log, kernel, extra=()):
     command = [args.antt, '--kernel', kernel, '-j', '4', '--step-limit', '400000000000', '--memory-limit', '32GiB',
                '--allow-native-ext', 'nat,char,string', '--allow-axioms', ','.join(ALLOWED), '--show', args.item]
@@ -55,6 +66,7 @@ def main():
     tmp = pathlib.Path(os.environ['TEST_TMPDIR'])
     out = pathlib.Path(os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR', tmp))
     caches = [pathlib.Path(c).absolute() for c in args.caches]
+    args.item = resolved(caches, args.item)
 
     term, size = [], 0
     for folder, short in zip(caches, args.caches):

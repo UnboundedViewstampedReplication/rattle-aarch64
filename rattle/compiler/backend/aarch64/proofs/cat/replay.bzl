@@ -3,6 +3,8 @@
 
 """A test that checks one crate's theorem again with both of antt-core's kernels, from the terms that Bazel built."""
 
+load("//bazel:logic.bzl", "LogicInfo")
+
 _Terms = provider(
     doc = "The folders of checked terms of a target.",
     fields = {
@@ -13,27 +15,28 @@ _Terms = provider(
 )
 
 # In the order in which their terms are read.
-_EDGES = ["_linux_logic", "logic", "base", "twin", "deps"]
+_EDGES = ["twin", "_linux_logic", "logic", "base", "deps"]
 
 def _terms_impl(target, ctx):
+    # Its twin's providers are the target's, and nothing of its own is built (`_stand_in` in bazel/rules.bzl).
+    twin = getattr(ctx.rule.attr, "twin", None)
+    if twin and _Terms in twin:
+        return [twin[_Terms]]
+
     below = []
-    stand_in = None
     for name in _EDGES:
         value = getattr(ctx.rule.attr, name, None)
         for it in value if type(value) == "list" else [value]:
             if it != None and type(it) == "Target" and _Terms in it:
                 below.append(it[_Terms])
-                if name == "twin":
-                    stand_in = it[_Terms]
-    folders = []
+    own = []
     for action in target.actions:
-        folders += [f for f in action.outputs.to_list() if f.is_directory and (f.basename.endswith(".cache") or f.basename.endswith("_logic"))]
-    logic = [f for f in folders if f.basename.endswith("_logic")]
-    own = [f for f in folders if f.basename.endswith(".cache")]
+        own += [f for f in action.outputs.to_list() if f.is_directory and f.basename.endswith(".cache")]
+    logic = [target[LogicInfo].checked] if LogicInfo in target and target[LogicInfo].checked else []
     return [_Terms(
         contracts = depset([f for f in own if f.basename.endswith(".contracts.cache")], transitive = [it.contracts for it in below], order = "postorder"),
         logic = depset(logic, transitive = [it.logic for it in below], order = "postorder"),
-        own = stand_in.own if stand_in else own,
+        own = own,
     )]
 
 _terms = aspect(implementation = _terms_impl, attr_aspects = _EDGES)
