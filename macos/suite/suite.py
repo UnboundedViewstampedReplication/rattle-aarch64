@@ -5,7 +5,8 @@
   suite.py list                      the tests that the BUILD files declare, and those that can't run here
   suite.py run COMPILER OUT          build each test's program in each mode, and run upstream's own check of it
   suite.py collect OUT [RESULTS]     write the results of a finished run
-  suite.py check [RESULTS]           compare the results with the BUILD files and reasons.tsv, and print the counts
+  suite.py check [RESULTS]           compare the results with the BUILD files that they are of and reasons.tsv, and
+                                     print the counts
   suite.py peer TARGETS [RESULTS]    compare with the verdicts of punnerud/rattle-mpe, in its targets.tsv
 
 `run` goes on where an earlier one stopped.
@@ -15,6 +16,7 @@ import atexit
 import collections
 import concurrent.futures
 import csv
+import functools
 import json
 import os
 from pathlib import Path
@@ -517,8 +519,31 @@ def explained(path=REASONS):
     return found
 
 
+def git(*words):
+    return subprocess.run(["git", "-C", ROOT, *words], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def available(tree):
+    """Whether this clone has a `rattle` folder of its history. A shallow one can lack it."""
+    return git("cat-file", "-e", tree).returncode == 0
+
+
+@functools.lru_cache
+def declared_in(tree):
+    """The suite as an earlier `rattle` folder of this repository declares it, since upstream adds and changes tests."""
+    if not available(tree):
+        raise SystemExit(f"the results are of the sources {tree}, which this clone lacks. git fetch --unshallow gets them")
+    folder = tempfile.TemporaryDirectory(prefix="rattle-suite-sources-")
+    atexit.register(folder.cleanup)
+    done = git("archive", tree, "tests", ":(glob)**/*.bzl")
+    done.check_returncode()
+    subprocess.run(["tar", "-xf", "-", "-C", folder.name], input=done.stdout, check=True)
+    return Suite(folder.name)
+
+
 def check(args):
-    suite, wrong, about = Suite(), [], corpus.load(args.results / "details.json")
+    about, wrong = corpus.load(args.results / "details.json"), []
+    suite = declared_in(about["sources"])
     reasons, used, summary = explained(args.reasons), set(), {}
     for mode in MODES:
         rows = {it["test"]: it for it in table(args.results / f"{mode}.tsv")}

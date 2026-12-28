@@ -153,7 +153,12 @@ class Script(unittest.TestCase):
         self.assertEqual(suite.refused(huge), ["-n nonsense"])
 
 
-@unittest.skipUnless((suite.RESULTS / "details.json").exists(), "no recorded results")
+SOURCES = corpus.load(suite.RESULTS / "details.json")["sources"]
+# The `rattle` folder before 0e862899b, which added language/float_equality.
+BEFORE = "7ae0392ad6797cc8dc733f64f8834e8aab48233c"
+
+
+@unittest.skipUnless(suite.available(SOURCES), "this clone lacks the sources that the results are of")
 class Recorded(unittest.TestCase):
     def check(self, results=suite.RESULTS, reasons=suite.REASONS):
         said = io.StringIO()
@@ -174,6 +179,11 @@ class Recorded(unittest.TestCase):
     def test_the_record_is_complete_and_explained(self):
         wrong, said = self.check()
         self.assertFalse(wrong, said)
+
+    def test_a_test_that_upstream_added_later_is_not_missing(self):
+        later = "language/float_equality:float_equality"
+        self.assertIn(later, SUITE.tests)
+        self.assertNotIn(later, suite.declared_in(BEFORE).tests)
 
     def test_a_missing_test_is_noticed(self):
         self.assertTrue(self.edited("quick", lambda lines: lines.pop(5))[0])

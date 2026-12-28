@@ -127,9 +127,10 @@ python3 -B macos/suite/suite.py check
 
 On a busy Mac `run` took about an hour and wrote some 100 MB. It goes on where
 it stopped. `--only` takes some of the tests and `--modes` some of the modes.
-`check` compares the results with the BUILD files, and complains about a missing
-test, a pass that doesn't fit its declaration, a failure without a reason and a
-reason without a failure. It runs on Linux too.
+`check` compares the results with the BUILD files of the sources that they are
+of, which it takes from git, so tests that were added later don't disturb it. It
+complains about a missing test, a pass that doesn't fit its declaration, a failure
+without a reason and a reason without a failure. It runs on Linux too.
 
 The script of each test is the one that upstream's rule writes, and only the
 program's stderr is kept apart. The tests run one at a time.
