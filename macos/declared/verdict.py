@@ -36,11 +36,13 @@ THREAD = (("    println!(\"{}\", getpgid(0));",
            "    let other = std::thread::spawn(|| getpgid(0));\n    println!(\"{}\", other.join());"),)
 
 
-def verdict(kit, folder, cache, name, edits):
+def verdict(kit, folder, cache, name, edits, source=None, options=()):
     """The conditional verdict of assuming/ with these edits: its assembly, or None, and what it said."""
     project = folder / name
     shutil.copytree(HERE / "assuming", project)
     main_rt = project / "src/main.rt"
+    if source:
+        shutil.copyfile(source, main_rt)
     text = main_rt.read_text()
     for old, new in edits:
         if text.count(old) != 1:
@@ -48,12 +50,13 @@ def verdict(kit, folder, cache, name, edits):
         text = text.replace(old, new)
     main_rt.write_text(text)
     done = subprocess.run([sys.executable, "-B", __file__, kit, "--one", project, folder / f"{name}-work",
-                           *(["--cache", cache] if cache else [])], capture_output=True, text=True)
+                           *(["--cache", cache] if cache else []), *(f"--option={o}" for o in options)],
+                          capture_output=True, text=True)
     out = folder / f"{name}-work/assuming.out"
     return (out if done.returncode == 0 and out.exists() else None), done.stderr
 
 
-def one(kit, project, work, cache):
+def one(kit, project, work, cache, options=()):
     library = kit / "share/rattle/library"
     units = cross.project(project / "app.crates")
     need = {d for _, _, deps in units for d in deps}
@@ -64,7 +67,7 @@ def one(kit, project, work, cache):
     crates.extend((n, project / path, ds) for n, path, ds in units)
     work.mkdir()
     verify(kit / "bin/rattle-host", kit / "share/rattle", crates, work, cache=cache,
-           assuming=["--target", "aarch64-macos", "--baseline", "--axiom", "app"])
+           assuming=["--target", "aarch64-macos", *(options or ["--baseline"]), "--axiom", "app"])
 
 
 def linked(assembly, program, callee):
@@ -122,10 +125,11 @@ def main():
     parser.add_argument("kit", type=Path)
     parser.add_argument("--cache", type=Path, help="keep library proofs in this folder")
     parser.add_argument("--one", nargs=2, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--option", action="append", default=[], help=argparse.SUPPRESS)
     args = parser.parse_args()
     kit, cache = args.kit.resolve(), args.cache and args.cache.resolve()
     if args.one:
-        one(kit, *args.one, cache)
+        one(kit, *args.one, cache, args.option)
     else:
         check(kit, cache)
 

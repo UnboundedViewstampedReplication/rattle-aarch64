@@ -53,6 +53,22 @@ The verdict says that the program's MIR keeps `main`'s contract if those contrac
 says that the Mac program does what the MIR says: the adapters, the assembly, the link and the C side are
 not covered. Without `--axiom`, a Mac verdict is refused.
 
+## What covers a build
+
+```sh
+python3 -B macos/declared/scope.py KIT [--cache DIR]
+```
+
+says of the program of [assuming](assuming/src/main.rt) what the compiler's verdict covers and which
+declared names it assumes, then shows where that answer isn't given: smaller table space gets another
+one; a second thread, a name of the runtime's, `-O3` and `--mir` get no verdict; a function that no object
+has gets a verdict and no program ([scope](scope)). A program whose proof fails still builds without one,
+and then only the assumed names are said.
+
+No build is covered by a theorem about its executable. The Mac theorem for declared C functions,
+[`mac_declared`](../../rattle/compiler/backend/aarch64/proofs/refinement/declared/README.md), is about a
+linked image under premises that no build yet produces.
+
 ## What a build admits
 
 [admission](../../rattle/compiler/backend/aarch64/admission/src/lib.rt) has one
