@@ -10,7 +10,7 @@
 
 ## Run your first program
 
-**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [check the sources with Python](ARM64.md#check-the-sources-without-building).
+**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [record 35 instructions](community/README.md#record-on-linux-arm64).
 
 **On Apple Silicon**, use macOS 26 or newer, Homebrew and the Xcode Command Line Tools.
 
@@ -25,7 +25,7 @@ Look for `Hello from ARM64`.
 | Platform | Start here | Try next |
 | --- | --- | --- |
 | Apple Silicon | [Mac guide](macos/package/dev/README.md) | [Change a live scorekeeper](macos/package/dev/live/README.md) |
-| ARM64 Linux | [Record 35 instructions](community/README.md#record-on-linux-arm64) | [Check the proof for `cat`](ARM64.md#the-proof-about-one-executable) |
+| ARM64 Linux | [Explore the backend](rattle/compiler/backend/aarch64/PORT.md) | [Check the proof for `cat`](ARM64.md#the-proof-about-one-executable) |
 | Any browser with WebAssembly | [Change a function](https://parasxos.github.io/rattle-arm64/#demo) | [See how the demo works](macos/web/README.md) |
 
 Use trusted code only. Rattle has not been security audited. [Proofs for specific Linux executables](arm64-evidence/dr/cases/README.md) do not cover arbitrary builds or Mac binaries.
@@ -34,7 +34,7 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 Which 7 wins when a program asks for the larger of two sevens? [See two ARM64 answers](community/maximum/README.md), then show us what your compiler does. A single disagreement is worth reporting.
 
-[Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 instructions](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
+[Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 
 ---
 
