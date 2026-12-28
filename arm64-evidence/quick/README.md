@@ -7,9 +7,9 @@ the baseline generator.
 
 On an Apple M2 Max with macOS 27.3, Quick, the baseline and rustc 1.100.1
 agreed on every function and every trap case, with main's compiler of
-27 December 2026 ([main.json](main.json)) and with the released 0.3.0 kit
-([released.json](released.json)). The trap cases ran 11 times more with the same
-results. Later versions of Quick are [not covered](#what-it-does-not-show).
+28 December 2026 ([main.json](main.json)) and with the released 0.3.0 kit
+([released.json](released.json)). Main's compiler of 27 December, from before
+[Quick's source changed](#which-compiler-was-tested), gave the same results.
 
 | Class | What it runs | Functions | Values | Trap cases |
 | --- | --- | ---: | ---: | ---: |
@@ -58,7 +58,7 @@ name do, and no other function under test. Thunks are often too short for a
 frame. They are the baseline's in every build, since only it can write them
 ([thunks.rt](../../rattle/compiler/backend/aarch64/baseline/src/thunks.rt)).
 
-The kit and main leave the same functions.
+The kit and main's compilers of both days leave the same functions.
 
 ## Run it
 
@@ -70,15 +70,33 @@ nice python3 arm64-evidence/quick/library.py OUT-LIBRARY --host PREFIX/bin/rattl
 ```
 
 `--library` names the compiler's own library sources, if they aren't those of
-this checkout. Each takes 4 to 7 minutes on a busy Mac. `run.py` builds the
-program with each generator as an ARM64 Linux file, which names every
-function, and turns that into a Mac program with the repository's translator.
-The compiler's own Mac output has the same bytes, and so have the functions
-in the program that runs.
+this checkout. Each takes 4 to 7 minutes on a busy Mac, and `library.py` took
+18 at a load of about 200. `run.py` builds the program with each generator as
+an ARM64 Linux file, which names every function, and turns that into a Mac
+program with the repository's translator. The compiler's own Mac output has the
+same bytes, and so have the functions in the program that runs.
 
 [stops.c](stops.c) traces each trap case, so macOS writes no crash reports. On
 a busy Mac a traced case sometimes stays suspended before it runs any code of
 its own. It then starts again after 20 seconds, and the log says so.
+
+## Which compiler was tested
+
+Main's `rattle-host` of 28 December (SHA-256 7f8bf663d061) has all 218 crates
+of today's compiler. The compiler of 27 December (7b65ce9e3e1d, from the
+`rattle/` tree 77c423930871) built it with
+[generations.py](../../macos/hosted/GENERATIONS.md). Its 5,635 sources are those
+of commit 5472148aa, by their SHA-256 values. The test programs use that
+commit's library and Mac runtime. The compiler itself was linked before that
+commit, with an earlier Mac runtime.
+
+Between the two compilers, commit 0e862899b added Quick's proofs and changed its
+source. In the test program, 162 of 8,683 functions changed their size and grew
+by 1,844 bytes in total. What the functions give, how the trap cases stop and
+what falls back stayed the same.
+
+The trap cases ran 11 times more with the compiler of 27 December, also with the
+same results.
 
 ## What it does not show
 
@@ -86,8 +104,3 @@ its own. It then starts again after 20 seconds, and the log says so.
 - All programs were built with `--unproved`.
 - The vector code that falls back isn't tested here beyond what the programs
   use.
-- Main's `rattle-host` is the `rattle/` tree 77c423930871, compiled by the
-  kit's compiler. Quick stayed the same until commit 0e862899b, which adds its
-  proofs, changes its source and gives it four more crates. The comparison has
-  not been repeated since. [generations.py](../../macos/hosted/GENERATIONS.md)
-  can't build that compiler yet: it expects 214 crates and finds 218.
