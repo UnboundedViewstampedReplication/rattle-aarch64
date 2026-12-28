@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The complete runtime shipped inside each independent native wheel."""
+import ctypes
 import dataclasses
 import inspect
 import math
@@ -9,6 +10,7 @@ import selectors
 import signal
 import struct
 import subprocess
+import tempfile
 import time
 from typing import Optional
 
@@ -64,11 +66,19 @@ def _failed(status, out, err, *, rattle, panic):
     raise RattleCrash(f"program returned {status} {reason}".rstrip())
 
 
-def execute(program, words, timeout, *, rattle=True, panic=None):
+def execute(program, words, timeout, *, rattle=True, panic=None, data=b"", room=65536):
     if not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or not 0 < timeout <= 86400:
         raise ValueError("timeout must be positive and at most one day")
-    with selectors.DefaultSelector() as streams, subprocess.Popen(
-            [str(program), *words], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    # The input is in a file, so that neither side can wait on the other.
+    with tempfile.TemporaryFile() as given, selectors.DefaultSelector() as streams:
+        given.write(data)
+        given.seek(0)
+        return _communicate(program, words, timeout, streams, given, room, rattle, panic)
+
+
+def _communicate(program, words, timeout, streams, given, room, rattle, panic):
+    with subprocess.Popen(
+            [str(program), *words], stdin=given, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True) as proc:
         out, err = bytearray(), bytearray()
         try:
@@ -83,8 +93,8 @@ def execute(program, words, timeout, *, rattle=True, panic=None):
                     block = os.read(key.fd, 16384)
                     if not block:
                         streams.unregister(key.fd)
-                    elif len(out) + len(err) + len(block) > 65536:
-                        raise ProtocolError("output exceeds 64 KiB")
+                    elif len(out) + len(err) + len(block) > room:
+                        raise ProtocolError(f"output exceeds {room} bytes")
                     else:
                         key.data.extend(block)
             status = proc.wait(timeout=max(0, stop - time.monotonic()))
@@ -173,6 +183,13 @@ def words_of(value, kind, records):
 
 
 def annotation(kind, records):
+    if kind == "()":
+        return None
+    form, _, inner = kind.partition(":")
+    if form in ("slice", "mutslice"):
+        return memoryview
+    if form == "mut":
+        return records[inner][0]
     if kind.startswith("opt:"):
         return Optional[annotation(kind[4:], records)]
     return records[kind][0] if kind in records else TYPES[kind]
@@ -191,7 +208,123 @@ def decode(raw, kind, records):
 
 
 def spelled(kind):
-    return f"Option<&{kind[4:]}>" if kind.startswith("opt:") else kind
+    form, _, inner = kind.partition(":")
+    wraps = {"opt": "Option<&{}>", "slice": "&[{}]", "mutslice": "&mut [{}]", "mut": "&mut {}"}
+    return wraps[form].format(inner) if inner else kind
+
+
+# Buffers. The formats of the `struct` module that hold each element type.
+FORMATS = {"bool": "?", "i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "il", "u32": "IL",
+           "i64": "ql", "u64": "QL", "f32": "f", "f64": "d"}
+MOST_ELEMENTS = 1 << 20
+
+
+class _Buffer(ctypes.Structure):
+    _fields_ = [("buf", ctypes.c_void_p), ("obj", ctypes.c_void_p), ("len", ctypes.c_ssize_t),
+                ("itemsize", ctypes.c_ssize_t), ("readonly", ctypes.c_int), ("ndim", ctypes.c_int),
+                ("format", ctypes.c_char_p), ("shape", ctypes.c_void_p), ("strides", ctypes.c_void_p),
+                ("suboffsets", ctypes.c_void_p), ("internal", ctypes.c_void_p)]
+
+
+def _address(view):
+    """Where a contiguous buffer's bytes are."""
+    found = _Buffer()
+    ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(view), ctypes.byref(found), 0)
+    try:
+        return found.buf or 0
+    finally:
+        ctypes.pythonapi.PyBuffer_Release(ctypes.byref(found))
+
+
+class Slice:
+    """A checked buffer for `&[T]` or `&mut [T]`. It copies the elements out,
+    and `write` copies new ones back into the caller's memory."""
+
+    def __init__(self, value, kind, mutable):
+        self.view = memoryview(value)
+        view, size = self.view, SIZES[kind]
+        code = view.format.lstrip("@=<")
+        if len(code) != 1 or code not in FORMATS[kind] or view.itemsize != size:
+            raise TypeError(f"expected a buffer of {kind}, got format {view.format!r} of {view.itemsize} bytes")
+        if view.ndim != 1:
+            raise TypeError("expected a buffer of one dimension")
+        if not view.c_contiguous:
+            raise ValueError("a strided buffer isn't a slice")
+        if mutable and view.readonly:
+            raise TypeError("a read-only buffer can't be written")
+        if len(view) > MOST_ELEMENTS:
+            raise OverflowError(f"a buffer of over {MOST_ELEMENTS} elements")
+        self.start, self.length = _address(view) if view.nbytes else 0, view.nbytes
+        if self.start % size:
+            raise ValueError(f"the buffer isn't aligned to {size} bytes")
+        self.kind, self.mutable = kind, mutable
+        self.format = f"<{len(view)}{code if code not in 'lL' else 'qQ'['lL'.index(code)] if size == 8 else 'iI'['lL'.index(code)]}"
+
+    def words(self):
+        values = struct.unpack(self.format, self.view.tobytes())
+        if self.kind == "bool":
+            return [scalar(bool(x), "bool") for x in values]
+        return [scalar(x, self.kind) for x in values]
+
+    def overlaps(self, other):
+        return bool(self.length and other.length and self.start < other.start + other.length
+                    and other.start < self.start + self.length)
+
+    def write(self, values):
+        if self.length:
+            ctypes.memmove(self.start, struct.pack(self.format, *values), self.length)
+
+
+def _line(words):
+    return (" ".join(words) + "\n").encode()
+
+
+def call(program, name, params, result, timeout, records, values, **options):
+    """One checked call. Nothing of the caller's is written unless the whole
+    reply is well formed."""
+    words, data, mutable, slices, written = [name], b"", [], [], []
+    for (key, kind), value in zip(params, values):
+        form, _, inner = kind.partition(":")
+        if form in ("slice", "mutslice"):
+            buffer = Slice(value, inner, form == "mutslice")
+            if any(buffer.overlaps(other) and (buffer.mutable or other.mutable) for other in slices):
+                raise ValueError(f"argument {key} overlaps a mutable argument")
+            slices.append(buffer)
+            data += _line(buffer.words())
+            if buffer.mutable:
+                mutable.append((buffer, inner))
+        elif form == "mut":
+            if any(value is other for other in written):
+                raise ValueError(f"argument {key} overlaps a mutable argument")
+            written.append(value)
+            words += words_of(value, inner, records)
+            mutable.append((value, inner))
+        else:
+            words += words_of(value, kind, records)
+    room = 65536 + 22 * sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
+    guard = options.pop("panic", None)
+    raw = execute(program, words, timeout, panic=guard if words[1:] == ["0"] else None,
+                  data=data, room=room, **options)
+    lines = raw.split(b"\n")
+    if len(lines) != len(mutable) + 2 or lines[-1]:
+        raise ProtocolError("expected a result line and a line for each mutable argument")
+    answer = None if result == "()" else decode(lines[0] + b"\n", result, records)
+    replies = []
+    for (target, inner), line in zip(mutable, lines[1:]):
+        found = line.split(b" ") if line else []
+        if isinstance(target, Slice):
+            if len(found) * SIZES[inner] != target.length:
+                raise ProtocolError("a buffer came back with another length")
+            replies.append([value_of(word, inner) for word in found])
+        else:
+            replies.append(decode(line + b"\n", inner, records))
+    for (target, inner), reply in zip(mutable, replies):
+        if isinstance(target, Slice):
+            target.write(reply)
+        else:
+            for field, _ in records[inner][1]:
+                setattr(target, field, getattr(reply, field))
+    return answer
 
 
 def binding(module, program, name, params, result, timeout, records, *, rattle=True, panic=None):
@@ -201,11 +334,8 @@ def binding(module, program, name, params, result, timeout, records, *, rattle=T
 
     def invoke(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
-        words = [name]
-        for key, kind in params:
-            words += words_of(bound.arguments[key], kind, records)
-        guard = panic if words[1:] == ["0"] else None
-        return decode(execute(program, words, timeout, rattle=rattle, panic=guard), result, records)
+        return call(program, name, params, result, timeout, records,
+                    [bound.arguments[key] for key, _ in params], rattle=rattle, panic=panic)
 
     invoke.__name__ = invoke.__qualname__ = name
     invoke.__module__ = module

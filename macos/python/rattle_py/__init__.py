@@ -104,6 +104,22 @@ def _exports(source):
         return value
 
     def parameter():
+        if tokens[i:i+1] == ["&"]:
+            take()
+            mutable = tokens[i:i+1] == ["mut"]
+            if mutable:
+                take()
+            if tokens[i:i+1] == ["["]:
+                take()
+                kind = scalar()
+                take("]")
+                if kind == "char":
+                    raise SignatureError("a buffer of char has no Python format")
+                return ("mutslice:" if mutable else "slice:") + kind
+            value = take()
+            if not mutable or value not in records:
+                raise SignatureError("a reference is a slice, or `&mut` of a record")
+            return "mut:" + value
         if tokens[i:i+1] != ["Option"]:
             return named()
         take()
@@ -166,8 +182,10 @@ def _exports(source):
                     break
                 take(",")
             take(")")
-            take("->")
-            result = named()
+            result = "()"
+            if tokens[i:i+1] == ["->"]:
+                take()
+                result = named()
             take("{")
             nesting.append("}")
             exports[name] = (list(params.items()), result)
@@ -237,15 +255,41 @@ def _entrypoint(api):
     def typed(kind):
         return f"bindings::{kind}" if kind in records else kind
 
+    def parsed(kind, word):
+        """An expression for one element from the string `word`."""
+        if kind == "bool":
+            return f'{word} == "true"'
+        if kind in ("f32", "f64"):
+            return f"{kind}::from_bits({word}.parse::<u{kind[1:]}>().unwrap())"
+        return f"{word}.parse::<{kind}>().unwrap()"
+
     def width(kind):
         return len(records[kind]) if kind in records else 1
 
     for name, (params, result) in api["functions"].items():
         lines.append('        "' + name + '" => {')
         lines.append("            let mut at: usize = 2;")
-        args = []
+        args, back = [], []
+        if any("slice:" in kind for _, kind in params):
+            lines.extend(["            let mut given = String::new();",
+                          "            std::io::Read::read_to_string(&mut std::io::stdin(), &mut given).unwrap();",
+                          "            let mut rows = given.lines();"])
         for i, (_, kind) in enumerate(params):
-            if kind.startswith("opt:"):
+            form, _, element = kind.partition(":")
+            if form in ("slice", "mutslice"):
+                lines.extend([f"            let mut arg{i}: Vec<{element}> = Vec::new();",
+                              "            for item in rows.next().unwrap().split_whitespace() {",
+                              f"                arg{i}.push({parsed(element, 'item')});",
+                              "            }"])
+                args.append(f"&mut arg{i}[..]" if form == "mutslice" else f"&arg{i}[..]")
+                if form == "mutslice":
+                    back.append((i, element, True))
+            elif form == "mut":
+                lines.extend([f"            let mut arg{i}: {typed(element)} = {read(element, 'at')};",
+                              f"            at += {width(element)};"])
+                args.append(f"&mut arg{i}")
+                back.append((i, element, False))
+            elif kind.startswith("opt:"):
                 inner = kind[4:]
                 lines.extend([
                     f"            let held{i}: Option<{typed(inner)}> = if word(at).as_str() == \"1\" {{",
@@ -261,9 +305,28 @@ def _entrypoint(api):
                 lines.extend([f"            let arg{i}: {typed(kind)} = {read(kind, 'at')};",
                               f"            at += {width(kind)};"])
                 args.append(f"arg{i}")
-        lines.append(f"            let value: {typed(result)} = bindings::{name}({', '.join(args)});")
-        parts = [shown(one, f"value.{key}") for key, one in records[result]] if result in records else [shown(result, "value")]
-        lines.extend([f'            println!("{" ".join(["{}"] * len(parts))}", {", ".join(parts)});', "        },"])
+        lines.append(f"            {'' if result == '()' else f'let value: {typed(result)} = '}bindings::{name}({', '.join(args)});")
+
+        def show(kind, value):
+            parts = [shown(one, f"{value}.{key}") for key, one in records[kind]] if kind in records else [shown(kind, value)]
+            lines.append(f'            println!("{" ".join(["{}"] * len(parts))}", {", ".join(parts)});')
+
+        if result == "()":
+            lines.append('            println!("()");')
+        else:
+            show(result, "value")
+        for i, element, is_slice in back:
+            if is_slice:
+                lines.extend([f"            for (index, item) in arg{i}.iter().enumerate() {{",
+                              "                if index > 0 {",
+                              '                    print!(" ");',
+                              "                }",
+                              f'                print!("{{}}", {shown(element, "(*item)")});',
+                              "            }",
+                              '            println!("");'])
+            else:
+                show(element, f"arg{i}")
+        lines.append("        },")
     lines.extend(["        _ => return 64,", "    }", "    0", "}", ""])
     return "\n".join(lines)
 

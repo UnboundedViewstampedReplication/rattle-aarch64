@@ -157,8 +157,26 @@ that lays a record out otherwise is refused when it is loaded.
 RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_families.py
 ```
 
-Nested records, record arrays and `&mut` parameters aren't in this mode's
-signatures.
+Nested records and record arrays aren't in this mode's signatures.
+
+### Buffers and output records
+
+| Rattle parameter | Python argument |
+| --- | --- |
+| `&[T]` | a contiguous one-dimensional buffer of exactly `T`, such as `array.array`, a ctypes array or a `memoryview` |
+| `&mut [T]` | the same, writable; its elements are replaced in place |
+| `&mut S` for a record `S` | the module's `S` object; its fields are replaced in place |
+
+A function may return nothing. Before the program starts, the bridge refuses
+another element format or size, a read-only destination, a misaligned or
+strided buffer, more than one dimension, and a mutable argument that shares
+memory with another one. This is not shared memory: the elements are copied to
+the program and back, at most 1,048,576 a buffer, and are written only after a
+call that succeeded with a complete reply.
+
+```sh
+RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_buffers.py
+```
 
 The child must print exactly one result line. The bridge caps combined
 output at 64 KiB. Invalid output raises `ProtocolError`. A timeout stops the
