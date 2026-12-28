@@ -97,3 +97,20 @@ limits. Each median uses 21 process launches, including startup and output.
 Rattle took about 8.85 times as long as Rust in this run. The baseline
 compiler prioritizes a small bootstrap. This result measures one sieve
 under load and says nothing about optimized performance.
+
+## A multi-crate assembler
+
+```sh
+python3 -B macos/bench/assembler.py --kit PREFIX
+```
+
+[assembler.py](assembler.py) builds the ARM64 runtime generator, six crates with its assembler
+among them, with the baseline and Quick generators, runs both and requires the 475 files that
+they write to be the same, byte for byte. A changed system call number in the runtime has to
+change them. It reports build time, code and file size, run time and the compiler's digest
+([assembler-m2.txt](assembler-m2.txt)). It needs `rattle-host`, and builds
+[the native linker](../native/build.sh) into a temporary folder.
+
+On an M2 Max with macOS 27.3, Quick wrote less than half the baseline's code and half its file,
+with about the same build time. The machine was loaded (about 120 to 145), so the times show
+little. It profiles this one program and says nothing about the compiler's own build.
