@@ -27,6 +27,7 @@ order as part of its processor. No theorem about a file uses what is here, so ea
 | `second_needs`, `first_inherits`, `old_rule_borrows` | `PairStore.antt` | after a load into x1 and `stp x1, x3`, a reload of the second slot (offset 8) gives the next access no dependency on that load, and a reload of offset 0 does. Byte `k` of the 16 takes the dependencies of the first register if `k < 8`, of the second if not; the model's run of the words shows x1 at offset 0 and x3 at offset 8. `old_rule_borrows`: one dependency for the pair makes offset 8 rest on the load too. Only these four instructions: no general rule for a program with a pair store is here |
 | `OneThreadServed` | [`../served/specs/Served.antt`](../served/specs/Served.antt) | for one thread, the memory that the model of Linux runs on has a run with the same loads and final bytes as each execution that Arm allows. It does not speak of accesses wider than a byte, of the instructions of a file, or of the steps of the model of Linux |
 | `handed_down`, `no_circle`, `no_cycle_of_starts` | `Generations.antt` | root, child, grandchild, the child touching no memory. A word the root stored before its start is not older for the grandchild's load; no load of the root before its start reads what the grandchild stored; two threads don't start one another. Assumed of macOS: `Kept` with the start edges, among them that a start comes after the start of the thread that makes it. `fresh_kept`, `fresh_allowed`: the premises hold together. `direct_only_keeps`, `stale_load`, `stale_allowed`: with the order over direct children only, Arm allows that the grandchild reads the old word; `generations_refuse_it`: the premise refuses it. Events only: no instructions of a file, no kernel |
+| `then_`, `no_loop`, `premise_forbids`, `loop_allowed` | `Dependency.antt` | a store after a load of the same thread that decided a branch, an address or a size, with a mapping call between: it is ordered after the load by a `dmb ish` between them, or by a premise that it keeps the dependency through the call. Then no thread that reads the store with an acquire and stores again gives the load its value. With neither, Arm allows that cycle (`loop_allowed`, the barrier skipped). Events only: no instructions of a file |
 
 ## The barrier schedules
 
@@ -48,6 +49,14 @@ before (`Before`) and what a start word needs under the start's request. Assumed
 calls, as before: that a start, a new mapping and an unmapping act on memory as such a store, and
 that the other thread's first load acquires. The schedules are hand-made executions, one per
 missing barrier, not every execution of the words, and no `Follows` ties them to a program.
+
+## What the mapping call is assumed to do
+
+In `Dependency.antt`, of the system and not proved: the call is one store that stands for what it does
+to memory; a later store of the thread keeps the dependency of a load that decided whether the call is
+made, its address or its size (Arm's rules don't see the kernel's instructions), unless a `dmb ish`
+holds it; and a new page reads zero as if each byte had been stored after every earlier store
+(`Closed.antt`), of which these theorems use nothing: loads of the new page are not covered.
 
 ## What `strong_runs` assumes
 
