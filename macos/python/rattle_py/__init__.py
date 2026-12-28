@@ -89,11 +89,51 @@ def _exports(source):
         i += 1
         return tokens[i - 1]
 
+    records = {}
+
     def scalar():
         value = take()
         if value not in TYPES:
             raise SignatureError(f"unsupported type {value!r}")
         return value
+
+    def named():
+        value = take()
+        if value not in TYPES and value not in records:
+            raise SignatureError(f"unsupported type {value!r}")
+        return value
+
+    def parameter():
+        if tokens[i:i+1] != ["Option"]:
+            return named()
+        take()
+        take("<")
+        take("&")
+        kind = "opt:" + named()
+        take(">")
+        return kind
+
+    def record():
+        """`pub struct NAME { pub FIELD: SCALAR, ... }` after `#[repr(C)]`."""
+        name = _identifier(take())
+        if name in records or name in TYPES:
+            raise SignatureError(f"duplicate record {name}")
+        take("{")
+        fields = []
+        while tokens[i:i+1] != ["}"]:
+            take("pub")
+            key = _identifier(take())
+            if key in dict(fields):
+                raise SignatureError(f"duplicate field {key}")
+            take(":")
+            fields.append([key, scalar()])
+            if tokens[i:i+1] != [","]:
+                break
+            take(",")
+        take("}")
+        if not fields:
+            raise SignatureError(f"record {name} has no fields")
+        records[name] = fields
 
     nesting = []
     end = {"(": ")", "[": "]", "{": "}"}
@@ -104,6 +144,11 @@ def _exports(source):
         elif word in end.values():
             if not nesting or nesting.pop() != word:
                 raise SignatureError("unbalanced delimiters")
+        elif not nesting and word == "pub" and tokens[i:i+1] == ["struct"]:
+            if tokens[max(0, i-8):i-1] != ["#", "[", "repr", "(", "C", ")", "]"] and "repr" not in tokens[max(0, i-20):i-1]:
+                raise SignatureError("a public struct needs #[repr(C)]")
+            take("struct")
+            record()
         elif not nesting and word == "pub":
             take("fn")
             name = _identifier(take())
@@ -116,19 +161,21 @@ def _exports(source):
                 if key in params:
                     raise SignatureError(f"duplicate argument {key}")
                 take(":")
-                params[key] = scalar()
+                params[key] = parameter()
                 if tokens[i:i+1] != [","]:
                     break
                 take(",")
             take(")")
             take("->")
-            result = scalar()
+            result = named()
             take("{")
             nesting.append("}")
             exports[name] = (list(params.items()), result)
     if nesting or not exports:
         raise SignatureError("expected complete top-level pub fn definitions")
-    return exports
+    if set(records) & set(exports):
+        raise SignatureError("a record and a function share a name")
+    return exports, records
 
 
 def _read(source, *, llvm=False):
@@ -139,29 +186,84 @@ def _read(source, *, llvm=False):
     raw = path.read_bytes()
     if llvm and (len(raw) > 32768 or not raw.isascii()):
         raise SignatureError("LLVM mode accepts at most 32 KiB of ASCII source")
-    functions = _exports(raw.decode("utf-8"))
+    functions, records = _exports(raw.decode("utf-8"))
     if llvm:
+        if records:
+            raise SignatureError("LLVM mode supports only public u32 functions")
         digest = hashlib.sha256(b"rattle-py:llvm-u32-v1\0" + raw).hexdigest()
         return path, raw, {"functions": functions, "id": digest, "backend": "llvm-u32"}
     digest = hashlib.sha256(b"rattle-py:scalar-v1\0" + raw).hexdigest()
-    return path, raw, {"functions": functions, "id": digest}
+    api = {"functions": functions, "id": digest}
+    if records:
+        api["records"] = records
+    return path, raw, api
 
 
 def _entrypoint(api):
-    lines = ["#![dialect(Rust)]", "mod bindings;", "fn main() -> u8 {",
-             "    let command = std::env::args().nth(1).unwrap();",
+    """The wrapper's `main`: words from the command line, one result line."""
+    records = api.get("records", {})
+    lines = ["#![dialect(Rust)]", "mod bindings;", "fn word(at: usize) -> String {",
+             "    std::env::args().nth(at).unwrap()", "}", "fn main() -> u8 {",
+             "    let command = word(1);",
              "    match command.as_str() {",
-             '        "--rattle-api" => { println!("' + api["id"] + '"); },']
+             '        "--rattle-api" => {', f'            println!("{api["id"]}");']
+    for name, fields in records.items():
+        path = f"bindings::{name}"
+        values = [f"std::mem::size_of::<{path}>()", f"std::mem::align_of::<{path}>()",
+                  *(f"std::mem::offset_of!({path}, {key})" for key, _ in fields)]
+        lines.append(f'            println!("{name}{" {}" * len(values)}", {", ".join(values)});')
+    lines.append("        },")
+
+    def read(kind, at):
+        """An expression for the value whose first word is at `at`."""
+        if kind in records:
+            fields = ", ".join(f"{key}: {read(one, f'{at} + {n}')}" for n, (key, one) in enumerate(records[kind]))
+            return f"bindings::{kind} {{ {fields} }}"
+        if kind == "bool":
+            return f'word({at}).as_str() == "true"'
+        if kind == "char":
+            return f"char::from_u32(word({at}).parse::<u32>().unwrap()).unwrap()"
+        if kind == "f32":
+            return f"f32::from_bits(word({at}).parse::<u32>().unwrap())"
+        if kind == "f64":
+            return f"f64::from_bits(word({at}).parse::<u64>().unwrap())"
+        return f"word({at}).parse::<{kind}>().unwrap()"
+
+    def shown(kind, value):
+        if kind in ("f32", "f64"):
+            return f"{value}.to_bits()"
+        return f"{value} as u32" if kind == "char" else value
+
+    def typed(kind):
+        return f"bindings::{kind}" if kind in records else kind
+
+    def width(kind):
+        return len(records[kind]) if kind in records else 1
+
     for name, (params, result) in api["functions"].items():
         lines.append('        "' + name + '" => {')
+        lines.append("            let mut at: usize = 2;")
         args = []
         for i, (_, kind) in enumerate(params):
-            expr = f"std::env::args().nth({i + 2}).unwrap()"
-            expr += '.as_str() == "true"' if kind == "bool" else f".parse::<{kind}>().unwrap()"
-            lines.append(f"            let arg{i}: {kind} = {expr};")
-            args.append(f"arg{i}")
-        lines.extend([f"            let value: {result} = bindings::{name}({', '.join(args)});",
-                      '            println!("{value}");', "        },"])
+            if kind.startswith("opt:"):
+                inner = kind[4:]
+                lines.extend([
+                    f"            let held{i}: Option<{typed(inner)}> = if word(at).as_str() == \"1\" {{",
+                    f"                let value = {read(inner, 'at + 1')};",
+                    f"                at += {1 + width(inner)};",
+                    "                Some(value)",
+                    "            } else {",
+                    "                at += 1;",
+                    "                None",
+                    "            };"])
+                args.append(f"held{i}.as_ref()")
+            else:
+                lines.extend([f"            let arg{i}: {typed(kind)} = {read(kind, 'at')};",
+                              f"            at += {width(kind)};"])
+                args.append(f"arg{i}")
+        lines.append(f"            let value: {typed(result)} = bindings::{name}({', '.join(args)});")
+        parts = [shown(one, f"value.{key}") for key, one in records[result]] if result in records else [shown(result, "value")]
+        lines.extend([f'            println!("{" ".join(["{}"] * len(parts))}", {", ".join(parts)});', "        },"])
     lines.extend(["        _ => return 64,", "    }", "    0", "}", ""])
     return "\n".join(lines)
 

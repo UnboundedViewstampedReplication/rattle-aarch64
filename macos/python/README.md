@@ -1,7 +1,8 @@
 # Call a Rattle module from Python
 
-The bridge runs one local executable per function call. Calls accept booleans
-and fixed-width integers. Python checks names, arity, argument types and ranges
+The bridge runs one local executable per function call. Calls accept booleans,
+fixed-width integers, floats, chars, `#[repr(C)]` records and optional
+references ([below](#floats-chars-records-and-optional-references)). Python checks names, arity, argument types and ranges
 before starting the child. Use trusted code. Process isolation lets Python
 survive a panic or a crash. It does not sandbox file access or other effects.
 
@@ -135,6 +136,29 @@ Annotations and `inspect.signature` use the Python types. The function's
 docstring shows the exact Rattle types. An incorrect type raises `TypeError`
 and an integer outside its range raises `OverflowError`. A boolean cannot
 stand in for an integer.
+
+### Floats, chars, records and optional references
+
+| Rattle | Python argument and result |
+| --- | --- |
+| `f32`, `f64` | `float`; an `int` is refused, and so is a finite value outside `f32` |
+| `char` | a `str` of one character that isn't a surrogate |
+| `#[repr(C)] pub struct` with public scalar fields | a dataclass of the same name that the module provides |
+| `Option<&T>` of a scalar or a record, as a parameter | `None` or a `T` |
+
+Every value is checked before the program starts. A float crosses as its bits,
+so it comes back exactly. A record is passed field by field, and only the
+module's own class is accepted, not another with the same fields. The program
+also reports each record's size, alignment and offsets; a prelinked program
+that lays a record out otherwise is refused when it is loaded.
+[families.rt](families.rt) has one of each, and this checks them:
+
+```sh
+RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_families.py
+```
+
+Nested records, record arrays and `&mut` parameters aren't in this mode's
+signatures.
 
 The child must print exactly one result line. The bridge caps combined
 output at 64 KiB. Invalid output raises `ProtocolError`. A timeout stops the
