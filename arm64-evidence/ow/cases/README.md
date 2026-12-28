@@ -100,8 +100,9 @@ OW_TIMEOUT=480 bash arm64-evidence/ow/guest/boot.sh "$out" "$kernel" > guest.txt
 diff -u <(grep -E '^(PASS|shard=)' native.txt) <(grep -E '^(PASS|shard=)' guest.txt)
 ```
 
-The two machine classes requested for OW26 remain open. There was no
-M5 or DGX Spark run. The kernel selected placement for each stack.
+There was no M5 or DGX Spark run. The kernel selected placement for each
+stack. [A Rattle program's own launches](../launch-stress/README.md) were
+stressed on a Mac and on ARM64 Linux.
 
 ## Hardware instruction model (OW21)
 
