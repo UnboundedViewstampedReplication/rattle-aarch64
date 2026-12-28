@@ -1,0 +1,192 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the contract of a helper with two `u8` inputs promises, read from the source's own syntax tree, as `Contract` does for
+-- the entry function. Here too a contract that uses anything else is refused, never skipped.
+
+from BoundImage.Contract use claim_with
+from BoundImage.Front use Program, program_in
+from Prim.Native.Nat use max, ℕ, ◌<◌, ◌≤◌
+from Rattle.syntax.specs.Ast use Ast, Sort
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Verified use IsVerified
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use linux_loader
+from RattleMachineTests.Build use usual_limits
+from RattleReference.Names.Bindings use the_one
+from RattleReference.Names.Items use Item, Items, Parameter, a_function, item, own_arguments, values
+from RattleReference.Names.Queries use result_of
+from RattleReference.Names.Scopes use item_of, lookup_here
+from RattleReference.Prelude use
+    List, Option, Result, Text, [], any, are_distinct, expect, false, get_or, invalid, is_empty, list_of, map,
+    none, not, pure, require, same_text, some, spells, text, true, without_last, ◌&&◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Prelude.Actions use accepted
+from RattleReference.Program.Crates use compile_crate
+from RattleReference.Program.Linking use no_crates
+from RattleReference.Types use Ty, leaf, of_scalar, same
+from native.Bool use eqb
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+-- ## Clauses
+
+-- A number that may depend on the two inputs and on what the helper returns.
+pub data Number : Type 0 where
+  first_input second_input result : Number
+  greater : Number → Number → Number
+
+pub data Clause : Type 0 where
+  equal at_most : Number → Number → Clause
+
+abbrev pub value_at : (a b returned : ℕ) → Number → ℕ
+value_at a _ _ first_input = a
+value_at _ b _ second_input = b
+value_at _ _ n result = n
+value_at a b n (greater x y) = max (value_at a b n x) (value_at a b n y)
+
+abbrev pub Holds : Clause → (a b returned : ℕ) → Type 0
+Holds (equal x y) a b n = value_at a b n x ≡ value_at a b n y
+Holds (at_most x y) a b n = value_at a b n x ≤ value_at a b n y
+
+-- ## Reading them
+
+pub data Word : Type 0 where
+  an_atom : Number → Word
+  the_max is_equal is_at_most unknown : Word
+
+-- `a` and `b` are the names that the source gives to the two inputs.
+abbrev word_of : (a b : Text) → Text → Word
+word_of a b word =
+    cond (spells "result" word) (an_atom result)
+      (cond (spells "max" word) the_max
+        (cond (same_text a word) (an_atom first_input)
+          (cond (same_text b word) (an_atom second_input)
+            (cond (same_text [ 226, 137, 161 ] word) is_equal  -- ≡
+              (cond (same_text [ 226, 137, 164 ] word) is_at_most unknown)))))  -- ≤
+
+-- Words end at a space or at the end of a line, as they do in AnTT.
+abbrev split : Text → List Text
+split [] = [ [] ]
+split (c ∷ rest) =
+    let later = split rest in
+    cond (c == 32 || c == 10) ([] ∷ later)
+      (elim later [ [] ↦ [ [ c ] ] | word ∷ others ↦ (c ∷ word) ∷ others ])
+
+abbrev words : (a b : Text) → List Text → List Word
+words _ _ [] = []
+words a b ([] ∷ rest) = words a b rest
+words a b ((c ∷ word) ∷ rest) = word_of a b (c ∷ word) ∷ words a b rest
+
+abbrev last_side : ((right : Number) → Clause) → List Word → Option Clause
+last_side relation [ an_atom x ] = some (relation x)
+last_side relation [ the_max, an_atom x, an_atom y ] = some (relation (greater x y))
+last_side _ _ = none
+
+abbrev after_side : (left : Number) → List Word → Option Clause
+after_side left (is_equal ∷ rest) = last_side (equal left) rest
+after_side left (is_at_most ∷ rest) = last_side (at_most left) rest
+after_side _ _ = none
+
+abbrev clause_from : List Word → Option Clause
+clause_from (an_atom x ∷ rest) = after_side x rest
+clause_from (the_max ∷ an_atom x ∷ an_atom y ∷ rest) = after_side (greater x y) rest
+clause_from _ = none
+
+-- The syntax tree keeps the braces around a clause.
+abbrev pub read_clause : (a b : Text) → Text → Option Clause
+read_clause _ _ [] = none
+read_clause a b (c ∷ rest) = cond (c == 123) (clause_from (words a b (split (without_last rest)))) none
+
+-- ## The helper in the source
+
+pub record Helper : Type 0 where
+  pub id : Mir.FunctionId
+  pub ensures : Clause
+
+abbrev name_of : Parameter → Result Text
+name_of it = elim it.pattern [
+  | Ast.path_pattern (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) ↦ pure name
+  | Ast.binding false _ name ↦ pure name
+  | _ ↦ invalid "an input without a plain name"
+]
+
+abbrev u8 : Ty
+u8 = leaf (of_scalar (Mir.int Mir.u8))
+
+abbrev promised_by : (a b : Text) → List (Ast Sort.clause) → Result Clause
+promised_by a b [ Ast.contract_clause keyword false none written ] = do
+  require (spells "ensures" keyword) "only `ensures` is understood on the helper"
+  expect "a clause that isn't understood" (read_clause a b written)
+promised_by _ _ _ = invalid "only one plain `ensures` is understood"
+
+abbrev read_helper : Items → Item → Result Helper
+read_helper items it = do
+  require (not (any (λ mark. not (spells "total" mark.0)) it.attributes) && not (is_empty it.attributes))
+      "the helper's one mark must be `#[total]`"
+  clauses ← elim it.syntax [
+    | Ast.function_item _ _ _ _ _ _ clauses _ ↦ pure (list_of clauses)
+    | _ ↦ invalid "the helper isn't a function"
+  ]
+  elim it.kind [
+    | a_function f ↦ elim f.parameters [
+      | [ one, two ] ↦ do
+        a ← name_of one
+        b ← name_of two
+        require (are_distinct same_text (a ∷ b ∷ map text [ "result", "max" ])) "an input with the name of something else"
+        require
+            (same one.type u8 && same two.type u8 && same (result_of it f) u8 && is_empty (own_arguments it)
+              && not it.is_unsafe)
+            "the helper isn't a fn(u8, u8) -> u8"
+        ensures ← promised_by a b clauses
+        pure (record { id = it.id; ensures = ensures })
+      | _ ↦ invalid "the helper hasn't two inputs"
+    ]
+    | _ ↦ invalid "the helper isn't a function"
+  ]
+
+-- As `Front.program_in` finds the entry function, for a helper of this name at the top of the source.
+abbrev pub helper_in : (source name : Text) → Result Helper
+helper_in source name = do
+  core ← compile_crate (no_crates usual_limits (record { search_depth = 32; max_macro_depth = 128 }))
+      (record { name = text "core"; dependencies = []; files = [ ([], []) ] })
+  own ← compile_crate core (record { name = text "main"; dependencies = []; files = [ ([], source) ] })
+  let root = item own.items (get_or own.items.roots 0 0)
+  found ← the_one (lookup_here own.items root values name)
+  read_helper own.items (item_of own.items found)
+
+-- ## Every call
+
+-- `larger(a, b)` as the whole body of the entry function, which returns what the helper returns.
+abbrev caller : (helper : Mir.FunctionId) (a b : ℕ) → Mir.Function
+caller helper a b =
+    let byte = Mir.int Mir.u8 in
+    record {
+      generics = record { parameter_count = 0; terms = [ Mir.type_term byte ] };
+      parameters = [];
+      result = byte;
+      variables = [ byte ];
+      body = Mir.seq (Mir.call 0 (Mir.function helper []) [ Mir.constant byte a, Mir.constant byte b ])
+          (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip);
+    }
+
+-- The program of the source, but its entry function only calls this helper with `a` and `b`.
+abbrev pub calling : Program → Helper → (a b : ℕ) → CrateCode
+calling program helper a b = record program.code {
+  functions = map
+      (λ (it : ℕ × Mir.Function). cond (eqb it.0 program.entry) (it.0, caller helper.id a b) it)
+      program.code.functions;
+}
+
+-- The checker reads the program and the helper's contract from these very bytes, and the helper keeps that contract whatever
+-- it is called with. For each of the 65,536 pairs this is the guarantee that a certificate has for its one call, but for the
+-- image: the program is well typed, asks nothing of the system, never panics, ends, and returns a number that meets the
+-- helper's own clause.
+pub record IsKept (source entry name : Text) : Type 0 where
+  pub program : Program
+  pub is_program : program_in source entry tt ≡ accepted (program, tt)
+  pub helper : Helper
+  pub is_helper : helper_in source name tt ≡ accepted (helper, tt)
+  pub keeps : (a b : ℕ) → a < 256 → b < 256
+      → IsVerified x86_64 usual_limits linux_calls linux_loader [ calling program helper a b ] program.entry
+          (λ _. claim_with (Holds helper.ensures a b) false true)

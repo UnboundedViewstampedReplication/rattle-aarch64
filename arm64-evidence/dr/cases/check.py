@@ -33,13 +33,13 @@ is_in_table = refl
 """
 
 
-def project(root, folder, case, status):
-    """The project `contract` with this case's data instead of its own."""
+def project(root, folder, case, status, here):
+    """The project `contract` with the data of the case in the folder `here` instead of its own."""
     src = root / folder / "src"
     src.mkdir(parents=True)
     shutil.copy(root / "contract/antt-project.json", root / folder)
     shutil.copy(root / "contract/src/Reads.antt", src)
-    for path in [*CONTRACT.glob("theory/*.antt"), HERE / "Exits.antt", *(HERE / case / f"{module}.antt" for module in DATA)]:
+    for path in [*CONTRACT.glob("theory/*.antt"), HERE / "Exits.antt", *(here / case / f"{module}.antt" for module in DATA)]:
         shutil.copy(path, src)
     (src / "Row.antt").write_text(ROW.format(status))
     (src / "Lib.antt").write_text("".join(f"pub mod {path.stem}\n" for path in sorted(src.glob("*.antt"))))
@@ -56,9 +56,9 @@ def check(antt, root, folder, module, env, jobs):
     return int(found[1])
 
 
-def certified(antt, tree, env, jobs, case, status, digest):
+def certified(antt, tree, env, jobs, case, status, digest, here=HERE):
     root = tree / "rattle"
-    src = project(root, f"case-{case}", case, status)
+    src = project(root, f"case-{case}", case, status, here)
     counts = [check(antt, root, f"case-{case}", module, env, jobs) for module in ["Certificate", "Exits", "Row"]]
     image = tree / f"image-{case}"
     subprocess.run([sys.executable, "-I", HERE.parents[1] / "loop/literal.py", "write", src / "Pieces.antt", image], check=True)
@@ -67,19 +67,19 @@ def certified(antt, tree, env, jobs, case, status, digest):
     return f"PASS {case}: certified, status {status}, {'+'.join(map(str, counts))} declarations"
 
 
-def remade(antt, tree, env, case, status):
+def remade(antt, tree, env, case, status, here=HERE):
     folder = f"again-{case}"
-    src = project(tree / "rattle", folder, case, status)
+    src = project(tree / "rattle", folder, case, status, here)
     for module in DATA:
         (src / f"{module}.antt").unlink()
-    run = subprocess.run(["bash", CONTRACT / "make.sh", tree, folder, HERE / case / f"{case}.rt", "main", tree / folder],
+    run = subprocess.run(["bash", CONTRACT / "make.sh", tree, folder, here / case / f"{case}.rt", "main", tree / folder],
                          env=dict(env, JOBS="2"), capture_output=True, text=True)
     if run.returncode:
         raise SystemExit(f"{case}: cannot be made again\n{run.stdout}{run.stderr}")
     if (tree / folder / "file").read_bytes() != (tree / f"image-{case}").read_bytes():
         raise SystemExit(f"{case}: another image when made again")
     for module in DATA:
-        if (src / f"{module}.antt").read_bytes() != (HERE / case / f"{module}.antt").read_bytes():
+        if (src / f"{module}.antt").read_bytes() != (here / case / f"{module}.antt").read_bytes():
             raise SystemExit(f"{case}: another {module} when made again")
     return f"PASS {case}: the program, the hints and the image are the same when they are made again"
 
