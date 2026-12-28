@@ -129,8 +129,8 @@ another run gives other digests, except for the proved programs.
   program as [optimizer](../optimizer/README.md) does.
 * The proved program sits on a `core` with an empty prelude, as in the prover's
   own tests, so no verdict here covers the standard library.
-* The inputs are finite. Traps, panics, `--image` with foreign code, `--watch`
-  and other amounts of fuel are not part of this check.
+* The inputs are finite. Traps, panics, `--image` with foreign code and other
+  amounts of fuel are not part of this check. `--watch` has [its own](SESSIONS.md).
 * A command that is refused for its options leaves a file that was already at
   its output path as it was. The check only shows that it adds none.
 * `verdict --mir` accepts every level and option of a verdict, and always writes

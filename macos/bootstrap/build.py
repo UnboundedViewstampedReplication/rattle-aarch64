@@ -121,6 +121,11 @@ def require_mac():
         raise ValueError("the native bootstrap requires Apple Silicon")
 
 
+def on_linux():
+    """Whether the compiler's executable runs here as it is. The prefix then has a Linux compiler."""
+    return (platform.system(), platform.machine()) == ("Linux", "aarch64")
+
+
 def publish(artifact, output):
     try:
         os.link(artifact, output)
@@ -146,7 +151,11 @@ def describe(writer, files):
 
 def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None,
           jobs=1):
-    require_mac()
+    linux = on_linux()
+    if not linux:
+        require_mac()
+    elif emit_asm or apple_link:
+        raise ValueError("Mac output requires Apple Silicon")
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
     if source.suffix not in (".rt", ".crates"):
@@ -167,10 +176,11 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         # The kit's own linker takes the compiler's executable, so no Apple tool runs.
         linker = prefix / "bin/rattle-native"
         # Kits up to 0.3.2 have a linker that only takes source.
-        native = not (emit_asm or apple_link) and linker.is_file() and b"--image" in linker.read_bytes()
-        if native:
+        native = (not (linux or emit_asm or apple_link) and linker.is_file()
+                  and b"--image" in linker.read_bytes())
+        if linux or native:
             image = work / "image.elf"
-        compile_project(compiler, library, source, work, image, linux=native, cache=cache,
+        compile_project(compiler, library, source, work, image, linux=linux or native, cache=cache,
                         jobs=jobs)
         if record:
             files = {"compiler": compiler, "image": image}
@@ -179,9 +189,11 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
                 files["source/" + name] = source.parent / root
             if native:
                 files["linker"] = linker
-            writer = "rattle-native" if native else "none" if emit_asm else "apple"
+            writer = "rattle-native" if native else "none" if linux or emit_asm else "apple"
             entry = describe(writer, files)
-        if emit_asm:
+        if linux:
+            artifact = image
+        elif emit_asm:
             cross.check_image(image)
             artifact = image
         else:

@@ -19,7 +19,9 @@ With a local Linux ARM64 Docker image containing this checkout's compiler,
 replace `--native "$PREFIX"` with `--image MY_IMAGE`. For a compiler on a
 different machine, use [cross.py](../README.md) to prepare assembly and run
 `python3 "$tool" build program.s`. A native build can take `--cache DIR` outside
-the project. `load ./program` accepts a trusted executable directly.
+the project. `load ./program` accepts a trusted executable directly. On ARM64
+Linux, `--native` takes a prefix whose `bin/rattle-bootstrap` is a Linux compiler
+and runs the programs as that compiler writes them.
 
 Open a second terminal in the checkout root.
 

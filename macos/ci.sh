@@ -50,6 +50,7 @@ for script in \
     macos/hosted/test_generations.py \
     macos/hosted/test_mixed.py \
     macos/hosted/test_modes.py \
+    macos/hosted/test_sessions.py \
     macos/faults/test_faults.py \
     macos/smoke/test_smoke.py \
     macos/features/test_features.py \
