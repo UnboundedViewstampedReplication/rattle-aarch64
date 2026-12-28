@@ -89,8 +89,11 @@ Use tabs, no header or comments, and omit the sample's final note.
 | 8 to 10 | Final registers, memory and termination, `out`, `memout`, `end` |
 
 Rows can arrive in any order. Each ID must occur exactly once. Field
-contents must match byte for byte, including the input fields. If your
-model omits a case, report it as skipped. The comparator stops at the
+contents must match byte for byte, including the input fields. The comparator
+is strict: it exits nonzero unless all 35 IDs are present. If your model
+omits a case, keep the partial predictions, list the skipped IDs in the
+result report and include the comparator's rejection as evidence. Do not
+fill a skipped output with the archived answer. The comparator stops at the
 first discrepancy, so its partial count gives only the rows checked so far.
 
 ## Apple Silicon
