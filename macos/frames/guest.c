@@ -332,12 +332,14 @@ struct vector { u64 base, len; };
 struct poll { int fd; short events, revents; };
 struct name { uint16_t family; char path[14]; };
 struct inet { uint16_t family, port; uint32_t address; u64 zero; };
+struct event { uint32_t events, pad; u64 data; };
 static struct lock lock;
 static struct time moment[2];
 static struct vector vectors[2];
 static struct poll polled;
 static struct name name;
 static struct inet inet;
+static struct event event, events[4];
 static uint32_t length, word;
 static u64 mask, message[7];
 
@@ -388,6 +390,14 @@ static void connect_inet(void) {
     struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = inet.port,
                             .sin_addr.s_addr = inet.address};
     must("connect", connect(new_socket(AF_INET, SOCK_STREAM), (struct sockaddr *)&a, sizeof a));
+}
+/* An epoll set, which the layer has to know of, and one that waits for input at `fd`. */
+static int new_set(void) { return (int)must("make an epoll set", ask(20, 0, 0, 0, 0, 0, 0)); }
+static int new_watch(int fd) {
+    int set = new_set();
+    event = (struct event){1, 0, 5};
+    must("watch a socket", ask(21, (u64)set, 1, (u64)fd, PTR(&event), 0, 0));
+    return set;
 }
 static u64 new_memory(size_t size) { return (u64)must("map", ask(222, 0, size, 3, 0x22, ~0ull, 0)); }
 static int release(u64 at, size_t size) { return ask(215, at, size, 0, 0, 0, 0) == 0; }
@@ -602,6 +612,22 @@ static void sockets(void) {
     RUN("sendmsg", 211, "an IPv4 address", 7, 7, MESSAGE; listen_inet(SOCK_DGRAM); message[0] = PTR(&inet);
         message[1] = 16; X(0, new_socket(AF_INET, SOCK_DGRAM)); X(1, message););
     RUN("recvmsg", 212, "a pair", 7, 7, MESSAGE; X(0, new_pair(SOCK_STREAM, 7)[0]); X(1, message););
+    RUN("epoll_create1", 20, "closed on exec", FD, X(0, CLOEXEC););
+    RUN("epoll_create1", 20, "an unknown flag", -22, -22, X(0, 1););
+    RUN("epoll_ctl", 21, "add a socket", 0, 0, event = (struct event){1, 0, 5}; X(0, new_set()); X(1, 1);
+        X(2, new_pair(SOCK_STREAM, 0)[0]); X(3, &event););
+    RUN("epoll_ctl", 21, "add it again", -17, -17, int fd = new_pair(SOCK_STREAM, 0)[0]; X(0, new_watch(fd)); X(1, 1);
+        X(2, fd); X(3, &event););
+    RUN("epoll_ctl", 21, "change it", 0, 0, int fd = new_pair(SOCK_STREAM, 0)[0]; X(0, new_watch(fd)); X(1, 3);
+        X(2, fd); X(3, &event););
+    RUN("epoll_ctl", 21, "remove it", 0, 0, int fd = new_pair(SOCK_STREAM, 0)[0]; X(0, new_watch(fd)); X(1, 2);
+        X(2, fd););
+    RUN("epoll_ctl", 21, "a file", -1, -1, X(0, new_set()); X(1, 1); X(2, file); X(3, &event););
+    CHECK("epoll_pwait", 22, "a socket is ready", 1, 1, events[0].events == 1 && events[0].data == 5,
+          memset(events, 0, sizeof events); X(0, new_watch(new_pair(SOCK_STREAM, 7)[0])); X(1, events); X(2, 4););
+    RUN("epoll_pwait", 22, "a time passes", 0, 0, X(0, new_watch(new_pair(SOCK_STREAM, 0)[0])); X(1, events); X(2, 4);
+        X(3, 1););
+    RUN("epoll_pwait", 22, "a file", -22, -22, X(0, file); X(1, events); X(2, 4););
 }
 
 static void processes(void) {

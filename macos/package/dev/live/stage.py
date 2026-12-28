@@ -13,7 +13,7 @@ FILES = (
     "macos/trace/observe.h", "macos/validate.py", "macos/macho.py", "macos/cross.py",
     "macos/bootstrap/build.py", "macos/bootstrap/cache.py",
     *("rattle/compiler/backend/aarch64/macos/" + name for name in (
-        "gate.s", "link.sh", "shim.c", "linux-error.h", "fs.h", "io.h", "signals.h",
+        "gate.s", "link.sh", "shim.c", "linux-error.h", "fs.h", "epoll.h", "io.h", "signals.h",
         "net.h", "process.h")),
 )
 

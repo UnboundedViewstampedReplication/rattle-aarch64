@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -51,6 +53,22 @@ class ArchiveTests(unittest.TestCase):
         for name in ("notices/../LICENSE", "notices/rattle/a/../../NOTICE",
                      "bin/extra", "notices/antt/a.py", "/etc/passwd"):
             self.assertFalse(install.permitted(name))
+
+    def test_runtime_sources(self):
+        # Every file that a program's build of the runtime reads. Libraries have two more.
+        folder = pack.REPO / install.RUNTIME
+        found, waiting = {"gate.s", "link.sh"}, ["shim.c"]
+        while waiting:
+            name = waiting.pop()
+            if name not in found | {"contain.h", "library.h"}:
+                found.add(name)
+                waiting += re.findall('(?m)^#include "(.*)"$', (folder / name).read_text())
+        for files in install.SUPPORT, runpy.run_path(str(pack.HERE / "dev/live/stage.py"))["FILES"]:
+            self.assertEqual({Path(f).name for f in files if f.startswith(install.RUNTIME)}, found)
+        # What a published package can lack must still be known to the installer.
+        self.assertFalse(install.OPTIONAL & install.REQUIRED)
+        self.assertLessEqual(install.OPTIONAL, {"libexec/" + name for name in install.SUPPORT})
+        self.assertTrue(all(map(install.permitted, install.OPTIONAL)))
 
     def test_no_links_duplicates_or_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:

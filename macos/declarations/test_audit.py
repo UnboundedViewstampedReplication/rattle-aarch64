@@ -70,7 +70,7 @@ class Case(unittest.TestCase):
 class Table(Case):
     def test_rows(self):
         rows = audit.read()
-        self.assertEqual(sum(r.kind == "call" for r in rows), 90)
+        self.assertEqual(sum(r.kind == "call" for r in rows), 93)
         lines = audit.TABLE.read_text().splitlines()
         for wrong in ([*lines, lines[1]], [*lines, "constant\tEPERM\t1"], ["kind\tname", *lines[1:]],
                       [*lines, "number\tX\t1\t-\t-"], [*lines, "constant\tX\t1\tno\t-"]):

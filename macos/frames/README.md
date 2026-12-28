@@ -17,7 +17,7 @@ compiler.
 
 ## What is measured
 
-[guest.c](guest.c) has 159 cases for 86 of the 88 call numbers that the layer
+[guest.c](guest.c) has 169 cases for 89 of the 91 call numbers that the layer
 answers, with errors among them. It enters the gate through the stub that
 compiled programs have ([probe.s](probe.s)). Each case runs eight times on the
 main thread and eight times on a thread that the layer starts. A round and the
@@ -39,33 +39,38 @@ flag and a count.
 ## Results
 
 [results.tsv](results.tsv) has every case, from an M2 Max with macOS 27.3 on
-2026-12-27.
+2026-12-28.
 
-* **Registers and stack arguments:** all kept in all 159 cases, and nothing
+* **Registers and stack arguments:** all kept in all 169 cases, and nothing
   written below the program's `sp`. The C functions kept what the calling
   convention asks of them.
-* **One difference:** a new thread starts with its parent's integer registers
-  and flags, but not with `v0` to `v31`, `fpcr` and `fpsr`, which Linux hands on
-  too. The runtime's thread start reads only `x2`, `x4` and `x5`.
-* **Host stack:** the deepest call used 3,904 bytes. The smallest stack here is
+* **One difference:** a new thread starts with its parent's integer and vector
+  registers and flags, but not with `fpcr` and `fpsr`, which Linux hands on too.
+  The runtime's thread start reads only `x2`, `x4` and `x5`.
+* **Host stack:** the deepest call used 5,632 bytes. The smallest stack here is
   that of a new thread, with 532,352 bytes for C.
 
 | Most bytes seen | Calls |
 | --- | --- |
 | 0 | The six identity calls |
-| Up to 128 | 20 calls, such as `pread`, `fsync`, `pipe2` and `getrandom` |
-| Up to 1,024 | 42 calls, such as `openat`, `read`, `write`, `futex` and most socket calls |
-| Up to 1,584 | 17 calls: `getcwd`, `close`, `utimensat`, `dup`, `dup3`, `fcntl`, `pselect6`, `ppoll`, `signalfd4`, `clock_gettime`, `rt_sigprocmask`, `munmap`, `mremap`, `mmap`, `madvise`, `clone` and the Mac's own spawn |
-| 3,904 | `getdents64` |
+| Up to 128 | 19 calls, such as `pread`, `fsync`, `getrlimit` and `getrandom` |
+| Up to 2,752 | 43 calls, such as `openat`, `read`, `write`, `futex` and most socket calls |
+| Up to 3,312 | 20 calls: `getcwd`, `close`, `utimensat`, `dup`, `dup3`, `fcntl`, `pselect6`, `ppoll`, `signalfd4`, the three `epoll` calls, `clock_gettime`, `rt_sigprocmask`, `munmap`, `mremap`, `mmap`, `madvise`, `clone` and the Mac's own spawn |
+| 5,632 | `getdents64` |
+
+`epoll_pwait` holds 64 events of the kernel, 2,048 bytes, in the frame that all
+calls but the simplest share. Before it was added most of them used 1,728
+bytes less.
 
 A failure often goes deeper than a success: `write` used 120 bytes for a file
-and 912 for a pipe that nobody reads.
+and 2,640 for a pipe that nobody reads.
 
-The two ways to measure the depth agree in 148 cases. In the other eleven they
-differ by 48 to 592 bytes, in both directions. All eleven allocate or free memory
-on the way, so the allocator's state is the likely reason. Five runs gave the same
-depths but for the room of three cases: `mremap`, `mmap` and a failed spawn, by up
-to 480 bytes. So take the larger number, and only as the most that was seen.
+The two ways to measure the depth agree in 155 cases. In the other 14 they
+differ by 48 to 592 bytes, in both directions. All 14 allocate or free memory
+on the way, so the allocator's state is the likely reason. A second run gave
+other depths in six cases, of `close`, `epoll_ctl`, `munmap`, `mremap` and
+`mmap`, by up to 464 bytes. So take the larger number, and only as the most that
+was seen.
 
 ## Planted faults
 

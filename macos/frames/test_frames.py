@@ -19,7 +19,7 @@ NOT_MEASURED = {93, 94}  # exit and exit_group, which don't come back
 
 # What a new thread doesn't get from its parent, though Linux hands it on. The runtime's
 # thread start reads none of it.
-NEW_THREAD = {f"v{n}" for n in range(32)} | {"fpcr", "fpsr"}
+NEW_THREAD = {"fpcr", "fpsr"}
 
 # Each fault is in the path of getuid alone, since the guest itself depends on other calls.
 # x19 points to the thread's frame there, which holds the program's x10 at 80, its flags
