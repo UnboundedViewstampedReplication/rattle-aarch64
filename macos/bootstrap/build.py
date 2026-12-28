@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -59,8 +60,13 @@ def schedule(units, compile_unit, jobs):
         raise failure
 
 
-def compile_project(compiler, library, source, work, image, *, linux=False, cache=None, jobs=1):
-    """Use the exact library objects belonging to this compiler generation."""
+def compile_project(compiler, library, source, work, image, *, linux=False, cache=None, jobs=1,
+                    assembly=None):
+    """Use the exact library objects belonging to this compiler generation.
+
+    With `assembly`, a program that calls C functions is linked there for Apple's tools, as the
+    kit's linker takes none. Returns the file that was written.
+    """
     units = cross.project(source)
     files = {name: library / name for name in LIBS.split(",")}
     common = ("--library-crates", LIBS)
@@ -105,10 +111,20 @@ def compile_project(compiler, library, source, work, image, *, linux=False, cach
             compile_unit(*unit)
     else:
         schedule(units, compile_unit, jobs)
-    target = [] if linux else ["--target", "aarch64-macos"]
-    run(compiler, "link", *common, "--crate-name", units[-1][0], "--output", image,
-        "--unproved", *target, *(p.with_suffix(".object") for p in files.values()),
-        cwd=source.parent)
+    def link_to(output, target):
+        command = (compiler, "link", *common, "--crate-name", units[-1][0], "--output", output,
+                   "--unproved", *target, *(p.with_suffix(".object") for p in files.values()))
+        return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=1800, cwd=source.parent,
+                              stderr=subprocess.PIPE)
+
+    mac = ["--target", "aarch64-macos"]
+    linked = link_to(image, [] if linux else mac)
+    if linked.returncode and assembly and FOREIGN.search(linked.stderr):
+        image, linked = assembly, link_to(assembly, mac)
+    sys.stderr.buffer.write(linked.stderr)
+    sys.stderr.flush()
+    linked.check_returncode()
+    return image
 
 
 def link(image, output):
@@ -139,6 +155,11 @@ def publish(artifact, output):
             shutil.copy(artifact, copy)
             os.link(copy, output)
 
+
+# The link's one refusal of a program that calls C functions, which only Apple's tools link. Nothing
+# else tells it apart; macos/declared/check.py fails if these words change.
+FOREIGN = re.compile(rb"^error: the program calls foreign code through `[^`\n]+`, so it needs an `--image`$", re.M)
+C_FUNCTIONS = "note: the kit's linker takes no C functions, so Apple's tools link this program"
 
 FALLBACK = "note: no kit linker here, so Apple's tools compile and link the runtime's C and assembly sources"
 
@@ -180,8 +201,12 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
                   and b"--image" in linker.read_bytes())
         if linux or native:
             image = work / "image.elf"
-        compile_project(compiler, library, source, work, image, linux=linux or native, cache=cache,
-                        jobs=jobs)
+        written = compile_project(compiler, library, source, work, image, linux=linux or native,
+                                  cache=cache, jobs=jobs,
+                                  assembly=work / "image.s" if native else None)
+        declared = written != image
+        if declared:
+            image, native = written, False
         if record:
             files = {"compiler": compiler, "image": image}
             files.update({"library/" + f: library / f for f in LIB_FILES if f.endswith(".object")})
@@ -202,7 +227,7 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
                 run(linker, "--image", image, "-o", artifact)
             else:
                 if not apple_link:
-                    print(FALLBACK, file=sys.stderr, flush=True)
+                    print(C_FUNCTIONS if declared else FALLBACK, file=sys.stderr, flush=True)
                 link(image, artifact)
         if cache:
             cache.check()

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from capture import compiler_id, handoff, inputs, plan, validate
+from capture import SHARED, compiler_id, handoff, inputs, plan, validate
 
 
 def audit(tree):
@@ -14,7 +14,8 @@ def audit(tree):
     shared = inputs.validate(small, labels)
     units = plan(tree)
     selected = validate(units, small, labels)
-    if len(small) != 81 or shared != 80:
+    common = SHARED.get(len(units), 80)
+    if len(small) != common + 1 or shared != common:
         raise ValueError("unexpected Apple Silicon release graph")
     hashes = {}
     seen = set()

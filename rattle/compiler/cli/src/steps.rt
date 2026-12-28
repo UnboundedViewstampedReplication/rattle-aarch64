@@ -3,11 +3,13 @@
 // Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 //! What each step reads and writes.
 
-use crate::arguments::{Arguments, has_name};
+use std::io::Write;
+use crate::arguments::{Arguments, Level, has_name};
 use crate::disk::Summed;
 use crate::header::Kind;
 use crate::stored::{self, Input};
 use crate::{disk, messages, render};
+use admission::Refusal;
 use base::{ItemId, Name};
 use codegen::{BuildError, Unit};
 use driver::{Diagnostic, Loaded, Session, Tests};
@@ -15,9 +17,11 @@ use encoding::Encode;
 use engine::Mode;
 use files::Disk;
 use hosted::{Boundary, Image};
+use foreign::{Crossing, Role};
 use link_versions::Versions;
+use mir::{IntTy, Ty};
 use mir_library::{Foreign, Layouts};
-use object::{Object, Symbol};
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
 use pool::Pool;
 use resolve::Interface;
 use std::collections::HashMap;
@@ -210,7 +214,9 @@ pub fn link_inputs(
     if let Some(path) = arguments.image {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
-    check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
+    if !arguments.is_macos {
+        check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
+    }
 
     let main = ItemId::root(arguments.crate_name).child("main");
     let needed = stored::load_reached(&inputs, main, pool)?;
@@ -219,6 +225,14 @@ pub fn link_inputs(
     {
         let objects = stored::load_whole(inputs, pool)?;
         return link_mac_library(arguments, objects, pool);
+    }
+    if arguments.is_macos {
+        let crossings = stored::load_crossings(&inputs, pool)?;
+        if adapters::needs_image(&crossings).is_some() && defines(&needed, main) {
+            let objects = stored::load_whole(inputs, pool)?;
+            return link_mac_imports(arguments, objects, main, pool);
+        }
+        check_needs_no_image(&crossings)?;
     }
     parallel::leave(pool, inputs);
 
@@ -230,6 +244,153 @@ pub fn link_inputs(
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
     outcome
+}
+
+/// A macOS program that calls C functions of libSystem, or of what its link names. Each has an
+/// adapter and, in place of a stub, a routine that the macOS writer turns into a branch to the C name.
+/// Rattle starts as in any macOS program. No theorem covers this.
+#[unconfined]
+fn link_mac_imports(
+    arguments: &Arguments<'_>,
+    objects: Vec<Object>,
+    main: ItemId,
+    pool: &Pool,
+) -> Result<(), String> {
+    if matches!(arguments.level(), Level::O3) {
+        return Err(String::from("error: a macOS program with C functions doesn't build with -O3 yet"));
+    }
+    check_declared(&objects)?;
+    let names = adapters::imported_names(&objects);
+    let objects = adapters::add(objects, arguments.limits).map_err(
+        |error| format!("error: {}", messages::adapter_error(&error)),
+    )?;
+    let declarations = admission::crossings(&objects);
+    let mut roots = admission::adapters_of(&declarations);
+    roots.push(main);
+    let mut needed = pruned(objects, roots, pool);
+    let mut stubs = Vec::new();
+    for name in &names {
+        let code = Code::new(crate::macos::IMPORT.to_le_bytes().to_vec(), Vec::new());
+        stubs.push(Definition::new(Declaration::foreign(name.as_str()), Contents::Code(code)));
+    }
+    // std's adapter for a thread's end names the entry from C, which only a hosted program has and
+    // only C calls: `brk #1`.
+    stubs.push(Definition::new(
+        adapters::enter(),
+        Contents::Code(Code::new(vec![0x20, 0x00, 0x20, 0xD4], Vec::new())),
+    ));
+    needed.push(Object::new(stubs, Vec::new()));
+    if starts_threads(&needed) {
+        return Err(String::from("error: a macOS program with C functions can't start a second thread yet"));
+    }
+    let taken = admission::pointed_imports(&declarations, &needed);
+    let adapted = admission::adapted_names(&declarations, &needed);
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
+        |error| link_error(arguments, &error),
+    )?;
+
+    // The branches are read from the linked program, as the macOS writer reads them.
+    let bound = bytes_of(&crate::macos::imports(&program.to_vec())?);
+    let declared = bytes_of(&names);
+    admission::admit(&declared, &bytes_of(&taken), &bytes_of(&adapted), &bound).map_err(
+        |refusal| refused(&refusal),
+    )?;
+    let listed: Vec<&str> = names.iter().map(Name::as_str).collect();
+    let line = format!("assumed C functions, whose contracts nothing checks: {}\n", listed.join(", "));
+    std::io::stderr().write_all(line.as_bytes()).map_err(
+        |error| format!("error: can't print the assumed C functions: {error}"),
+    )?;
+
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}
+
+fn bytes_of(names: &[Name]) -> Vec<Vec<u8>> {
+    names.iter().map(|name| name.as_str().as_bytes().to_vec()).collect()
+}
+
+fn refused(refusal: &Refusal<'_>) -> String {
+    let text = |name: &[u8]| String::from_utf8_lossy(name).into_owned();
+    match refusal {
+        Refusal::Reserved(name) => format!("error: `{}` is a name of the Mac runtime's", text(name)),
+        Refusal::Taken(name) => format!(
+            "error: a macOS program takes the address of the C function `{}`; it may only call it",
+            text(name),
+        ),
+        Refusal::NoAdapter(name) => format!("error: the C function `{}` has no adapter", text(name)),
+        Refusal::NoBinding(name) => {
+            format!("error: the C function `{}` has no branch to its C name", text(name))
+        }
+    }
+}
+
+fn starts_threads(objects: &[Object]) -> bool {
+    objects.iter().any(|object| {
+        object.batches().iter().any(|batch| {
+            batch.definitions().iter().any(|definition| {
+                definition.contents().relocations().iter().any(|relocation| {
+                    matches!(relocation.target(), Symbol::Runtime(Runtime::Spawn))
+                })
+            })
+        })
+    })
+}
+
+/// What a macOS program may declare: up to eight integers or Booleans, and one or none back. There
+/// Rattle's adapters and Apple's convention agree.
+#[unconfined]
+fn check_declared(objects: &[Object]) -> Result<(), String> {
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let Symbol::Static(id) = definition.symbol() else { continue };
+                let Contents::Constant(data) = definition.contents() else { continue };
+                let Some(first) = data.bytes().runs().first() else { continue };
+                if !Crossing::is_in(id, first.parts().0) {
+                    continue;
+                }
+                let Some(crossing) = Crossing::from_bytes(&data.bytes().to_vec()) else { continue };
+                // Only what `needs_image` counts is a call to C.
+                if matches!(crossing.role(), Role::Entry | Role::ThreadEnd) {
+                    continue;
+                }
+                if !is_declared_shape(&crossing) {
+                    let name = crossing.symbol().unwrap_or(crossing.name());
+                    return Err(format!(
+                        "error: unsupported C signature of `{}`: a macOS program declares up to \
+                         eight integers or Booleans, and one or none back",
+                        name.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn is_declared_shape(crossing: &Crossing) -> bool {
+    let header = crossing.header().get();
+    let mut count = 0usize;
+    for ty in header.parameters.clone() {
+        if crossing.is_slice(count) || !is_one_word(ty) {
+            return false;
+        }
+        count = count.saturating_add(1);
+    }
+    matches!(crossing.role(), Role::Import)
+        && count <= 8
+        && (matches!(header.result, Ty::Unit) || is_one_word(header.result))
+}
+
+fn is_one_word(ty: Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Usize | Ty::Isize => true,
+        Ty::Int(it) => !matches!(it, IntTy::U128 | IntTy::I128),
+        _ => false,
+    }
 }
 
 /// A macOS library: the hosted runtime and the adapters, for a host that libSystem starts.

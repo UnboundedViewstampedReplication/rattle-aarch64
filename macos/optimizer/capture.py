@@ -22,7 +22,9 @@ DIRECT = ("core", "std", "cli", "base", "codegen", "limits", "link_versions", "d
 # The reviewed source graphs, as the crates of the full command and how many of them the
 # optimizer needs. The first is that of 770aa00d, whose inputs CI still checks. When the
 # compiler gains or loses a crate, add its graph here.
-GRAPHS = {214: 195, 218: 199}
+GRAPHS = {214: 195, 218: 199, 219: 200}
+# How many of them the bootstrap command has too, where it isn't 80.
+SHARED = {219: 81}
 GENERATED = ("table_listings", "compiler_source", "logic_hashes")
 LABEL = re.compile(r"(?:library|compiler)(?:/[a-zA-Z0-9_-]+)+(?::[a-zA-Z0-9_]+)?")
 
@@ -92,7 +94,7 @@ def validate(units, small, full):
         names.add(name)
     chosen = closure(units, DIRECT)
     covered = {u["name"] for u in chosen}
-    if (len(shared) != 80 or not set(shared) <= covered or len(covered) != GRAPHS[len(units)]
+    if (len(shared) != SHARED.get(len(units), 80) or not set(shared) <= covered or len(covered) != GRAPHS[len(units)]
             or "antt" in covered or "prover" in covered or "rattle" in covered):
         raise ValueError("unexpected optimizer dependency graph")
     return chosen

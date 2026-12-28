@@ -21,6 +21,13 @@ const STUB_INSTRUCTIONS: u64 = 10;
 /// A library's stub also gives a thread of the host its frame.
 const LIBRARY_STUB_INSTRUCTIONS: u64 = 15;
 
+/// The one instruction of the routine that stands for a C function which a program calls: `udf`,
+/// which the compiler never emits.
+pub(crate) const IMPORT: u32 = 0x0000_C0DE;
+
+/// The instructions of the way to a C function (`put_imports`).
+const IMPORT_INSTRUCTIONS: u64 = 15;
+
 /// How the symbol of an export starts (`hosted`'s `export_symbol`).
 const EXPORT: &[u8] = b"export ";
 
@@ -226,6 +233,46 @@ fn libc_target(name: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Whether a function's words stand for a C function.
+#[unconfined]
+fn is_import(function: &[u8]) -> Result<bool, String> {
+    Ok(function.len() == 4 && number(function, 0, 4)? == IMPORT as u64)
+}
+
+/// The C name of the function that `symbol` has.
+#[unconfined]
+fn c_name<'a>(names: &'a [u8], symbol: &[u8]) -> Result<&'a str, String> {
+    core::str::from_utf8(name_of(names, symbol)?)
+        .map_err(|_| String::from("error: a C function's name isn't text"))
+}
+
+/// Each C function runs on the thread's own stack, where the runtime's C does, and not on the
+/// program's, which has no room for it. The frame's first words are free: no system call of the
+/// thread is under way.
+#[unconfined]
+fn put_imports(out: &mut String, imports: &[String]) {
+    for (index, name) in imports.iter().enumerate() {
+        out.push_str(&format!(
+            "L_c{index}:\n\
+             mrs x16, TPIDRRO_EL0\n\
+             and x16, x16, #0xfffffffffffffff8\n\
+             adrp x17, _rat_key_offset@PAGE\n\
+             ldr x17, [x17, _rat_key_offset@PAGEOFF]\n\
+             ldr x16, [x16, x17]\n\
+             mov x17, sp\n\
+             stp x17, x30, [x16, #144]\n\
+             ldr x17, [x16, #672]\n\
+             mov sp, x17\n\
+             str x16, [sp, #-16]!\n\
+             bl _{name}\n\
+             ldr x16, [sp], #16\n\
+             ldp x17, x30, [x16, #144]\n\
+             mov sp, x17\n\
+             ret\n"
+        ));
+    }
+}
+
 /// Rattle lists functions in address order. Process the data in the gaps verbatim.
 #[unconfined]
 fn put_text(
@@ -235,7 +282,9 @@ fn put_text(
     base: u64,
     section: u64,
     entry: u64,
-    names: Option<&[u8]>,
+    names: &[u8],
+    is_library: bool,
+    imports: &mut Vec<String>,
 ) -> Result<u64, String> {
     let mut sites = 0u64;
     let mut cursor = 0u64;
@@ -258,16 +307,17 @@ fn put_text(
             let function = part(code, start, length)?;
             let gap = part(code, cursor, start.wrapping_sub(cursor))?;
             sites = put_code(out, gap, sites, false)?;
-            let name = match names {
-                Some(names) => name_of(names, symbol)?,
-                None => &[],
-            };
+            let is_import = is_import(function)?;
+            let name = if is_library { name_of(names, symbol)? } else { &[] };
             if let Some(export) = name.strip_prefix(EXPORT) {
                 let export = core::str::from_utf8(export)
                     .map_err(|_| String::from("error: an export's name isn't text"))?;
                 out.push_str(&format!(".globl _{export}\n_{export}:\n"));
             }
-            if let Some(target) = libc_target(name) {
+            if is_import {
+                out.push_str(&format!("b L_c{}\n", imports.len()));
+                imports.push(String::from(c_name(names, symbol)?));
+            } else if let Some(target) = libc_target(name) {
                 out.push_str(&format!("b {target}\n"));
                 sites = put_code(out, part(function, 4, length.wrapping_sub(4))?, sites, false)?;
             } else {
@@ -361,6 +411,7 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
     let names = strings(elf)?;
     let is_library = is_library(table, names)?;
     out.push_str(".section __RTEXT,__text,regular,pure_instructions\n.p2align 2\n");
+    let mut imported = Vec::new();
     let sites = put_text(
         &mut out,
         part(elf, execute.offset, code_bytes)?,
@@ -368,10 +419,15 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
         execute.address,
         section,
         entry,
-        if is_library { Some(names) } else { None },
+        names,
+        is_library,
+        &mut imported,
     )?;
     let per_stub = if is_library { LIBRARY_STUB_INSTRUCTIONS } else { STUB_INSTRUCTIONS };
-    let stubs = sites.wrapping_mul(per_stub).wrapping_mul(4);
+    let stubs = sites
+        .wrapping_mul(per_stub)
+        .wrapping_add((imported.len() as u64).wrapping_mul(IMPORT_INSTRUCTIONS))
+        .wrapping_mul(4);
     let code_end = execute.address.wrapping_add(code_bytes);
     if code_end > write.address {
         return Err(String::from("error: the code runs into the variables"));
@@ -381,6 +437,7 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
         out.push_str(".section __TEXT,__rat_stubs,regular,pure_instructions\n.p2align 2\n");
     }
     put_stubs(&mut out, sites, is_library);
+    put_imports(&mut out, &imported);
     out.push_str(".section __RDATA,__data");
     put_bytes(&mut out, part(elf, write.offset, write.file_bytes)?);
     let zeros = write.memory_bytes.wrapping_sub(write.file_bytes);
@@ -399,4 +456,30 @@ pub fn assembly(elf: &[u8]) -> Result<String, String> {
 pub fn rewrite(path: &str) -> Result<(), String> {
     let text = assembly(&crate::disk::read(path)?)?;
     crate::disk::write(path, text.as_bytes())
+}
+
+/// The C names that `assembly` calls for the executable `elf`, one for each `bl _name` that
+/// `put_imports` writes for it.
+#[unconfined]
+pub fn imports(elf: &[u8]) -> Result<Vec<base::Name>, String> {
+    let loaded = segments(elf)?;
+    let [_, execute, _] = loaded.as_slice() else {
+        return Err(String::from("error: expected three loaded segments"));
+    };
+    let (section, code_bytes, symbols, bytes) = sections(elf, execute)?;
+    let code = part(elf, execute.offset, code_bytes)?;
+    let (table, names) = (part(elf, symbols, bytes)?, strings(elf)?);
+    let mut found = Vec::new();
+    let mut at = 0u64;
+    while at < table.len() as u64 {
+        let symbol = part(table, at, 24)?;
+        if number(symbol, 4, 1)? & 15 == 2 && number(symbol, 6, 2)? == section {
+            let start = number(symbol, 8, 8)?.wrapping_sub(execute.address);
+            if is_import(part(code, start, number(symbol, 16, 8)?)?)? {
+                found.push(base::Name::new(c_name(names, symbol)?));
+            }
+        }
+        at = at.wrapping_add(24);
+    }
+    Ok(found)
 }

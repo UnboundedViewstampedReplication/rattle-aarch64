@@ -46,7 +46,8 @@ xcrun ld -r -arch arm64 "$tmp/shim.o" "$tmp/gate.o" \
 for object in shim gate runtime; do
     xcrun nm -uj "$tmp/$object.o"
 done > "$tmp/undefined"
-xcrun nm -gUj "$tmp/image.o" > "$tmp/defined"
+# Objects of C functions that the program declares are checked too: they could take the runtime's calls.
+xcrun nm -gUj "$tmp/image.o" ${RATTLE_OBJECTS:-} | sed '/:$/d' > "$tmp/defined"
 export LC_ALL=C
 sort -u "$tmp/undefined" | grep -v '^_rat_' > "$tmp/imports"
 sort -u "$tmp/defined" > "$tmp/exports"
@@ -56,5 +57,13 @@ if [ -n "$taken" ]; then
     exit 1
 fi
 # The new linker crashes as it writes the compact unwind table of this image.
-xcrun clang -arch arm64 "$tmp/shim.o" "$tmp/gate.o" "$tmp/image.o" $flags -Wl,-no_compact_unwind -o "$2"
+# RATTLE_OBJECTS names objects of C functions that the program declares, beyond libSystem's.
+if ! xcrun clang -arch arm64 "$tmp/shim.o" "$tmp/gate.o" "$tmp/image.o" ${RATTLE_OBJECTS:-} $flags -Wl,-no_compact_unwind -o "$2" 2> "$tmp/link.log"; then
+    cat "$tmp/link.log" >&2
+    for name in $(sed -n 's/^ *"_\(.*\)", referenced from:.*/\1/p' "$tmp/link.log"); do
+        echo "link.sh: no object and no library of the system has the C function $name" >&2
+    done
+    exit 1
+fi
+cat "$tmp/link.log" >&2
 codesign --verify --strict "$2"
