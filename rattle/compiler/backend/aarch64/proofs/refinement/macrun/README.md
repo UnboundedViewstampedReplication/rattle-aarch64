@@ -221,6 +221,16 @@ is sound unless the process has ended. The same file has a chain on closed terms
 last instruction is a `nop`, and its `write` of two bytes puts the request and the reply on the trace
 after it. Those words are written out, no program's file.
 
+## The two exits
+
+`specs/Lemmas/Exits.antt` has the two ways out. At Linux's `exit` (93), which the shim turns into
+`pthread_exit`, the thread leaves and that is the only turn it has (`leaving_is_the_only_turn`): the
+process doesn't end with it. At `exit_group` (94), which the shim turns into `_exit`, a turn ends the
+process with the low byte of `x0`. C's `exit` has no call of its own here: what it runs first is the
+program's code, and no handler of the C library is modelled. `macrun_theorem/specs/Lemmas/Exits.antt`
+takes both on closed terms, with 0x107 giving 7. That the calls arrive with these numbers is read
+from the registers; what macOS does for `_exit` and `pthread_exit` is the premise.
+
 ## Not claimed
 
 In the Mac theorem, any input or output but `write`, `read` and the calls with no
