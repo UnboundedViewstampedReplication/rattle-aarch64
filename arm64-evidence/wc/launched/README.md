@@ -15,7 +15,18 @@ them for a two-word program, and `rejected_image`, the same file with writable c
 `loads`. `MacLaunch` of the thread machine
 (`rattle/compiler/backend/aarch64/proofs/refinement/macrun`) is the launch of the process that runs
 the linked words. This record is the launch of a Mach-O file in the loader model. They are two
-records and neither is derived from the other here.
+records, and neither is derived from the other.
+
+`Joint.antt` of `rattle/compiler/backend/aarch64/proofs/refinement/macho_witness` holds them
+together. For every accepted image it gives one process of the model's `execve` that meets
+`MacLaunch`, and if `write` accepts that process's address, the written file is launched at the same
+address with the same stack pointer and the linked words. It gives addresses that imports can be
+bound to, distinct and outside the image and the stack. Its test, in the Linux build:
+
+```
+bazel test --define=a64_logic=on --define=a64_assembler=on \
+    //compiler/backend/aarch64/proofs/refinement/macho_witness:macho_witness_test
+```
 
 On an Apple Silicon Mac, with an installed kit:
 
