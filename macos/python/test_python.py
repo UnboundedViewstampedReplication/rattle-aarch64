@@ -81,7 +81,7 @@ class SignatureTests(unittest.TestCase):
     def test_scanner_ignores_nested_comments_and_strings(self):
         names = bridge._exports('/* pub fn fake() /* } */ */ fn helper() { let x = "pub fn bad"; }'
                                 'pub fn real(v: u8, flag: bool,) -> i32 { 0 }')
-        self.assertEqual(names, ({"real": ([("v", "u8"), ("flag", "bool")], "i32")}, {}))
+        self.assertEqual(names, ({"real": ([("v", "u8"), ("flag", "bool")], "i32")}, {}, []))
 
     def test_refused_declarations(self):
         for text in ["fn hidden() {}", "pub fn f(x: String) -> i32 {0}",

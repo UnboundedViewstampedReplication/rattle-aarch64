@@ -11,7 +11,9 @@ import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
+import weakref
 from typing import Optional
 
 TYPES = {"bool": bool}
@@ -42,6 +44,10 @@ class RattleCrash(RattleError):
 
 class ProtocolError(RattleError):
     """The executable does not implement the expected scalar interface."""
+
+
+class HandleError(RattleError):
+    """A handle that is closed, moved, another library's or whose program ended."""
 
 
 class CallTimeout(RattleError, TimeoutError):
@@ -182,7 +188,10 @@ def words_of(value, kind, records):
     return [scalar(value, kind)]
 
 
-def annotation(kind, records):
+def annotation(kind, records, handles={}):
+    form, _, inner = kind.partition(":")
+    if form in ("ref", "mutref", "own") or kind in handles:
+        return handles[inner or kind]
     if kind == "()":
         return None
     form, _, inner = kind.partition(":")
@@ -209,7 +218,7 @@ def decode(raw, kind, records):
 
 def spelled(kind):
     form, _, inner = kind.partition(":")
-    wraps = {"opt": "Option<&{}>", "slice": "&[{}]", "mutslice": "&mut [{}]", "mut": "&mut {}"}
+    wraps = {"ref": "&{}", "mutref": "&mut {}", "own": "{}", "opt": "Option<&{}>", "slice": "&[{}]", "mutslice": "&mut [{}]", "mut": "&mut {}"}
     return wraps[form].format(inner) if inner else kind
 
 
@@ -279,13 +288,155 @@ def _line(words):
     return (" ".join(words) + "\n").encode()
 
 
-def call(program, name, params, result, timeout, records, values, **options):
+class Library:
+    """The program of a module with handles, which keeps its objects."""
+
+    def __init__(self, program, timeout):
+        self.timeout, self.lock, self.pending, self.ended = timeout, threading.Lock(), [], False
+        self.log = tempfile.TemporaryFile()
+        self.process = subprocess.Popen([str(program), "serve"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=self.log,
+                                        start_new_session=True, bufsize=0)
+        weakref.finalize(self, Library._end, self.process, self.log)
+
+    @staticmethod
+    def _end(process, log):
+        try:
+            process.stdin.close()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            process.kill()
+            process.wait()
+        process.stdout.close()
+        log.close()
+
+    def reports(self):
+        """What the program wrote to standard error."""
+        self.log.seek(0)
+        return self.log.read()
+
+    def _fail(self, error):
+        self.ended = True
+        self.process.kill()
+        self.process.wait()
+        raise error
+
+    def _exchange(self, data, count, room):
+        """Send one request and read its `count` reply lines."""
+        if self.ended:
+            raise HandleError("the module's program has ended and its objects are gone")
+        stop, out, sent = time.monotonic() + self.timeout, bytearray(), memoryview(data)
+        with selectors.DefaultSelector() as streams:
+            streams.register(self.process.stdin, selectors.EVENT_WRITE)
+            streams.register(self.process.stdout, selectors.EVENT_READ)
+            try:
+                while sent or out.count(b"\n") < count:
+                    remaining = stop - time.monotonic()
+                    if remaining <= 0:
+                        self._fail(CallTimeout(f"call exceeded {self.timeout} seconds"))
+                    for key, events in streams.select(remaining):
+                        if events & selectors.EVENT_WRITE:
+                            try:
+                                sent = sent[os.write(key.fd, sent[:512]):]
+                            except BrokenPipeError:
+                                sent = sent[:0]
+                            if not sent:
+                                streams.unregister(self.process.stdin)
+                            continue
+                        block = os.read(key.fd, 16384)
+                        if not block:
+                            status = self.process.wait()
+                            self.ended = True
+                            _failed(status, b"", self.reports()[-2048:], rattle=True, panic=None)
+                        out.extend(block)
+                        if len(out) > room:
+                            self._fail(ProtocolError(f"output exceeds {room} bytes"))
+            except BaseException:
+                if not self.ended:
+                    self.ended = True
+                    self.process.kill()
+                    self.process.wait()
+                raise
+        return bytes(out)
+
+    def request(self, data, count, room):
+        with self.lock:
+            out = self._exchange(data, count, room)
+        self.drain()
+        return out
+
+    def drain(self):
+        """Release what was collected while the program was busy."""
+        while self.pending and not self.ended and self.lock.acquire(blocking=False):
+            try:
+                if self.pending:
+                    kind, slot = self.pending.pop()
+                    if self._exchange(_line(["rattle", f"--drop-{kind}", str(slot)]), 1, 64) != b"()\n":
+                        self._fail(ProtocolError("the release wasn't confirmed"))
+            finally:
+                self.lock.release()
+
+
+def _collected(library, kind, slot):
+    # A collection can run at any point, also in the middle of a request.
+    library.pending.append((kind, slot))
+    try:
+        library.drain()
+    except RattleError:
+        pass
+
+
+class Handle:
+    """An object that lives in the module's program. `close` releases it, and
+    so do leaving a `with` block and collection, once between them."""
+
+    def __init__(self, library, slot):
+        self._library, self._slot = library, slot
+        self._release = weakref.finalize(self, _collected, library, type(self).__name__, slot)
+        self._release.atexit = False
+
+    @property
+    def closed(self):
+        return not self._release.alive
+
+    def close(self):
+        if self._release.alive:
+            self._release()
+
+    def __enter__(self):
+        if self.closed:
+            raise HandleError(f"{type(self).__name__} is closed")
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __copy__(self):
+        raise TypeError("a handle owns its object and can't be copied")
+
+    __deepcopy__ = __reduce__ = __copy__
+
+
+def call(program, name, params, result, timeout, records, values, *, library=None, handles={}, **options):
     """One checked call. Nothing of the caller's is written unless the whole
     reply is well formed."""
-    words, data, mutable, slices, written = [name], b"", [], [], []
+    words, data, mutable, slices, written, moved = [name], b"", [], [], [], []
     for (key, kind), value in zip(params, values):
         form, _, inner = kind.partition(":")
-        if form in ("slice", "mutslice"):
+        if form in ("ref", "mutref", "own"):
+            if type(value) is not handles[inner]:
+                if isinstance(value, Handle) and type(value).__name__ == inner:
+                    raise HandleError(f"argument {key} is another library's handle")
+                raise TypeError(f"expected the module's {inner}, got {type(value).__name__}")
+            if value.closed:
+                raise HandleError(f"argument {key} is closed or was moved")
+            if any(value is other for other in written):
+                raise ValueError(f"argument {key} is the same handle twice")
+            written.append(value)
+            words.append(str(value._slot))
+            if form == "own":
+                moved.append(value)
+        elif form in ("slice", "mutslice"):
             buffer = Slice(value, inner, form == "mutslice")
             if any(buffer.overlaps(other) and (buffer.mutable or other.mutable) for other in slices):
                 raise ValueError(f"argument {key} overlaps a mutable argument")
@@ -303,12 +454,22 @@ def call(program, name, params, result, timeout, records, values, **options):
             words += words_of(value, kind, records)
     room = 65536 + 22 * sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
     guard = options.pop("panic", None)
-    raw = execute(program, words, timeout, panic=guard if words[1:] == ["0"] else None,
-                  data=data, room=room, **options)
+    if library is None:
+        raw = execute(program, words, timeout, panic=guard if words[1:] == ["0"] else None,
+                      data=data, room=room, **options)
+    else:
+        for value in moved:
+            value._release.detach()
+        raw = library.request(_line(["rattle", *words]) + data, len(mutable) + 1, room)
     lines = raw.split(b"\n")
     if len(lines) != len(mutable) + 2 or lines[-1]:
         raise ProtocolError("expected a result line and a line for each mutable argument")
-    answer = None if result == "()" else decode(lines[0] + b"\n", result, records)
+    if result in handles:
+        if not re.fullmatch(rb"0|[1-9][0-9]{0,8}", lines[0]):
+            raise ProtocolError("expected a handle")
+        answer = handles[result](library, int(lines[0]))
+    else:
+        answer = None if result == "()" else decode(lines[0] + b"\n", result, records)
     replies = []
     for (target, inner), line in zip(mutable, lines[1:]):
         found = line.split(b" ") if line else []
@@ -327,20 +488,22 @@ def call(program, name, params, result, timeout, records, values, **options):
     return answer
 
 
-def binding(module, program, name, params, result, timeout, records, *, rattle=True, panic=None):
+def binding(module, program, name, params, result, timeout, records, *, rattle=True, panic=None, library=None, handles={}):
     signature = inspect.Signature(
-        [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation(kind, records))
-         for key, kind in params], return_annotation=annotation(result, records))
+        [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation(kind, records, handles))
+         for key, kind in params], return_annotation=annotation(result, records, handles))
 
     def invoke(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
         return call(program, name, params, result, timeout, records,
-                    [bound.arguments[key] for key, _ in params], rattle=rattle, panic=panic)
+                    [bound.arguments[key] for key, _ in params], rattle=rattle, panic=panic,
+                    library=library, handles=handles)
 
     invoke.__name__ = invoke.__qualname__ = name
     invoke.__module__ = module
     invoke.__signature__ = signature
-    invoke.__annotations__ = {**{k: annotation(t, records) for k, t in params}, "return": annotation(result, records)}
+    invoke.__annotations__ = {**{k: annotation(t, records, handles) for k, t in params},
+                              "return": annotation(result, records, handles)}
     invoke.__doc__ = "pub fn " + name + "(" + ", ".join(f"{k}: {spelled(t)}" for k, t in params) + ") -> " + result
     return invoke
 
@@ -350,18 +513,29 @@ def populate(namespace, program, manifest, timeout):
     if not rattle:
         namespace["__rattle_backend__"] = "llvm-u32"
     declared = manifest.get("records", {})
+    opaque = manifest.get("handles", [])
     # The program says how it laid out each record, after its id.
     expected = "".join(line + "\n" for line in [manifest["id"], *(
         " ".join([name, *map(str, layout(fields))]) for name, fields in declared.items())])
-    if execute(program, ["--rattle-api"], timeout, rattle=rattle) != expected.encode():
+    library = Library(program, timeout) if opaque else None
+    if library is None:
+        answered = execute(program, ["--rattle-api"], timeout, rattle=rattle)
+    else:
+        answered = library.request(_line(["rattle", "--rattle-api"]), expected.count("\n"), 65536)
+    if answered != expected.encode():
         raise ProtocolError("program and source signatures or record layouts do not match")
     records = {name: (record_type(namespace["__name__"], name, fields), fields) for name, fields in declared.items()}
     for name, (made, _) in records.items():
         namespace[name] = made
+    handles = {name: type(name, (Handle,), {"__module__": namespace["__name__"]}) for name in opaque}
+    namespace.update(handles)
+    if library is not None:
+        namespace["__rattle_library__"] = library
     for name, (params, result) in manifest["functions"].items():
         panic = None
         if not rattle and name in manifest.get("panic_guards", {}):
             panic = panic_record(manifest, name), manifest["panic_guards"][name]
         namespace[name] = binding(namespace["__name__"], program, name, params, result,
-                                  timeout, records, rattle=rattle, panic=panic)
-    namespace["__all__"] = [*records, *manifest["functions"]]
+                                  timeout, records, rattle=rattle, panic=panic,
+                                  library=library, handles=handles)
+    namespace["__all__"] = [*records, *handles, *manifest["functions"]]

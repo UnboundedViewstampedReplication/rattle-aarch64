@@ -137,6 +137,29 @@ docstring shows the exact Rattle types. An incorrect type raises `TypeError`
 and an integer outside its range raises `OverflowError`. A boolean cannot
 stand in for an integer.
 
+### Objects that stay in the program
+
+A `pub struct` without `#[repr(C)]` is opaque: its fields are never seen by
+Python. A function that returns one gives a handle, and a parameter of `&T`,
+`&mut T` or `T` takes it; by value moves the object, and the handle is closed.
+
+```python
+with handles.new_counter(1) as counter:
+    handles.add(counter, 40)
+    print(handles.total(counter))
+```
+
+`close`, leaving the `with` block and collection of the handle drop the object
+in the program, once between them. A closed or moved handle, another loaded
+module's handle, another type and one handle twice in a call are refused before
+anything is sent. Such a module's program stays running while the module does:
+a panic, a crash or a timeout ends it, and every handle then raises
+`HandleError`. Objects still held when Python exits aren't dropped.
+
+```sh
+RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_handles.py
+```
+
 ### Floats, chars, records and optional references
 
 | Rattle | Python argument and result |
