@@ -21,6 +21,7 @@ order as part of its processor. No theorem about a file uses what is here, so ea
 | `separated`, `both_load` | `Overlaps.antt` | from the source's rule that two threads' accesses at different addresses or widths overlap only if both load: no premise that atomics have one width. `both_run`: an 8-byte and a 4-byte load of the same bytes. `conflicting_write_refused`: a store under a wider load does not keep the rule |
 | `not_older` | `Published.antt` | a flag stored with a release and loaded with an acquire that reads it: the loader's later load of the data is not older than the writer's earlier write, plain accesses included. `unordered_is_false`: without the acquire it fails, on `Counter.antt`'s execution |
 | `reads_the_word` | `Published.antt` | after the same flag, a load of a byte that only the earlier write stored gets its value: a block handed over by an allocator, a table filled before it was published. `unordered_is_false` is what fails without the publication order. Example with every premise met: `passed_reads`, four events |
+| `runs_nothing`, `starts_from` | `Launch.antt` | a thread created while the program runs, as a release store of a request and the new thread's acquire load of it: one that reads zero has no further event, and one that sees the request reads what was written before it. `prompt_starts`: a successful start. `late_allowed`: with the start word written after the request, Arm lets the new thread read it unwritten. That thread creation by the kernel orders memory this way is assumed |
 | `OneThreadServed` | [`../served/specs/Served.antt`](../served/specs/Served.antt) | for one thread, the memory that the model of Linux runs on has a run with the same loads and final bytes as each execution that Arm allows. It does not speak of accesses wider than a byte, of the instructions of a file, or of the steps of the model of Linux |
 
 ## What `strong_runs` assumes
@@ -31,8 +32,8 @@ each is accessed whole. Loads of the same bytes at other widths are covered wher
 them (`Overlaps.antt`). One thread's own overlap of its stores at another width is excluded by a premise
 (`own_width`), though the source allows it.
 Over words, the caller gives a byte memory that spells the first values.
-The number of threads is given by the program; none is started while it runs, and there is no
-kernel. A thread that halts makes no more events. The execution is `IsAllowed`, the part of Arm's
+The number of threads is given by the program, and there is no kernel; `Launch.antt` models a start
+by memory events only. A thread that halts makes no more events. The execution is `IsAllowed`, the part of Arm's
 model written in `Suffices.antt`. A plain access (`ldr`, `str`) is refused even where it cannot
 race. It does not speak of the instructions of a file: the programs are written out.
 
