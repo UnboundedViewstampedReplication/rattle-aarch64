@@ -206,17 +206,18 @@ For a translated call, the trace names the call that the program made and Linux 
 ## The compiler's source manifest
 
 ```sh
-python3 compiler/backend/aarch64/manifest.py write manifest.json
+python3 compiler/backend/aarch64/manifest.py write manifest.json TEST... --define=a64_logic=on
 python3 compiler/backend/aarch64/manifest.py publish manifest.json release
 ```
 
-[manifest.py](manifest.py) builds the compiler, gets its verdict, and records
-from Bazel's actions the SHA-256 of the files that each crate's proof steps and
-compile steps are given, after the AArch64 replacements are chosen. It refuses a
-crate that compiles bytes its proof steps didn't read. It lists the crates with no
-proof step, the modules proved only as far as used, the compiler's flags and
-digest. `publish` refuses a changed or missing file.
+[manifest.py](manifest.py) builds the compiler and runs the proof tests that you name. It then records,
+from Bazel's actions, after the AArch64 replacements are chosen, the SHA-256 of the files that the
+compiler is compiled from and of those that these proofs read. A crate counts as proved if one proof read
+every file that it is compiled from, byte for byte. A crate whose own proof read other bytes is refused.
+The manifest lists the crates and the replacements that none of the proofs covers, the modules proved only
+as far as used, and the compiler's flags and digest. `publish` refuses a changed or missing file.
 `python3 compiler/backend/aarch64/manifest_test.py` checks those refusals.
 
-Limits: it doesn't show what the verdict covers, only which bytes the proof steps
-read; the bootstrap compiler and Bazel are trusted.
+Limits: no theorem covers the compiler's own executable, on this machine or on x86-64, so the manifest
+binds sources to proofs and not machine code to sources. Each proof is of one crate and takes the contracts
+of the crates below it as given. The bootstrap compiler and Bazel are trusted.
