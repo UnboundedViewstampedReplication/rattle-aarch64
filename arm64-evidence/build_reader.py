@@ -350,6 +350,8 @@ class Reader:
                 found.append(entry)
             elif (ROOT / package / entry).is_file():
                 found.append(f"{package}/{entry}")
+            elif not rule and (self.folder(package_of(at)) / at.split(":")[1]).is_file():
+                found.append(f"{package_of(at)}/{at.split(':')[1]}")  # a file of another package
             elif rule and rule[0] == "genrule":
                 found.append(at)  # a file that a command makes: named here, not made
             elif rule and rule[0] == "filegroup":
