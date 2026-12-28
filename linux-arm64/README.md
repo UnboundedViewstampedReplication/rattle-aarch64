@@ -66,3 +66,21 @@ library's counter shared between threads, the check refuses the counts.
 Limits: built on the ARM64 Linux machine itself, not cross-built from another one. `rattle build`
 refuses C imports, so [common.py](common.py) runs the steps and the C compiler links, as
 [the calling guide](../rattle/compiler/backend/abi/ffi/README.md#building) describes.
+
+## Libraries beside a moved program
+
+```sh
+python3 -B linux-arm64/shared-libraries/check.py --rattle PATH
+```
+
+A program needs [two](shared-libraries/one.c) [libraries](shared-libraries/two.c), and the first
+needs the second. The program's search path is `$ORIGIN/../lib` and the first library's is
+`$ORIGIN`, both as `DT_RUNPATH`. The check builds `bin/` and `lib/`, moves the whole tree to a path
+with a space, and runs it from an unrelated directory that holds other files with the libraries'
+names, with no environment but `LD_DEBUG=libs`. The program's own maps and the loader's account both
+show the two files beside the program, also when it is started through a symbolic link, at the
+baseline and `-O3 --no-fallback` levels. A search path fixed when linking, and a library taken away,
+are each refused by the loader.
+
+Limits: the paths are given to the C compiler, since the program is linked by it. A set-user-ID
+program ignores `$ORIGIN` in some cases, which isn't tested.
