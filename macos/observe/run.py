@@ -12,13 +12,14 @@ sys.path.insert(0, str(HERE))
 import common  # noqa: E402
 
 CHECKS = ("symbols", "syscalls", "overflow", "errors", "empty", "widths", "explain", "paths",
-          "barriers", "schedules", "silent", "methods", "calls", "gate", "epoll")
+          "barriers", "image", "schedules", "silent", "methods", "calls", "gate", "epoll")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("check", choices=CHECKS)
     parser.add_argument("--kit", help="installed Mac compiler prefix")
+    parser.add_argument("--program", help="for `image`: a built Mac program to check")
     arguments = parser.parse_args()
     print(common.host())
     try:

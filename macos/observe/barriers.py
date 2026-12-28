@@ -65,15 +65,18 @@ def window(places, call, step):
         word = places.get(at)
         side = "before" if step < 0 else "after"
         common.need(word is not None and not leaves(word), f"no barrier {side} the call at {call:#x}")
-        common.need(not accesses(word), f"a load or store at {at:#x} is between the barrier and the call")
+        common.need(not accesses(word),
+                    f"no barrier {side} the call at {call:#x}: a load or store at {at:#x} comes first")
         at += step
     return at
 
 
-def placed(program):
-    """{call: (name, barrier before, barrier after or None)}, for each call of the three services."""
+def placed(program, expected=EXPECTED):
+    """{call: (name, barrier before, barrier after or None)}, for each call of the three services.
+    With `expected` None, any count of calls, and a service that the program doesn't take."""
     stubs = {address: name for address, name in paths.stubs(program).items() if name in BOTH + BEFORE}
-    common.need(sorted(stubs.values()) == sorted(BOTH + BEFORE), f"stubs: {sorted(stubs.values())}")
+    common.need(expected is None or sorted(stubs.values()) == sorted(BOTH + BEFORE),
+                f"stubs: {sorted(stubs.values())}")
     # A second binding would be a pointer to the function, called without its stub.
     bound = re.findall(r"bind\s+\S+/(\S+)", common.run("xcrun", "dyld_info", "-fixups", program))
     for name in stubs.values():
@@ -90,8 +93,8 @@ def placed(program):
         for call, (name, before, _) in calls.items():
             common.need(to is None or not before < to <= call,
                         f"the jump at {at:#x} skips the barrier before {name}")
-    found = {name: sum(name == call[0] for call in calls.values()) for name in EXPECTED}
-    common.need(found == EXPECTED, f"calls: {found}, not {EXPECTED}")
+    found = {name: sum(name == call[0] for call in calls.values()) for name in BOTH + BEFORE}
+    common.need(expected is None or found == expected, f"calls: {found}, not {expected}")
     return calls
 
 

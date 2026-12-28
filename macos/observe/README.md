@@ -156,6 +156,34 @@ Limits: the words of one file, no proof. `mprotect`, `madvise` and `mach_vm_copy
 Neither are the threads and mappings of [hosted](../hosted) and [mir](../mir), which have runtimes of
 their own.
 
+## image
+
+`barriers` looks at the calls it expects. This check reads a whole linked program and refuses every
+other way to `mmap`, `munmap` and `pthread_create` that the file holds:
+
+```sh
+python3 -B macos/observe/run.py image --kit KIT                    # the runtime of this checkout, and controls
+python3 -B macos/observe/run.py image --program PATH               # a program that you built
+```
+
+| Way | What is required |
+|---|---|
+| Definitions | The file doesn't define one of the three |
+| Other names | It takes no other name of libSystem that maps memory, starts a thread or asks the kernel by number, and no `svc` is in its code |
+| Lookups | Each `dlsym` call has a constant name that is none of these. Clang's availability check makes ten |
+| Static pointers | No slot but the stub's is bound to one of them, and no pointer in the data holds the address of a stub or slot |
+| References | No instruction takes or loads the address of a stub or slot (`adr`, `adrp` with `add` or `ldr`, `ldr` of a literal) |
+| Calls | Each branch to a stub is a call with a full barrier on both sides, or before it for `pthread_create`, as under `barriers` |
+
+With `--kit` it also builds [image.c](image.c) once whole, which passes, and once for each way above
+and each barrier left out, which is refused for that reason.
+
+Not covered: a branch through a register to an address that the program computes, or gets from the
+system, or finds in memory that it wrote itself; what `libSystem` and the kernel call inside, such as
+`malloc`'s own mappings and the system's threads; code loaded or written after the start; and the
+rule reads the instruction patterns above, so an address that is built some other way is not seen.
+It is a test of one file's words, not a proof.
+
 ## schedules
 
 The words that the barrier schedules of
