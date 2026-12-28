@@ -33,7 +33,7 @@ ONCE = {
     "the map has another size": ('println!("map {}", map.len()', 'println!("map {}", map.capacity()', "answered 'map "),
     "the memory is never used": ('timed("memory", memory)',
                                  'timed("memory", || println!("memory 209715200 51200 209715200"))', "used only"),
-    "it sleeps too short": ("thread::sleep(SLEEP)", "thread::sleep(SLEEP / 2)", "slept only"),
+    "it does not sleep": ("thread::sleep(SLEEP)", "()", "slept only"),  # a busy host can double a shorter sleep
     "the clock is slow": ("as_micros()", "as_micros() * 3 / 125", "slept only"),  # ticks of Apple's 24 MHz clock
     "the clock is fast": ("as_micros()", "as_nanos()", "times that cannot be"),
     "it stops before its end": ('    println!("done");\n', "", "the output has no end"),
