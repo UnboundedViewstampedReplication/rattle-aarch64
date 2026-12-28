@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the common comparison set on a Mac at more than one optimization level, and compare each with x86-64 Linux.
 
-  levels.py build COMPILER OUT     build every program at each level, as a signed Mac program
+  levels.py build COMPILER OUT     build every program at each level, as a signed Mac program, or on Linux as
+                                   the Linux program that the compiler writes
   levels.py run OUT                run every program as the set's manifest says
   levels.py collect OUT RESULTS    write a folder with the raw results and what each build said
   levels.py compare [RESULTS]      compare the raw results with the manifest, and write summary.json
@@ -16,6 +17,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,7 +136,10 @@ class Compiler:
     def program(self, case, level):
         """Builds one program from its unchanged source, and returns what is worth knowing of the build."""
         name, source = case["label"], RATTLE / main_file(case)
-        row = {"label": name, "built": False}
+        given = hashlib.sha256()
+        for it in case["sources"]:
+            given.update(f"{it['path']}\0".encode() + hashlib.sha256((RATTLE / it["path"]).read_bytes()).digest())
+        row = {"label": name, "built": False, "inputs": given.hexdigest()}
         work = self.out / "work" / f"{level}-{name}"
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -148,16 +153,22 @@ class Compiler:
                                         work / "program.bodies", corpus.LIBRARY, source.parent)
             self.step("link", name, elf, "--unproved", work / "program.object",
                       *(self.parts / f"{it}.{level}" for it in corpus.LIBRARY), cwd=work)
-            command("translate", [self.out / "translator", elf, image])
-            cross.check_image(image)
-            command("link for the Mac", ["/bin/sh", cross.LINK, image, linked])
+            if platform.system() == "Darwin":
+                command("translate", [self.out / "translator", elf, image])
+                cross.check_image(image)
+                command("link for the Mac", ["/bin/sh", cross.LINK, image, linked])
+            else:
+                shutil.copy(elf, linked)
+                linked.chmod(0o755)
         except (Failed, subprocess.TimeoutExpired, ValueError) as error:
             step, reason = error.args if isinstance(error, Failed) else (type(error).__name__, str(error))
             shutil.rmtree(work)
             return row | {"step": step, "reason": reason[:2000]}
-        row |= {"built": True, "elf": corpus.digest(elf.read_bytes()), "mach_o": corpus.digest(linked.read_bytes()),
-                "second_try": refusal, "notes": notes(said)}
-        row |= functions(elf, name, level, left_in(row["notes"]) | self.left(level))
+        row |= {"built": True, "elf": corpus.digest(elf.read_bytes()), "second_try": refusal, "notes": notes(said)}
+        if platform.system() == "Darwin":
+            row["mach_o"] = corpus.digest(linked.read_bytes())
+            # Counting the baseline generator's functions reads AArch64 code.
+            row |= functions(elf, name, level, left_in(row["notes"]) | self.left(level))
         linked.replace(self.out / "programs" / level / name)
         shutil.rmtree(work)
         return row
@@ -265,7 +276,7 @@ def build(args):
     pin = args.out / "compiler.json"
     if pin.exists() and corpus.load(pin) != about:
         raise SystemExit("this folder is from another compiler or other sources")
-    if not (args.out / "translator").exists():
+    if platform.system() == "Darwin" and not (args.out / "translator").exists():
         mir_replay.translator(args.out)
     save(pin, about)
     enough_disk(args.out, args.disk)
@@ -428,7 +439,7 @@ def collect(args):
         for case in cases:
             made = corpus.load(args.out / "build" / level / f"{case['label']}.json")
             ran = corpus.load(args.out / "runs" / level / f"{case['label']}.json")
-            if made["built"] != ("missing" not in ran) or made["built"] and made["mach_o"] != ran["sha256"]:
+            if made["built"] != ("missing" not in ran) or made["built"] and made.get("mach_o", made["elf"]) != ran["sha256"]:
                 raise SystemExit(f"{level} {case['id']}: the run is of another build")
             if made["built"]:
                 ran |= {it: [packed(result, case["expect"][it]) for result in ran[it]] for it in corpus.PROTOCOLS}

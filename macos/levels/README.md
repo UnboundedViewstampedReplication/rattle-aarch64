@@ -21,6 +21,19 @@ without an argument, as Qubitpage does.
 The two levels differ from each other in one program, `library/net/empty`, whose
 result depends on timing. At O3 its five `bare` runs all happened to pass.
 
+## Both sides from one commit
+
+The numbers above set a Mac beside the frozen results of the set. For a paired
+comparison, both sides build the programs of one commit with compilers of one
+source revision. The workflow [linux-arm64.yml](../../.github/workflows/linux-arm64.yml)
+does the x86-64 side on a GitHub machine with its choice `inventory` and keeps
+the results as `intel-inventory`. The Mac side is the same three commands with
+`levels.py` and the Mac compiler of that revision. Then
+[pair.py](pair.py) `MAC INTEL pairs.tsv` writes each program's inputs, endings
+and output digests of both sides, and why a side didn't build one. It refuses
+other sources or other input bytes, and it plants one changed output to see that
+it is reported.
+
 ## The panic conversion
 
 Normalized differs from raw in one rule: exit status 101 counts as `SIGILL`. The
