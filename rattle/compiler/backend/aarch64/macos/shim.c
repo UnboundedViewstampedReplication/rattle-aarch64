@@ -319,7 +319,7 @@ void rat_linux_call(struct frame *f) {
         break;
     }
     case 64: {
-        size_t n = x[2];
+        size_t n = rat_count(x[2]);
 #ifdef PLANT_WRITE
         if (x[0] == 1 && n > 1) n -= 1, r = result(write(1, (void *)x[1], n)) + 1;
         else

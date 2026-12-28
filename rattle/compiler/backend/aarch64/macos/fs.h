@@ -17,6 +17,9 @@
 
 static int64_t rat_fs_result(int64_t r) { return r < 0 ? fail() : r; }
 
+/* Linux takes at most this much at once. Darwin refuses a count above INT_MAX. */
+static size_t rat_count(uint64_t n) { return (int64_t)n > 0x7ffff000 ? 0x7ffff000 : n; }
+
 /* Linux AT_FDCWD fits in the low word. Do not let a guest's invalid -2
    stand for the Mac's working directory. */
 static int rat_dirfd(uint64_t arg) {
@@ -299,8 +302,8 @@ static inline int64_t rat_fs_call(uint64_t *x) {
     case 53: return rat_fs_result(fchmodat(dir, path, (mode_t)(x[2] & 07777), 0));
     case 56: return rat_openat(dir, path, (uint32_t)x[2], (mode_t)x[3]);
     case 57: case 61: case 62: return rat_dir_call(x);
-    case 67: return rat_fs_result(pread(fd, (void *)x[1], x[2], (off_t)x[3]));
-    case 68: return rat_fs_result(pwrite(fd, (const void *)x[1], x[2], (off_t)x[3]));
+    case 67: return rat_fs_result(pread(fd, (void *)x[1], rat_count(x[2]), (off_t)x[3]));
+    case 68: return rat_fs_result(pwrite(fd, (const void *)x[1], rat_count(x[2]), (off_t)x[3]));
     case 78:
         if ((int)x[3] <= 0) return -22;
         return rat_fs_result(readlinkat(dir, path, (char *)x[2], (unsigned)x[3]));

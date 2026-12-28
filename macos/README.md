@@ -225,13 +225,15 @@ shows what it notices and what it leaves out.
 * [Exchange zlib streams with zlib 1.4](compression/README.md) at every level
   with the native programs of the zlib example.
 * [Force four system calls to fail](replies/README.md) and compare each answer
-  and every byte written with Linux's.
+  and every byte written with Linux's, also for counts above 2^31.
 * [Compare the Mac layer's declarations](declarations/README.md) with the SDK:
   each supported call, its functions, layouts and constants.
 * [Contend for a locked file](locking/README.md) with two compiled processes,
   on the Mac and on ARM64 Linux.
 * [Use files, threads and memory](workload/README.md) in one process, once or
   for a longer time.
+* [Print numbers with and without buffers](printing/README.md) and compare the
+  bytes, the time of each write and the number of system calls with Rust's.
 * [Render small pictures](raytracer/README.md) with the native ray tracer
   example, and compare them with an independent build's.
 * [Prove, build and run upstream's proved programs](proved/README.md), 384 of

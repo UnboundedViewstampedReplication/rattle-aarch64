@@ -40,6 +40,8 @@ FAULTS = {
         "fs.h", "r = rat_fs_result(close(fd));", "close(fd), r = 0;", "close again"),
     "a count that Darwin refuses": (
         "signals.h", "if (n > 0x7ffff000) n = 0x7ffff000;", "", "read 2^31 + 64 with 5 in a pipe"),
+    "a written count that Darwin refuses": (
+        "fs.h", "(int64_t)n > 0x7ffff000 ? 0x7ffff000 : n", "n", "write 2^31 + 64 to nowhere"),
     "a zero after what was read": (
         "signals.h", "if (r >= 0) return r;",
         "if (r >= 0) { if ((size_t)r < n) ((char *)p)[r] = 0; return r; }", "read 64 with 5 in a pipe"),

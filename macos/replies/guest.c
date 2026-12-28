@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Prints what read, close, fstat and getsockname answer and which bytes they write.
+/* Prints what read, close, fstat and getsockname answer and which bytes they write,
+   and what write, pread and pwrite answer to a count above 2^31.
    One source, three programs:
      Linux     asks the kernel. linux.txt has its lines.
      Mac       asks gate.s and shim.c, as a compiled Rattle program does. Same lines
                but for the three that test_replies.py names.
-     -DDIRECT  asks libSystem for these four calls. darwin.txt has its lines.
+     -DDIRECT  asks libSystem for these calls. darwin.txt has its lines.
    Each destination lies in a block between two pages without access. A call is
    repeated at four places in the block and with three fill bytes, so any byte
    that it writes shows. It makes its files in the working directory. */
@@ -21,7 +22,7 @@ typedef uint64_t u64;
 
 /* The Linux numbers of the calls, also on the Mac. */
 enum { UNLINKAT = 35, FTRUNCATE = 46, OPENAT = 56, CLOSE = 57, PIPE2 = 59, LSEEK = 62, READ = 63,
-       WRITE = 64, FSTAT = 80, EXIT = 94, SOCKET = 198, SOCKETPAIR = 199, BIND = 200,
+       WRITE = 64, PREAD = 67, PWRITE = 68, FSTAT = 80, EXIT = 94, SOCKET = 198, SOCKETPAIR = 199, BIND = 200,
        GETSOCKNAME = 204, MMAP = 222 };
 enum { NONBLOCK = 04000, HERE = -100 };
 
@@ -50,6 +51,8 @@ _Static_assert(sizeof(close(0)) == 4 && sizeof(fstat(0, 0)) == 4 && sizeof(getso
                "the others give an int");
 static int64_t reply(u64 n, u64 a, u64 b, u64 c) {
     int64_t r = n == READ ? read((int)a, (void *)b, c) : n == CLOSE ? close((int)a)
+        : n == WRITE ? write((int)a, (void *)b, c) : n == PREAD ? pread((int)a, (void *)b, c, 0)
+        : n == PWRITE ? pwrite((int)a, (void *)b, c, 0)
         : n == FSTAT ? fstat((int)a, (void *)b) : getsockname((int)a, (void *)b, (void *)c);
     return r == -1 ? -errno : r;
 }
@@ -98,7 +101,7 @@ struct asked {
     u64 call;
     u64 (*open)(void);
     unsigned room; /* bytes of the destination */
-    u64 count;     /* read's count, or getsockname's length, which is a second destination */
+    u64 count;     /* the count, or getsockname's length, which is a second destination */
     enum fault fault;
 };
 static int hide_port;
@@ -231,6 +234,11 @@ static u64 small_at(unsigned at) {
 static u64 small_near_end(void) { return small_at(3); }
 static u64 small_end(void) { return small_at(5); }
 
+/* It takes any count and looks at no byte. */
+static u64 nowhere(void) {
+    return fresh[0] = must("open", ask(OPENAT, HERE, PTR("/dev/null"), 1, 0, 0, 0));
+}
+
 /* close ends these itself. */
 static u64 opened(const char *path) { return must("open", ask(OPENAT, HERE, PTR(path), 0, 0, 0, 0)); }
 static u64 new_file(void) { return opened("small"); }
@@ -301,6 +309,10 @@ __attribute__((noreturn)) void BEGIN(void) {
     CASE("read to a null pointer", READ, hello_pipe, 0, 64, NO_BUFFER);
     CASE("read to memory without access", READ, hello_pipe, 0, 64, NO_ACCESS);
     CASE("read a count of -1", READ, hello_pipe, 64, -1);
+
+    CASE("write 2^31 + 64 to nowhere", WRITE, nowhere, 64, (1ull << 31) + 64);
+    CASE("pwrite 2^31 + 64 to nowhere", PWRITE, nowhere, 64, (1ull << 31) + 64);
+    CASE("pread 2^31 + 64 with 5 in a file", PREAD, small_end, 64, (1ull << 31) + 64);
 
     CASE("close a file", CLOSE, new_file);
     CASE("close a folder", CLOSE, new_folder);

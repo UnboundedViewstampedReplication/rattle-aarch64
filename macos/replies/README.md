@@ -4,6 +4,7 @@ A Rattle program on a Mac asks [gate.s](../../rattle/compiler/backend/aarch64/ma
 and [shim.c](../../rattle/compiler/backend/aarch64/macos/shim.c) for what Linux
 would answer. These checks force `read`, `close`, `fstat` and `getsockname` to
 succeed and to fail, and compare each answer, error number and written byte.
+Three more cases give `write`, `pread` and `pwrite` a count above 2^31.
 They are finite tests. **No proof covers these programs.**
 
 ```sh
@@ -15,14 +16,14 @@ This needs Apple Silicon and the Xcode command line tools, or ARM64 Linux and
 
 ## How it checks
 
-[guest.c](guest.c) prints one line for each of 70 cases: the 64-bit answer, the
+[guest.c](guest.c) prints one line for each of 73 cases: the 64-bit answer, the
 range of bytes that the call wrote, and their values. It is built three ways.
 
 | Program | Who answers | Expected lines |
 | --- | --- | --- |
 | Linux | The kernel | [linux.txt](linux.txt) |
 | Mac layer | The gate and the shim, entered as compiled programs enter them | [linux.txt](linux.txt), with three differences |
-| Mac, `-DDIRECT` | libSystem itself, for these four calls | [darwin.txt](darwin.txt) |
+| Mac, `-DDIRECT` | libSystem itself, for these calls | [darwin.txt](darwin.txt) |
 
 * **Bounds:** each destination lies in 64 KiB of fill bytes between two pages
   without access. Every case runs at four places, also right against each of
@@ -38,7 +39,7 @@ range of bytes that the call wrote, and their values. It is built three ways.
   (`ENOTSOCK`) and bad pointers (`EFAULT`). Darwin has other numbers for three
   of these: 35, 57 and 38 instead of 11, 107 and 88.
 
-The test then plants 12 faults in copies of the Mac layer, one at a time, such
+The test then plants 13 faults in copies of the Mac layer, one at a time, such
 as an error of 32 bits, a status that is 8 bytes too long or a name longer than
 its room. Each has to change the line of its case.
 
@@ -59,19 +60,19 @@ on ARM64 Linux too.
 ## Results
 
 Everything passed on 2026-12-27 on an M2 Max with macOS 27.3, and on Linux 7.0
-in a container on that Mac. The compiled programs came from the kit with source
+in a container on that Mac. The three cases with a large count were added on
+2026-12-28 and passed on both. The compiled programs came from the kit with source
 7114c5508.
 
 The first run found one fault. Darwin refuses to read more than 2^31 - 1 bytes
 at once with `EINVAL`, and the shim passed that on, where Linux reads up to
 0x7ffff000 bytes. The library passes all the room of a vector as the count, so
 `read_to_end` failed with room for more than 2 GiB. `rat_read` now has Linux's
-limit.
+limit. Since 2026-12-28 `write`, `pread` and `pwrite` have it too, where a
+`write_all` of more than 2 GiB would have failed.
 
 These differences are left:
 
-* `write`, `pread` and `pwrite` of more than 2^31 - 1 bytes. libSystem refuses
-  these too, and the shim still passes the count through.
 * `getsockname` with a null pointer or a length of -1, the three lines in
   [test_replies.py](test_replies.py). Safe Rattle code passes neither.
 * `fstat` or `getsockname` to an address without access, which is not null.
