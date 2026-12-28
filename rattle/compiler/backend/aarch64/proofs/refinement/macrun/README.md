@@ -231,6 +231,26 @@ program's code, and no handler of the C library is modelled. `macrun_theorem/spe
 takes both on closed terms, with 0x107 giving 7. That the calls arrive with these numbers is read
 from the registers; what macOS does for `_exit` and `pthread_exit` is the premise.
 
+## From `main`'s return to the exit status
+
+`macrun_theorem/specs/Lemmas/Returns.antt` runs the runtime's words after `main`'s call, `mov x0, x9`,
+`movz x8, #94` and `svc #0`, from any registers: `ends_from_return` gives the turns after which the
+process has ended with the low byte of `x9`, with no event added. The same file meets its premises
+once on written-out words, where 263 gives 7.
+
+It assumes, and does not derive:
+
+- the thread is thread 0, is at the word after `main`'s call with `x9` holding what `main` returned,
+  and the process has not ended: that `main` returns, and leaves its result there, is not proved here;
+- the image has the three words at that address, inside its code, and the address plus 8 fits in 64 bits;
+- neither of the first two addresses is a call of the kernel's, and the `svc` is not at an entry of
+  the vDSO;
+- the chip, its ABI and the image are the ones given: no launch, loader or program's file;
+- the turns of the model are macOS's: the shim answers 94 with `_exit`.
+
+It is one chain that ends so, not a statement about every chain, and it says nothing of whether a
+program terminates. A program linked for libc's `exit` in place of `exit_group` is not covered.
+
 ## Not claimed
 
 In the Mac theorem, any input or output but `write`, `read` and the calls with no
