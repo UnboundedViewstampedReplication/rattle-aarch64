@@ -187,9 +187,25 @@ def refused(cases):
     return found
 
 
+def lowering(options):
+    """How to start a program if one of its options lowers the stack's limit on macOS, and those options.
+
+    macOS refuses that in a child of any thread but the main one, and `run_cases` starts programs from other threads.
+    So there a shell does it, and `env` then gives the program the same environment as without a shell.
+    """
+    soft = resource.getrlimit(resource.RLIMIT_STACK)[0]
+    found = [it for it in options if it.startswith("-s ") and limits([it])[0][1] < soft]
+    if platform.system() != "Darwin" or not found:
+        return [], []
+    return ["/bin/sh", "-c", " && ".join(f"ulimit -S {it}" for it in found) + ' && exec "$0" "$@"',
+            "/usr/bin/env", "-i", *(f"{name}={value}" for name, value in ENVIRONMENT.items())], found
+
+
 def execute(program, protocol, without=()):
     """Runs a program once. The two outputs are files, as in both upstream's and Qubitpage's scripts."""
-    prepare = limiter([it for it in protocol["ulimits"] if it not in without])
+    options = [it for it in protocol["ulimits"] if it not in without]
+    first, found = lowering(options)
+    prepare = limiter([it for it in options if it not in found])
     with tempfile.TemporaryDirectory(prefix="rattle-common-") as top:
         folder, scratch = Path(top, "cwd"), Path(top, "scratch")
         folder.mkdir()
@@ -198,7 +214,7 @@ def execute(program, protocol, without=()):
         paths = scratch / "output", Path(top, "stderr")
         words = [str(scratch) if it == SCRATCH else it for it in protocol["arguments"]]
         with open(paths[0], "wb") as out, open(paths[1], "wb") as err:
-            process = subprocess.Popen([program, *words], cwd=folder, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
+            process = subprocess.Popen([*first, program, *words], cwd=folder, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
                                        stdout=out, stderr=err, preexec_fn=prepare, start_new_session=True)
             try:
                 status = ending(process.wait(TIMEOUT))

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shows that `run` records what a program does, and that `compare` and `check` refuse what isn't as frozen."""
 
+import concurrent.futures
 import contextlib
 import copy
 import io
@@ -122,6 +123,18 @@ class Run(unittest.TestCase):
 
     def test_the_stack_limit(self):
         self.assertEqual(self.program("ulimit -s", ulimits=["-s 1024"])["stdout"], b"1024\n")
+
+    def test_the_stack_limit_from_another_thread(self):
+        """`run_cases` starts programs from other threads, where macOS refuses to lower the limit directly."""
+        text = "ulimit -s; ulimit -c; env | sort; echo $#; kill -PIPE $$"
+        given = {"ulimits": ["-s 1024"], "arguments": ["one", corpus.SCRATCH]}
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            other = pool.submit(self.program, text, **given).result()
+        self.assertEqual((other["ending"], other["stderr"]), ("signal SIGPIPE", b""))
+        self.assertEqual(other["stdout"].splitlines()[:2], [b"1024", b"0"])
+        self.assertEqual(other["stdout"].splitlines()[-1], b"2")
+        names = {it.split(b"=")[0].decode() for it in other["stdout"].splitlines()[2:-1]}
+        self.assertLessEqual(names - {"PWD", "OLDPWD", "SHLVL", "_"}, set(corpus.ENVIRONMENT))
 
 
 class Check(unittest.TestCase):
