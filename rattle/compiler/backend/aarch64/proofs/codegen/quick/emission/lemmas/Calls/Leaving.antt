@@ -1,0 +1,701 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The epilogue gives the frame back, pops the pairs that the prologue pushed, last first, and returns
+-- to `x30`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Rsp
+from Rattle.flat_emission.specs.Internal use
+    Call, IsOpen, body_rsp, entry_link, frame, scene, slot_address
+from Rattle.flat_emission.specs.Lemmas.Keys use
+    keyed_alike, map_among, result_travels, results_are_keyed, saved_is_kept, sent_is_keyed
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, leads_by_moving, leads_from_same, leads_weakened,
+    processor
+from Rattle.flat_emission.specs.Lemmas.Processor use
+    Leads, granted, leads_by_with, leads_sooner, may_read, shown_bytes, shown_register,
+    shown_return_address, shown_saved, shown_words
+from Rattle.flat_emission.specs.Lemmas.Seeing use
+    Matches, is_spill_at, start_register, top_is, top_is_low
+from Rattle.flat_ir.specs.Program use result_keys
+from Rattle.flat_machine.specs.Allocated use is_kept
+from Rattle.flat_machine.specs.Internal.Selected use
+    epilogue, moving_rsp, paired, restore_saved, restoring, saved_slots, sent_word
+from Rattle.flat_machine.specs.Lines use
+    Line as TheLine, Slot, effect, plain, popped_link, pops_pair, slot_loaded
+from Rattle.o3_interface.specs.Boundary use AtReturn
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use CpuOf, GrantsSpills
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use AluOp, Inst
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is
+from RattleLemmas.Memory use Permission, load_bytes
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Widths use w64
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The slots
+
+abbrev registers_of : List Slot → List ℕ
+registers_of [] = []
+registers_of (Slot.kept r ∷ rest) = r ∷ registers_of rest
+registers_of (Slot.x30 ∷ rest) = registers_of rest
+registers_of (Slot.xzr ∷ rest) = registers_of rest
+
+-- The link register once these slots are popped.
+abbrev link_of : List Slot → (entry link : ℕ) → ℕ
+link_of [] _ link = link
+link_of (Slot.x30 ∷ _) entry _ = entry
+link_of (Slot.kept _ ∷ rest) entry link = link_of rest entry link
+link_of (Slot.xzr ∷ rest) entry link = link_of rest entry link
+
+abbrev SlotIs : (saved : List ℕ) → (links : Bool) → (index : ℕ) → Slot → Type 0
+SlotIs saved _ index (Slot.kept r) = get_elem? saved index ≡ some r
+SlotIs saved links index Slot.x30 = (index ≡ length saved) × (links ≡ true)
+SlotIs _ _ _ Slot.xzr = ⊥
+
+abbrev At : (saved : List ℕ) → (links : Bool) → (index : ℕ) → Option Slot → Type 0
+At _ _ _ none = Unit
+At saved links index (some slot) = SlotIs saved links index slot
+
+shifted : (first : ℕ) (rest : List ℕ) (links : Bool) (index : ℕ) (found : Option Slot)
+    → At rest links index found
+    → At (first ∷ rest) links (suc index) found
+shifted _ _ _ _ none _ = tt
+shifted _ _ _ _ (some (Slot.kept _)) same = same
+shifted _ _ _ _ (some Slot.x30) (same, linked) = (omega only same, linked)
+shifted _ _ _ _ (some Slot.xzr) never = never
+
+slot_at : (saved : List ℕ) → (links : Bool) → (index : ℕ)
+    → At saved links index (get_elem? (saved_slots links saved) index)
+slot_at [] false _ = tt
+slot_at [] true zero = (refl, refl)
+slot_at [] true (suc _) = tt
+slot_at (_ ∷ _) _ zero = refl
+slot_at (first ∷ rest) links (suc index) =
+    shifted first rest links index (get_elem? (saved_slots links rest) index)
+      (slot_at rest links index)
+
+found_slot : (saved : List ℕ) (links : Bool) (index : ℕ) (slot : Slot)
+    → get_elem? (saved_slots links saved) index ≡ some slot
+    → SlotIs saved links index slot
+found_slot saved links index _ found = subst (At saved links index) found (slot_at saved links index)
+
+registers_are_saved : (saved : List ℕ) (links : Bool)
+    → registers_of (saved_slots links saved) ≡ saved
+registers_are_saved [] false = refl
+registers_are_saved [] true = refl
+registers_are_saved (first ∷ rest) links = ap (first ∷◌) (registers_are_saved rest links)
+
+link_is_entry : (saved : List ℕ) (links : Bool) (entry link : ℕ)
+    → (links ≡ false → link ≡ entry)
+    → link_of (saved_slots links saved) entry link ≡ entry
+link_is_entry [] false _ _ keeps = keeps refl
+link_is_entry [] true _ _ _ = refl
+link_is_entry (_ ∷ rest) links entry link keeps = link_is_entry rest links entry link keeps
+
+pairs_count : (list : List Slot) → length (paired list) ≡ (length list + 1) / 2
+pairs_count [] = refl
+pairs_count (_ ∷ []) = refl
+pairs_count (_ ∷ _ ∷ rest) = omega only (pairs_count rest)
+
+slots_count : (saved : List ℕ) (links : Bool)
+    → length (saved_slots links saved) ≡ length saved + cond links 1 0
+slots_count saved false =
+    omega only (length-append (map Slot.kept saved) [], length-map saved Slot.kept)
+slots_count saved true =
+    omega only (length-append (map Slot.kept saved) [ Slot.x30 ], length-map saved Slot.kept)
+
+restoring_count : (pairs : List (Slot × Slot)) → length {A = TheLine} (restoring pairs) ≡ length pairs
+restoring_count [] = refl
+restoring_count (first ∷ rest) =
+    omega only (restoring_count rest, length-append (restoring rest) [ pops_pair first.0 first.1 ])
+
+-- Nor do they change what it writes.
+loaded_under : (first second : Slot) (word other up : ℕ) (core : Core) (rights : ℕ → Permission)
+    → set_gpr (slot_loaded second other (slot_loaded first word (record core { perm = rights }))) 4 up
+      ≡ record (set_gpr (slot_loaded second other (slot_loaded first word core)) 4 up) {
+          perm = rights;
+        }
+loaded_under (Slot.kept _) (Slot.kept _) _ _ _ _ _ = refl
+loaded_under (Slot.kept _) Slot.x30 _ _ _ _ _ = refl
+loaded_under (Slot.kept _) Slot.xzr _ _ _ _ _ = refl
+loaded_under Slot.x30 (Slot.kept _) _ _ _ _ _ = refl
+loaded_under Slot.x30 Slot.x30 _ _ _ _ _ = refl
+loaded_under Slot.x30 Slot.xzr _ _ _ _ _ = refl
+loaded_under Slot.xzr (Slot.kept _) _ _ _ _ _ = refl
+loaded_under Slot.xzr Slot.x30 _ _ _ _ _ = refl
+loaded_under Slot.xzr Slot.xzr _ _ _ _ _ = refl
+
+-- The permissions say nothing of what a pop loads.
+popped_under : (first second : Slot) (link : ℕ) (core : Core) (rights : ℕ → Permission)
+    → popped_link first second link (record core { perm = rights })
+      ≡ popped_link first second link core
+popped_under Slot.x30 _ _ _ _ = refl
+popped_under (Slot.kept _) Slot.x30 _ _ _ = refl
+popped_under (Slot.kept _) (Slot.kept _) _ _ _ = refl
+popped_under (Slot.kept _) Slot.xzr _ _ _ = refl
+popped_under Slot.xzr Slot.x30 _ _ _ = refl
+popped_under Slot.xzr (Slot.kept _) _ _ _ = refl
+popped_under Slot.xzr Slot.xzr _ _ _ = refl
+
+cons_regs : (slot : Slot) (list : List Slot)
+    → registers_of (slot ∷ []) ++ registers_of list ≡ registers_of (slot ∷ list)
+cons_regs (Slot.kept _) _ = refl
+cons_regs Slot.x30 _ = refl
+cons_regs Slot.xzr _ = refl
+
+xzr_registers : (first : Slot) → registers_of (first ∷ Slot.xzr ∷ []) ≡ registers_of (first ∷ [])
+xzr_registers (Slot.kept _) = refl
+xzr_registers Slot.x30 = refl
+xzr_registers Slot.xzr = refl
+
+xzr_link : (first : Slot) (entry link : ℕ)
+    → link_of (first ∷ Slot.xzr ∷ []) entry link ≡ link_of (first ∷ []) entry link
+xzr_link (Slot.kept _) _ _ = refl
+xzr_link Slot.x30 _ _ = refl
+xzr_link Slot.xzr _ _ = refl
+
+swapped : (a b : Slot) (more : List Slot) (number : ℕ)
+    → IsIn number (registers_of (a ∷ b ∷ more))
+    → IsIn number (registers_of (b ∷ a ∷ more))
+swapped (Slot.kept _) (Slot.kept _) _ _ listed = elim listed [
+  | inl same ↦ inr (inl same)
+  | inr later ↦ elim later [ inl same ↦ inl same | inr rest ↦ inr (inr rest) ]
+]
+swapped (Slot.kept _) Slot.x30 _ _ listed = listed
+swapped (Slot.kept _) Slot.xzr _ _ listed = listed
+swapped Slot.x30 (Slot.kept _) _ _ listed = listed
+swapped Slot.x30 Slot.x30 _ _ listed = listed
+swapped Slot.x30 Slot.xzr _ _ listed = listed
+swapped Slot.xzr (Slot.kept _) _ _ listed = listed
+swapped Slot.xzr Slot.x30 _ _ listed = listed
+swapped Slot.xzr Slot.xzr _ _ listed = listed
+
+mod _ (it : Call) (core : Core) (opened : IsOpen it core) where
+  abbrev entry_rsp : ℕ
+  entry_rsp = it.entry_core.gpr 4
+
+  abbrev all : List Slot
+  all = saved_slots it.setup.links it.setup.layout.saved
+
+  abbrev count_of_pairs : ℕ
+  count_of_pairs = length (paired all)
+
+  -- The registers of this list have what the caller left in them.
+  record Restoring (pointer : ℕ) (list : List ℕ) (now : Core) : Type 0 where
+    fits : IsWellFormed now
+    has_rsp : now.gpr 4 ≡ pointer
+    bytes : now.mem ≡ core.mem
+    xmms : now.vec ≡ core.vec
+    restored : (number : ℕ)
+        → ¬ (number ≡ 4)
+        → IsIn number list
+        → now.gpr number ≡ it.entry_core.gpr number
+    others : (number : ℕ)
+        → ¬ (number ≡ 4)
+        → (now.gpr number ≡ core.gpr number)
+          ⊎ ((is_kept number ≡ true) × (now.gpr number ≡ it.entry_core.gpr number))
+
+  relisted : {pointer : ℕ} {list other : List ℕ} {now : Core}
+      → Restoring pointer list now
+      → ((number : ℕ) → IsIn number other → IsIn number list)
+      → Restoring pointer other now
+  relisted restoring' among = record {
+    fits = restoring'.fits;
+    has_rsp = restoring'.has_rsp;
+    bytes = restoring'.bytes;
+    xmms = restoring'.xmms;
+    restored = λ number other listed. restoring'.restored number other (among number listed);
+    others = restoring'.others;
+  }
+
+  -- What a popped slot is loaded with.
+  abbrev Holds : Slot → ℕ → Type 0
+  Holds (Slot.kept r) word = (is_kept r ≡ true) × (word ≡ it.entry_core.gpr r)
+  Holds Slot.x30 _ = Unit
+  Holds Slot.xzr _ = Unit
+
+  loaded : {pointer : ℕ} {list : List ℕ} {now : Core} (slot : Slot) (word : ℕ)
+      → Restoring pointer list now
+      → Holds slot word
+      → Restoring pointer (registers_of (slot ∷ []) ++ list) (slot_loaded slot word now)
+  loaded Slot.x30 _ restoring' _ = restoring'
+  loaded Slot.xzr _ restoring' _ = restoring'
+  loaded {pointer} {list} {now} (Slot.kept register) word restoring' (kept, is_entry) =
+      let small : word < 2 ^ 64 =
+        rw is_entry (it.entry_fits.0 register) in
+      let is_set = update_same now.gpr register word in
+      let others = update_other now.gpr register word in
+      record {
+        fits = IsWellFormed-set_gpr now register word restoring'.fits small;
+        has_rsp = others 4 (grind_qf only kept) ∙ restoring'.has_rsp;
+        bytes = restoring'.bytes;
+        xmms = restoring'.xmms;
+        restored = λ number other listed. elim (ℕ_discrete number register) [
+          | yes same ↦ rw same (is_set ∙ is_entry)
+          | no differs ↦ elim listed [
+            | inl same ↦ absurd (differs same)
+            | inr earlier ↦ others number differs ∙ restoring'.restored number other earlier
+          ]
+        ];
+        others = λ number other. elim (ℕ_discrete number register) [
+          | yes same ↦ rw same (inr (kept, is_set ∙ is_entry))
+          | no differs ↦ rw (others number differs) (restoring'.others number other)
+        ];
+      }
+
+  raised : {pointer : ℕ} {list : List ℕ} {now : Core} (up : ℕ)
+      → Restoring pointer list now
+      → up < 2 ^ 64
+      → Restoring up list (set_gpr now 4 up)
+  raised {list = list} {now = now} up restoring' small =
+      let others = update_other now.gpr 4 up in
+      record {
+        fits = IsWellFormed-set_gpr now 4 up restoring'.fits small;
+        has_rsp = update_same now.gpr 4 up;
+        bytes = restoring'.bytes;
+        xmms = restoring'.xmms;
+        restored = λ number other listed. others number other ∙ restoring'.restored number other listed;
+        others = λ number other. rw (others number other) (restoring'.others number other);
+      }
+
+  mod _ (readable writable : ℕ → Bool) (grants : GrantsSpills (frame it) readable writable) where
+    may_pop : (address : ℕ)
+        → body_rsp it + it.setup.layout.size ≤ address
+        → address < entry_rsp
+        → readable address ≡ true
+    may_pop address above below =
+        let holds = it.setup.is_allocated.is_laid_out.holds_area in
+        grind_qf only (
+          grants address (
+            is_spill_at it opened address (omega only above)
+              (omega only (below, top_is it)) (inr (omega only (above, holds)))))
+
+    entry_is_low : entry_rsp + 8 < 2 ^ 63
+    entry_is_low = omega only (opened.entered.is_on_stack, top_is it, top_is_low it opened)
+
+    deep : body_rsp it + it.setup.layout.size + 16 * count_of_pairs ≡ entry_rsp
+    deep =
+        omega only (opened.has_rsp, pairs_count all,
+          slots_count it.setup.layout.saved it.setup.links)
+
+    -- The word in a slot.
+    slot_holds : (index : ℕ) (slot : Slot)
+        → get_elem? all index ≡ some slot
+        → Holds slot (load_bytes core.mem 8 (slot_address it index))
+    slot_holds index (Slot.kept register) found =
+        let listed : get_elem? it.setup.layout.saved index ≡ some register =
+          found_slot it.setup.layout.saved it.setup.links index (Slot.kept register) found in
+        (saved_is_kept it.setup index register listed, opened.has_saved index register listed)
+    slot_holds _ Slot.x30 _ = tt
+    slot_holds _ Slot.xzr _ = tt
+
+    -- The word in a slot that the link register gets.
+    slot_link : (index : ℕ)
+        → get_elem? all index ≡ some Slot.x30
+        → load_bytes core.mem 8 (slot_address it index) ≡ entry_link it
+    slot_link index found =
+        let is_link =
+          found_slot it.setup.layout.saved it.setup.links index Slot.x30 found in
+        rw is_link.0 (opened.has_return_address is_link.1)
+
+    -- What the pop leaves in the link register.
+    popped_to : (first second : Slot) (more : List Slot) (link index : ℕ) (now : Core)
+        → now.mem ≡ core.mem
+        → now.gpr 4 ≡ slot_address it (2 * index)
+        → slot_address it (2 * index) + 8 ≡ slot_address it (2 * index + 1)
+        → slot_address it (2 * index + 1) < 2 ^ 64
+        → get_elem? all (2 * index) ≡ some first
+        → (get_elem? all (2 * index + 1) ≡ some second) ⊎ (second ≡ Slot.xzr)
+        → popped_link first second (link_of more (entry_link it) link) now
+          ≡ link_of (first ∷ second ∷ more) (entry_link it) link
+    popped_to first second more link index now bytes at_first next small found_first found_second =
+        let low : load_bytes now.mem 8 (now.gpr 4)
+            ≡ load_bytes core.mem 8 (slot_address it (2 * index)) =
+          rw bytes (ap (load_bytes core.mem 8) at_first) in
+        let high : load_bytes now.mem 8 ((now.gpr 4 + 8) % 2 ^ 64)
+            ≡ load_bytes core.mem 8 (slot_address it (2 * index + 1)) =
+          rw bytes (ap (load_bytes core.mem 8) (omega only (at_first, next, small))) in
+        by first second found_first found_second low high
+      where
+        by : (a b : Slot)
+            → get_elem? all (2 * index) ≡ some a
+            → (get_elem? all (2 * index + 1) ≡ some b) ⊎ (b ≡ Slot.xzr)
+            → load_bytes now.mem 8 (now.gpr 4)
+              ≡ load_bytes core.mem 8 (slot_address it (2 * index))
+            → load_bytes now.mem 8 ((now.gpr 4 + 8) % 2 ^ 64)
+              ≡ load_bytes core.mem 8 (slot_address it (2 * index + 1))
+            → popped_link a b (link_of more (entry_link it) link) now
+              ≡ link_of (a ∷ b ∷ more) (entry_link it) link
+        by Slot.x30 _ found _ low _ = low ∙ slot_link (2 * index) found
+        by Slot.xzr _ found _ _ _ =
+            absurd (found_slot it.setup.layout.saved it.setup.links (2 * index) Slot.xzr found)
+        by (Slot.kept _) Slot.x30 _ found _ high = elim found [
+          | inl listed ↦ high ∙ slot_link (2 * index + 1) listed
+          | inr never ↦ absurd (cc only never)
+        ]
+        by (Slot.kept _) (Slot.kept _) _ _ _ _ = refl
+        by (Slot.kept _) Slot.xzr _ _ _ _ = refl
+
+    mod _ (Goal : ℕ → CpuOf (scene it) → Type 0) where
+      abbrev LeadsOn : (count line link : ℕ) → Core → Type 0
+      LeadsOn count line link now =
+          Leads (processor it) readable writable Goal count (it.behaves.address line)
+            (it.behaves.known line) link now
+
+      -- One `ldp`.
+      leads_by_pop : (first second : Slot) (count line link : ℕ) (now : Core)
+          → get_elem? it.lines line ≡ some (pops_pair first second)
+          → IsWellFormed now
+          → now.gpr 4 + 16 < 2 ^ 64
+          → ((k : ℕ) → k < 16 → readable (now.gpr 4 + k) ≡ true)
+          → LeadsOn (suc count) (suc line)
+              (popped_link first second link now)
+              (set_gpr
+                (slot_loaded second (load_bytes now.mem 8 (now.gpr 4 + 8))
+                  (slot_loaded first (load_bytes now.mem 8 (now.gpr 4)) now))
+                4 (now.gpr 4 + 16))
+          → LeadsOn count line link now
+      leads_by_pop first second count line link now found fits small may rest =
+          let up : (now.gpr 4 + 8) % 2 ^ 64 ≡ now.gpr 4 + 8 = omega only small in
+          let over : (now.gpr 4 + 16) % 2 ^ 64 ≡ now.gpr 4 + 16 = omega only small in
+          let next = it.behaves.address (suc line) in
+          let after : Core =
+            set_gpr
+              (slot_loaded second (load_bytes now.mem 8 (now.gpr 4 + 8))
+                (slot_loaded first (load_bytes now.mem 8 (now.gpr 4)) now))
+              4 (now.gpr 4 + 16) in
+          leads_by_with
+            (effect it.behaves.label it.linked.address link (pops_pair first second) next)
+            next after (popped_link first second link now)
+            (it.behaves.each line _ found tt link)
+            (λ _ same. same)
+            (λ _ same. same ∙ popped_under first second link now _)
+            fits
+            (rw
+              (up, over,
+              may_read (processor it) readable writable now 8 (now.gpr 4)
+                (λ k small'. may k omega),
+              may_read (processor it) readable writable now 8 (now.gpr 4 + 8)
+                (λ k small'. ap readable omega ∙ may (8 + k) omega))
+              (ap (λ popped. some (at next popped))
+                (loaded_under first second (load_bytes now.mem 8 (now.gpr 4))
+                  (load_bytes now.mem 8 (now.gpr 4 + 8)) (now.gpr 4 + 16) now
+                  (granted (processor it) readable writable now).perm)))
+            (leads_weakened it (it.behaves.falls line _ found tt) rest)
+
+      -- The pair at `index`, with those after it popped already.
+      finish_pair : (first second : Slot) (more : List Slot) (index line count link : ℕ) (now : Core)
+          → index + 1 ≤ count_of_pairs
+          → get_elem? it.lines line ≡ some (pops_pair first second)
+          → get_elem? all (2 * index) ≡ some first
+          → (get_elem? all (2 * index + 1) ≡ some second) ⊎ (second ≡ Slot.xzr)
+          → Restoring (entry_rsp - 16 * (index + 1)) (registers_of more) now
+          → ((after : Core)
+              → Restoring (entry_rsp - 16 * index) (registers_of (first ∷ second ∷ more)) after
+              → LeadsOn count (suc line)
+                  (link_of (first ∷ second ∷ more) (entry_link it) link) after)
+          → LeadsOn count line (link_of more (entry_link it) link) now
+      finish_pair first second more index line count link now inside found found_first found_second
+          restoring' rest =
+          let sp = entry_rsp - 16 * (index + 1) in
+          let room : 16 * (index + 1) ≤ entry_rsp = omega only (inside, deep) in
+          let shape : (slot : ℕ)
+              → slot_address it slot ≡ entry_rsp - 16 * (slot / 2 + 1) + 8 * (slot % 2) =
+            λ _. refl in
+          let at_first : now.gpr 4 ≡ slot_address it (2 * index) =
+            omega only (restoring'.has_rsp, shape (2 * index), room) in
+          let next : slot_address it (2 * index) + 8 ≡ slot_address it (2 * index + 1) =
+            omega only (shape (2 * index), shape (2 * index + 1), room) in
+          let here : now.gpr 4 ≡ sp = restoring'.has_rsp in
+          let word = load_bytes now.mem 8 (now.gpr 4) in
+          let other = load_bytes now.mem 8 (now.gpr 4 + 8) in
+          let word_is : word ≡ load_bytes core.mem 8 (slot_address it (2 * index)) =
+            rw restoring'.bytes (ap (load_bytes core.mem 8) at_first) in
+          let other_is : other ≡ load_bytes core.mem 8 (slot_address it (2 * index + 1)) =
+            rw restoring'.bytes (ap (load_bytes core.mem 8) (omega only (at_first, next))) in
+          let holds_first : Holds first word =
+            subst (Holds first) (sym word_is) (slot_holds (2 * index) first found_first) in
+          let holds_second : Holds second other = elim found_second [
+            | inl listed ↦
+                subst (Holds second) (sym other_is) (slot_holds (2 * index + 1) second listed)
+            | inr is_zero ↦ rw is_zero tt
+          ] in
+          let one = loaded first word restoring' holds_first in
+          let one' = relisted one (λ number listed. rw (cons_regs first more) listed) in
+          let two = loaded second other one' holds_second in
+          let two' = relisted two (λ number listed.
+            rw (cons_regs second (first ∷ more)) (swapped first second more number listed)) in
+          let low : entry_rsp + 8 < 2 ^ 63 = entry_is_low in
+          let done = raised (now.gpr 4 + 16) two' (omega only (here, low)) in
+          let up : now.gpr 4 + 16 ≡ entry_rsp - 16 * index = omega only (here, room) in
+          let link_is =
+            popped_to first second more link index now restoring'.bytes at_first next
+              (omega only (next, at_first, here, low)) found_first found_second in
+          leads_by_pop first second count line (link_of more (entry_link it) link) now found
+            restoring'.fits (omega only (here, low))
+            (λ k small. may_pop (now.gpr 4 + k) (omega only (here, inside, deep))
+              (omega only (here, small, room)))
+            (rw (← link_is, ← up) at (leads_sooner {count = suc count} omega (rest _ (rw up at done))))
+
+      -- The pairs from the `index`th on are popped, the last of them first.
+      restoring_leads : (slots : List Slot) (index line count link : ℕ) (now : Core)
+          → index + length (paired slots) ≤ count_of_pairs
+          → ((i : ℕ) → get_elem? slots i ≡ get_elem? all (2 * index + i))
+          → AreAt it line (restoring (paired slots))
+          → Restoring (entry_rsp - 16 * (index + length (paired slots))) [] now
+          → ((after : Core)
+              → Restoring (entry_rsp - 16 * index) (registers_of slots) after
+              → LeadsOn count (line + length (paired slots))
+                  (link_of slots (entry_link it) link) after)
+          → LeadsOn count line link now
+      restoring_leads [] index line count link now _ _ _ restoring' rest =
+          let at_index : index + length (paired []) ≡ index = omega in
+          let done = subst (λ n. Restoring (entry_rsp - 16 * n) [] now) at_index restoring' in
+          let same : line + length (paired []) ≡ line = omega in
+          rw same at (rest now done)
+      restoring_leads (first ∷ []) index line count link now inside suffix listed restoring' rest =
+          let found : get_elem? all (2 * index) ≡ some first =
+            ap (get_elem? all) omega ∙ sym (suffix 0) in
+          finish_pair first Slot.xzr [] index line count link now inside
+            (head_is_at it line (pops_pair first Slot.xzr) [] listed) found (inr refl) restoring'
+            λ after done.
+              let next : line + 1 ≡ suc line = omega in
+              rw (next, ← xzr_link first (entry_link it) link) at (
+                rest after (rw (xzr_registers first) at done))
+      restoring_leads (first ∷ second ∷ more) index line count link now inside suffix listed
+          restoring' rest =
+          let popping = restoring (paired more) in
+          let sooner = front_is_at it line popping [ pops_pair first second ] listed in
+          let total : index + length (paired (first ∷ second ∷ more))
+              ≡ suc index + length (paired more) = omega in
+          restoring_leads more (suc index) line count link now (omega only inside)
+            (λ i. suffix (suc (suc i)) ∙ ap (get_elem? all) omega)
+            sooner (rw total at restoring')
+            λ later popped_more.
+              let found = back_is_at it line popping [ pops_pair first second ] listed in
+              let at_line : get_elem? it.lines (line + length (paired more))
+                  ≡ some (pops_pair first second) =
+                rw (restoring_count (paired more)) at (
+                  head_is_at it _ (pops_pair first second) [] found) in
+              let found_first : get_elem? all (2 * index) ≡ some first =
+                ap (get_elem? all) omega ∙ sym (suffix 0) in
+              let found_second : get_elem? all (2 * index + 1) ≡ some second =
+                sym (suffix 1) in
+              let same : suc index ≡ index + 1 = omega in
+              finish_pair first second more index (line + length (paired more)) count link later
+                (omega only inside) at_line found_first (inl found_second)
+                (rw same at popped_more)
+                λ after done.
+                  let next : suc (line + length (paired more))
+                      ≡ line + length (paired (first ∷ second ∷ more)) =
+                    omega in
+                  rw next (rest after done)
+
+    mod _ (bytes : Bytes) (matches : Matches it bytes core) where
+      abbrev Returned : ℕ → CpuOf (scene it) → Type 0
+      Returned _ = AtReturn (frame it) (map (sent_word it.setup core) result_keys) bytes
+
+      returning_leads : (line count link : ℕ) (now : Core)
+          → get_elem? it.lines line ≡ some (plain Inst.Ret)
+          → link ≡ entry_link it
+          → Restoring entry_rsp it.setup.layout.saved now
+          → Leads (processor it) readable writable Returned count (it.behaves.address line)
+              (it.behaves.known line) link now
+      returning_leads line count link now found is_entry restoring' =
+          let back = entry_link it in
+          let returns = shown_return_address (processor it) it.entry_shown in
+          let is_code = rw returns at opened.entered.is_called.can_return in
+          let is_restored : (number : ℕ)
+              → IsIn number [ 3, 5, 12, 13 ]
+              → now.gpr number ≡ it.entry_core.gpr number =
+            λ number kept.
+              let other : ¬ (number ≡ 4) = omega only kept in
+              elim (opened.keeps_others number kept) [
+                | inl listed ↦ restoring'.restored number other listed
+                | inr same ↦ elim (restoring'.others number other) [
+                  | inl still ↦ still ∙ same
+                  | inr (_, again) ↦ again
+                ]
+              ] in
+          let stays : (number : ℕ)
+              → ¬ (number ≡ 4)
+              → is_kept number ≡ false
+              → now.gpr number ≡ core.gpr number =
+            λ number other scratch. elim (restoring'.others number other) [
+              | inl still ↦ still
+              | inr (kept, _) ↦ absurd (cc only (kept, scratch))
+            ] in
+          leads_by_with (λ before. some (at back before)) back now back
+            (it.behaves.each line _ found tt back is_code)
+            (λ _ same. same ∙ is_entry)
+            (λ _ same. same)
+            restoring'.fits refl
+            record {
+              out = λ _ cpu _ (shown, linked). Runs.arrives (record {
+                shows = λ address outside.
+                    ap (λ held. held address) (shown_bytes (processor it) shown)
+                    ∙ rw restoring'.bytes (matches address outside);
+                is_back = record {
+                  is_at = shown.shows.is_shown.is_at ∙ sym returns;
+                  has_popped =
+                      shown_register (processor it) shown Rsp
+                      ∙ restoring'.has_rsp
+                      ∙ sym (start_register it Rsp);
+                  keeps_registers =
+                      shown_saved (processor it) shown
+                      ∙ map_among now.gpr it.entry_core.gpr callee_saved (λ number among.
+                        grind_qf only (among, is_restored number, stays 14 omega refl,
+                          stays 15 omega refl, opened.reserved))
+                      ∙ sym (shown_saved (processor it) it.entry_shown);
+                };
+                has_results =
+                    shown_words (processor it) shown restoring'.fits.2 (scene it).names.results
+                    ∙ results_are_keyed now 0
+                    ∙ map_among _ _ result_keys λ key among.
+                      keyed_alike now core 0 (core.gpr 4) 0 key
+                        (λ passed. stays key (grind_qf only passed) (grind_qf only passed))
+                        restoring'.xmms (λ _ never. absurd (omega only never))
+                        (result_travels key among)
+                      ∙ sym (sent_is_keyed it.setup core key);
+              });
+            }
+
+      pub leaving_leads : (line count link : ℕ)
+          → (it.setup.links ≡ false → link ≡ entry_link it)
+          → IsWellFormed core
+          → AreAt it line (epilogue it.setup)
+          → Leads (processor it) readable writable Returned count (it.behaves.address line)
+              (it.behaves.known line) link core
+      leaving_leads line count link keeps fits listed =
+          let size = it.setup.layout.size in
+          let moving = moving_rsp AluOp.Add size in
+          let popping = restoring (paired all) in
+          let front = front_is_at it line (moving ++ popping) [ plain Inst.Ret ] listed in
+          let small = it.setup.is_allocated.is_laid_out.is_small in
+          let low : entry_rsp + 8 < 2 ^ 63 = entry_is_low in
+          let room : body_rsp it + it.setup.layout.size + 16 * count_of_pairs ≡ entry_rsp = deep in
+          let below = opened.has_rsp in
+          leads_by_moving it AluOp.Add size (entry_rsp - 16 * count_of_pairs)
+            (λ _. refl, λ _. refl)
+            (front_is_at it line moving popping front) fits
+            (add_is w64 _ _ ∙ omega only (below, room, small, low))
+            (λ none. omega only (none, below, room))
+            λ moved bumped.
+              let start : entry_rsp - 16 * count_of_pairs
+                  ≡ entry_rsp - 16 * (0 + length (paired all)) = omega in
+              restoring_leads Returned all 0 (line + length moving) count link moved omega
+                (λ _. ap (get_elem? all) omega)
+                (back_is_at it line moving popping front)
+                (record {
+                  fits = bumped.fits;
+                  has_rsp = bumped.has_rsp ∙ start;
+                  bytes = bumped.bytes;
+                  xmms = bumped.xmms;
+                  restored = λ _ _ never. absurd never;
+                  others = λ number other. inl (bumped.gprs number other);
+                })
+                λ last done.
+                  let whole : entry_rsp - 16 * 0 ≡ entry_rsp = omega in
+                  let listed_saved : (number : ℕ)
+                      → IsIn number it.setup.layout.saved
+                      → IsIn number (registers_of all) =
+                    λ number among.
+                      subst (IsIn number) (sym (registers_are_saved it.setup.layout.saved it.setup.links))
+                        among in
+                  returning_leads _ count (link_of all (entry_link it) link) last
+                    (ap (get_elem? it.lines)
+                        (omega only (length-append moving popping, restoring_count (paired all)))
+                      ∙ head_is_at it _ (plain Inst.Ret) []
+                          (back_is_at it line (moving ++ popping) [ plain Inst.Ret ] listed))
+                    (link_is_entry it.setup.layout.saved it.setup.links (entry_link it) link keeps)
+                    (relisted (rw whole at done) listed_saved)
+
+    mod _ (Goal : ℕ → CpuOf (scene it) → Type 0) where
+      -- The pairs come back before a jump to another function, from a frame of no size.
+      pub restores_leads : (line count link : ℕ)
+          → (it.setup.links ≡ false → link ≡ entry_link it)
+          → IsWellFormed core
+          → it.setup.layout.size ≡ 0
+          → AreAt it line (restore_saved it.setup)
+          → ((after : Core)
+              → IsWellFormed after
+              → after.gpr 4 ≡ it.entry_core.gpr 4
+              → after.mem ≡ core.mem
+              → after.vec ≡ core.vec
+              → ((number : ℕ)
+                  → ¬ (number ≡ 4)
+                  → is_kept number ≡ false
+                  → after.gpr number ≡ core.gpr number)
+              → map after.gpr callee_saved ≡ map it.entry_core.gpr callee_saved
+              → Leads (processor it) readable writable Goal count
+                  (it.behaves.address (line + length (restore_saved it.setup)))
+                  (it.behaves.known (line + length (restore_saved it.setup)))
+                  (entry_link it) after)
+          → Leads (processor it) readable writable Goal count (it.behaves.address line)
+              (it.behaves.known line) link core
+      restores_leads line count link keeps fits no_size listed rest =
+          let start : core.gpr 4 ≡ entry_rsp - 16 * (0 + length (paired all)) =
+            omega only (opened.has_rsp, deep, no_size) in
+          restoring_leads Goal all 0 line count link core omega
+            (λ _. ap (get_elem? all) omega)
+            listed
+            (record {
+              fits = fits;
+              has_rsp = start;
+              bytes = refl;
+              xmms = refl;
+              restored = λ _ _ never. absurd never;
+              others = λ _ _. inl refl;
+            })
+            λ last done.
+              let whole : entry_rsp - 16 * 0 ≡ entry_rsp = omega in
+              let listed_saved : (number : ℕ)
+                  → IsIn number it.setup.layout.saved
+                  → IsIn number (registers_of all) =
+                λ number among.
+                  subst (IsIn number) (sym (registers_are_saved it.setup.layout.saved it.setup.links))
+                    among in
+              let restoring' = relisted (rw whole at done) listed_saved in
+              let is_restored : (number : ℕ)
+                  → IsIn number [ 3, 5, 12, 13 ]
+                  → last.gpr number ≡ it.entry_core.gpr number =
+                λ number kept.
+                  let other : ¬ (number ≡ 4) = omega only kept in
+                  elim (opened.keeps_others number kept) [
+                    | inl saved ↦ restoring'.restored number other saved
+                    | inr same ↦ elim (restoring'.others number other) [
+                      | inl still ↦ still ∙ same
+                      | inr (_, again) ↦ again
+                    ]
+                  ] in
+              let stays : (number : ℕ)
+                  → ¬ (number ≡ 4)
+                  → is_kept number ≡ false
+                  → last.gpr number ≡ core.gpr number =
+                λ number other scratch. elim (restoring'.others number other) [
+                  | inl still ↦ still
+                  | inr (kept, _) ↦ absurd (cc only (kept, scratch))
+                ] in
+              let saved : map last.gpr callee_saved ≡ map it.entry_core.gpr callee_saved =
+                map_among last.gpr it.entry_core.gpr callee_saved (λ number among.
+                  grind_qf only (among, is_restored number, stays 14 omega refl,
+                    stays 15 omega refl, opened.reserved)) in
+              rw (link_is_entry it.setup.layout.saved it.setup.links (entry_link it) link keeps) (
+                rw (restoring_count (paired all)) at (
+                  rest last restoring'.fits restoring'.has_rsp restoring'.bytes restoring'.xmms
+                    stays saved))

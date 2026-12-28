@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For each atomic operation, and for Quick and for O3: the virtual instructions that the generator
+-- writes for it, and the memory events of the words that those are lowered to. The list is all of them:
+-- every word that isn't listed only computes in registers or branches (`Events.antt`).
+--
+-- The kind, the width and the order are read off the instruction, `ldar` as acquiring, `stlr` as
+-- releasing, `swpal`, `ldaddal`, `casal` and `dmb ish` as both. The model of the processor gives an
+-- access no order, so nothing here says what other threads see.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.x64.types as X
+from Rattle.a64_encode.specs.Adding use
+    access_sized, address_in, adds, after_store_release, after_sync, declining, flagged, reg_of,
+    rm_is_register, width_of
+from Rattle.a64_encode.types use Encoder, Flags, Rm
+from Rattle.assembler.specs.Events use
+    add_makes_one_event, compare_swap_makes_one_event, events, index_address_makes_no_event,
+    load_makes_one_event, store_makes_one_event, swap_makes_one_event
+from Rattle.assembler.specs.Instructions use
+    Address, Instruction, LoadAcquire, Locked, LockedOp, Register, StoreRelease, Width as Bits
+use Rattle.assembler.specs.Lowering as L
+from Rattle.assembler.types use instruction-Instruction as V
+from Rattle.machine.types use Reg as Gpr, Width
+from Rattle.o3_bytes.specs.Behaves use Setter
+from Rattle.o3_bytes.specs.Rows.Atomics use Atomic, bits_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from Prim.Native.Nat use ℕ
+
+pub data Order : Type 0 where
+  acquires : Order
+  releases : Order
+  both : Order
+
+pub data Event : Type 0 where
+  loads : A.Width → Order → Event
+  stores : A.Width → Order → Event
+  swaps : A.Width → Order → Event
+  adds_to : A.Width → Order → Event
+  compares : A.Width → Order → Event
+  barrier : Order → Event
+  -- Any other word that isn't quiet, a plain load or store among them.
+  other : Event
+
+abbrev pub meaning : A.Instruction → Event
+meaning (A.LoadAcquire w _ _) = Event.loads w Order.acquires
+meaning (A.StoreRelease w _ _) = Event.stores w Order.releases
+meaning (A.Atomic A.Swap w _ _ _) = Event.swaps w Order.both
+meaning (A.Atomic A.FetchAdd w _ _ _) = Event.adds_to w Order.both
+meaning (A.Atomic A.CompareSwap w _ _ _) = Event.compares w Order.both
+meaning A.Barrier = Event.barrier Order.both
+meaning _ = Event.other
+
+abbrev pub meanings : List A.Instruction → List Event
+meanings [] = []
+meanings (i ∷ rest) = meaning i ∷ meanings rest
+
+-- The events of the words of these virtual instructions, one after the other.
+abbrev pub listed : List Instruction → List Event
+listed [] = []
+listed (i ∷ rest) = meanings (events (L.lower_spec i)) ++ listed rest
+
+-- ## The virtual instructions
+
+pub load_event : (w : Bits) (to : Register) (a : Address)
+    → listed [ LoadAcquire w to a ] ≡ [ Event.loads (L.width_of w) Order.acquires ]
+load_event w to a = ap (λ l. meanings l ++ []) (load_makes_one_event w to a)
+
+pub store_event : (w : Bits) (a : Address) (from : Register)
+    → listed [ StoreRelease w a from ] ≡ [ Event.stores (L.width_of w) Order.releases ]
+store_event w a from = ap (λ l. meanings l ++ []) (store_makes_one_event w a from)
+
+pub swap_event : (w : Bits) (a : Address) (r : Register)
+    → listed [ Locked LockedOp.Swap w a r ] ≡ [ Event.swaps (L.width_of w) Order.both ]
+swap_event w a r = ap (λ l. meanings l ++ []) (swap_makes_one_event w a r)
+
+pub add_event : (w : Bits) (a : Address) (r : Register)
+    → listed [ Locked LockedOp.Add w a r ] ≡ [ Event.adds_to (L.width_of w) Order.both ]
+add_event w a r = ap (λ l. meanings l ++ []) (add_makes_one_event w a r)
+
+pub compare_swap_event : (w : Bits) (a : Address) (r : Register)
+    → listed [ Locked LockedOp.CompareSwap w a r ] ≡ [ Event.compares (L.width_of w) Order.both ]
+compare_swap_event w a r = ap (λ l. meanings l ++ []) (compare_swap_makes_one_event w a r)
+
+-- ## O3
+--
+-- `Atomic` is what the assembler's contract says of the line for a load, a swap, a fetch and add or a
+-- compare-exchange: these virtual instructions and no others.
+
+abbrev pub width_in_words : Width → A.Width
+width_in_words Width.W8 = A.Bits8
+width_in_words Width.W16 = A.Bits16
+width_in_words Width.W32 = A.Bits32
+width_in_words Width.W64 = A.Bits64
+
+abbrev pub o3_event : X.SyncOp → Width → Event
+o3_event X.SyncOp.Load w = Event.loads (width_in_words w) Order.acquires
+o3_event X.SyncOp.Swap w = Event.swaps (width_in_words w) Order.both
+o3_event X.SyncOp.Add w = Event.adds_to (width_in_words w) Order.both
+o3_event X.SyncOp.CompareSwap w = Event.compares (width_in_words w) Order.both
+
+widths_agree : (w : Width) → L.width_of (bits_of w) ≡ width_in_words w
+widths_agree Width.W8 = refl
+widths_agree Width.W16 = refl
+widths_agree Width.W32 = refl
+widths_agree Width.W64 = refl
+
+pub o3_sync_events : {before after : Setter} → (op : X.SyncOp) → (w : Width) → (place : X.Mem-Type)
+    → (d : Gpr) → (is : List Instruction)
+    → Atomic before (X.Inst.Sync op w place d) is after
+    → listed is ≡ [ o3_event op w ]
+o3_sync_events _ _ _ _ _ (Atomic.acquire w into d a place _ _ _) =
+    load_event (bits_of w) into a ∙ ap (λ it. [ Event.loads it Order.acquires ]) (widths_agree w)
+o3_sync_events _ _ _ _ _ (Atomic.acquire_indexed w into d a place _ _ _) =
+    ap (λ l. meanings l ++ listed [ LoadAcquire (bits_of w) into (record { base = into; offset = RattleIntegers.Integer.pos 0 }) ])
+      (index_address_makes_no_event into a)
+    ∙ load_event (bits_of w) into (record { base = into; offset = RattleIntegers.Integer.pos 0 })
+    ∙ ap (λ it. [ Event.loads it Order.acquires ]) (widths_agree w)
+o3_sync_events _ _ _ _ _ (Atomic.swap w from d a place _ _ _) =
+    swap_event (bits_of w) a from ∙ ap (λ it. [ Event.swaps it Order.both ]) (widths_agree w)
+o3_sync_events _ _ _ _ _ (Atomic.add w from d a place _ _ _) =
+    add_event (bits_of w) a from ∙ ap (λ it. [ Event.adds_to it Order.both ]) (widths_agree w)
+o3_sync_events _ _ _ _ _ (Atomic.compare_swap w from d a place _ _) =
+    compare_swap_event (bits_of w) a from
+    ∙ ap (λ it. [ Event.compares it Order.both ]) (widths_agree w)
+
+-- A releasing store is `Item.StoreRelease`, whose virtual instruction `Settled.antt` gives.
+pub o3_store_events : (w : Width) (a : Address) (from : Register)
+    → listed [ StoreRelease (bits_of w) a from ]
+      ≡ [ Event.stores (width_in_words w) Order.releases ]
+o3_store_events w a from =
+    store_event (bits_of w) a from ∙ ap (λ it. [ Event.stores it Order.releases ]) (widths_agree w)
+
+-- ## Quick
+--
+-- What `words::sync` and `words::store_release` add to the code, when they don't decline. 0 is a load,
+-- 2 a swap, 3 a fetch and add, and anything else a compare-exchange.
+
+abbrev pub quick_instruction : (which bytes : ℕ) → Rm → (own : ℕ) → Instruction
+quick_instruction which bytes target own =
+    cond (eqb which 0)
+      (V.LoadAcquire (width_of bytes) (reg_of own) (address_in target))
+      (V.Locked (cond (eqb which 2) LockedOp.Swap
+          (cond (eqb which 3) LockedOp.Add LockedOp.CompareSwap))
+        (width_of bytes) (address_in target) (reg_of own))
+
+pub quick_sync_writes : (e : Encoder) (which bytes : ℕ) → (target : Rm) → (own : ℕ)
+    → after_sync e which bytes target own
+      ≡ cond (not (rm_is_register target) && eqb target.index 4 && access_sized bytes)
+          (flagged (adds e (quick_instruction which bytes target own)) Flags.Integers)
+          (declining e)
+quick_sync_writes e which bytes target own = refl
+
+pub quick_load_events : (bytes : ℕ) → (target : Rm) → (own : ℕ)
+    → listed [ quick_instruction 0 bytes target own ]
+      ≡ [ Event.loads (L.width_of (width_of bytes)) Order.acquires ]
+quick_load_events bytes target own = load_event (width_of bytes) (reg_of own) (address_in target)
+
+pub quick_swap_events : (bytes : ℕ) → (target : Rm) → (own : ℕ)
+    → listed [ quick_instruction 2 bytes target own ]
+      ≡ [ Event.swaps (L.width_of (width_of bytes)) Order.both ]
+quick_swap_events bytes target own = swap_event (width_of bytes) (address_in target) (reg_of own)
+
+pub quick_add_events : (bytes : ℕ) → (target : Rm) → (own : ℕ)
+    → listed [ quick_instruction 3 bytes target own ]
+      ≡ [ Event.adds_to (L.width_of (width_of bytes)) Order.both ]
+quick_add_events bytes target own = add_event (width_of bytes) (address_in target) (reg_of own)
+
+pub quick_compare_swap_events : (bytes : ℕ) → (target : Rm) → (own : ℕ)
+    → listed [ quick_instruction 4 bytes target own ]
+      ≡ [ Event.compares (L.width_of (width_of bytes)) Order.both ]
+quick_compare_swap_events bytes target own =
+    compare_swap_event (width_of bytes) (address_in target) (reg_of own)
+
+pub quick_store_writes : (e : Encoder) (bytes : ℕ) → (target : Rm) → (src : ℕ)
+    → after_store_release e bytes target src
+      ≡ cond (not (rm_is_register target) && eqb target.index 4 && access_sized bytes
+              && not (eqb (src Prim.Native.Nat.% 16) 4))
+          (adds e (V.StoreRelease (width_of bytes) (address_in target) (reg_of src)))
+          (declining e)
+quick_store_writes e bytes target src = refl
+
+pub quick_store_events : (bytes : ℕ) → (target : Rm) → (src : ℕ)
+    → listed [ V.StoreRelease (width_of bytes) (address_in target) (reg_of src) ]
+      ≡ [ Event.stores (L.width_of (width_of bytes)) Order.releases ]
+quick_store_events bytes target src = store_event (width_of bytes) (address_in target) (reg_of src)
+
+-- ## A fence
+--
+-- Neither generator writes `dmb` for the program's fence: the lowering that they share makes it a swap
+-- of a byte of the frame that nothing else names (`intrinsic/atomic.rt`, `fence`), so its events are
+-- those of a swap of one byte.
+
+pub o3_fence_events : {before after : Setter} → (place : X.Mem-Type) → (d : Gpr)
+    → (is : List Instruction)
+    → Atomic before (X.Inst.Sync X.SyncOp.Swap Width.W8 place d) is after
+    → listed is ≡ [ Event.swaps A.Bits8 Order.both ]
+o3_fence_events place d is it = o3_sync_events X.SyncOp.Swap Width.W8 place d is it
+
+pub quick_fence_events : (target : Rm) → (own : ℕ)
+    → listed [ quick_instruction 2 1 target own ] ≡ [ Event.swaps A.Bits8 Order.both ]
+quick_fence_events target own = quick_swap_events 1 target own

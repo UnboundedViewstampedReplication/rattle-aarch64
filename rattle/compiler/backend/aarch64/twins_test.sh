@@ -21,8 +21,8 @@ diff -u "$TEST_TMPDIR/named" "$TEST_TMPDIR/tested" || {
 }
 
 # ROW_NAMES CLOSURE: a crate of aarch64/proofs that no row names would sit beside x86-64's crate of its name. The
-# `a64_` crates and `virtual_theory` have no crate of x86-64 to clash with.
-missing=$(sed -n 's|^@*//compiler/backend/aarch64/proofs/.*:\([^.]*\).*$|\1|p' "$6" | grep -v -e '^a64_' -e '^virtual_theory$' | sort -u |
+# `a64_` crates, `virtual_theory` and `flat_join` have no crate of x86-64 to clash with.
+missing=$(sed -n 's|^@*//compiler/backend/aarch64/proofs/.*:\([^.]*\).*$|\1|p' "$6" | grep -v -e '^a64_' -e '^virtual_theory$' -e '^flat_join$' | sort -u |
   grep -vxF -f "$5" || true)
 [ -z "$missing" ] || {
   echo "crates of aarch64/proofs without a row in twins.bzl: $missing" >&2

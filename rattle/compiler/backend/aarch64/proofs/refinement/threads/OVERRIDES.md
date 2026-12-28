@@ -17,8 +17,8 @@ The files of this package that are real files beside the x86-64 crate's, with th
 - `src/Proofs/Sharing/Threads.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `refinement/threads/src/Proofs/Sharing/Threads.antt`. <!-- sha256 77f17f9e5793cc39f97d1d5908e3a3b54aaa21a25fe6da3b3c4ad6d0d5fc4999 -->
 - `src/Proofs/SharingLaws.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits), 2 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `refinement/threads/src/Proofs/SharingLaws.antt`. <!-- sha256 2c29b98c1c5ffdeefcc9e6f7d195c717ab74bcabd0df9b52a2e8ed5d69cb8b08 -->
 - `src/Proofs/Steps/Futexes.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `refinement/threads/src/Proofs/Steps/Futexes.antt`. <!-- sha256 1b443b6549d1a84eacee9c9f84be682971b0ea210b3461150c9b7dfecb3075cf -->
-- `src/Proofs/Steps/Outer.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `refinement/threads/src/Proofs/Steps/Outer.antt`. <!-- sha256 6fbe53f1ebd5dda048ea08c23c140a731217885ba1169d28c0a1d0469b1b7862 -->
-- `src/Runs.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `refinement/threads/src/Runs.antt`. <!-- sha256 87cab52bdcc6d268de25b9231edf294ca0a68bbcea15a7d574fda9ca13160be0 -->
+- `src/Proofs/Steps/Outer.antt`: edited in place: `2 ^ 47` is `2 ^ 48` on 1 line that `addresses.tsv` lists (an address bound). The rest of this file is its own copy. <!-- lines 1 -->
+- `src/Runs.antt`: edited in place: `2 ^ 47` is `2 ^ 48` on 1 line that `addresses.tsv` lists (an address bound). The rest of this file is its own copy. <!-- lines 1 -->
 - `src/Stubs.antt`: edited in place: `2 ^ 47` is `2 ^ 48` on 0 lines that `addresses.tsv` lists (an address bound). The rest of this file is its own copy. <!-- lines 0 -->
 <!-- addresses.py: end -->
 
@@ -35,3 +35,32 @@ By hand: no guard page. x86-64 keeps the top page of its user space free; AArch6
 2^48 and a range may end at 2^48. A stack still ends below 2^48, because the shadow of the stack starts above it
 (`stack_ends`, `function/src/Agreement.antt`). `src/Proofs/Sharing/Space.antt`, `Pictured.antt` and `Actions.antt` hand
 that fact on, and are copies.
+
+By hand: a routine may finish a reply after the call returns. Linux writes AArch64's 128 bytes of `struct stat`, and the
+routine turns them into x86-64's 144 (`fstat`, `newfstatat`), or writes the time that is left (`select`). `src/Completing.antt`
+says what such a routine must do: `IsCompleted host kernel`, where `kernel` is the kernel with the replies finished.
+`src/Theorem.antt` takes the layouts of that kernel's host, and concludes for the host itself; where no reply is
+converted, `kernel` is the host's own. The proof is `src/Proofs/Completed/`:
+- `Memory.antt`: which bytes a step leaves alone, `Chain.antt`: several steps in one, `Relation.antt`: how a thread
+  stands to the one whose kernel finishes replies, `Flush.antt`: its stores land, `Steps.antt`: its own step,
+  `Others.antt`: the other threads, `Sound.antt`: soundness carries over, `Forward.antt`: all of it together.
+Copies for it:
+- `src/Kernel.antt`: a transfer says how its reply shows in the trace (`shown`, `plainly` where it shows as it is).
+- `src/Machine.antt`: while the kernel copies a reply, the call's own buffers may change in any way.
+- `src/Runs.antt`, `src/Stubs.antt`: `MayRemap` says that no other thread uses the pages.
+- `src/Start.antt`, `src/Proofs/Solo/{Booting,Boot,Beginning}.antt`: the layouts are of a served host.
+- `src/Proofs/Forward.antt`: `follows` says when a reply is still to come, and `is_intact` that code and replies stay as
+  they are; `src/Proofs/Steps/{Transfers,Services,Sound,Unveil,Outer,Moves,Background,User,Forward}.antt`,
+  `src/Proofs/Rehost.antt` prove it.
+- `src/Proofs/Endless/{Timeline,Ghost,Explain}.antt`: what the chain of steps uses is `pub`.
+- `src/Lib.antt`, `src/Proofs.antt`, `src/Proofs/Theorem.antt`: the new modules.
+
+By hand: a routine may read what its call sends, before the call. `openat2`, `poll` and `select` pass a structure that AArch64
+lays out otherwise, so the routine builds its own from the program's. `src/Stubs.antt` (`RequestsLate`) lets it read the
+bytes that the call sends: they hold what the program's memory holds, are bytes, and lie outside the routine's own stack.
+`src/Proofs/Protocol.antt` and `src/Proofs/Solo/{Inside,Ranks,Stretches,Systems,Plans,Obeys}.antt` run such a routine.
+
+By hand: a call may send bytes of the stack that it lends (`in_spare`, `src/Kernel.antt`): the kernel leaves those as they
+are until it replies (`uses_stack`, `src/Machine.antt`). A routine that finishes the reply finds them as the kernel did
+(`finishes`, `src/Completing.antt`), which `select` needs: Linux may leave the time as it was.
+`src/Proofs/Steps/{Alone,Calling,Invariant}.antt` are copies for it.

@@ -1,0 +1,419 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What x86-64's unpacks and `pshufd` leave is virtual's mix of the lanes, or its lowest lane
+-- repeated.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use InterleaveHigh, InterleaveLow, Interleave, KeepEven, KeepOdd, Lanes32, PairEven, PairOdd, LaneWidth, Lanes64
+from Rattle.assembler.specs.Lanes use from_lanes, lane_of, mixed, mixed_word, width_bits, repeated
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width, Vreg, Reg as Gpr
+from Rattle.assembler.specs.Machine use ordered_word, sign_bits, signs_word, window_word
+from RattleDenotation.Vectors use bitmask
+from RattleLemmas.Lanes use sign_mask
+from RattleLemmas.Words use sign_bit, truncate
+from RattleX86Arithmetic.Proofs.Lanes use lanes-mod-two-pow
+from Rattle.x64_theory.specs.Lemmas.Shuffles use signs_law
+from native.Bits use two-pow-pos
+from native.Bool use leb
+from native.List use get_or
+from std.List use map
+from Rattle.o3_bytes.specs.Rows.Shuffles use Mixed, Reordered, Repeated
+from Rattle.o3_bytes.specs.Rows.Vectors use lane_width, lanes_into
+from Rattle.x64.specs.Packed use align_val, lane_val
+from RattleX86Arithmetic.Proofs.Blocks use IsBlockwise-alignRight
+from RattleX86Words.Proofs.Numbers use two-pow-bytes
+from X86.Base.Bits use ofNat
+from X86.Std.BitVec use toNat_ofNat
+from Rattle.x64.specs.Exec use exec, meaning
+from Rattle.x64.specs.Shuffles use broadcast_val, shuffle_val
+from Rattle.x64_theory.specs.Lemmas.Packed use unpack_high_law, unpack_low_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law, pshufd_law, shuffled
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Lanes use interleave, interleave_low, join_lanes, lanes
+from RattleLemmas.Lists use pick
+from RattleLemmas.Widths use bits, w16, w32, w64, w8
+from X86.Syntax.Operand use Length
+from X86.Syntax.Simd use ShuffleOp
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from RattleLemmas.Proofs.Numbers use mod-mul
+from RattleLemmas.Proofs.Tests use leb_of_le, not-leb_of_lt
+from native.Nat use pow-suc
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from native.Nat use add-mul-div_left, add-mul-mod_self_left, add_comm, div-add-mod, div-div-eq-div-mul, div-lt_iff_lt-mul, dvd-mul_right, mod-eq_of_lt, mod-lt, mod-mod_of_dvd, mul-pos, mul-add, mul_assoc, mul_comm, pow-add
+from RattleLemmas.Digits use to_digits
+from native.Bool use eqb
+from std.Path use subst
+use RattleLemmas.Widths as LWidths
+use Rattle.x64.specs.State as S
+use Rattle.x64.types as X
+
+-- ## Lanes read one at a time
+
+lane_first : (k a : ℕ) → lane_of k a 0 % 2 ^ k ≡ a % 2 ^ k % 2 ^ k
+lane_first k a =
+    let start : 2 ^ (k * 0) ≡ 1 = grind in
+    ap (λ (v : ℕ). a / v % 2 ^ k % 2 ^ k) start ∙ grind
+
+lane_past : (k a n j : ℕ) → lane_of k a (n + j) ≡ lane_of k (a / 2 ^ (k * n)) j
+lane_past k a n j =
+    let split : 2 ^ (k * (n + j)) ≡ 2 ^ (k * n) * 2 ^ (k * j) =
+      ap (λ (e : ℕ). 2 ^ e) (mul-add k n j) ∙ pow-add 2 (k * n) (k * j) in
+    ap (λ (v : ℕ). v % 2 ^ k)
+      (ap (λ (v : ℕ). a / v) split ∙ sym (div-div-eq-div-mul a (2 ^ (k * n)) (2 ^ (k * j))))
+
+lane_step : (k a j : ℕ) → lane_of k a (suc j) ≡ lane_of k (a / 2 ^ k) j
+lane_step k a j =
+    let one : suc j ≡ 1 + j = omega in
+    let once : k * 1 ≡ k = grind in
+    ap (lane_of k a) one ∙ lane_past k a 1 j ∙ ap (λ (e : ℕ). lane_of k (a / 2 ^ e) j) once
+
+alternate : (k a b i : ℕ) → ℕ
+alternate k a b i = cond (eqb (i % 2) 0) (lane_of k a (i / 2)) (lane_of k b (i / 2))
+
+twice_count : ℕ → ℕ
+twice_count zero = zero
+twice_count (suc n) = suc (suc (twice_count n))
+
+alternate_next : (k a b i : ℕ)
+    → alternate k a b (suc (suc i)) ≡ alternate k (a / 2 ^ k) (b / 2 ^ k) i
+unfolding alternate
+alternate_next k a b i =
+    let parity : suc (suc i) % 2 ≡ i % 2 = omega in
+    let half : suc (suc i) / 2 ≡ suc (i / 2) = omega in
+    ap₂ (λ (p h : ℕ). cond (eqb p 0) (lane_of k a h) (lane_of k b h)) parity half
+    ∙ ap₂ (λ (x y : ℕ). cond (eqb (i % 2) 0) x y) (lane_step k a (i / 2)) (lane_step k b (i / 2))
+
+interleaved : (w : LWidths.Width) (n a b : ℕ)
+    → join_lanes w (interleave (to_digits (2 ^ bits w) n a) (to_digits (2 ^ bits w) n b))
+      ≡ from_lanes (bits w) (twice_count n) (alternate (bits w) a b)
+unfolding join_lanes from_lanes twice_count alternate
+interleaved w zero a b = refl
+interleaved w (suc n) a b =
+    ap₂ (λ (x y : ℕ). x + 2 ^ bits w * y) (sym (lane_first (bits w) a))
+      (ap₂ (λ (y z : ℕ). y + 2 ^ bits w * z) (sym (lane_first (bits w) b))
+        (interleaved w n (a / 2 ^ bits w) (b / 2 ^ bits w)
+         ∙ λ j. from_lanes (bits w) (twice_count n)
+             (λ i. sym (alternate_next (bits w) a b i) j)))
+
+cut : (B n c : ℕ) → ℕ
+cut B zero c = c
+cut B (suc n) c = B * cut B n c
+
+cut_positive : (B n c : ℕ) → 0 < B → 0 < c → 0 < cut B n c
+unfolding cut
+cut_positive B zero c some_base some_top = some_top
+cut_positive B (suc n) c some_base some_top =
+    mul-pos some_base (cut_positive B n c some_base some_top)
+
+digits_cut : (B n c x : ℕ) → 0 < B → 0 < c → to_digits B n (x % cut B n c) ≡ to_digits B n x
+unfolding cut
+digits_cut B zero c x some_base some_top = refl
+digits_cut B (suc n) c x some_base some_top =
+    let M = cut B n c in
+    let r = x % (B * M) in
+    let q = x / (B * M) in
+    let room : 0 < B * M = mul-pos some_base (cut_positive B n c some_base some_top) in
+    let low : r % B ≡ x % B = mod-mod_of_dvd B x (dvd-mul_right B M) in
+    let small : r / B < M =
+      (div-lt_iff_lt-mul some_base).1 (subst (λ v. r < v) (mul_comm B M) (mod-lt x room)) in
+    let whole : x ≡ r + B * (M * q) =
+      sym (div-add-mod x (B * M)) ∙ add_comm (B * M * q) r ∙ ap (λ v. r + v) (mul_assoc B M q) in
+    let quotient : x / B ≡ r / B + M * q =
+      ap (λ v. v / B) whole ∙ add-mul-div_left r (M * q) some_base in
+    let high : r / B ≡ x / B % M =
+      sym (ap (λ v. v % M) quotient ∙ add-mul-mod_self_left (r / B) M q ∙ mod-eq_of_lt small) in
+    ap₂ (λ (h : ℕ) (t : List ℕ). h ∷ t) low
+      (ap (to_digits B n) high ∙ digits_cut B n c (x / B) some_base some_top)
+
+pub lanes_cut : (a : ℕ) → lanes 16 w8 (a % 2 ^ 128) ≡ lanes 16 w8 a
+unfolding lanes cut
+lanes_cut a = digits_cut (2 ^ bits w8) 16 1 a grind grind
+
+pub mixed_value : {kind : X.vector-LaneOp} {op : Interleave} → Mixed kind op → (w : Width) (a b : ℕ)
+    → lane_val kind (width w) a b ≡ mixed_word op (lane_width w) (a % 2 ^ 128) (b % 2 ^ 128)
+unfolding lanes twice_count alternate cut
+mixed_value Mixed.low_halves Width.W8 a b =
+    let low : (x : ℕ) → to_digits (2 ^ bits w8) 8 (x % 2 ^ 128) ≡ to_digits (2 ^ bits w8) 8 x =
+      λ x. digits_cut (2 ^ bits w8) 8 (2 ^ 64) x grind grind in
+    unpack_low_law Width.W8 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w8 (interleave s t)) (sym (low a)) (sym (low b))
+    ∙ interleaved w8 8 (a % 2 ^ 128) (b % 2 ^ 128)
+mixed_value Mixed.low_halves Width.W16 a b =
+    let low : (x : ℕ) → to_digits (2 ^ bits w16) 4 (x % 2 ^ 128) ≡ to_digits (2 ^ bits w16) 4 x =
+      λ x. digits_cut (2 ^ bits w16) 4 (2 ^ 64) x grind grind in
+    unpack_low_law Width.W16 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w16 (interleave s t)) (sym (low a)) (sym (low b))
+    ∙ interleaved w16 4 (a % 2 ^ 128) (b % 2 ^ 128)
+mixed_value Mixed.low_halves Width.W32 a b =
+    let low : (x : ℕ) → to_digits (2 ^ bits w32) 2 (x % 2 ^ 128) ≡ to_digits (2 ^ bits w32) 2 x =
+      λ x. digits_cut (2 ^ bits w32) 2 (2 ^ 64) x grind grind in
+    unpack_low_law Width.W32 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w32 (interleave s t)) (sym (low a)) (sym (low b))
+    ∙ interleaved w32 2 (a % 2 ^ 128) (b % 2 ^ 128)
+mixed_value Mixed.low_halves Width.W64 a b =
+    let low : (x : ℕ) → to_digits (2 ^ bits w64) 1 (x % 2 ^ 128) ≡ to_digits (2 ^ bits w64) 1 x =
+      λ x. digits_cut (2 ^ bits w64) 1 (2 ^ 64) x grind grind in
+    unpack_low_law Width.W64 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w64 (interleave s t)) (sym (low a)) (sym (low b))
+    ∙ interleaved w64 1 (a % 2 ^ 128) (b % 2 ^ 128)
+mixed_value Mixed.high_halves Width.W8 a b =
+    let high : (x : ℕ) → to_digits (2 ^ bits w8) 8 (x % 2 ^ 128 / 2 ^ 64)
+          ≡ to_digits (2 ^ bits w8) 8 (x / 2 ^ 64) =
+      λ x. let halves : x % 2 ^ 128 / 2 ^ 64 ≡ x / 2 ^ 64 % 2 ^ 64 = omega in
+        ap (to_digits (2 ^ bits w8) 8) halves
+        ∙ digits_cut (2 ^ bits w8) 8 1 (x / 2 ^ 64) grind grind in
+    let past : (x j : ℕ) → lane_of (bits w8) x (8 + j) ≡ lane_of (bits w8) (x / 2 ^ 64) j =
+      λ x j. lane_past (bits w8) x 8 j in
+    unpack_high_law Width.W8 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w8 (interleave s t)) (sym (high a)) (sym (high b))
+    ∙ interleaved w8 8 (a % 2 ^ 128 / 2 ^ 64) (b % 2 ^ 128 / 2 ^ 64)
+    ∙ λ k. from_lanes (bits w8) (twice_count 8)
+        (λ i. ap₂ (λ (x y : ℕ). cond (eqb (i % 2) 0) x y)
+          (sym (past (a % 2 ^ 128) (i / 2))) (sym (past (b % 2 ^ 128) (i / 2))) k)
+mixed_value Mixed.high_halves Width.W16 a b =
+    let high : (x : ℕ) → to_digits (2 ^ bits w16) 4 (x % 2 ^ 128 / 2 ^ 64)
+          ≡ to_digits (2 ^ bits w16) 4 (x / 2 ^ 64) =
+      λ x. let halves : x % 2 ^ 128 / 2 ^ 64 ≡ x / 2 ^ 64 % 2 ^ 64 = omega in
+        ap (to_digits (2 ^ bits w16) 4) halves
+        ∙ digits_cut (2 ^ bits w16) 4 1 (x / 2 ^ 64) grind grind in
+    let past : (x j : ℕ) → lane_of (bits w16) x (4 + j) ≡ lane_of (bits w16) (x / 2 ^ 64) j =
+      λ x j. lane_past (bits w16) x 4 j in
+    unpack_high_law Width.W16 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w16 (interleave s t)) (sym (high a)) (sym (high b))
+    ∙ interleaved w16 4 (a % 2 ^ 128 / 2 ^ 64) (b % 2 ^ 128 / 2 ^ 64)
+    ∙ λ k. from_lanes (bits w16) (twice_count 4)
+        (λ i. ap₂ (λ (x y : ℕ). cond (eqb (i % 2) 0) x y)
+          (sym (past (a % 2 ^ 128) (i / 2))) (sym (past (b % 2 ^ 128) (i / 2))) k)
+mixed_value Mixed.high_halves Width.W32 a b =
+    let high : (x : ℕ) → to_digits (2 ^ bits w32) 2 (x % 2 ^ 128 / 2 ^ 64)
+          ≡ to_digits (2 ^ bits w32) 2 (x / 2 ^ 64) =
+      λ x. let halves : x % 2 ^ 128 / 2 ^ 64 ≡ x / 2 ^ 64 % 2 ^ 64 = omega in
+        ap (to_digits (2 ^ bits w32) 2) halves
+        ∙ digits_cut (2 ^ bits w32) 2 1 (x / 2 ^ 64) grind grind in
+    let past : (x j : ℕ) → lane_of (bits w32) x (2 + j) ≡ lane_of (bits w32) (x / 2 ^ 64) j =
+      λ x j. lane_past (bits w32) x 2 j in
+    unpack_high_law Width.W32 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w32 (interleave s t)) (sym (high a)) (sym (high b))
+    ∙ interleaved w32 2 (a % 2 ^ 128 / 2 ^ 64) (b % 2 ^ 128 / 2 ^ 64)
+    ∙ λ k. from_lanes (bits w32) (twice_count 2)
+        (λ i. ap₂ (λ (x y : ℕ). cond (eqb (i % 2) 0) x y)
+          (sym (past (a % 2 ^ 128) (i / 2))) (sym (past (b % 2 ^ 128) (i / 2))) k)
+mixed_value Mixed.high_halves Width.W64 a b =
+    let high : (x : ℕ) → to_digits (2 ^ bits w64) 1 (x % 2 ^ 128 / 2 ^ 64)
+          ≡ to_digits (2 ^ bits w64) 1 (x / 2 ^ 64) =
+      λ x. let halves : x % 2 ^ 128 / 2 ^ 64 ≡ x / 2 ^ 64 % 2 ^ 64 = omega in
+        ap (to_digits (2 ^ bits w64) 1) halves
+        ∙ digits_cut (2 ^ bits w64) 1 1 (x / 2 ^ 64) grind grind in
+    let past : (x j : ℕ) → lane_of (bits w64) x (1 + j) ≡ lane_of (bits w64) (x / 2 ^ 64) j =
+      λ x j. lane_past (bits w64) x 1 j in
+    unpack_high_law Width.W64 a b
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w64 (interleave s t)) (sym (high a)) (sym (high b))
+    ∙ interleaved w64 1 (a % 2 ^ 128 / 2 ^ 64) (b % 2 ^ 128 / 2 ^ 64)
+    ∙ λ k. from_lanes (bits w64) (twice_count 1)
+        (λ i. ap₂ (λ (x y : ℕ). cond (eqb (i % 2) 0) x y)
+          (sym (past (a % 2 ^ 128) (i / 2))) (sym (past (b % 2 ^ 128) (i / 2))) k)
+
+reordered_value : {order : ℕ} {op : Interleave} → Reordered order op → (a : ℕ)
+    → shuffle_val Length.v128 ShuffleOp.pshufd order a
+      ≡ mixed_word op Lanes32 (a % 2 ^ 128) (a % 2 ^ 128)
+unfolding lanes join_lanes pick from_lanes
+reordered_value Reordered.low_twice a = pshufd_law 80 a ∙ grind
+reordered_value Reordered.high_twice a = pshufd_law 250 a ∙ grind
+reordered_value Reordered.even_twice a = pshufd_law 136 a ∙ grind
+reordered_value Reordered.odd_twice a = pshufd_law 221 a ∙ grind
+reordered_value Reordered.each_even a = pshufd_law 160 a ∙ grind
+reordered_value Reordered.each_odd a = pshufd_law 245 a ∙ grind
+
+pub did_mixed : (coding : X.Coding) {kind : X.vector-LaneOp} {op : Interleave} (how : Mixed kind op)
+    (w : Width) (d first src : Vreg) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (lanes_into coding kind w d first src) next core ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n
+              (mixed_word op (lane_width w) (core.vec first.n % 2 ^ 128) (core.vec src.n % 2 ^ 128))
+              n % 2 ^ 128)
+unfolding exec meaning perform update
+did_mixed coding how w d first src core next after ran =
+    let same = mixed_value how w (core.vec first.n) (core.vec src.n) in grind_qf
+
+pub did_reordered : (coding : X.Coding) {order : ℕ} {op : Interleave} (how : Reordered order op)
+    (d x : Vreg) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (X.Inst.Op coding (X.Op-Type.Pshufd d x order)) next core ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n
+              (mixed_word op Lanes32 (core.vec x.n % 2 ^ 128) (core.vec x.n % 2 ^ 128)) n % 2 ^ 128)
+unfolding exec meaning perform update
+did_reordered coding how d x core next after ran =
+    let same = reordered_value how (core.vec x.n) in grind_qf
+
+repeated_value : {order : ℕ} {size : LaneWidth} → Repeated order size → (a : ℕ)
+    → shuffle_val Length.v128 ShuffleOp.pshufd order a ≡ repeated size (a % 2 ^ 128)
+unfolding lanes join_lanes pick
+repeated_value Repeated.quarter a = pshufd_law 0 a ∙ grind
+repeated_value Repeated.half a = pshufd_law 68 a ∙ grind
+
+pub did_repeated : (coding : X.Coding) {order : ℕ} {size : LaneWidth} (how : Repeated order size)
+    (d x : Vreg) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (X.Inst.Op coding (X.Op-Type.Pshufd d x order)) next core ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n (repeated size (core.vec x.n % 2 ^ 128)) n % 2 ^ 128)
+unfolding exec meaning perform update
+did_repeated coding how d x core next after ran =
+    let same = repeated_value how (core.vec x.n) in grind_qf
+
+-- `vpbroadcast` of the lowest lane is virtual's lane in every lane.
+spread_value : (w : Width) (a : ℕ)
+    → broadcast_val Length.v128 (width w) a ≡ repeated (lane_width w) (a % 2 ^ 128)
+unfolding lanes join_lanes
+spread_value Width.W8 a = broadcast_law Length.v128 w8 a ∙ grind
+spread_value Width.W16 a = broadcast_law Length.v128 w16 a ∙ grind
+spread_value Width.W32 a = broadcast_law Length.v128 w32 a ∙ grind
+spread_value Width.W64 a = broadcast_law Length.v128 w64 a ∙ grind
+
+pub did_spread : (coding : X.Coding) (w : Width) (d first src : Vreg) (core : S.Core) (next : ℕ)
+    (after : S.State)
+    → exec (X.Inst.Op coding (X.Op-Type.Vector (X.vector-Whole.Spread w) d first (X.Xm.Xmm src))) next core
+        ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n (repeated (lane_width w) (core.vec src.n % 2 ^ 128)) n % 2 ^ 128)
+unfolding exec meaning perform update
+did_spread coding w d first src core next after ran =
+    let same = spread_value w (core.vec src.n) in grind_qf
+
+-- `pshufd` in any order, read lane by lane.
+picked : (a i : ℕ) → i < 4 → get_or (lanes 16 w32 a) i 0 ≡ a % 2 ^ 128 / 2 ^ (32 * i) % 2 ^ 32
+unfolding lanes
+picked a zero _ = grind
+picked a (suc zero) _ = grind
+picked a (suc (suc zero)) _ = grind
+picked a (suc (suc (suc zero))) _ = grind
+picked a (suc (suc (suc (suc _)))) high = absurd (omega high)
+
+order_value : (order a : ℕ) → shuffled 16 order w32 a ≡ ordered_word order (a % 2 ^ 128)
+unfolding join_lanes truncate
+order_value order a =
+    let third : order / 4 / 4 % 4 ≡ order / 16 % 4 = omega in
+    let fourth : order / 4 / 4 / 4 % 4 ≡ order / 64 % 4 = omega in
+    let p0 = picked a (order % 4) (mod-lt order omega) in
+    let p1 = picked a (order / 4 % 4) (mod-lt (order / 4) omega) in
+    let p2 = picked a (order / 16 % 4) (mod-lt (order / 16) omega) in
+    let p3 = picked a (order / 64 % 4) (mod-lt (order / 64) omega) in
+    grind_qf (third, fourth, p0, p1, p2, p3)
+
+pub did_order : (coding : X.Coding) (order : ℕ) (d x : Vreg) (core : S.Core) (next : ℕ)
+    (after : S.State)
+    → exec (X.Inst.Op coding (X.Op-Type.Pshufd d x order)) next core ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n (ordered_word order (core.vec x.n % 2 ^ 128)) n % 2 ^ 128)
+unfolding exec meaning perform update
+did_order coding order d x core next after ran =
+    let same = pshufd_law order (core.vec x.n) ∙ order_value order (core.vec x.n) in grind_qf
+
+-- `palignr`: 16 bytes of the two registers one above the other.
+window_value : (skip a b : ℕ)
+    → align_val skip a b ≡ window_word skip (a % 2 ^ 128) (b % 2 ^ 128)
+unfolding align_val
+window_value skip a b =
+    let high = a % 2 ^ 128 in
+    let low = b % 2 ^ 128 in
+    let above : high * 2 ^ 128 + low ≡ low + 2 ^ 128 * high = omega in
+    IsBlockwise-alignRight skip Length.v128 (ofNat 128 0) (ofNat 128 a) (ofNat 128 b)
+    ∙ ap₂ (λ (h l : ℕ). (h * 2 ^ 128 + l) / 256 ^ skip % 2 ^ 128) (toNat_ofNat 128 a) (toNat_ofNat 128 b)
+    ∙ ap₂ (λ (v p : ℕ). v / p % 2 ^ 128) above (sym (two-pow-bytes skip))
+
+pub did_joined : (coding : X.Coding) (skip : ℕ) (d first src : Vreg) (core : S.Core) (next : ℕ)
+    (after : S.State)
+    → exec (X.Inst.Op coding (X.Op-Type.Vector (X.vector-Whole.Align skip) d first (X.Xm.Xmm src))) next core
+        ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ core.gpr)
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × ((n : ℕ) → after.core.vec n % 2 ^ 128
+          ≡ update core.vec d.n
+              (window_word skip (core.vec first.n % 2 ^ 128) (core.vec src.n % 2 ^ 128)) n % 2 ^ 128)
+unfolding exec meaning perform update
+did_joined coding skip d first src core next after ran =
+    let same = window_value skip (core.vec first.n) (core.vec src.n) in grind_qf
+
+-- The top bit of each lane, taken a lane at a time.
+chosen : (p low b : ℕ) → low < p → b < 2 → cond (leb p (low + p * b)) 1 0 ≡ b
+chosen p low zero small _ =
+    let below : low + p * 0 < p = omega in
+    rw (not-leb_of_lt p (low + p * 0) below) grind
+chosen p low (suc zero) _ _ =
+    let above : p ≤ low + p * 1 = omega in
+    rw (leb_of_le p (low + p * 1) above) grind
+chosen p low (suc (suc _)) _ two = absurd (omega two)
+
+top_bit : (k a : ℕ) → cond (leb (2 ^ k) (a % 2 ^ suc k)) 1 0 ≡ a / 2 ^ k % 2
+top_bit k a =
+    let split : a % 2 ^ suc k ≡ a % 2 ^ k + 2 ^ k * (a / 2 ^ k % 2) =
+      let power : 2 ^ suc k ≡ 2 * 2 ^ k = grind only (pow-suc 2 k) in
+      let cut = mod-mul a {count = 2} {base = 2 ^ k} (omega) (two-pow-pos k) in
+      let order : a / 2 ^ k % 2 * 2 ^ k + a % 2 ^ k ≡ a % 2 ^ k + 2 ^ k * (a / 2 ^ k % 2) = grind in
+      ap (λ (m : ℕ). a % m) power ∙ cut ∙ order in
+    ap (λ (v : ℕ). cond (leb (2 ^ k) v) 1 0) split
+    ∙ chosen (2 ^ k) (a % 2 ^ k) (a / 2 ^ k % 2) (mod-lt a (two-pow-pos k)) (mod-lt (a / 2 ^ k) omega)
+
+signs_digits : (k count a : ℕ)
+    → bitmask (map (λ (x : ℕ). leb (2 ^ k) x) (to_digits (2 ^ suc k) count a))
+      ≡ sign_bits (suc k) count a
+unfolding sign_bits
+signs_digits k zero a = refl
+signs_digits k (suc count) a =
+    let minus : suc k - 1 ≡ k = omega in
+    ap₂ (λ (x y : ℕ). x + 2 * y) (top_bit k a) (signs_digits k count (a / 2 ^ suc k))
+    ∙ ap (λ (j : ℕ). a / 2 ^ j % 2 + 2 * sign_bits (suc k) count (a / 2 ^ suc k)) (sym minus)
+
+signs_value : (w : Width) (a : ℕ) → (w ≡ Width.W16 → ⊥)
+    → sign_mask 16 (width w) a ≡ signs_word (lane_width w) (a % 2 ^ 128)
+unfolding lanes
+signs_value Width.W8 a _ =
+    ap (λ (l : List ℕ). bitmask (map (sign_bit w8) l)) (sym (lanes-mod-two-pow 16 w8 a 128 omega))
+    ∙ signs_digits 7 16 (a % 2 ^ 128)
+signs_value Width.W16 _ other = absurd (other refl)
+signs_value Width.W32 a _ =
+    ap (λ (l : List ℕ). bitmask (map (sign_bit w32) l)) (sym (lanes-mod-two-pow 16 w32 a 128 omega))
+    ∙ signs_digits 31 4 (a % 2 ^ 128)
+signs_value Width.W64 a _ =
+    ap (λ (l : List ℕ). bitmask (map (sign_bit w64) l)) (sym (lanes-mod-two-pow 16 w64 a 128 omega))
+    ∙ signs_digits 63 2 (a % 2 ^ 128)
+
+pub did_signs : (coding : X.Coding) (w : Width) (d : Gpr) (x : Vreg) (core : S.Core) (next : ℕ)
+    (after : S.State)
+    → (w ≡ Width.W16 → ⊥)
+    → exec (X.Inst.Op coding (X.Op-Type.Signs w d x)) next core ≡ some after
+    → (after.pc ≡ next)
+      × (after.core.gpr ≡ update core.gpr d.n (signs_word (lane_width w) (core.vec x.n % 2 ^ 128)))
+      × (after.core.flags ≡ core.flags)
+      × (after.core.mem ≡ core.mem)
+      × (after.core.vec ≡ core.vec)
+unfolding exec meaning perform update
+did_signs coding w d x core next after other ran =
+    let same = signs_law Length.v128 (width w) (core.vec x.n) ∙ signs_value w (core.vec x.n) other in
+    grind_qf

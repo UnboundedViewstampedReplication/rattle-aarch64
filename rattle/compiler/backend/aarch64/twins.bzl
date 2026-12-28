@@ -17,7 +17,7 @@
 # fails when a test that counts stands on it.
 TWINS = {
     "baseline": struct(folder = "compiler/backend/codegen/baseline", label = "//compiler/backend/aarch64/baseline:x64_backend", default = True, proof = "//compiler/backend/aarch64/proofs/x64_backend:x64_backend"),
-    "quick": struct(folder = "compiler/backend/codegen/quick", label = "//compiler/backend/aarch64/quick:flat", default = True),
+    "quick": struct(folder = "compiler/backend/codegen/quick", label = "//compiler/backend/aarch64/quick:flat", default = True, proof = "//compiler/backend/aarch64/proofs/flat:flat"),
     "runtime": struct(folder = "compiler/backend/runtime", label = "//compiler/backend/aarch64/runtime:runtime", default = True),
     "tables": struct(folder = "compiler/backend/abi/tables", label = "//compiler/backend/aarch64/tables:tables", default = True),
     "adapters": struct(folder = "compiler/backend/abi/ffi/adapters", label = "//compiler/backend/aarch64/adapters:adapters", default = True),
@@ -35,8 +35,8 @@ TWINS = {
     # The bottom of the optimizing generator.
     "o3_asm": struct(folder = "compiler/backend/codegen/optimizing/x86/asm", label = "//compiler/backend/aarch64/o3/asm:x64_asm", default = True),
     "o3_layout": struct(folder = "compiler/backend/codegen/optimizing/x86/layout", label = "//compiler/backend/aarch64/o3/layout:x64_layout", default = True, proof = "//compiler/backend/aarch64/proofs/o3_layout:x64_layout"),
-    "o3_assemble": struct(folder = "compiler/backend/codegen/optimizing/x86/assemble", label = "//compiler/backend/aarch64/o3/assemble:x64_assemble", default = True, proof = "//compiler/backend/aarch64/proofs/o3_assemble:x64_assemble", is_open = True),
-    "o3_emit": struct(folder = "compiler/backend/codegen/optimizing/emit", label = "//compiler/backend/aarch64/o3/emit:o3_emit", default = True, proof = "//compiler/backend/aarch64/proofs/o3_emit:o3_emit", is_open = True),
+    "o3_assemble": struct(folder = "compiler/backend/codegen/optimizing/x86/assemble", label = "//compiler/backend/aarch64/o3/assemble:x64_assemble", default = True, proof = "//compiler/backend/aarch64/proofs/o3_assemble:x64_assemble"),
+    "o3_emit": struct(folder = "compiler/backend/codegen/optimizing/emit", label = "//compiler/backend/aarch64/o3/emit:o3_emit", default = True, proof = "//compiler/backend/aarch64/proofs/o3_emit:o3_emit"),
     # The crates over the generator whose proofs rest on it, as the proof view has them: the same text over AArch64's
     # generator, proved. Only the proof view uses them.
     "codegen": struct(folder = "compiler/backend/codegen", label = "//compiler/backend/aarch64/proofs/codegen:codegen", default = True, overlay = False, setting = "a64_logic"),
@@ -64,6 +64,8 @@ TWINS = {
     "runtime_theory": struct(folder = "compiler/backend/runtime/theory", label = "//compiler/backend/aarch64/proofs/a64_runtime_theory:runtime_theory", default = True, overlay = False, setting = "a64_logic"),
     "x64": struct(folder = "compiler/backend/x86/inst", label = "//compiler/backend/aarch64/proofs/x64:x64", default = True, overlay = False, setting = "a64_logic"),
     "mid": struct(folder = "compiler/backend/codegen/optimizing/ir/mid", label = "//compiler/backend/aarch64/proofs/o3_mid:mid", default = True, overlay = False, setting = "a64_logic"),
+    # O3 itself, whose join of the wrapper and the body asks for whole words.
+    "o3": struct(folder = "compiler/backend/codegen/optimizing", label = "//compiler/backend/aarch64/proofs/codegen/optimizing:o3", default = True, overlay = False, setting = "a64_logic"),
     # Lowering, whose wrapper for shared generic code is AArch64's own.
     "to_mid": struct(folder = "compiler/backend/codegen/optimizing/lowering", label = "//compiler/backend/aarch64/o3/lowering:to_mid", default = True, proof = "//compiler/backend/aarch64/proofs/codegen/optimizing/lowering:to_mid"),
     "lanes_theory": struct(folder = "compiler/backend/codegen/optimizing/theory/lanes", label = "//compiler/backend/aarch64/proofs/lanes_theory:lanes_theory", default = True, overlay = False, setting = "a64_logic"),
@@ -71,15 +73,15 @@ TWINS = {
     "x64_select_theory": struct(folder = "compiler/backend/codegen/optimizing/x86/theory/select", label = "//compiler/backend/aarch64/proofs/x64_select_theory:x64_select_theory", default = True, overlay = False, setting = "a64_logic"),
     "x64_layout_theory": struct(folder = "compiler/backend/codegen/optimizing/x86/theory/layout", label = "//compiler/backend/aarch64/proofs/codegen/optimizing/x86/theory/layout:x64_layout_theory", default = True, overlay = False, setting = "a64_logic"),
     # What O3's proofs are stated over, under the x86-64 labels, so that everything above has one of each.
-    "o3_assemble_theory": struct(folder = "compiler/backend/codegen/optimizing/x86/theory/assemble", label = "//compiler/backend/aarch64/o3/theory/assemble:x64_assemble_theory", default = True, overlay = False, setting = "a64_logic", is_open = True),
-    "o3_bytes": struct(folder = "compiler/backend/codegen/optimizing/emission/bytes", label = "//compiler/backend/aarch64/proofs/o3_bytes:o3_bytes", default = True, overlay = False, setting = "a64_logic", is_open = True),
-    "o3_emission": struct(folder = "compiler/backend/codegen/optimizing/emission/theory", label = "//compiler/backend/aarch64/proofs/codegen/optimizing/emission/theory:o3_emission", default = True, overlay = False, setting = "a64_logic", is_open = True),
+    "o3_assemble_theory": struct(folder = "compiler/backend/codegen/optimizing/x86/theory/assemble", label = "//compiler/backend/aarch64/o3/theory/assemble:x64_assemble_theory", default = True, overlay = False, setting = "a64_logic"),
+    "o3_bytes": struct(folder = "compiler/backend/codegen/optimizing/emission/bytes", label = "//compiler/backend/aarch64/proofs/o3_bytes:o3_bytes", default = True, overlay = False, setting = "a64_logic"),
+    "o3_emission": struct(folder = "compiler/backend/codegen/optimizing/emission/theory", label = "//compiler/backend/aarch64/proofs/codegen/optimizing/emission/theory:o3_emission", default = True, overlay = False, setting = "a64_logic"),
     "flat_stages": struct(folder = "compiler/backend/codegen/quick/stages", label = "//compiler/backend/aarch64/proofs/flat_stages:flat_stages", default = True, overlay = False, setting = "a64_logic"),
-    "flat_rules": struct(folder = "compiler/backend/codegen/quick/rules", label = "//compiler/backend/aarch64/proofs/codegen/quick/rules:flat_rules", default = True, overlay = False, setting = "a64_logic", is_open = True),
+    "flat_rules": struct(folder = "compiler/backend/codegen/quick/rules", label = "//compiler/backend/aarch64/proofs/codegen/quick/rules:flat_rules", default = True, overlay = False, setting = "a64_logic"),
     "flat_ir": struct(folder = "compiler/backend/codegen/quick/ir", label = "//compiler/backend/aarch64/proofs/flat_ir:flat_ir", default = True, overlay = False, setting = "a64_logic"),
-    "flat_machine": struct(folder = "compiler/backend/codegen/quick/machine", label = "//compiler/backend/aarch64/proofs/flat_machine:flat_machine", default = True, overlay = False, setting = "a64_logic", is_open = True),
-    "flat_emission": struct(folder = "compiler/backend/codegen/quick/emission", label = "//compiler/backend/aarch64/proofs/codegen/quick/emission:flat_emission", default = True, overlay = False, setting = "a64_logic", is_open = True),
-    "o3_given": struct(folder = "compiler/backend/codegen/optimizing/emission/given", label = "//compiler/backend/aarch64/proofs/codegen/optimizing/emission/given:o3_given", default = True, overlay = False, setting = "a64_logic", is_open = True),
+    "flat_machine": struct(folder = "compiler/backend/codegen/quick/machine", label = "//compiler/backend/aarch64/proofs/flat_machine:flat_machine", default = True, overlay = False, setting = "a64_logic"),
+    "flat_emission": struct(folder = "compiler/backend/codegen/quick/emission", label = "//compiler/backend/aarch64/proofs/codegen/quick/emission:flat_emission", default = True, overlay = False, setting = "a64_logic"),
+    "o3_given": struct(folder = "compiler/backend/codegen/optimizing/emission/given", label = "//compiler/backend/aarch64/proofs/codegen/optimizing/emission/given:o3_given", default = True, overlay = False, setting = "a64_logic"),
 }
 
 def twin(name):

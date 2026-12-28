@@ -1,0 +1,654 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the emitter's straight lines add to the encoder: places, words, accesses, vectors and
+-- choosing. Each function says the whole new state, as what the encoder's functions do in turn.
+
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_encode.specs.Adding use
+    adds, after_address_of, after_alu, after_constant, after_count, after_divide_long, after_extend,
+    after_immediate, after_lea, after_mov, after_move_if, after_multiply, after_multiply_by,
+    after_set_word, after_shift, after_shift_by, after_spread_sign, after_store,
+    after_store_constant, after_store_release, after_swap_bytes, after_sync, after_test, after_wide,
+    declining
+from Rattle.a64_encode.specs.Floating use
+    after_from_xmm, after_load_float, after_store_float, after_to_xmm, xmm_of
+from Rattle.a64_encode.types use Encoder, Rm
+from Rattle.assembler.types use instruction-Instruction as V
+from Rattle.flat.types use emit-Place as Places
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.object.types use symbol-Symbol as Symbol
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## Operands
+
+abbrev pub direct_rm : ℕ → Rm
+direct_rm r = record { base = r % 16; index = 4; scale = 4; offset = 0 }
+
+abbrev pub memory_rm : (base offset : ℕ) → Rm
+memory_rm base offset = record { base = base; index = 4; scale = 0; offset = offset }
+
+abbrev pub scaled_rm : (base index scale offset : ℕ) → Rm
+scaled_rm base index scale offset =
+    record { base = base; index = index; scale = scale; offset = offset }
+
+abbrev pub is_register_place : Places → ℕ → Bool
+is_register_place (Places.Register own) r = eqb own r
+is_register_place _ _ = false
+
+abbrev pub is_constant : Places → Bool
+is_constant (Places.Constant _) = true
+is_constant _ = false
+
+abbrev pub is_zero_place : Places → Bool
+is_zero_place (Places.Constant w) = eqb w 0
+is_zero_place _ = false
+
+abbrev pub is_multiply : Kind → Bool
+is_multiply Kind.Multiply = true
+is_multiply _ = false
+
+abbrev pub is_alu : Kind → Bool
+is_alu Kind.Alu = true
+is_alu _ = false
+
+abbrev pub is_store : Kind → Bool
+is_store Kind.Store = true
+is_store _ = false
+
+-- The low bytes of a word, with their sign carried up.
+abbrev pub signed_from : (part modulus : ℕ) → ℕ
+signed_from part modulus =
+    cond (leb part ((modulus - 1) / 2)) part (part + (18446744073709551616 - modulus))
+
+abbrev pub extended_word : (word width : ℕ) → ℕ
+extended_word word width = signed_from (word % 256 ^ min width 8) (256 ^ min width 8)
+
+abbrev pub fits32 : ℕ → Bool
+fits32 word = ltb ((word + 2147483648) % 18446744073709551616) 4294967296
+
+abbrev pub small_word : ℕ → Option ℕ
+small_word word = cond (fits32 word) (some word) none
+
+abbrev pub small_of : Places → ℕ → Option ℕ
+small_of (Places.Constant w) width = small_word (extended_word w width)
+small_of _ _ = none
+
+-- ## Places
+
+abbrev pub moved_float : Encoder → (to own : ℕ) → Encoder
+moved_float e to own = adds e (V.MoveVector (xmm_of to) (xmm_of own))
+
+abbrev pub fetched : Encoder → ℕ → Places → Encoder
+fetched e to (Places.Register own) =
+    cond (eqb own to) e
+      (cond (leb 16 to) (moved_float e to own) (after_mov e 8 to (direct_rm own)))
+fetched e to (Places.Slot slot) =
+    cond (leb 16 to) (after_load_float e 8 to (memory_rm 4 slot))
+      (after_mov e 8 to (memory_rm 4 slot))
+fetched e to (Places.Frame offset) =
+    cond (leb 16 to) e (after_lea e 8 to (memory_rm 4 offset))
+fetched e to (Places.Constant w) = cond (leb 16 to) e (after_constant e to w)
+
+abbrev pub fetched_as : Encoder → ℕ → Places → (width : ℕ) → Encoder
+fetched_as e to (Places.Register own) width =
+    cond (eqb own to) e
+      (cond (ltb own 16) (after_mov e width to (direct_rm own))
+        (fetched e to (Places.Register own)))
+fetched_as e to (Places.Slot slot) _ = fetched e to (Places.Slot slot)
+fetched_as e to (Places.Frame offset) _ = fetched e to (Places.Frame offset)
+fetched_as e to (Places.Constant w) _ = fetched e to (Places.Constant w)
+
+abbrev pub register_for : Places → (scratch : ℕ) → ℕ
+register_for (Places.Register own) _ = own
+register_for _ scratch = scratch
+
+abbrev pub in_registered : Encoder → Places → (scratch : ℕ) → Encoder
+in_registered e (Places.Register _) _ = e
+in_registered e (Places.Slot slot) scratch = fetched e scratch (Places.Slot slot)
+in_registered e (Places.Frame offset) scratch = fetched e scratch (Places.Frame offset)
+in_registered e (Places.Constant w) scratch = fetched e scratch (Places.Constant w)
+
+abbrev pub sourced : Encoder → Places → (scratch : ℕ) → Encoder
+sourced e (Places.Slot _) _ = e
+sourced e (Places.Register own) scratch = in_registered e (Places.Register own) scratch
+sourced e (Places.Frame offset) scratch = in_registered e (Places.Frame offset) scratch
+sourced e (Places.Constant w) scratch = in_registered e (Places.Constant w) scratch
+
+abbrev pub source_rm : Places → (scratch : ℕ) → Rm
+source_rm (Places.Slot slot) _ = memory_rm 4 slot
+source_rm (Places.Register own) _ = direct_rm own
+source_rm (Places.Frame _) scratch = direct_rm scratch
+source_rm (Places.Constant _) scratch = direct_rm scratch
+
+abbrev pub stored_register : Encoder → Rm → (width register : ℕ) → Encoder
+stored_register e to width register =
+    cond (leb 16 register) (after_store_float e width to register)
+      (after_store e width to register)
+
+abbrev pub stored_from : Encoder → Rm → (width : ℕ) → Places → (scratch : ℕ) → Encoder
+stored_from e to width place scratch =
+    stored_register (in_registered e place scratch) to width (register_for place scratch)
+
+-- A constant for a place with no index is stored at once, but not in 2 bytes.
+abbrev pub stored : Encoder → Rm → (width : ℕ) → Places → (scratch : ℕ) → Encoder
+stored e to width (Places.Constant w) scratch =
+    cond (not (eqb width 2) && (ltb width 8 || fits32 w) && eqb to.index 4)
+      (after_store_constant e width to w)
+      (stored_from e to width (Places.Constant w) scratch)
+stored e to width (Places.Register own) scratch =
+    stored_from e to width (Places.Register own) scratch
+stored e to width (Places.Slot slot) scratch = stored_from e to width (Places.Slot slot) scratch
+stored e to width (Places.Frame offset) scratch =
+    stored_from e to width (Places.Frame offset) scratch
+
+abbrev pub held_in : (register : ℕ) → Places → Places
+held_in register place = cond (eqb register 255) place (Places.Register register)
+
+abbrev pub assigned_register : Encoder → (register : ℕ) → Places → Encoder
+assigned_register e register place = cond (eqb register 255) e (fetched e register place)
+
+-- `255` is no register and `4294967295` no slot.
+abbrev pub assigned : Encoder → (register slot : ℕ) → Places → (own : ℕ) → Encoder
+assigned e register slot place own =
+    cond (not (eqb slot 4294967295) && not (eqb slot own))
+      (stored (assigned_register e register place) (memory_rm 4 slot) 8 (held_in register place) 0)
+      (assigned_register e register place)
+
+-- ## Words
+
+abbrev pub alu_small : Encoder → (operator width to : ℕ) → Places → Option ℕ → Encoder
+alu_small e operator width to _ (some w) = after_immediate e operator width (direct_rm to) w
+alu_small e operator width to place none =
+    after_alu (sourced e place 11) operator width to (source_rm place 11)
+
+abbrev pub alu_added : Encoder → (operator width to : ℕ) → Places → Encoder
+alu_added e operator width to place =
+    alu_small e operator width to place (small_of place width)
+
+abbrev pub shifted_by_count : Encoder → (operator width register amount : ℕ) → Encoder
+shifted_by_count e operator width register amount =
+    cond (ltb 0 (amount % 64)) (after_shift e operator width register (amount % 64)) e
+
+abbrev pub one_of_the_sizes : ℕ → Bool
+one_of_the_sizes width = eqb width 1 || eqb width 2 || eqb width 4
+
+abbrev pub part_of_place : Encoder → ℕ → Places → (width up : ℕ) → Encoder
+part_of_place e to place width up =
+    cond (leb 8 (width + up))
+      (shifted_by_count (fetched e to place) 4 8 to (up * 8))
+      (cond (one_of_the_sizes width)
+        (shifted_by_count
+          (after_extend (sourced e place to) to (source_rm place to) width false) 4 8 to (up * 8))
+        (shifted_by_count (shifted_by_count (fetched e to place) 4 8 to (64 - width * 8)) 5 8 to
+          (64 - width * 8 - up * 8)))
+
+abbrev pub low_parted : Encoder → ℕ → Places → (width up : ℕ) → Encoder
+low_parted e to (Places.Constant w) width up =
+    fetched e to (Places.Constant
+      ((w % 256 ^ min width 8) * 2 ^ ((up * 8) % 64) % 18446744073709551616))
+low_parted e to (Places.Register own) width up =
+    part_of_place e to (Places.Register own) width up
+low_parted e to (Places.Slot slot) width up = part_of_place e to (Places.Slot slot) width up
+low_parted e to (Places.Frame offset) width up = part_of_place e to (Places.Frame offset) width up
+
+abbrev pub rotated_out : Encoder → Places → (start width : ℕ) → Encoder
+rotated_out e word start width =
+    shifted_by_count
+      (shifted_by_count
+        (shifted_by_count (fetched e 11 word) 0 8 11 (64 - start * 8)) 5 8 11 (width * 8))
+      0 8 11 ((start + width) * 8)
+
+abbrev pub cleared_word : Encoder → Places → (start width : ℕ) → Bool → Encoder
+cleared_word e word start width keeps =
+    cond keeps (rotated_out e word start width) (low_parted e 11 word start 0)
+
+abbrev pub inserted_register : (classes : ℕ × ℕ) → Places → ℕ → ℕ
+inserted_register _ word to = cond (is_register_place word to) 0 to
+
+abbrev pub inserted_part : Encoder → Op → (classes : ℕ × ℕ) → (part : Places) → (to : ℕ) → Encoder
+inserted_part e op classes part to =
+    low_parted e to part (cond (not (eqb op.d 0) || leb classes.1 op.width) 8 op.width) op.x
+
+abbrev pub inserted : Encoder → Op → (classes : ℕ × ℕ) → (word part : Places) → (to : ℕ) → Encoder
+inserted e op classes word part to =
+    let into = inserted_register classes word to in
+    cond (leb classes.0 op.x)
+      (cond (is_zero_place word) (inserted_part e op classes part into)
+        (alu_added (inserted_part e op classes part into) 1 8 into word))
+      (alu_added
+        (cleared_word (inserted_part e op classes part into) word op.x op.width (eqb op.d 0))
+        1 8 into (Places.Register 11))
+
+abbrev pub extended_op : Encoder → Op → Places → (to : ℕ) → Encoder
+extended_op e op value to =
+    after_extend (sourced e value 0) to (source_rm value 0) op.width (not (eqb op.x 0))
+
+abbrev pub is_indexed : Rm → Bool
+is_indexed rm = not (eqb rm.scale 4) && not (eqb rm.index 4)
+
+abbrev pub weighed_small : Encoder → (width : ℕ) → Places → (word : ℕ) → Encoder
+weighed_small e width left w =
+    cond (is_indexed (source_rm left 0))
+      (after_immediate (in_registered (sourced e left 0) left 0) 7 width
+        (direct_rm (register_for left 0)) w)
+      (after_immediate (sourced e left 0) 7 width (source_rm left 0) w)
+
+abbrev pub weighed_other : Encoder → (width : ℕ) → (left right : Places) → Encoder
+weighed_other e width left right =
+    after_alu (sourced (in_registered e left 0) right 11) 7 width (register_for left 0)
+      (source_rm right 11)
+
+abbrev pub weighed_by : Encoder → (width : ℕ) → (left right : Places) → Option ℕ → Encoder
+weighed_by e width left _ (some w) = weighed_small e width left w
+weighed_by e width left right none = weighed_other e width left right
+
+abbrev pub weighed : Encoder → (width : ℕ) → (left right : Places) → Encoder
+weighed e width (Places.Register own) right =
+    cond (is_zero_place right) (after_test e width own)
+      (weighed_by e width (Places.Register own) right (small_of right width))
+weighed e width (Places.Slot slot) right =
+    weighed_by e width (Places.Slot slot) right (small_of right width)
+weighed e width (Places.Frame offset) right =
+    weighed_by e width (Places.Frame offset) right (small_of right width)
+weighed e width (Places.Constant w) right =
+    weighed_by e width (Places.Constant w) right (small_of right width)
+
+-- `weigh` for a condition that is read next: below 4, against zero, `cmp` and not `test`.
+abbrev pub weighed_for : Encoder → (width condition : ℕ) → (left right : Places) → Encoder
+weighed_for e width condition (Places.Register own) right =
+    cond (ltb condition 4 && is_zero_place right) (after_immediate e 7 width (direct_rm own) 0)
+      (weighed e width (Places.Register own) right)
+weighed_for e width _ left right = weighed e width left right
+
+abbrev pub scale_of : ℕ → Option ℕ
+scale_of word =
+    cond (eqb word 3) (some 1) (cond (eqb word 5) (some 2) (cond (eqb word 9) (some 3) none))
+
+abbrev pub is_none_word : Option ℕ → Bool
+is_none_word none = true
+is_none_word (some _) = false
+
+abbrev pub better_of : Places → (other : Places) → (width to : ℕ) → Bool
+better_of (Places.Constant w) other width to =
+    is_none_word (small_of (Places.Constant w) width) && not (is_register_place other to)
+better_of (Places.Register own) _ _ to = eqb own to
+better_of (Places.Slot _) _ _ _ = false
+better_of (Places.Frame _) _ _ _ = false
+
+abbrev pub combined_register : (left right : Places) → ℕ → ℕ
+combined_register left right to =
+    cond (not (is_register_place right to) || is_register_place left to) to 0
+
+abbrev pub combined_into : Encoder → Op → (right : Places) → (to : ℕ) → Encoder
+combined_into e op right to =
+    cond (is_alu op.kind) (alu_added e op.x op.width to right)
+      (after_multiply (sourced e right 11) op.width to (source_rm right 11))
+
+abbrev pub in_placed : Encoder → Op → (left right : Places) → (to : ℕ) → Encoder
+in_placed e op left right to =
+    combined_into (fetched_as e (combined_register left right to) left op.width) op right
+      (combined_register left right to)
+
+abbrev pub swapped : Op → (left right : Places) → (to : ℕ) → Bool
+swapped op left right to = not (eqb op.x 5) && better_of right left op.width to
+
+abbrev pub general : Encoder → Op → (left right : Places) → (to : ℕ) → Encoder
+general e op left right to =
+    cond (swapped op left right to) (in_placed e op right left to) (in_placed e op left right to)
+
+abbrev pub general_register : Op → (left right : Places) → (to : ℕ) → ℕ
+general_register op left right to =
+    cond (swapped op left right to) (combined_register right left to)
+      (combined_register left right to)
+
+abbrev pub scaled_or : Encoder → Op → (left : Places) → (word to : ℕ) → Option ℕ → Encoder
+scaled_or e op (Places.Register factor) _ to (some scale) =
+    after_lea e op.width to (scaled_rm factor factor scale 0)
+scaled_or e op left w to _ =
+    after_multiply_by (sourced e left 0) op.width to (source_rm left 0) w
+
+abbrev pub is_index_for : Places → (to : ℕ) → Bool
+is_index_for (Places.Register own) to = not (eqb own to)
+is_index_for _ _ = false
+
+abbrev pub added_by_address : Encoder → Op → (base : ℕ) → (left right : Places) → (to : ℕ)
+    → Option ℕ → Encoder
+added_by_address e op base _ _ to (some w) =
+    after_lea e op.width to (memory_rm base (w % 4294967296))
+added_by_address e op base left right to none =
+    cond (is_index_for right to)
+      (after_lea e op.width to (scaled_rm base (register_for right 0) 0 0))
+      (general e op left right to)
+
+abbrev pub binary_alu : Encoder → Op → (left right : Places) → (to : ℕ) → Encoder
+binary_alu e op (Places.Register base) right to =
+    cond (eqb op.x 0 && not (eqb base to))
+      (added_by_address e op base (Places.Register base) right to (small_of right op.width))
+      (general e op (Places.Register base) right to)
+binary_alu e op (Places.Slot slot) right to = general e op (Places.Slot slot) right to
+binary_alu e op (Places.Frame offset) right to = general e op (Places.Frame offset) right to
+binary_alu e op (Places.Constant w) right to = general e op (Places.Constant w) right to
+
+abbrev pub binary_multiply : Encoder → Op → (left right : Places) → (to : ℕ) → Option ℕ → Encoder
+binary_multiply e op left _ to (some w) = scaled_or e op left w to (scale_of w)
+binary_multiply e op left right to none = general e op left right to
+
+abbrev pub binary_added : Encoder → Op → (left right : Places) → (to : ℕ) → Encoder
+binary_added e op left right to =
+    cond (is_multiply op.kind)
+      (binary_multiply e op left right to (small_of right op.width))
+      (cond (is_alu op.kind) (binary_alu e op left right to) (general e op left right to))
+
+abbrev pub is_shortcut : Op → (left right : Places) → (to : ℕ) → Bool
+is_shortcut op left right to =
+    cond (is_multiply op.kind) (not (is_none_word (small_of right op.width)))
+      (is_alu op.kind && eqb op.x 0 && is_index_for left to
+        && (not (is_none_word (small_of right op.width)) || is_index_for right to))
+
+abbrev pub binary_register : Op → (left right : Places) → (to : ℕ) → ℕ
+binary_register op left right to =
+    cond (is_shortcut op left right to) to (general_register op left right to)
+
+abbrev pub address_added : Encoder → Symbol → Bool → (to : ℕ) → Encoder
+address_added e symbol is_local to =
+    cond is_local (alu_added (after_address_of e to symbol) 0 8 to (Places.Register 14))
+      (after_address_of e to symbol)
+
+abbrev pub shifted_value : Encoder → Op → (operator : ℕ) → Places → (to : ℕ) → Encoder
+shifted_value e op operator value to =
+    shifted_by_count (fetched_as e to value op.width) operator op.width to (op.d % 256)
+
+abbrev pub shifted_by_place : Encoder → Op → (value amount : Places) → (to : ℕ) → Encoder
+shifted_by_place e op value amount to =
+    after_shift_by (in_registered (sourced e value 0) amount 11) op.x op.width to
+      (source_rm value 0) (register_for amount 11)
+
+-- 200 is `SWAP_BYTES`.
+abbrev pub counted : Encoder → Op → Places → (to : ℕ) → Encoder
+counted e op value to =
+    cond (eqb op.x 200) (after_swap_bytes (fetched_as e to value op.width) op.width to)
+      (after_count (sourced e value 0) op.x op.width to (source_rm value 0))
+
+abbrev pub product_of : ℕ → ℕ
+product_of how = cond (eqb how 1) 5 4
+
+abbrev pub high_multiplied : Encoder → Op → (left right : Places) → Encoder
+high_multiplied e op left right =
+    after_wide (fetched (in_registered e left 11) 0 right) (product_of op.x) 8
+      (direct_rm (register_for left 11))
+
+abbrev pub long_divided : Encoder → (low divisor high : Places) → Encoder
+long_divided e low divisor high =
+    after_divide_long (fetched (fetched (fetched e 11 divisor) 0 low) 2 high) 11
+
+abbrev pub dividend : Encoder → (signed : ℕ) → Encoder
+dividend e signed =
+    cond (eqb signed 0) (fetched e 2 (Places.Constant 0)) (after_spread_sign e)
+
+-- `op.x` has `SIGNED` in its low bit and `REMAINDER` in the next.
+abbrev pub divided : Encoder → Op → (left right : Places) → Encoder
+divided e op left right =
+    let made =
+      after_wide (dividend (fetched (fetched e 11 right) 0 left) (op.x % 2)) ((op.x % 2) + 6)
+        op.width (direct_rm 11) in
+    cond (eqb (op.x % 2) 0 || eqb op.width 8) made (declining made)
+
+abbrev pub divided_register : Op → ℕ
+divided_register op = cond (eqb ((op.x / 2) % 2) 0) 0 2
+
+-- ## Accesses
+
+-- One displacement from `rsp` reaches `offset + more`, or `more` is negative.
+abbrev pub reaches : (offset more : ℕ) → Bool
+reaches offset more = ltb 2147483647 more || leb (offset + more + 256) 2147483647
+
+abbrev pub displaced_rm : Places → (scratch more : ℕ) → Rm
+displaced_rm (Places.Frame offset) scratch more =
+    cond (reaches offset more) (memory_rm 4 ((offset + more) % 4294967296))
+      (memory_rm scratch more)
+displaced_rm (Places.Register own) _ more = memory_rm own more
+displaced_rm (Places.Slot _) scratch more = memory_rm scratch more
+displaced_rm (Places.Constant _) scratch more = memory_rm scratch more
+
+abbrev pub displaced_added : Encoder → Places → (scratch more : ℕ) → Encoder
+displaced_added e (Places.Frame offset) scratch more =
+    cond (reaches offset more) e (in_registered e (Places.Frame offset) scratch)
+displaced_added e (Places.Register own) scratch _ =
+    in_registered e (Places.Register own) scratch
+displaced_added e (Places.Slot slot) scratch _ = in_registered e (Places.Slot slot) scratch
+displaced_added e (Places.Constant w) scratch _ = in_registered e (Places.Constant w) scratch
+
+abbrev pub index_scratch : Rm → ℕ
+index_scratch rm = cond (eqb rm.base 0) 11 0
+
+abbrev pub indexed_rm : Op → (base index : Places) → Rm
+indexed_rm op base index =
+    scaled_rm (displaced_rm base 0 op.d).base
+      (register_for index (index_scratch (displaced_rm base 0 op.d))) op.x
+      (displaced_rm base 0 op.d).offset
+
+abbrev pub indexed_added : Encoder → Op → (base index : Places) → Encoder
+indexed_added e op base index =
+    in_registered (displaced_added e base 0 op.d) index
+      (index_scratch (displaced_rm base 0 op.d))
+
+-- A store with its index in `r11` takes the address into `rax`, to leave `r11` free.
+abbrev pub takes_address : Op → (base index : Places) → Bool
+takes_address op base index =
+    eqb (indexed_rm op base index).index 11 && is_store op.kind
+
+-- `op.b` of 0 is `ANY`: there is no index.
+abbrev pub address_rm : Op → (base index : Places) → Rm
+address_rm op base index =
+    cond (eqb op.b 0) (displaced_rm base 0 op.d)
+      (cond (takes_address op base index) (memory_rm 0 0) (indexed_rm op base index))
+
+abbrev pub addressed : Encoder → Op → (base index : Places) → Encoder
+addressed e op base index =
+    cond (eqb op.b 0) (displaced_added e base 0 op.d)
+      (cond (takes_address op base index)
+        (after_lea (indexed_added e op base index) 8 0 (indexed_rm op base index))
+        (indexed_added e op base index))
+
+abbrev pub pointed : Encoder → Op → (base index : Places) → (to : ℕ) → Encoder
+pointed e op base index to =
+    after_lea (addressed e op base index) 8 to (address_rm op base index)
+
+-- A class of 16 is `FLOAT`.
+abbrev pub loaded_from : Encoder → Op → Rm → (to : ℕ) → Encoder
+loaded_from e op rm to =
+    cond (eqb op.class 16) (after_load_float e op.width to rm)
+      (after_extend e to rm op.width (not (eqb op.c 0)))
+
+abbrev pub loaded : Encoder → Op → (base index : Places) → (to : ℕ) → Encoder
+loaded e op base index to =
+    loaded_from (addressed e op base index) op (address_rm op base index) to
+
+abbrev pub stored_at : Encoder → Op → (base index value : Places) → Encoder
+stored_at e op base index value =
+    stored (addressed e op base index) (address_rm op base index) op.width value 11
+
+abbrev pub atomic_address : Places → Rm
+atomic_address pointer =
+    cond (eqb (displaced_rm pointer 11 0).base 4) (memory_rm 11 0) (displaced_rm pointer 11 0)
+
+abbrev pub atomic_pointed : Encoder → Places → Encoder
+atomic_pointed e pointer =
+    cond (eqb (displaced_rm pointer 11 0).base 4)
+      (after_lea (displaced_added e pointer 11 0) 8 11 (displaced_rm pointer 11 0))
+      (displaced_added e pointer 11 0)
+
+abbrev pub third_of : Rm → ℕ
+third_of word = cond (eqb word.base 1) 2 1
+
+abbrev pub swapped_in : Encoder → (width : ℕ) → Rm → (third : ℕ) → Places → Encoder
+swapped_in e width word third new =
+    after_from_xmm
+      (after_sync (fetched (after_to_xmm e 8 31 third) third new) 4 width word third) 8 third 31
+
+-- 1 is `ATOMIC_STORE`, 0 a load, 2 a swap and 3 a fetch and add.
+abbrev pub atomic_by : Encoder → (which width : ℕ) → Rm → Places → Encoder
+atomic_by e which width word new =
+    cond (eqb which 1) (after_store_release e width word 0)
+      (cond (eqb which 0 || eqb which 2 || eqb which 3) (after_sync e which width word 0)
+        (swapped_in e width word (third_of word) new))
+
+abbrev pub atomically : Encoder → Op → (pointer operand new : Places) → Encoder
+atomically e op pointer operand new =
+    atomic_by (fetched (atomic_pointed e pointer) 0 operand) op.x op.width
+      (atomic_address pointer) new
+
+-- ## Vectors
+
+abbrev pub vector_fetched : Encoder → ℕ → Places → Encoder
+vector_fetched e to (Places.Register own) = cond (eqb own to) e (moved_float e to own)
+vector_fetched e to (Places.Slot slot) = after_load_float e 8 to (memory_rm 4 slot)
+vector_fetched e _ (Places.Frame _) = e
+vector_fetched e _ (Places.Constant _) = e
+
+abbrev pub vector_held : Encoder → Places → (scratch : ℕ) → Encoder
+vector_held e (Places.Register _) _ = e
+vector_held e (Places.Slot slot) scratch = vector_fetched e scratch (Places.Slot slot)
+vector_held e (Places.Frame offset) scratch = vector_fetched e scratch (Places.Frame offset)
+vector_held e (Places.Constant w) scratch = vector_fetched e scratch (Places.Constant w)
+
+abbrev pub vector_register : Encoder → (register : ℕ) → Places → Encoder
+vector_register e register place = cond (eqb register 255) e (vector_fetched e register place)
+
+abbrev pub vector_stored : Encoder → (register slot : ℕ) → Places → Encoder
+vector_stored e register slot place =
+    cond (eqb register 255)
+      (after_store_float (vector_held e place 31) 8 (memory_rm 4 slot) (register_for place 31))
+      (after_store_float e 8 (memory_rm 4 slot) register)
+
+abbrev pub vector_assigned : Encoder → (register slot : ℕ) → Places → (own : ℕ) → Encoder
+vector_assigned e register slot place own =
+    cond (not (eqb slot 4294967295) && not (eqb slot own))
+      (vector_stored (vector_register e register place) register slot place)
+      (vector_register e register place)
+
+-- ## Choosing
+
+abbrev pub quietly : Encoder → ℕ → Places → Encoder
+quietly e to (Places.Register own) =
+    cond (eqb own to) e (after_mov e 8 to (direct_rm own))
+quietly e to (Places.Slot slot) = after_mov e 8 to (memory_rm 4 slot)
+quietly e to (Places.Frame offset) = after_lea e 8 to (memory_rm 4 offset)
+quietly e to (Places.Constant w) = after_constant e to w
+
+abbrev pub quiet_sourced : Encoder → Places → (scratch : ℕ) → Encoder
+quiet_sourced e (Places.Register _) _ = e
+quiet_sourced e (Places.Slot _) _ = e
+quiet_sourced e (Places.Frame offset) scratch = quietly e scratch (Places.Frame offset)
+quiet_sourced e (Places.Constant w) scratch = quietly e scratch (Places.Constant w)
+
+abbrev pub in_memory_rm : Rm → Bool
+in_memory_rm rm = not (eqb rm.scale 4)
+
+abbrev pub moved_rm : Encoder → ℕ → ℕ → Rm → Encoder
+moved_rm e condition to rm =
+    cond (in_memory_rm rm)
+      (after_move_if (after_mov e 8 11 rm) condition to (direct_rm 11))
+      (after_move_if e condition to rm)
+
+abbrev pub replaced : Encoder → (condition to : ℕ) → (first second : Places) → Encoder
+replaced e condition to first second =
+    moved_rm (quiet_sourced (quietly e to first) second 11) condition to (source_rm second 11)
+
+abbrev pub better_chosen : Places → (other : Places) → (to : ℕ) → Bool
+better_chosen operand other to =
+    is_register_place operand to || (is_constant operand && not (is_register_place other to))
+
+abbrev pub byte_tested : Encoder → Places → Encoder
+byte_tested e (Places.Register own) = after_test e 1 own
+byte_tested e (Places.Slot slot) = weighed_small e 1 (Places.Slot slot) 0
+byte_tested e (Places.Frame offset) = weighed_small e 1 (Places.Frame offset) 0
+byte_tested e (Places.Constant w) = weighed_small e 1 (Places.Constant w) 0
+
+abbrev pub widened_d : ℕ → ℕ
+widened_d d = signed_from (d % 4294967296) 4294967296
+
+-- `op.x / 16` says which operands are compared: 2 `B_WITH_C`, 4 `A_WITH_C`.
+abbrev pub left_place : Op → (first second third : Places) → Places
+left_place op first second third =
+    cond (eqb (op.x / 16) 2) second (cond (eqb (op.x / 16) 4) first third)
+
+-- 1 `C_WITH_D`, 3 `C_WITH_B`, 5 `C_WITH_A`.
+abbrev pub right_place : Op → (first second third : Places) → Places
+right_place op first second third =
+    cond (eqb (op.x / 16) 1) (Places.Constant (widened_d op.d))
+      (cond (eqb (op.x / 16) 3) second (cond (eqb (op.x / 16) 5) first third))
+
+-- 5 is `NOT_EQUAL`.
+abbrev pub decided_condition : Op → ℕ
+decided_condition op = cond (eqb op.x 0) 5 (op.x % 16)
+
+abbrev pub decided : Encoder → Op → (first second third : Places) → Encoder
+decided e op first second third =
+    cond (eqb op.x 0) (byte_tested e third)
+      (weighed_for e op.width (op.x % 16) (left_place op first second third)
+        (right_place op first second third))
+
+abbrev pub opposite : ℕ → ℕ
+opposite condition = cond (eqb (condition % 2) 0) (condition + 1) (condition - 1)
+
+abbrev pub is_one : Places → Bool
+is_one (Places.Constant w) = eqb w 1
+is_one _ = false
+
+abbrev pub chosen : Encoder → (condition : ℕ) → (if_set otherwise : Places) → (to : ℕ) → Encoder
+chosen e condition if_set otherwise to =
+    cond (is_one if_set && is_zero_place otherwise) (after_set_word e condition to) (
+    cond (is_zero_place if_set && is_one otherwise) (after_set_word e (opposite condition) to) (
+    cond (better_chosen if_set otherwise to)
+      (replaced e (opposite condition) to if_set otherwise)
+      (replaced e condition to otherwise if_set)))
+
+abbrev pub selected : Encoder → Op → (if_set otherwise test : Places) → (to : ℕ) → Encoder
+selected e op if_set otherwise test to =
+    chosen (decided e op if_set otherwise test) (decided_condition op) if_set otherwise to
+
+abbrev pub carried : Encoder → (word left right : Places) → (to : ℕ) → Encoder
+carried e word left right to =
+    after_alu (quietly (after_set_word (weighed_for e 8 2 left right) 2 11) to word) 0 8 to
+      (direct_rm 11)
+
+-- ## Through a pointer in a slot
+
+abbrev pub brought : Encoder → (slot : ℕ) → Bool → Encoder
+brought e slot is_held = cond is_held e (fetched e 0 (Places.Slot slot))
+
+abbrev pub loaded_through : Encoder → Op → (slot : ℕ) → Bool → (to : ℕ) → Encoder
+loaded_through e op slot is_held to =
+    loaded_from (brought e slot is_held) op (memory_rm 0 op.d) to
+
+abbrev pub pointed_through : Encoder → Op → (slot : ℕ) → Bool → (to : ℕ) → Encoder
+pointed_through e op slot is_held to =
+    after_lea (brought e slot is_held) 8 to (memory_rm 0 op.d)
+
+abbrev pub stored_through : Encoder → Op → (slot : ℕ) → Bool → Places → Encoder
+stored_through e op slot is_held value =
+    stored (brought e slot is_held) (memory_rm 0 op.d) op.width value 11
+
+-- ## Moves
+
+abbrev pub spilled : Encoder → (slot : ℕ) → Places → Encoder
+spilled e slot place =
+    cond (eqb slot 4294967295) e (stored e (memory_rm 4 slot) 8 place 0)
+
+abbrev pub received : Encoder → (slot : ℕ) → Places → Encoder
+received e slot (Places.Register own) =
+    cond (leb 16 own && not (eqb slot 4294967295))
+      (after_store_float e 8 (memory_rm 4 slot) own)
+      (spilled e slot (Places.Register own))
+received e slot (Places.Slot from_slot) = spilled e slot (Places.Slot from_slot)
+received e slot (Places.Frame offset) = spilled e slot (Places.Frame offset)
+received e slot (Places.Constant w) = spilled e slot (Places.Constant w)
+
+abbrev pub reloaded : Encoder → (register slot : ℕ) → Encoder
+reloaded e register slot =
+    cond (leb 16 register) (vector_fetched e register (Places.Slot slot))
+      (fetched e register (Places.Slot slot))

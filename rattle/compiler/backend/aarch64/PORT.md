@@ -140,28 +140,31 @@ In the table, a label stands for `bazel test --define=a64_logic=on //compiler/ba
 | `runtime` | proved | `runtime:runtime_test` |
 | `runtime/theory`: the loading of a program (with or without veneers), the start code, the threads and the system calls | proved | `proofs/a64_runtime_theory:runtime_theory_test` |
 | the joining theorem of the generator (`theory/final`) | proved from its hypotheses (`theory/final/README.md`) | `proofs/a64_final:a64_final_test` |
-| the compiler's own statement: what `codegen`'s `executable_for` returns for linked objects (`IsLinked`) is built from the program (`IsBuiltFrom`), and those bytes meet each claim that is proved of the program. The claim is partial, as on x86-64: it speaks of what a run that ends did, so a run that hangs or overflows the stack meets it. Nothing checked says that the file the CLI writes came from `executable_for`: the CLI gets its bytes through `backend::build`, whose contracts are not checked on arm64 | proved of the contract, for programs whose system calls are plain (below); with O3 the backend also owes `IsOptimized`, which the CLI's does not meet | `proofs/codegen:codegen_test`, `proofs/cat:a64_cat_test` |
+| the compiler's own statement: what `codegen`'s `executable_for` returns for linked objects (`IsLinked`) is built from the program (`IsBuiltFrom`), and those bytes meet each claim that is proved of the program. The claim is partial, as on x86-64: it speaks of what a run that ends did, so a run that hangs or overflows the stack meets it. The CLI gets its bytes through `backend::build` (below) | proved of the contract, for programs whose system calls are plain (below); with O3 the backend also owes `IsOptimized`, which the CLI's does not meet | `proofs/codegen:codegen_test`, `proofs/cat:a64_cat_test` |
 | what the compiler builds beside others: the program that it checks, and the one whose files it writes | proved, under the same premise | `proofs/beside:beside_test`, `proofs/assembled:assembled_test` |
 | the O3 generator's instruction list (`o3/asm`), and parts of its rules | proved | `o3/asm:x64_asm_test`, `proofs/o3_rules:o3_rules_test` |
-| the code that the dev (`quick`) and O3 generators write | not proved, tested only | |
+| the baseline builder: a program that reads a file of MIR and writes its executable. With status 0, no call failed, the output ended, and what was written is built from the MIR that was read | proved, as a whole program | `baseline_driver/verified:verified` |
+| the O3 builder, the same with the O3 generator. O3 declines what has no proof yet, and the baseline generator writes that function | proved, as a whole program | `o3_driver/verified:verified` |
+| the code that the dev (`quick`) generator writes | proved | `proofs/flat:flat_test`, over `quick/encode:a64_encode_test`, `proofs/flat_join:flat_join_test`, `proofs/codegen/quick/rules:flat_rules_test`, `proofs/codegen/quick/emission:flat_emission_test` |
+| `build`, which the CLI calls: the bytes that it returns are built from the crates that it was given | proved | `proofs/build:backend_test` |
 
 ## What is open
 
 - **Tests of the theorem's claim.** `linux_tests` runs small arm64 files on the Linux model: one exits with 0, and the claim refuses a file that panics, an empty file and a wrong count. `codegen_theorem_tests` has `codegen/tests/theorem`: no file that exits with 0 or only panics is built from the program that returns 7, and ill-formed MIR doesn't meet the premise. It also has what x86-64's tests say of calls, lists, descriptors, settings and MIR's table (`Commands`, `Descriptors`, `Files`, `Lists`, `Requests`, `Settings`, `Updates`). `Pipe`, `Stack` and `Ending` run arm64 code: a broken pipe's signal, a stack that overruns its limit, and a process of two threads that ends. `Arrivals` and `Rights` too: a signal that waits to be read, and accesses to a page without the right. `Clauses` too: one case for each clause of the statement that the other runs don't depend on. `Streams` too: a program that copies what it reads, and one that skips a byte, which the claim refuses. `Limits` too: what a limit on `main` rules out of an executable, and which calls it lets a filter refuse. `TinyFile` is the smallest executable that starts as the runtime does, with its parse. `Kills`: a kill of the process excuses no death of its own making. `Terminations`: the signals that end a process excuse nothing once a program ignores, blocks or catches them. `Reports`: a report shows with MIR's bytes, and no `pwritev2` of the program's passes for one. `Hanging`: a claim to end has to name each call that it needs to return. `NewMemory`: a thread may not use memory that the kernel is still mapping for another. x86-64's `Races` has no twin: it shows on x86-64's model why `fetch_or` is a loop in MIR, and MIR is the same for both. `Vdso`: a host may describe a vDSO that exports the clock, and may not leave the clock out. `WrongFiles`: a file that skips its call and one that waits with `wfi`, which the model doesn't decode, are refused. x86-64's third, which spins forever, is not ported yet: a round of `b .` gives the registers back equal but not as the same terms, so it needs an equality of register tables first. `Forgers`: files that ask Linux for more than their one page, or in a way that is meant to fail, are refused. `Filters`: what hello needs of a `seccomp` filter, and that each call it doesn't need may be refused. arm64 has no counterparts yet of the other modules of `refinement/linux/tests`, whose files hold machine code or a vDSO.
-- **The compiler that runs.** The CLI is built in the default view. Some of what it runs is proved in no view: `build`, `quick`, and O3's `emit` and `assemble`. For the rest, the text that was proved is the AArch64 view's. No theorem covers how `disk.rt` writes the file, with its create and rename.
-- **What a verdict writes** comes from `backend::build`, not from `executable_for`, so nothing checked says that the file went through what `IsBuiltFrom` is proved of.
+- **The compiler that runs.** The CLI is built in the default view. The text that was proved is the AArch64 view's. No theorem covers how `disk.rt` writes the file, with its create and rename.
+- **What a verdict writes** comes from `backend::build`. Its contract says that those bytes are built from the crates that it was given (`proofs/build:backend_test`).
 - **`cat`, one program, another way.** Proved: `cat`'s MIR meets its claim, and so does any executable for which `IsBuiltFrom` holds of `cat`'s 14 crates. `baseline_driver::steps::executable` returns only such bytes for the crates that it takes. The claim: what `cat` writes is a prefix of what it has read; status 0 means that the input ended and all of it was written; status 1 means that a read or write failed. It may also stop for lack of stack or memory, even at its start. `proofs/cat/verify.sh` writes that executable and runs no copy that differs from it. Trusted: the unproved run of the driver and that its output is the file that runs; that the limits, `main` and crates in its input, in order, are the theorem's (`proofs/cat/specs/Tie.antt` states this, and no test here checks it); that the default build compiles the text that was proved; the checker and its native arithmetic; the models of the processor (with ARMv8.1 atomics) and of Linux (4 KiB pages, 48-bit addresses, SIGPIPE not blocked, no filter on the calls it needs). Open: reading the input as separate pieces. [How to repeat it](proofs/cat/README.md).
-- **The 40 translated system calls** are outside the theorem (below).
+- **Some translated system calls** are outside the theorem (below).
 - **Several threads**: the model of memory is stronger than AArch64's (below).
 - **Foreign code**: as on x86-64, a hosted image with C code isn't covered.
-- **The dev and O3 generators' code** is not proved.
-- **`build`'s own contracts** are not checked on arm64: `quick` and some of O3's crates, which are below it, are unproved, so a theorem of `aarch64/proofs/build` waits for them. The passes' guard and the optimizer's were checked in a trial crate of those modules alone.
+- **O3's vector instructions without a proof** are declined, so the baseline generator writes the functions that have one: right, but slower and larger. `is_declined` in `o3/assemble/src/walk.rt` and `has_row` in `o3/assemble/src/virt.rt` say which. The expected outputs `stdout.aarch64` of O3's tests show what that costs.
+- **The builders' own machine code** comes from the ordinary compiler. Their theorems cover their MIR, and no theorem covers those executables.
 - **Plain programs**: see below.
 - **Programs over 4 GiB.** A program that takes more than 4 GiB of memory links through far stubs, and no theorem covers it. A function with more than 128 MiB of code is refused (above).
 
 ## Plain programs
 
-The theorem is about a plain program: its MIR names none of the translated system calls (`IsPlain`). Of the source program that is a premise, and it is the only one meant to stay. The specializer's (below) is not discharged yet. A step that makes new MIR has to keep a plain program plain.
+The theorem is about a plain program: its MIR names none of the system calls that the theorem leaves out (`IsPlain`). Of the source program that is a premise, and it is the only one meant to stay. A step that makes new MIR has to keep a plain program plain.
 
 | step's theorem (`proofs/`) | premise | who discharges it |
 |---|---|---|
@@ -169,11 +172,11 @@ The theorem is about a plain program: its MIR names none of the translated syste
 | `pruned` (with `Hollowed`, `Vacated`) | `KeepsPlain` | the same guard |
 | `one_thread` | `KeepsPlain` three times: pruning, making atomics plain, optimizing | the same guard |
 | `rewrite_theory`: `rewritten_build`, the `Passes` record | `KeepsPlain` of the new sources and of the rewrites | the same guard; `steps.rt`'s `executable_from` refuses with an error |
-| `specialized`: `items_are_built_fast` | `ArePlainVersions` | **nothing yet**: `plain`'s `add_function` walks one version, and `build`'s `steps.rt` calls it only to name the function that a refused rewrite made unplain. The walk can't serve a version that was compiled directly: the premise asks that there is none |
+| `specialized`: `items_are_built_fast` | each version makes only calls that the theorem covers, if the source program does | `build/specializing`'s `check_covered`, which refuses with an error a version written as MIR that doesn't; the specializer's contract, for one that is compiled directly |
 
-On AArch64, the theorem of an executable with specialized versions assumes that each version was written as MIR and makes only system calls the theorem covers (`ArePlainVersions`). The build does not check this yet, and no build with a directly compiled version (dev builds) can meet it. To close it: the build walks each written version, and the specializer's contract states the same of each directly compiled one.
+The specializer compiles a version directly only if `plain`'s `covers` holds of each system call in it. Otherwise it writes the version as MIR.
 
-The guard is checked only in a trial crate of its two modules, since `build`'s contracts are unproved on arm64 (above). `executable_from`'s guard has no proof at all; only tests run it.
+`executable_from` looks at the last program alone: if it has a call that the theorem leaves out and the source had none, it refuses with an error. What the passes between them did doesn't matter.
 
 ## What the theorem assumes of the processor
 
@@ -190,10 +193,30 @@ The generator emits `ldr` and `str` for plain accesses. Atomics and fences are e
 
 ## System calls outside the theorem
 
-The arm64 theorem covers the 261 calls of 301 that the routine passes to Linux with only the number and the width of the arguments changed (forms 0 and 1 of `runtime/specs/Calls.antt`). To count them: `python3 -c 'import re; r = re.findall(r"\(\"\w+\", \d+, \d+, (\d+)\)", open("runtime/specs/Calls.antt").read()); print(len(r), sum(f in ("0", "1") for f in r))'` in this folder prints `301 261`. These 40 are built and tested, but not covered: `open`, `openat`, `openat2`, `dup2`, `stat`, `lstat`, `fstat`, `newfstatat`, `access`, `readlink`, `getdents`, `rename`, `unlink`, `mkdir`, `rmdir`, `link`, `symlink`, `mknod`, `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`, `pipe`, `pipe2`, `eventfd`, `epoll_create`, `inotify_init`, `epoll_wait`, `epoll_ctl_add`, `epoll_ctl_mod`, `time`, `getpgrp`, `semctl_stat`, `fcntl_getfl`, `poll`, `select`, `epoll_pwait`, `epoll_pwait2`. A program that may make one of them is outside the theorem.
+The arm64 theorem covers the calls that the routine passes to Linux with only the number and the width of the arguments changed (forms 0 and 1 of `runtime/specs/Calls.antt`), and these translated ones: `open`, `openat`, `openat2`, `pipe`, `pipe2`, `dup2`, `readlink`, `fstat`, `newfstatat`, `poll` and `select`.
+
+These are built and tested, but not covered: `stat`, `lstat`, `access`, `getdents`, `rename`, `unlink`, `mkdir`, `rmdir`, `link`, `symlink`, `mknod`, `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`, `eventfd`, `epoll_create`, `inotify_init`, `epoll_wait`, `epoll_ctl_add`, `epoll_ctl_mod`, `time`, `getpgrp`, `semctl_stat`, `fcntl_getfl`, `epoll_pwait`, `epoll_pwait2`. A program that may make one of them is outside the theorem.
 
 The trace and the theorem name a call as the language does, by its row in the language's table, whose numbers are x86-64's. Linux on AArch64 numbers its calls differently, so the arm64 statement reads the row back from the AArch64 number with the inverse of `numbers` in `runtime/specs/Calls.antt`.
 
-The compiler's statement (`IsBuiltFrom`) is only about a program that makes none of these 40 calls. A program that makes one is still compiled and runs.
+A program that makes a call that is left out is still compiled and runs.
 
-The reason is the trace. It names the call that the program made, and Linux gets another one. The routine marks its `svc` with the program's call number, which Linux ignores, but no theorem reads the mark yet.
+For a translated call, the trace names the call that the program made and Linux gets another one. The routine marks its `svc` with the program's call number, which Linux ignores. What is asked there, for the program, is stated for each covered call in `runtime/theory/specs/Linux.antt` and in the read-back of `proofs/refinement/linux`. A call that is left out has no such statement and proof yet.
+
+## The compiler's source manifest
+
+```sh
+python3 compiler/backend/aarch64/manifest.py write manifest.json
+python3 compiler/backend/aarch64/manifest.py publish manifest.json release
+```
+
+[manifest.py](manifest.py) builds the compiler, gets its verdict, and records
+from Bazel's actions the SHA-256 of the files that each crate's proof steps and
+compile steps are given, after the AArch64 replacements are chosen. It refuses a
+crate that compiles bytes its proof steps didn't read. It lists the crates with no
+proof step, the modules proved only as far as used, the compiler's flags and
+digest. `publish` refuses a changed or missing file.
+`python3 compiler/backend/aarch64/manifest_test.py` checks those refusals.
+
+Limits: it doesn't show what the verdict covers, only which bytes the proof steps
+read; the bootstrap compiler and Bazel are trusted.

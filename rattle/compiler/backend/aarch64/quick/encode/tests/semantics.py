@@ -235,6 +235,12 @@ def flag_cases():
                                                f"words::move_if(out, {cond}, RDX, direct(RSI));",
                                                "words::mov(out, 8, RDI, direct(RDX));", "control::ret(out);"],
                  moves, set_declined)
+            # `set_byte` keeps bits 8 to 63, and `set_word` gives the whole word.
+            kept = [(args, (M64 & ~0xFF) | holds(cond, float_flags(*ab))) for args, ab in vectors]
+            case(f"sem_keep_{source}_{cond}", [rust, "words::constant(out, RAX, u64::MAX);", f"words::set_byte(out, {cond}, RAX);",
+                                               "words::mov(out, 8, RDI, direct(RAX));", "control::ret(out);"], kept)
+            case(f"sem_word_{source}_{cond}", [rust, "words::constant(out, RAX, u64::MAX);", f"words::set_word(out, {cond}, RAX);",
+                                               "words::mov(out, 8, RDI, direct(RAX));", "control::ret(out);"], expected)
 
 
 # ---------------------------------------------------------------------------- carries
@@ -301,6 +307,27 @@ def divide_cases():
                 value = ((a & mask) % (b & mask)) if remainder else ((a & mask) // (b & mask))
             vectors.append(((a, b), value))
         case(name, rust, vectors)
+
+
+def long_cases():
+    """`divide_long`, x86-64's `div` of 8 bytes: `rdx:rax` by `r11`, which traps unless the quotient fits."""
+    start = ["words::mov(out, 8, RAX, direct(RDI));", "words::mov(out, 8, RCX, direct(RSI));",
+             "words::mov(out, 8, R11, direct(RDX));", "words::mov(out, 8, RDX, direct(RCX));",
+             "words::divide_long(out, R11);"]
+    divisors = [1, 2, 3, 2 ** 32, 2 ** 63 - 1, 2 ** 63, 2 ** 63 + 1, M64 - 1, M64]
+    vectors = [(low, high, b) for b in divisors for high in sorted({0, b - 1, b, M64}) for low in (0, 1, 2 ** 63, M64)]
+    for _ in range(400):
+        b = rng.getrandbits(rng.choice([2, 8, 33, 63, 64])) or 1
+        vectors.append((rng.getrandbits(64), rng.randrange(b), b))
+    for name, result in (("q", "RAX"), ("r", "RDX"), ("kept", "RCX")):
+        expected = []
+        for low, high, b in vectors:
+            if high >= b:
+                expected.append(((low, high, b), "trap"))
+                continue
+            q, r = divmod(high << 64 | low, b)
+            expected.append(((low, high, b), {"q": q, "r": r, "kept": high}[name]))
+        case(f"sem_divl_{name}", start + [f"words::mov(out, 8, RDI, direct({result}));", "control::ret(out);"], expected)
 
 
 def wide_cases():
@@ -788,6 +815,7 @@ def build():
     flag_cases()
     carry_cases()
     divide_cases()
+    long_cases()
     wide_cases()
     shift_cases()
     count_cases()

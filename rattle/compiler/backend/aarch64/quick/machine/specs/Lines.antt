@@ -7,22 +7,26 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Loaded use IsLoaded, IsUserAddress, Linked
-from Rattle.assembler.specs.Machine use IsCodeAddress
+from Rattle.assembler.specs.Machine use IsCodeAddress, bit
 from Rattle.assembler.specs.Follows use Chip
-from Rattle.machine.types use Width
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Reg, Size, Width
 from Rattle.o3_bytes.specs.Behaves use
-    From, FromWith, Setter, Syncs, Weakens
+    From, FromWith, Releases, Setter, Syncs, SyncsCut, Weakens, width_bytes
 from Rattle.o3_interface.specs.Compiled use X86 as Processor
 from Rattle.object.specs.Code use Code
 from RattleFunction.Processor use Image
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.x64.specs.Exec use exec, pop, push
 from Rattle.x64.specs.Flags use holds
-from Rattle.x64.specs.State use Core, State
-from Rattle.x64.types use Cond, Inst
+from Rattle.x64.specs.State use Core, State, address as operand_address
+from Rattle.x64.specs.Values use spread_val
+from Rattle.x64.types use
+    Coding, Cond, Inst, Mem-Type as Memory-Mem, Op-Type as Operation-Op, Rm, SyncOp, WideOp
 from RattleLanguage.Options use ◌>>=◌
 from RattleLemmas.Memory use load_bytes
 from RattleLemmas.Processor use at, load, set_gpr, store
+from RattleLemmas.Words use low_part
 from native.Bool use eqb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
@@ -38,9 +42,17 @@ pub data Slot : Type 0 where
 
 pub data Line : Type 0 where
   plain : Inst → Line
+  releases : Width → (to : Memory-Mem) → (value : Reg) → Line  -- `stlr`
   -- `x86`'s `Inst` lacks these four.
   pushes pops : (register : ℕ) → Line
   exchanges : (first second : ℕ) → Line
+  -- `cset`, whole: the register is 1 if the condition holds and 0 if not. x86-64 needs a `mov` of 0 and
+  -- a `setcc`, two lines, and one A64 instruction can't stand for two lines.
+  sets : Cond → (register : ℕ) → Line
+  -- `div` or `idiv` by a register, with what comes right before it: `rdx` set to 0, or to the sign of
+  -- `rax`. AArch64's division reads no upper half, so its instruction alone has x86-64's effect only
+  -- where `rdx` has that word, and a line has to have its effect wherever it starts.
+  divides : (is_signed : Bool) → Size → (by : ℕ) → Line
   -- `calls_through` calls the code that the word below what the register points at names. The word is
   -- loaded into `rax` for `blr` and stays there, so what the callee is shown to do must not read `rax`:
   -- no argument comes in it.
@@ -49,6 +61,7 @@ pub data Line : Type 0 where
   spreads : Width → (register bits : ℕ) → Line
   here jump : (label : ℕ) → Line
   entry : (label : ℕ) → Line  -- a `b` in a table of jumps
+  through : (register : ℕ) → Line  -- `br`, into a table
   measured : Inst → (size : ℕ) → Line
   branch : Cond → (label : ℕ) → Line
   call_to jump_to : Symbol → Line
@@ -76,15 +89,33 @@ popped_link Slot.x30 _ _ core = load_bytes core.mem 8 (core.gpr 4)
 popped_link _ Slot.x30 _ core = load_bytes core.mem 8 ((core.gpr 4 + 8) % 2 ^ 64)
 popped_link _ _ link _ = link
 
+-- What `divides` divides: `rax`, with `rdx` as its upper half.
+abbrev pub widened : (is_signed : Bool) → Size → Core → Core
+widened is_signed s core =
+    set_gpr core 2 (cond is_signed (spread_val (size s) (low_part (size s) (core.gpr 0))) 0)
+
+abbrev pub division : (is_signed : Bool) → Size → (by : ℕ) → Inst
+division is_signed s by =
+    Inst.Op Coding.Plain
+      (Operation-Op.Wide (cond is_signed WideOp.Idiv WideOp.Div) s (Rm.Reg (record { n = by })))
+
 -- `link` is what the link register has at the line.
 mod _ (label : ℕ → ℕ) (place : Symbol → ℕ) (link : ℕ) where
   abbrev pub effect : Line → (next : ℕ) → Core → Option State
   effect (plain Inst.Ret) _ core = some (at link core)
   effect (plain it) next core = exec it next core
+  -- `stlr` faults on an address that is not aligned.
+  effect (releases w to value) next core =
+      cond (eqb (operand_address core.gpr to % width_bytes w) 0)
+        (exec (Inst.Op Coding.Plain (Operation-Op.Store w to value)) next core) none
   effect (pushes r) next core = push core (core.gpr r) >>= λ after. some (at next after)
   effect (pops r) next core = pop core >>= λ it. some (at next (set_gpr it.1 r it.0))
   effect (exchanges a b) next core =
       some (at next (set_gpr (set_gpr core a (core.gpr b)) b (core.gpr a)))
+  effect (sets condition register) next core =
+      holds condition core.flags >>= λ taken. some (at next (set_gpr core register (bit taken)))
+  effect (divides is_signed s by) next core =
+      exec (division is_signed s by) next (widened is_signed s core)
   -- The return address goes in `x30`, not on the stack.
   effect (calls_register r) _ core = some (at (core.gpr r) core)
   effect (calls_through r) _ core =
@@ -93,6 +124,7 @@ mod _ (label : ℕ → ℕ) (place : Symbol → ℕ) (link : ℕ) where
   effect (here _) next core = some (at next core)
   effect (jump to) _ core = some (at (label to) core)
   effect (entry to) _ core = some (at (label to) core)
+  effect (through r) _ core = some (at (core.gpr r) core)
   effect (measured it _) next core = exec it next core
   effect (branch condition to) next core =
       holds condition core.flags >>= λ taken. some (at (cond taken (label to) next) core)
@@ -112,13 +144,32 @@ mod _ (label : ℕ → ℕ) (place : Symbol → ℕ) (link : ℕ) where
       some (at next
         (set_gpr (slot_loaded b second (slot_loaded a first core)) 4 ((core.gpr 4 + 16) % 2 ^ 64)))
 
+-- A narrow swap, add or compare-exchange keeps the bits of its operand above the word in x86-64, and
+-- AArch64 writes zeros there. So such a line has x86-64's effect only from a core where they are zeros
+-- already (`o3_bytes`' `Cleared`).
+abbrev pub is_cleared : Inst → Core → Bool
+is_cleared (Inst.Sync SyncOp.Swap w _ reg) core = ltb (core.gpr reg.n) (256 ^ width_bytes w)
+is_cleared (Inst.Sync SyncOp.Add w _ reg) core = ltb (core.gpr reg.n) (256 ^ width_bytes w)
+is_cleared (Inst.Sync SyncOp.CompareSwap w _ _) core = ltb (core.gpr 0) (256 ^ width_bytes w)
+is_cleared _ _ = true
+
+abbrev pub exec_cleared : Inst → (next : ℕ) → Core → Option State
+exec_cleared it next core = cond (is_cleared it core) (exec it next core) none
+
 abbrev pub Falls : Line → Type 0
 Falls (jump _) = ⊥
 Falls (entry _) = ⊥
+Falls (through _) = ⊥
 Falls (jump_to _) = ⊥
 Falls (plain Inst.Ret) = ⊥
 Falls trap = ⊥
 Falls _ = Unit
+
+abbrev pub IsCall : Line → Type 0
+IsCall (call_to _) = Unit
+IsCall (calls_register _) = Unit
+IsCall (calls_through _) = Unit
+IsCall _ = ⊥
 
 abbrev pub goes_to : Line → Option ℕ
 goes_to (jump to) = some to
@@ -144,23 +195,49 @@ mod _ (chip : Chip) (image : Image) where
         (IsUserAddress (label to) → From chip image before start effect after)
         ⊎ ((next ≡ start) × (label to ≡ start) × IsAhead to × Weakens before after)
 
+  -- The two are apart so that `jump`'s line can pass `start` for `next`, as x86-64's does: a jump goes
+  -- to its label whatever follows. Its line is empty if the label has its address. That is so when the
+  -- branch before it was turned (`routes.rt`): the branch goes to where the jump would go, and runs
+  -- into what follows the jump, so the jump's own line stands at the label and not before the next one.
+  mod _ (label : ℕ → ℕ) (place : Symbol → ℕ)
+      (IsAhead : (label : ℕ) → Type 0) (start next : ℕ) (before after : Setter) where
     abbrev pub LineBehaves : Line → Type 0
     LineBehaves (plain Inst.Ret) =
         (ra : ℕ) → IsCodeAddress ra
         → FromWith chip image before start (λ v. v.link ≡ ra) (λ core. some (at ra core)) after
           (λ _ v. v.link ≡ ra)
+    -- An update is one atomic access of the chip's, so it has no effect under plain rights: it only
+    -- syncs, as `o3_bytes`' `ItemBehaves` asks.
+    LineBehaves (plain (Inst.Sync SyncOp.Swap w place value)) =
+        Syncs chip image before start (Inst.Sync SyncOp.Swap w place value) next after
+    LineBehaves (plain (Inst.Sync SyncOp.Add w place value)) =
+        Syncs chip image before start (Inst.Sync SyncOp.Add w place value) next after
+    LineBehaves (plain (Inst.Sync SyncOp.CompareSwap w place value)) =
+        Syncs chip image before start (Inst.Sync SyncOp.CompareSwap w place value) next after
     LineBehaves (plain it) =
-        From chip image before start (exec it next) after
+        From chip image before start (exec_cleared it next) after
         × Syncs chip image before start it next after
+    LineBehaves (releases w to value) =
+        From chip image before start (effect label place 0 (releases w to value) next) after
+        × Releases chip image before start w to value next after
     LineBehaves (measured it size) =
         From chip image before start (exec it next) after × (next ≡ start + size)
     LineBehaves (here it) = (label it ≡ start) × (next ≡ start) × Weakens before after
-    LineBehaves (jump to) = RunsOrIsEmpty (effect label place 0 (jump to) next) to
+    LineBehaves (jump to) =
+        RunsOrIsEmpty label place IsAhead start start before after
+          (effect label place 0 (jump to) next) to
     LineBehaves (branch condition to) =
-        RunsOrIsEmpty (effect label place 0 (branch condition to) next) to
+        RunsOrIsEmpty label place IsAhead start next before after
+          (effect label place 0 (branch condition to) next) to
     LineBehaves (entry to) =
         (IsUserAddress (label to)
           → From chip image before start (effect label place 0 (entry to) next) after)
+        × (next ≡ start + 4)
+    -- `br` reaches a multiple of 4 in user space only, so this asks for such a target.
+    LineBehaves (through r) =
+        ((target : ℕ) → IsCodeAddress target
+          → From chip image before start
+            (λ core. cond (eqb (core.gpr r) target) (some (at target core)) none) after)
         × (next ≡ start + 4)
     LineBehaves (call_to it) =
         IsUserAddress (place it)
@@ -208,6 +285,10 @@ pub record Behaves {linked : Linked} (x86 : Processor linked) (entry_at : ℕ) (
   pub starts : address 0 ≡ entry_at
   pub knows_nothing : known 0 ≡ Setter.nothing
   pub are_low : (i : ℕ) → address i < 2 ^ 48
+  pub are_aligned : (i : ℕ) → address i % 4 ≡ 0
+  -- nothing is asked of the flags where a table is entered
+  pub entries_start : (i : ℕ) (to : ℕ)
+      → get_elem? lines i ≡ some (entry to) → known i ≡ Setter.nothing
   pub each : (i : ℕ) (line : Line)
       → get_elem? lines i ≡ some line
       → HasTarget lines line
@@ -217,6 +298,14 @@ pub record Behaves {linked : Linked} (x86 : Processor linked) (entry_at : ℕ) (
           line
   pub falls : (i : ℕ) (line : Line) → get_elem? lines i ≡ some line → Falls line
       → Weakens (after i) (known (suc i))
+  -- A callee leaves any flags. x86-64 needs no such field: there nothing is kept of where flags came from.
+  pub returns : (i : ℕ) (line : Line) → get_elem? lines i ≡ some line → IsCall line
+      → known (suc i) ≡ Setter.nothing
+  -- An atomic's operand may hold more than the word.
+  pub cuts : (i : ℕ) (op : SyncOp) (w : Width) (place : Memory-Mem) (value : Reg)
+      → get_elem? lines i ≡ some (plain (Inst.Sync op w place value))
+      → SyncsCut x86.chip x86.setting.image (known i) (address i) (Inst.Sync op w place value)
+          (address (suc i)) (after i)
   pub jumps : (i : ℕ) (line : Line) (to : ℕ)
       → get_elem? lines i ≡ some line → goes_to line ≡ some to
       → Weakens (after i) (labelled to)

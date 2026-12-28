@@ -10,14 +10,13 @@
 //! does.
 
 use crate::instruction::{
-    Address, AluOp, BitsOp, Condition, FloatOp, Indexed, Instruction, LaneOp, LaneShiftOp, LaneWidth, LaneFloatOp, BitChange, CarryFrom, Factor,
-    LockedOp, Logic, Precision, Register, RelativeOp, ShiftKind, ShiftOp, Slot, Source, Unfaithful,
+    Address, AluOp, BitsOp, Condition, FloatOp, Indexed, Instruction, LaneOp, LaneShiftOp, LaneWidth, LaneFloatOp, BitChange, CarryFrom, Factor, Interleave,
+    LockedOp, Logic, Precision, Register, RelativeOp, ShiftKind, ShiftOp, Slot, Source, Unfaithful, Paired,
     Width, Xmm, UnaryOp};
 use a64_assembler::{
     Address as Place, Assembler as Inner, AluOp as Machine, AtomicOp, BitsOp as Count,
     Condition as Test, FloatOp as FloatMachine, Fp, Indexed as Registers, Instruction as A, MulOp,
-    PairMode, Register as Phys, RelativeOp as Branch, ShiftOp as Shifting, VectorOp, LanesOp,
-    LaneShift, FloatLanesOp,
+    PairMode, Register as Phys, RelativeOp as Branch, ShiftOp as Shifting, VectorOp, LanesOp, LaneShift, FloatLanesOp, NarrowOp, PermuteOp,
 };
 
 ghost { use Rattle.assembler.specs.Lowering as L };
@@ -416,6 +415,148 @@ fn store_float_indexed(asm: &mut Inner, precision: Precision, ix: Indexed, from:
             asm.emit(A::StoreFp(precision, at, from));
         }
     }
+}
+
+fn load_vector_indexed(asm: &mut Inner, to: Fp, ix: Indexed)
+    ensures writes { Writes asm.old asm.new (L.load_vector_indexed_code to ix) }
+{
+    let at = sum_of(asm, ix);
+    asm.emit(A::LoadVector(to, at));
+}
+
+fn store_vector_indexed(asm: &mut Inner, ix: Indexed, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.store_vector_indexed_code ix from) }
+{
+    let at = sum_of(asm, ix);
+    asm.emit(A::StoreVector(at, from));
+}
+
+fn vector_signs(asm: &mut Inner, w: LaneWidth, d: Phys, x: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_signs_code w d x) }
+{
+    match w {
+        LaneWidth::Lanes8 => {
+            // Each byte that is negative is its weight, 1 to 128 in each half, and the halves are summed.
+            asm.emit(A::VectorNegative(Width::Bits8, Fp::V16, x));
+            load_word(asm, SCRATCH, 0x8040_2010_0804_0201);
+            asm.emit(A::VectorDup(Width::Bits64, Fp::V17, SCRATCH));
+            asm.emit(A::VectorBits(VectorOp::VectorAnd, Fp::V16, Fp::V16, Fp::V17));
+            asm.emit(A::VectorExtract(8, Fp::V17, Fp::V16, Fp::V16));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits8, Fp::V16, Fp::V16, Fp::V17));
+            asm.emit(A::VectorSum(Width::Bits16, Fp::V16, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits16, 0, d, Fp::V16));
+        }
+        LaneWidth::Lanes16 => {}
+        LaneWidth::Lanes32 => {
+            asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits32, 31, Fp::V16, x));
+            asm.emit(A::VectorElement(Width::Bits32, 0, d, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits32, 1, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 1));
+            asm.emit(A::VectorElement(Width::Bits32, 2, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 2));
+            asm.emit(A::VectorElement(Width::Bits32, 3, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 3));
+        }
+        LaneWidth::Lanes64 => {
+            asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 63, Fp::V16, x));
+            asm.emit(A::VectorElement(Width::Bits64, 0, d, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits64, 1, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 1));
+        }
+    }
+}
+
+/// Every order the same way: the four lanes into `v16`, one by one, since the two registers may be one.
+fn vector_order(asm: &mut Inner, order: u8, d: Fp, x: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_order_code order d x) }
+{
+    asm.emit(A::VectorInsert(0, order % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(1, order / 4 % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(2, order / 16 % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(3, order / 64 % 4, Fp::V16, x));
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
+/// The bytes from `skip` on of `m` with `n` above it.
+fn vector_join(asm: &mut Inner, skip: u8, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_join_code skip d n m) }
+{
+    asm.emit(A::VectorExtract(skip, d, m, n));
+}
+
+/// Of a lane and its negative, both unsigned, the smaller one. This way it needs no comparison, and takes
+/// lanes of 64 bits too. `v16` is scratch.
+fn vector_magnitude(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_magnitude_code w d m) }
+{
+    let size = lane_width(w);
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, Fp::V16, Fp::V16, Fp::V16));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, Fp::V16, Fp::V16, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, size, Fp::V16, m, Fp::V16));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, d, m, Fp::V16));
+}
+
+/// Each lane of the low half, with a lane of its sign above it. `v16` is scratch.
+fn vector_extend(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_extend_code w d m) }
+{
+    let size = lane_width(w);
+    let bits = lane_bits(w);
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, size, bits - 1, Fp::V16, m));
+    asm.emit(A::VectorPermute(PermuteOp::ZipLow, size, d, m, Fp::V16));
+}
+
+/// The lanes that are equal, with each bit turned over. `v16` and `v17` are scratch.
+fn vector_unequal(asm: &mut Inner, p: Precision, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_unequal_code p d n m) }
+{
+    asm.emit(A::VectorFloats(FloatLanesOp::FloatsEqual, p, Fp::V16, n, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesEqual, Width::Bits8, Fp::V17, Fp::V17, Fp::V17));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, d, Fp::V16, Fp::V17));
+}
+
+/// The lanes of `n` in the low half, and those of `m` in the high half. `v16` is scratch.
+fn vector_pack(asm: &mut Inner, signed: bool, words: bool, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_pack_code signed words d n m) }
+{
+    let w = if words { Width::Bits16 } else { Width::Bits8 };
+    let low = if signed { NarrowOp::NarrowSigned } else { NarrowOp::NarrowUnsigned };
+    let high = if signed { NarrowOp::NarrowSignedHigh } else { NarrowOp::NarrowUnsignedHigh };
+    asm.emit(A::VectorNarrow(low, w, Fp::V16, n));
+    asm.emit(A::VectorNarrow(high, w, Fp::V16, m));
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
+/// The distances between the bytes, then the sums of two, of four and of eight. The scratch registers
+/// are `v16` and `v17`.
+fn vector_distance(asm: &mut Inner, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_distance_code d n m) }
+{
+    let (sum, part) = (Fp::V16, Fp::V17);
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, Width::Bits8, sum, n, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, Width::Bits8, part, m, n));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits8, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits16, 8, part, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits16, 8, sum, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits16, 8, sum, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits16, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 32, part, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits64, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 16, part, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits64, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits64, 48, sum, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 48, d, sum));
+}
+
+/// The larger or the smaller float lane of `n` and `m`, and `m`'s if neither is. `v16` is scratch.
+fn vector_pick(asm: &mut Inner, larger: bool, p: Precision, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_pick_code larger p d n m) }
+{
+    let above = if larger { n } else { m };
+    let below = if larger { m } else { n };
+    asm.emit(A::VectorFloats(FloatLanesOp::FloatsAbove, p, Fp::V16, above, below));
+    asm.emit(A::VectorSelect(Fp::V16, n, m));
+    asm.emit(A::MoveVector(d, Fp::V16));
 }
 
 // ---- The instructions
@@ -1459,6 +1600,9 @@ fn locked(asm: &mut Inner, op: LockedOp, width: Width, a: Address, r: Register)
             // `x16` goes in as what `rax` expects, and comes out as what was there.
             let expected = real(Register::Rax);
             asm.emit(A::ZeroExtend(SCRATCH, expected, width));
+            // A branch to the next word on what is expected: a later store waits for where it came
+            // from, also when the compare fails.
+            asm.emit(A::Relative(Branch::BranchIfZero(SCRATCH), 4));
             asm.emit(A::Atomic(AtomicOp::CompareSwap, width, SCRATCH, value, at));
             // The address is done with, so `x17` can hold what was expected.
             asm.emit(A::ZeroExtend(ADDRESS, expected, width));
@@ -2807,6 +2951,17 @@ fn distinct(a: Slot, b: Slot) -> Result<(), Unfaithful>
     }
 }
 
+/// `pmovmskb` and its kin take a register that isn't `rsp`, and lanes of 8, 32 or 64 bits.
+fn signed_lanes(w: LaneWidth, r: Register) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ ((not (L.is_rsp r) && L.has_signs w) ≡ true) }
+{
+    named(r)?;
+    match w {
+        LaneWidth::Lanes16 => refuse("the signs of lanes of 16 bits have no instruction"),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the instruction is one that the lowering gives as x86-64 does, whatever came before it.
 pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
     ensures accepts { IsOk result ↔ (L.is_lowered instruction ≡ true) }
@@ -2814,6 +2969,8 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
     match instruction {
         Instruction::Mov(_, from) | Instruction::Alu(_, _, from) => source(from),
         Instruction::LoadFloatIndexed(_, _, ix) | Instruction::StoreFloatIndexed(_, ix, _) => indexed(ix),
+        Instruction::LoadVectorIndexed(_, ix) | Instruction::StoreVectorIndexed(ix, _) => indexed(ix),
+        Instruction::VectorSigns(w, r, _) => signed_lanes(w, r),
         Instruction::ZeroExtend(r, _)
         | Instruction::SignExtend(r, _)
         | Instruction::Mul(r)
@@ -2912,6 +3069,7 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
             plain(from)
         }
         Instruction::FloatFrom(_, _, _, _, from)
+        | Instruction::VectorFrom(_, _, _, from)
         | Instruction::MulAddFrom(_, _, _, from)
         | Instruction::UcomisFrom(_, _, from)
         | Instruction::FloatToFloatFrom(_, _, from) => memory(from),
@@ -3090,6 +3248,31 @@ fn lane_op(op: LaneOp) -> LanesOp
     }
 }
 
+fn interleave_op(op: Interleave) -> PermuteOp
+    ensures { result ≡ L.interleave_op op }
+{
+    match op {
+        Interleave::InterleaveLow => PermuteOp::ZipLow,
+        Interleave::InterleaveHigh => PermuteOp::ZipHigh,
+        Interleave::KeepEven => PermuteOp::UnzipEven,
+        Interleave::KeepOdd => PermuteOp::UnzipOdd,
+        Interleave::PairEven => PermuteOp::TransposeEven,
+        Interleave::PairOdd => PermuteOp::TransposeOdd,
+    }
+}
+
+fn vector_shuffle(asm: &mut Inner, op: Interleave, w: LaneWidth, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_shuffle_code op w to first second) }
+{
+    asm.emit(A::VectorPermute(interleave_op(op), lane_width(w), float(to), float(first), float(second)));
+}
+
+fn vector_repeat(asm: &mut Inner, w: LaneWidth, to: Xmm, from: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_repeat_code w to from) }
+{
+    asm.emit(A::VectorDupLane(lane_width(w), 0, float(to), float(from)));
+}
+
 fn lane_width(w: LaneWidth) -> Width
     ensures { result ≡ L.lane_width w }
 {
@@ -3151,6 +3334,159 @@ fn vector_shift(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, count: u8, to: X
     asm.emit(A::VectorShift(kind, lane_width(w), by, float(to), float(from)));
 }
 
+/// The low lane of `from`, of `w`, in every lane of `to`: each step pairs the low lanes of the register with
+/// themselves and so doubles what is the same.
+fn spread(asm: &mut Inner, w: LaneWidth, to: Fp, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.spread_code w to from) }
+{
+    match w {
+        LaneWidth::Lanes8 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits8, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits16, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes16 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits16, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes32 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes64 => asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, from, from)),
+    }
+}
+
+/// `d = 0 - m`, lane by lane, with `V19` for the zeros. `d` may be `m`, but not `V19`.
+fn negate_lanes(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.negate_lanes_code w d m) }
+{
+    asm.emit(A::VectorBits(VectorOp::VectorXor, Fp::V19, Fp::V19, Fp::V19));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, lane_width(w), d, Fp::V19, m));
+}
+
+/// The count is kept from going past the width, which gives the same as any larger one, and its low byte
+/// is put in every byte, where each lane's shift reads it.
+fn vector_shift_all(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, to: Xmm, from: Xmm, count: Xmm)
+    ensures writes { Writes asm.old asm.new (L.shift_all_code op w to from count) }
+{
+    let m = float(count);
+    let bits = lane_bits(w);
+    asm.emit(A::MovZero(SCRATCH, bits as u16, 0));
+    asm.emit(A::ToFp(Precision::Double, Fp::V18, SCRATCH));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedGreater, Width::Bits64, Fp::V17, m, Fp::V18));
+    asm.emit(A::VectorSelect(Fp::V17, Fp::V18, m));
+    spread(asm, LaneWidth::Lanes8, Fp::V16, Fp::V17);
+    let n = float(from);
+    match op {
+        LaneShiftOp::LaneShl => asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V17, n, Fp::V16)),
+        LaneShiftOp::LaneShr => {
+            negate_lanes(asm, LaneWidth::Lanes8, Fp::V16, Fp::V16);
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V17, n, Fp::V16));
+        }
+        LaneShiftOp::LaneSar => {
+            negate_lanes(asm, LaneWidth::Lanes8, Fp::V16, Fp::V16);
+            asm.emit(A::VectorLanes(LanesOp::LanesSignedShift, lane_width(w), Fp::V17, n, Fp::V16));
+        }
+    }
+    asm.emit(A::MoveVector(float(to), Fp::V17));
+}
+
+/// The count of each lane is the whole lane. A shift by more than `w - 1` gives 0, or what one by
+/// `w - 1` gives where it keeps the sign.
+fn vector_shift_by(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, to: Xmm, from: Xmm, counts: Xmm)
+    ensures writes { Writes asm.old asm.new (L.shift_by_code op w to from counts) }
+{
+    let m = float(counts);
+    let bits = lane_bits(w);
+    asm.emit(A::MovZero(SCRATCH, (bits - 1) as u16, 0));
+    asm.emit(A::ToFp(Precision::Double, Fp::V16, SCRATCH));
+    spread(asm, w, Fp::V16, Fp::V16);
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedGreater, lane_width(w), Fp::V17, m, Fp::V16));
+    let n = float(from);
+    match op {
+        LaneShiftOp::LaneShl => {
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V18, n, m));
+            asm.emit(A::VectorBits(VectorOp::VectorAndNot, Fp::V18, Fp::V18, Fp::V17));
+        }
+        LaneShiftOp::LaneShr => {
+            negate_lanes(asm, w, Fp::V18, m);
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V18, n, Fp::V18));
+            asm.emit(A::VectorBits(VectorOp::VectorAndNot, Fp::V18, Fp::V18, Fp::V17));
+        }
+        LaneShiftOp::LaneSar => {
+            asm.emit(A::VectorSelect(Fp::V17, Fp::V16, m));
+            negate_lanes(asm, w, Fp::V17, Fp::V17);
+            asm.emit(A::VectorLanes(LanesOp::LanesSignedShift, lane_width(w), Fp::V18, n, Fp::V17));
+        }
+    }
+    asm.emit(A::MoveVector(float(to), Fp::V18));
+}
+
+/// The top bit of each byte of `to`, widened to the byte, picks the bits in which the other two differ.
+fn vector_blend(asm: &mut Inner, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_blend_code to first second) }
+{
+    let (d, n, m) = (float(to), float(first), float(second));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, lane_width(LaneWidth::Lanes8), 7, Fp::V16, d));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, Fp::V17, n, m));
+    asm.emit(A::VectorBits(VectorOp::VectorAnd, Fp::V16, Fp::V16, Fp::V17));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, d, n, Fp::V16));
+}
+
+/// The second operand of `VectorFrom`, loaded into `v16`.
+fn vector_source(asm: &mut Inner, from: Source)
+    ensures writes { Writes asm.old asm.new (L.vector_source_code from) }
+{
+    match from {
+        Source::Mem(a) => {
+            let at = reach_vector(asm, place(a));
+            asm.emit(A::LoadVector(Fp::V16, at));
+        }
+        Source::Indexed(ix) => load_vector_indexed(asm, Fp::V16, ix),
+        Source::Reg(_) | Source::Imm(_) => {}
+    }
+}
+
+/// The operation of `VectorFrom` on its first register and `v16`.
+fn paired_emit(asm: &mut Inner, by: Paired, to: Xmm, first: Xmm)
+    ensures writes { Writes asm.old asm.new [ L.paired_instruction by to first ] }
+{
+    let (d, n, m) = (float(to), float(first), Fp::V16);
+    match by {
+        Paired::Lanes(op, w) => asm.emit(A::VectorLanes(lane_op(op), lane_width(w), d, n, m)),
+        Paired::Shuffle(op, w) => {
+            asm.emit(A::VectorPermute(interleave_op(op), lane_width(w), d, n, m));
+        }
+        Paired::Floats(op, p) => match op {
+            LaneFloatOp::LaneFloatAdd => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAdd, p, d, n, m)),
+            LaneFloatOp::LaneFloatSub => asm.emit(A::VectorFloats(FloatLanesOp::FloatsSub, p, d, n, m)),
+            LaneFloatOp::LaneFloatMul => asm.emit(A::VectorFloats(FloatLanesOp::FloatsMul, p, d, n, m)),
+            LaneFloatOp::LaneFloatDiv => asm.emit(A::VectorFloats(FloatLanesOp::FloatsDiv, p, d, n, m)),
+            LaneFloatOp::LaneFloatRoot => asm.emit(A::VectorRoot(p, d, m)),
+            LaneFloatOp::LaneFloatEqual => asm.emit(A::VectorFloats(FloatLanesOp::FloatsEqual, p, d, n, m)),
+            LaneFloatOp::LaneFloatLess => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAbove, p, d, m, n)),
+            LaneFloatOp::LaneFloatAtMost => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAtLeast, p, d, m, n)),
+        },
+        Paired::Logic(op) => match op {
+            Logic::And => asm.emit(A::VectorBits(VectorOp::VectorAnd, d, n, m)),
+            Logic::AndNot => asm.emit(A::VectorBits(VectorOp::VectorAndNot, d, m, n)),
+            Logic::Or => asm.emit(A::VectorBits(VectorOp::VectorOr, d, n, m)),
+            Logic::Xor => asm.emit(A::VectorBits(VectorOp::VectorXor, d, n, m)),
+        },
+    }
+}
+
+/// An operation of two registers with its second operand in memory.
+fn vector_from(asm: &mut Inner, by: Paired, to: Xmm, first: Xmm, from: Source)
+    ensures writes { Writes asm.old asm.new (L.vector_from_code by to first from) }
+{
+    vector_source(asm, from);
+    paired_emit(asm, by, to, first);
+}
+
 /// AArch64's `bic` complements its second operand, so the operands of `AndNot` change places.
 fn vector_logic(asm: &mut Inner, op: Logic, to: Xmm, first: Xmm, second: Xmm)
     ensures writes { Writes asm.old asm.new (L.vector_logic_code op to first second) }
@@ -3169,6 +3505,7 @@ fn vector_logic(asm: &mut Inner, op: Logic, to: Xmm, first: Xmm, second: Xmm)
 // changing NZCV. X17 holds a computed address. The slow path orders an
 // unaligned access without promising that it is atomic.
 fn ordered_scalar(asm: &mut Inner, width: Width, base: Phys, data: Phys, store: bool)
+    ensures writes { Writes asm.old asm.new (L.guarded width base «data» store) }
     ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
     ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
 {
@@ -3204,6 +3541,7 @@ fn ordered_scalar(asm: &mut Inner, width: Width, base: Phys, data: Phys, store: 
 }
 
 fn ordered_register(asm: &mut Inner, width: Width, base: Phys, reg: Register, store: bool)
+    ensures writes { Writes asm.old asm.new (L.ordered_register width base (L.real reg) store) }
     ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
     ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
 {
@@ -3223,6 +3561,7 @@ fn ordered_register(asm: &mut Inner, width: Width, base: Phys, reg: Register, st
 }
 
 fn ordered_constant(asm: &mut Inner, width: Width, base: Phys, n: i32)
+    ensures writes { Writes asm.old asm.new (L.ordered_constant width base n) }
     ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
     ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
 {
@@ -3234,44 +3573,30 @@ fn ordered_constant(asm: &mut Inner, width: Width, base: Phys, n: i32)
     }
 }
 
-/// O3 uses the same guarded compare and swap as Quick. Keep all other
-/// instructions on the ordinary path, including its refusal checks.
-pub fn lower_sync_instruction(asm: &mut Inner, instruction: Instruction) -> Result<(), Unfaithful> {
-    if matches!(instruction, Instruction::Locked(LockedOp::CompareSwap, ..)) {
-        check(instruction)?;
-        lower_ordered_checked(asm, instruction);
-        Ok(())
-    } else {
-        lower_instruction(asm, instruction)
+// A move or an extension whose source is in memory. Other sources write nothing.
+fn ordered_read(asm: &mut Inner, width: Width, to: Register, input: Source, signed: bool)
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+    ensures writes { Writes asm.old asm.new (L.ordered_read width to input signed) }
+{
+    let base = match input {
+        Source::Mem(a) => base_only(asm, a),
+        Source::Indexed(ix) => sum_of(asm, ix).base,
+        Source::Reg(_) | Source::Imm(_) => return,
+    };
+    ordered_register(asm, width, base, to, false);
+    if signed {
+        asm.emit(A::SignExtend(real(to), real(to), width));
     }
 }
 
-/// `locked`'s compare and swap with a branch to the next word on the expected
-/// value before `casal`, so that both outcomes of the branch reach it.
-fn ordered_compare_swap(asm: &mut Inner, width: Width, a: Address, r: Register)
-    ensures writes { Writes asm.old asm.new (L.ordered_compare_swap width a r) }
-{
-    let base = base_only(asm, a);
-    let at = Place { base, offset: 0 };
-    let expected = real(Register::Rax);
-    asm.emit(A::ZeroExtend(SCRATCH, expected, width));
-    asm.emit(A::Relative(Branch::BranchIfZero(SCRATCH), 4));
-    asm.emit(A::Atomic(AtomicOp::CompareSwap, width, SCRATCH, real(r), at));
-    asm.emit(A::ZeroExtend(ADDRESS, expected, width));
-    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, SCRATCH, ADDRESS));
-    asm.emit(A::Mov(expected, SCRATCH));
-}
-
-/// The caller has already checked the virtual instruction. Baseline uses
-/// lower_checked directly to retain its exact lower_spec sequence.
+/// The caller has already checked the virtual instruction.
 pub fn lower_ordered_checked(asm: &mut Inner, instruction: Instruction)
     ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
     ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+    ensures writes { Writes asm.old asm.new (L.ordered_spec instruction) }
 {
     match instruction {
-        Instruction::Locked(LockedOp::CompareSwap, width, a, r) => {
-            ordered_compare_swap(asm, width, a, r);
-        }
         Instruction::Load(to, w, a) => {
             let base = base_only(asm, a);
             ordered_register(asm, w, base, to, false);
@@ -3296,23 +3621,22 @@ pub fn lower_ordered_checked(asm: &mut Inner, instruction: Instruction)
             let at = sum_of(asm, ix);
             ordered_constant(asm, w, at.base, n);
         }
-        Instruction::Mov(to, input) | Instruction::Mov32(to, input)
-        | Instruction::Extend(to, _, input, _) => {
-            let base = match input {
-                Source::Mem(a) => base_only(asm, a),
-                Source::Indexed(ix) => sum_of(asm, ix).base,
-                _ => return lower_checked(asm, instruction),
-            };
-            let width = match instruction {
-                Instruction::Mov32(..) => Width::Bits32,
-                Instruction::Extend(_, w, _, _) => w,
-                _ => Width::Bits64,
-            };
-            ordered_register(asm, width, base, to, false);
-            if matches!(instruction, Instruction::Extend(_, _, _, true)) {
-                asm.emit(A::SignExtend(real(to), real(to), width));
+        Instruction::Mov(to, input) => match input {
+            Source::Mem(_) | Source::Indexed(_) => {
+                ordered_read(asm, Width::Bits64, to, input, false)
             }
-        }
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
+        Instruction::Mov32(to, input) => match input {
+            Source::Mem(_) | Source::Indexed(_) => {
+                ordered_read(asm, Width::Bits32, to, input, false)
+            }
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
+        Instruction::Extend(to, w, input, signed) => match input {
+            Source::Mem(_) | Source::Indexed(_) => ordered_read(asm, w, to, input, signed),
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
         _ => lower_checked(asm, instruction),
     }
 }
@@ -3562,6 +3886,8 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::StoreFloatIndexed(precision, ix, from) => {
             store_float_indexed(asm, precision, ix, float(from));
         }
+        Instruction::LoadVectorIndexed(to, ix) => load_vector_indexed(asm, float(to), ix),
+        Instruction::StoreVectorIndexed(ix, from) => store_vector_indexed(asm, ix, float(from)),
         Instruction::LoadVector(to, a) => {
             let at = reach_vector(asm, place(a));
             asm.emit(A::LoadVector(float(to), at));
@@ -3575,6 +3901,31 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::VectorLanewise(op, w, to, first, second) => vector_lanes(asm, op, w, to, first, second),
         Instruction::VectorLaneShift(op, w, count, to, from) => vector_shift(asm, op, w, count, to, from),
         Instruction::VectorFloatwise(op, p, to, first, second) => vector_floats(asm, op, p, to, first, second),
+        Instruction::VectorShuffle(op, w, to, first, second) => vector_shuffle(asm, op, w, to, first, second),
+        Instruction::VectorRepeat(w, to, from) => vector_repeat(asm, w, to, from),
+        Instruction::VectorShiftAll(op, w, to, from, count) => vector_shift_all(asm, op, w, to, from, count),
+        Instruction::VectorShiftBy(op, w, to, from, counts) => vector_shift_by(asm, op, w, to, from, counts),
+        Instruction::VectorBlend(to, first, second) => vector_blend(asm, to, first, second),
+        Instruction::VectorFrom(by, to, first, from) => vector_from(asm, by, to, first, from),
+        Instruction::VectorSigns(w, r, x) => vector_signs(asm, w, real(r), float(x)),
+        Instruction::VectorOrder(order, to, from) => vector_order(asm, order, float(to), float(from)),
+        Instruction::VectorJoin(skip, to, first, second) => {
+            vector_join(asm, skip, float(to), float(first), float(second));
+        }
+        Instruction::VectorMagnitude(w, to, from) => vector_magnitude(asm, w, float(to), float(from)),
+        Instruction::VectorExtend(w, to, from) => vector_extend(asm, w, float(to), float(from)),
+        Instruction::VectorUnequal(p, to, first, second) => {
+            vector_unequal(asm, p, float(to), float(first), float(second));
+        }
+        Instruction::VectorPack(signed, words, to, first, second) => {
+            vector_pack(asm, signed, words, float(to), float(first), float(second));
+        }
+        Instruction::VectorDistance(to, first, second) => {
+            vector_distance(asm, float(to), float(first), float(second));
+        }
+        Instruction::VectorPick(larger, p, to, first, second) => {
+            vector_pick(asm, larger, p, float(to), float(first), float(second));
+        }
         Instruction::MoveFloat(to, from) => {
             asm.emit(A::FloatMove(Precision::Double, float(to), float(from)));
         }

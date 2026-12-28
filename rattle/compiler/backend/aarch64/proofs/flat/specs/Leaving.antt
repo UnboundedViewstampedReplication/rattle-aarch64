@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `emit` leaves in the encoder for the lines of `Selected`: the calls of the encoder that stand for each
+-- line that the frame, the calls and the jumps use. A line that they don't use gives the function up, so no
+-- contract can hold of code that writes another one.
+
+from native.Bool use leb
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.a64_encode.specs.Adding use
+    added, adds, after_call_descriptor, after_call_pointer, after_call_symbol, after_immediate,
+    after_jump_to_symbol, after_lea, after_pop_pair, after_push_pair, after_ret, after_set_word,
+    after_test, declining, reg_of
+from Rattle.a64_encode.specs.Jumping use after_bind, after_jump, after_jump_from_rare
+from Rattle.a64_encode.specs.Floating use after_load_float, after_to_xmm
+from Rattle.a64_encode.types use Encoder, Item, Rm
+from Rattle.assembler.types use
+    instruction-AluOp as Operator, instruction-Condition as Condition, instruction-Instruction as V,
+    instruction-RelativeOp as RelativeOp, instruction-Source as Source
+from Rattle.flat.specs.Placed use saved_in
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Program use Program, is_label, op_at
+from Rattle.flat_ir.types use Op
+from Rattle.flat_machine.specs.Internal.Selected use paired, saved_slots
+from Rattle.flat_machine.specs.Lines use
+    Line, Slot, branch, branch_to, call_to, calls_register, calls_through, entry, here, jump,
+    jump_to, plain, pops_pair, pushes_pair
+from Rattle.x64.types use
+    AluOp, Cond, Imm, Inst, Mem-Type as Memory-Mem, Op-Type as Operation-Op, Rm as Operand
+from RattleIntegers.Integer use pos
+from RattleLemmas.Widths use of_ℤ, w32
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from RattleLanguage.Options use without
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+
+abbrev pub in_register_rm : ℕ → Rm
+in_register_rm number = record { base = number % 16; index = 4; scale = 4; offset = 0 }
+
+abbrev pub at_offset : (base offset : ℕ) → Rm
+at_offset base offset = record { base = base; index = 4; scale = 0; offset = offset }
+
+abbrev pub operator_number : AluOp → ℕ
+operator_number AluOp.Add = 0
+operator_number AluOp.Sub = 5
+operator_number _ = 7
+
+abbrev pub jump_code : Cond → ℕ
+jump_code Cond.O = 0
+jump_code Cond.No = 1
+jump_code Cond.B = 2
+jump_code Cond.Ae = 3
+jump_code Cond.E = 4
+jump_code Cond.Ne = 5
+jump_code Cond.Be = 6
+jump_code Cond.A = 7
+jump_code Cond.S = 8
+jump_code Cond.Ns = 9
+jump_code Cond.P = 10
+jump_code Cond.Np = 11
+jump_code Cond.L = 12
+jump_code Cond.Ge = 13
+jump_code Cond.Le = 14
+jump_code Cond.G = 15
+
+abbrev pub slot_number : Slot → ℕ
+slot_number (Slot.kept register) = register
+slot_number Slot.x30 = 16
+slot_number Slot.xzr = 17
+
+-- `add` or `sub` of a number to `rsp`, the comparison of the stack check, the address below the frame, `ret`.
+abbrev pub after_inst : Encoder → Inst → Encoder
+after_inst e Inst.Ret = after_ret e
+after_inst e (Inst.Op _ (Operation-Op.AluImm operator (Operand.Reg register) (Imm.I64 (pos word)))) =
+    after_immediate e (operator_number operator) 8 (in_register_rm register.n) word
+after_inst e (Inst.Op _ (Operation-Op.AluTo AluOp.Cmp _ (Operand.Reg own) limit)) =
+    adds e (V.Alu Operator.Cmp (reg_of own.n) (Source.Reg (reg_of limit.n)))
+after_inst e (Inst.Op _ (Operation-Op.Lea _ to (Memory-Mem.Base base displacement))) =
+    after_lea e 8 to.n (at_offset base.n (of_ℤ w32 displacement))
+after_inst e _ = declining e
+
+abbrev pub after_line : Encoder → Line → Encoder
+after_line e (plain it) = after_inst e it
+after_line e (pushes_pair first second) = after_push_pair e (slot_number first) (slot_number second)
+after_line e (pops_pair first second) = after_pop_pair e (slot_number first) (slot_number second)
+after_line e (calls_register register) =
+    cond (eqb register 10) (after_call_pointer e) (declining e)
+after_line e (calls_through register) =
+    cond (eqb register 10) (after_call_descriptor e) (declining e)
+after_line e (call_to symbol) = after_call_symbol e symbol
+after_line e (jump_to symbol) = after_jump_to_symbol e symbol
+after_line e (branch_to Cond.L symbol) =
+    added e [ Item.Refer (RelativeOp.JumpIf Condition.Less) symbol ]
+after_line e (here label) = after_bind e label
+after_line e (jump label) = after_jump e 16 label
+after_line e (entry label) = after_jump e 17 label
+after_line e (branch condition label) = after_jump e (jump_code condition) label
+after_line e _ = declining e
+
+abbrev pub after_lines : Encoder → List Line → Encoder
+after_lines e [] = e
+after_lines e (line ∷ rest) = after_lines (after_line e line) rest
+
+-- ## The frame
+
+-- The bytes below the saved registers: a multiple of 16, with 16 more where no register is kept and the area
+-- must end below the caller's `rsp`.
+abbrev pub frame_bytes : (frame_size used : ℕ) → (is_framed : Bool) → ℕ
+frame_bytes frame_size used is_framed =
+    cond is_framed
+      ((frame_size
+          + cond (not (eqb frame_size 0) && eqb (length (saved_in used)) 0) 1 0 + 15) / 16 * 16)
+      0
+
+abbrev pub saved_numbers : (used : ℕ) → (links : Bool) → List ℕ
+saved_numbers used links = map slot_number (saved_slots links (saved_in used))
+
+-- The registers that `nth_saved` counts from `candidate` on, in its order, with `x30` as 16.
+abbrev pub is_saved_one : (used : ℕ) → (links : Bool) → ℕ → Bool
+is_saved_one used links own =
+    cond (eqb own 16) links (not (eqb (used / 2 ^ own % 2) 0))
+
+abbrev pub saved_from : (used : ℕ) → (links : Bool) → (candidate : ℕ) → List ℕ
+saved_from used links candidate =
+    without (λ own. not (is_saved_one used links own)) (drop candidate [ 3, 5, 12, 13, 16 ])
+
+-- ## Branches
+
+abbrev pub floats_compared : Program → Op → Bool
+floats_compared program op =
+    eqb (op_at program op.a).class 16 || eqb (op_at program op.b).class 16
+
+-- The conditions of a branch on floats that `compare` keeps.
+abbrev pub jumps_after_floats : ℕ → Bool
+jumps_after_floats x = not (ltb x 2 || (leb 8 x && not (eqb x 10) && not (eqb x 11)))
+
+-- The lines of a test's jump. After a float comparison `==` and `!=` put the answer in `r11` and jump if
+-- that isn't zero.
+abbrev pub after_jump_on : Encoder → (is_float : Bool) (condition label : ℕ) → Encoder
+after_jump_on e is_float condition label =
+    cond (is_float && (eqb condition 4 || eqb condition 5))
+      (after_jump (after_test (after_set_word e condition 11) 1 11) 5 label)
+      (after_jump e condition label)
+
+abbrev pub pairs_of : (used : ℕ) → (links : Bool) → List (Slot × Slot)
+pairs_of used links = paired (saved_slots links (saved_in used))
+
+abbrev pub after_stop : Encoder → Program → (count position : ℕ) → Encoder
+after_stop e program count position =
+    cond (ltb (position + 1) count
+        && is_label (op_at program (position + 1)).c (op_at program (position + 1)))
+      (after_jump_from_rare e (op_at program (position + 1)).c)
+      e
+
+-- ## Where an operand is
+
+abbrev pub is_held : Place → (register : ℕ) → Bool
+is_held (Place.Register own) register = eqb own register
+is_held _ _ = false
+
+-- The left operand has a register of its own, which isn't the result's.
+abbrev pub is_moved : Place → (to : ℕ) → Bool
+is_moved (Place.Register own) to = not (eqb own to)
+is_moved _ _ = false
+
+abbrev pub operand_target : (left right : Place) (to : ℕ) → ℕ
+operand_target left right to = cond (not (is_held right to) || is_held left to) to 31
+
+abbrev pub after_of_bits : Encoder → ℕ → ℕ → Rm → Encoder
+after_of_bits e width to from =
+    cond (eqb from.scale 4) (after_to_xmm e width to from.base) (after_load_float e width to from)
+
+-- Neither operand has a register, so both are loaded.
+abbrev pub both_loaded : (left right : Place) → Bool
+both_loaded (Place.Register _) _ = false
+both_loaded _ (Place.Register _) = false
+both_loaded _ _ = true

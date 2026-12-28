@@ -62,6 +62,7 @@ the one of the last commit landed before it (sha256 `ad251702…`).
 | The listed proofs check | `bazel test --define=a64_logic=on //compiler/backend/aarch64:proved` | the crates of the suite `:proved` in [`BUILD.bazel`](BUILD.bazel) check | anything about a crate that isn't listed, or about the file that the compiler writes |
 | The twin lists agree | `bazel test //compiler/backend/aarch64:twins_test` | no test that counts stands on a crate marked open in [`twins.bzl`](twins.bzl) | any proof |
 | One thread needs no assumption about the order of memory | `bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/apart:apart_test` | for one thread, if reads and stores at each byte are coherent, the store-buffer machine has a run with the same loads and final memory (abstract loads, stores, swaps, barriers) | anything about machine code or the model of Linux, or about two threads; `cat`'s sentence keeps TSO |
+| The two builders are proved | `bazel build --define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on //compiler/backend/aarch64/baseline_driver/verified:verified //compiler/backend/aarch64/o3_driver/verified:verified`, and `--disk_cache=` to check every layer again | with status 0 a builder has written an executable that is built from the MIR that it read, and what is proved of that program holds of the executable | that the builders' own machine code is right: the ordinary compiler writes it |
 | The model's memory serves one thread | `bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/served:served_test` | for one thread doing one-byte loads, stores, swaps and barriers, the model's memory has a run that gives what Arm's execution gives | anything about accesses wider than a byte, about the instructions of a file, or about the steps of the model of Linux; `cat`'s sentence keeps TSO |
 | The command line tool's theorems | `bazel test --define=a64_twins=none //compiler/cli:cli_test //compiler/cli/header:file_header_test //compiler/cli/sparse:sparse_file_test` | those three crates' theorems check | anything about the executable |
 | The slow first compiler works | in `../antt`: `cargo build --release -p antt`; then `ANTT=$PWD/../antt/target/release/antt bootstrap/backend-aarch64/tests/run.sh tests/programs/hello` | the compiler that only a build from source runs writes a working `hello` | other programs |
@@ -71,11 +72,9 @@ the one of the last commit landed before it (sha256 `ad251702…`).
 
 | Item | State |
 |---|---|
-| A theorem for the dev (`quick`) generator's code | Open. This preview has no whole-program theorem for this generator. Its emission and encoder proofs are incomplete. See the [test results](../../../../RESULTS.md) for the checks that ran. |
-| A theorem for the O3 generator's code | none. The code is tested only. Its crates that [`twins.bzl`](twins.bzl) marks `is_open` have no proof yet |
-| The strict O3 walk, which refuses what has no proof | open: it is not on this line |
-| Vector operations in O3 | those that O3's byte proof declines (`is_declined_vector`) have no proof, and nothing refuses them |
+| Vector operations in O3 | those that have no proof are declined (`is_declined_vector`), and the baseline generator writes the functions that have one |
+| The builders' own machine code | the ordinary compiler writes it. Their theorems cover their MIR |
 | The order of memory | the model is total store order, stronger than AArch64's. Several threads are not covered for a real processor. The theorems would not catch a missing barrier: in their machine `ldar` and `stlr` act as `ldr` and `str`, and memory is ordered as on x86-64. Ordering on Arm is checked by reading and tests only, and the litmus runs are weak evidence ([PORT.md](PORT.md#what-the-theorem-assumes-of-the-processor)) |
 | Trust in `cat`'s driver | its binary, `run/src/main.rt`, the default view that it is built in, and the tie of its input to the theorem, which nothing in this tree checks ([what stays trusted](proofs/cat/README.md#what-stays-trusted)) |
 | What the command line builds | no theorem covers it |
-| The 40 translated system calls, foreign code, programs over 4 GiB | outside the theorem ([PORT.md](PORT.md#what-is-open)) |
+| The translated system calls that PORT.md lists as not covered, foreign code, programs over 4 GiB | outside the theorem ([PORT.md](PORT.md#what-is-open)) |

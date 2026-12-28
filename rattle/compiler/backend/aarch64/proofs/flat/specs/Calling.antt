@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that go with calls and variables, moves made all at once, the reloaded words around a
+-- call, and the two looks ahead that the emitter takes: for a loop's head and for a run of tests.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.a64_encode.specs.Adding use after_exchange
+from Rattle.a64_encode.specs.Jumping use is_used_in
+from Rattle.a64_encode.types use Encoder
+from Rattle.flat.specs.Emitting use
+    assigned, fetched, memory_rm, received, reloaded, spilled, stored, vector_assigned
+from Rattle.flat.specs.Swept use no_life
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use number_of, program_of
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, builder-Builder as Builder, emit-Place as Place,
+    emit-tables-Run as Run, emit-turns-Head as Head, sweep-Life as Life
+from Rattle.flat_ir.specs.Program use Program, is_static, op_at
+from RattleLanguage.Options use without
+from Rattle.flat_ir.types use Kind, Op
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- `255` is no register, `4294967295` no slot and no label.
+
+-- ## Where things are
+
+abbrev pub life_numbered : Sweeper → ℕ → Life
+life_numbered s index = get_or s.lives index no_life
+
+abbrev pub home_life : Sweeper → ℕ → Life
+home_life s index =
+    cond (eqb (life_numbered s index).shared 0) (life_numbered s index)
+      (life_numbered s (life_numbered s index).shared)
+
+abbrev pub in_home : (register slot : ℕ) → Place
+in_home register slot = cond (eqb register 255) (Place.Slot slot) (Place.Register register)
+
+abbrev pub placed_op : Sweeper → Allocator → (value : ℕ) → Op → Place
+placed_op s a value op = elim op.kind [
+  | Kind.Constant ↦ Place.Constant (op.c + 0x100000000 * op.d)
+  | Kind.Frame ↦ Place.Frame ((get_or a.offsets op.c 0 + op.d) % 2 ^ 32)
+  | _ ↦ in_home (home_life s value).register (home_life s value).slot
+]
+
+abbrev pub place_of : Sweeper → Allocator → Builder → (value : ℕ) → Place
+place_of s a b value = placed_op s a value (op_at (program_of b) value)
+
+-- ## Words of variables and calls
+
+abbrev pub moved_to_home : Encoder → (is_float : Bool) → Life → Place → (own : ℕ) → Encoder
+moved_to_home e is_float to from own =
+    cond is_float (vector_assigned e to.register to.slot from own)
+      (assigned e to.register to.slot from own)
+
+abbrev pub after_get : Encoder → Sweeper → Builder → (count : ℕ) → Op → (position : ℕ) → Encoder
+after_get e s b count op position =
+    let variable = home_life s (number_of b op.c + count) in
+    moved_to_home e (eqb op.class 16) (home_life s position)
+      (in_home variable.register variable.slot) variable.slot
+
+abbrev pub after_set : Encoder → Sweeper → Allocator → Builder → Op → Encoder
+after_set e s a b op =
+    moved_to_home e (eqb (op_at (program_of b) op.a).class 16) (home_life s op.c)
+      (place_of s a b op.a) (home_life s op.a).slot
+
+-- The caller's words are `above` bytes up.
+abbrev pub came_from : Op → (above : ℕ) → Place
+came_from op above = cond (eqb op.x 32) (Place.Slot (above + op.d * 8)) (Place.Register op.x)
+
+abbrev pub incoming_moves : List (ℕ × Place) → (register : ℕ) → Op → Place → List (ℕ × Place)
+incoming_moves moves register op from =
+    cond (not (eqb register 255) && not (eqb register op.x)) (moves ++ [ (register, from) ]) moves
+
+abbrev pub after_outgoing : Encoder → Op → Place → Encoder
+after_outgoing e op from =
+    cond (not (eqb op.a 0) && eqb op.x 32) (stored e (memory_rm 4 (op.d * 8)) 8 from 0) e
+
+abbrev pub outgoing_moves : List (ℕ × Place) → Op → Place → List (ℕ × Place)
+outgoing_moves moves op from =
+    cond (eqb op.a 0 || eqb op.x 32) moves (moves ++ [ (op.x, from) ])
+
+-- ## Moves made all at once
+
+-- Another move reads this register.
+abbrev pub reads : (register : ℕ) → (ℕ × Place) → Bool
+reads register move = elim move.1 [
+  | Place.Register from ↦ not (eqb from move.0) && eqb (from % 32) (register % 32)
+  | _ ↦ false
+]
+
+abbrev pub is_read : List (ℕ × Place) → (register : ℕ) → Bool
+is_read [] _ = false
+is_read (move ∷ rest) register = reads register move || is_read rest register
+
+abbrev pub is_in_place : Place → (register : ℕ) → Bool
+is_in_place (Place.Register own) register = eqb own register
+is_in_place _ _ = false
+
+abbrev pub is_free : (all : List (ℕ × Place)) → (ℕ × Place) → Bool
+is_free all move = not (is_read all move.0) || is_in_place move.1 move.0
+
+abbrev pub after_free : Encoder → (all moves : List (ℕ × Place)) → Encoder
+after_free e _ [] = e
+after_free e all (move ∷ rest) =
+    after_free (cond (is_free all move) (fetched e move.0 move.1) e) all rest
+
+abbrev pub not_free : (all moves : List (ℕ × Place)) → List (ℕ × Place)
+not_free all moves = without (λ move. is_free all move) moves
+
+abbrev pub swapped_place : (first second : ℕ) → Place → Place
+swapped_place first second (Place.Register own) =
+    cond (eqb own first) (Place.Register second)
+      (cond (eqb own second) (Place.Register first) (Place.Register own))
+swapped_place _ _ (Place.Slot slot) = Place.Slot slot
+swapped_place _ _ (Place.Frame offset) = Place.Frame offset
+swapped_place _ _ (Place.Constant w) = Place.Constant w
+
+abbrev pub renamed : (first second : ℕ) → List (ℕ × Place) → List (ℕ × Place)
+renamed first second moves =
+    map (λ move. (move.0, swapped_place first second move.1)) moves
+
+-- A float register is saved in `xmm15`, and two other registers are exchanged.
+abbrev pub cycle_code : Encoder → (to from : ℕ) → Encoder
+cycle_code e to from =
+    cond (leb 16 to) (fetched e 31 (Place.Register to)) (after_exchange e to from)
+
+abbrev pub cycle_moves : List (ℕ × Place) → (to from : ℕ) → List (ℕ × Place)
+cycle_moves moves to from = cond (leb 16 to) (renamed to 31 moves) (renamed to from moves)
+
+abbrev pub broken : Encoder → List (ℕ × Place) → Encoder × List (ℕ × Place)
+broken e ((to, Place.Register from) ∷ rest) =
+    (cycle_code e to from, cycle_moves ((to, Place.Register from) ∷ rest) to from)
+broken e moves = (e, moves)
+
+abbrev pub made_some : Encoder → List (ℕ × Place) → Encoder × List (ℕ × Place)
+made_some e moves =
+    cond (eqb (length (not_free moves moves)) (length moves))
+      (broken (after_free e moves moves) (not_free moves moves))
+      (after_free e moves moves, not_free moves moves)
+
+abbrev pub made_in : (rounds : ℕ) → Encoder → List (ℕ × Place) → Encoder × List (ℕ × Place)
+made_in zero e moves = (e, moves)
+made_in (suc rounds) e moves =
+    cond (eqb (length moves) 0) (e, moves)
+      (made_in rounds (made_some e moves).0 (made_some e moves).1)
+
+abbrev pub all_made : Encoder → List (ℕ × Place) → Encoder × List (ℕ × Place)
+all_made e moves = made_in (length moves * 2) e moves
+
+-- ## Around a call
+
+abbrev pub is_unreachable : Kind → Bool
+is_unreachable Kind.Unreachable = true
+is_unreachable _ = false
+
+abbrev pub is_call : Kind → Bool
+is_call Kind.Call = true
+is_call _ = false
+
+abbrev pub is_crossed_at : Builder → Op → (position : ℕ) → Bool
+is_crossed_at b op position =
+    is_call op.kind && not (eqb op.x 3)
+      && not (ltb (suc position) (length b.ops)
+        && is_unreachable (op_at (program_of b) (suc position)).kind)
+
+abbrev pub past : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+past zero list = list
+past (suc n) [] = []
+past (suc n) (_ ∷ rest) = past n rest
+
+abbrev pub saved_one : Encoder → Life → (call slot : ℕ) → Encoder
+saved_one e life call slot =
+    cond (ltb call life.end && not (eqb life.register 255) && eqb life.slot 4294967295)
+      (spilled e slot (Place.Register life.register)) e
+
+-- `index` is that of the first of the reloaded lives that are left.
+abbrev pub after_saved : Encoder → Sweeper → (sources : List ℕ) → (call index : ℕ)
+    → List (ℕ × ℕ) → Encoder
+after_saved e _ _ _ _ [] = e
+after_saved e s sources call index (it ∷ rest) =
+    cond (leb call it.1) e
+      (after_saved (saved_one e (life_numbered s it.0) call (get_or sources index 0)) s sources call
+        (suc index) rest)
+
+abbrev pub after_before_call : Encoder → Sweeper → Allocator → Builder → (oldest : ℕ) → Op
+    → (call : ℕ) → Encoder
+after_before_call e s a b oldest op call =
+    cond (is_crossed_at b op call)
+      (after_saved e s a.sources call oldest (past oldest a.reloaded)) e
+
+abbrev pub loaded_one : Encoder → Life → (call slot : ℕ) → Encoder
+loaded_one e life call slot =
+    cond (ltb call life.end && not (eqb life.register 255)) (reloaded e life.register slot) e
+
+abbrev pub is_over : (call start : ℕ) → Bool
+is_over call start = leb call start || eqb call 4294967295
+
+abbrev pub after_loads : Encoder → Sweeper → (sources : List ℕ) → (call index : ℕ)
+    → List (ℕ × ℕ) → Encoder
+after_loads e _ _ _ _ [] = e
+after_loads e s sources call index (it ∷ rest) =
+    cond (is_over call it.1) e
+      (after_loads (loaded_one e (life_numbered s it.0) call (get_or sources index 0)) s sources call
+        (suc index) rest)
+
+abbrev pub oldest_after : Sweeper → (call oldest index : ℕ) → List (ℕ × ℕ) → ℕ
+oldest_after _ _ oldest _ [] = oldest
+oldest_after s call oldest index (it ∷ rest) =
+    cond (is_over call it.1) oldest
+      (oldest_after s call
+        (cond (leb (life_numbered s it.0).end call && eqb index oldest) (suc index) oldest)
+        (suc index) rest)
+
+-- ## What has no code
+
+abbrev pub is_set_kind : Kind → Bool
+is_set_kind Kind.Set = true
+is_set_kind _ = false
+
+abbrev pub is_always_written : Kind → Bool
+is_always_written Kind.EndLoop = true
+is_always_written Kind.Unreachable = true
+is_always_written _ = false
+
+abbrev pub is_without_code : Op → (end_ : ℕ) → Bool
+is_without_code op end_ =
+    cond (is_static op.kind) true
+      (cond (is_set_kind op.kind) (eqb op.a 0)
+        (not (is_always_written op.kind) && eqb end_ 0))
+
+abbrev pub is_skipped : Sweeper → Builder → (position : ℕ) → Bool
+is_skipped s b position =
+    is_without_code (op_at (program_of b) position) (life_numbered s position).end
+
+-- ## A loop's head
+
+abbrev pub is_copied : Kind → Bool
+is_copied Kind.Get = true
+is_copied Kind.Address = true
+is_copied Kind.Alu = true
+is_copied Kind.Shift = true
+is_copied Kind.Extend = true
+is_copied Kind.Load = true
+is_copied _ = false
+
+abbrev pub is_loop_kind : Kind → Bool
+is_loop_kind Kind.Loop = true
+is_loop_kind _ = false
+
+abbrev pub is_branch_kind : Kind → Bool
+is_branch_kind Kind.Branch = true
+is_branch_kind _ = false
+
+abbrev pub is_jump_kind : Kind → Bool
+is_jump_kind Kind.Jump = true
+is_jump_kind _ = false
+
+abbrev pub may_copy : Sweeper → Builder → (position : ℕ) → Bool
+may_copy s b position =
+    is_copied (op_at (program_of b) position).kind || is_skipped s b position
+
+abbrev pub is_written_loop : Sweeper → Builder → (position : ℕ) → Bool
+is_written_loop s b position =
+    is_loop_kind (op_at (program_of b) position).kind && not (is_skipped s b position)
+
+abbrev pub is_written_branch : Sweeper → Builder → (position : ℕ) → Bool
+is_written_branch s b position =
+    is_branch_kind (op_at (program_of b) position).kind && not (is_skipped s b position)
+
+-- Looks back from `before`, at most `fuel` operations, for the loop.
+abbrev pub head_back : Sweeper → Builder → (fuel before : ℕ) → Bool
+head_back _ _ zero _ = false
+head_back s b (suc fuel) before =
+    cond (may_copy s b (before - 1)) (head_back s b fuel (before - 1))
+      (is_written_loop s b (before - 1))
+
+abbrev pub label_past : Sweeper → Builder → (first : ℕ) → Op → (test : ℕ) → ℕ
+label_past s b first op test =
+    cond (is_branch_kind op.kind && ltb first 4294967295 && eqb op.d 0
+        && ltb (first + test) 4294967295 && head_back s b (min test 16) test)
+      (first + test) 4294967295
+
+abbrev pub first_written : Sweeper → Builder → (fuel position : ℕ) → Option ℕ
+first_written _ _ zero _ = none
+first_written s b (suc fuel) position =
+    cond (may_copy s b position) (first_written s b fuel (suc position)) (some position)
+
+abbrev pub head_at : Sweeper → Builder → (first : ℕ) → (start : ℕ) → Option ℕ → Option Head
+head_at _ _ _ _ none = none
+head_at s b first start (some test) =
+    cond (is_written_branch s b test
+        && not (eqb (label_past s b first (op_at (program_of b) test) test) 4294967295))
+      (some
+        (record {
+          start = start;
+          test = test;
+          label = label_past s b first (op_at (program_of b) test) test;
+        }))
+      none
+
+abbrev pub head_from : Encoder → Sweeper → Builder → (first : ℕ) → Op → (from start : ℕ)
+    → Option Head
+head_from e s b first jump from start =
+    cond (ltb start from && is_written_loop s b start
+        && eqb (op_at (program_of b) start).c jump.c && is_used_in e.labels jump.c)
+      (head_at s b first start
+        (first_written s b (min from (start + 17) - (start + 1)) (start + 1)))
+      none
+
+abbrev pub head_for_jump : Encoder → Sweeper → Builder → (first : ℕ) → Op → (from : ℕ)
+    → Option Head
+head_for_jump e s b first jump from =
+    cond (ltb first 4294967295 && ltb jump.c (length b.targets))
+      (elim (get_elem? b.targets jump.c) [
+        | some target ↦ head_from e s b first jump from target.first
+        | none ↦ none
+      ])
+      none
+
+-- ## A run of tests
+
+abbrev pub is_no_run : Kind → Bool
+is_no_run Kind.Frame = true
+is_no_run Kind.Set = true
+is_no_run _ = false
+
+abbrev pub ends_run : Kind → Bool
+ends_run Kind.Jump = true
+ends_run Kind.Label = true
+ends_run _ = false
+
+abbrev pub is_constant_kind : Kind → Bool
+is_constant_kind Kind.Constant = true
+is_constant_kind _ = false
+
+abbrev pub constant_bits : Op → (width : ℕ) → ℕ
+constant_bits key width = (key.c + 0x100000000 * key.d) % 256 ^ min width 8
+
+abbrev pub test_key : Builder → (first op : Op) → Option ℕ
+test_key b first op =
+    cond (is_branch_kind op.kind && eqb op.x 4 && eqb op.a first.a && eqb op.width first.width
+        && not (eqb op.b 0) && is_constant_kind (op_at (program_of b) op.b).kind
+        && leb (op_at (program_of b) op.b).class 8 && leb (op_at (program_of b) op.a).class 8
+        && ltb (constant_bits (op_at (program_of b) op.b) op.width) 0x80000000)
+      (some (constant_bits (op_at (program_of b) op.b) op.width)) none
+
+abbrev pub is_next_key : Option ℕ → (wanted : ℕ) → Bool
+is_next_key (some found) wanted = eqb found wanted
+is_next_key none _ = false
+
+-- `count` tests have been seen, with keys from `key` up.
+abbrev pub run_scan : Sweeper → Builder → (first : Op) → (key fuel position count : ℕ)
+    → Option Run
+run_scan _ _ _ _ zero _ _ = none
+run_scan s b first key (suc fuel) position count =
+    cond (is_no_run (op_at (program_of b) position).kind) none
+      (cond (is_skipped s b position)
+        (run_scan s b first key fuel (suc position) count)
+        (cond (ends_run (op_at (program_of b) position).kind)
+          (some (record { key = key; count = count; last = position }))
+          (cond (is_next_key (test_key b first (op_at (program_of b) position)) (key + count))
+            (run_scan s b first key fuel (suc position) (suc count))
+            none)))
+
+abbrev pub run_at : Sweeper → Builder → (count : ℕ) → (first : Op) → (start : ℕ) → Option Run
+run_at s b count first start = elim (test_key b first first) [
+  | some key ↦ run_scan s b first key (count - start) start 0
+  | none ↦ none
+]

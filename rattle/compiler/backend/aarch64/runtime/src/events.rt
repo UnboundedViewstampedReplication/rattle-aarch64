@@ -44,12 +44,17 @@ const NANOSECONDS_PER_MICROSECOND: u64 = 1000;
 
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 
+const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
+
 /// What x86-64 allows: `INT_MAX / sizeof(struct epoll_event)`, with 12 bytes an event. A count above
 /// it is refused by Linux with `EINVAL`, after it has found the descriptor.
 const MOST_EVENTS_X86: i32 = 178_956_970;
 
 /// The same on AArch64, where an event has 16 bytes. A count above it, up to x86-64's, is lowered.
 const MOST_EVENTS_AARCH64: u64 = 134_217_727;
+
+/// Seconds that no wait reaches the end of.
+const FOR_EVER: u64 = 0x4000_0000_0000_0000;
 
 /// x86-64's number for `poll`.
 const POLL_ROW: u16 = 7;
@@ -58,7 +63,8 @@ const POLL_ROW: u16 = 7;
 const SELECT_ROW: u16 = 23;
 
 /// `fn(fds: *mut u8, count: u32, timeout: u32) -> isize`, as `ppoll` with no mask. The timeout is
-/// in milliseconds, and an `int`: a negative one waits for ever.
+/// in milliseconds, and an `int`: a negative one waits for ever, which is a time of 2^62 seconds and
+/// more here. Its 32 bits are added, so that the time says which one it was.
 pub fn poll(asm: &mut Assembler, number: u16)
     ensures settles { SettlesWithin asm.old asm.new 512 }
     ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
@@ -69,7 +75,11 @@ pub fn poll(asm: &mut Assembler, number: u16)
 
     ops::add(asm, Sp, Sp, -16);
     asm.emit(SignExtend(X10, X2, Width::Bits32));
-    ops::constant(asm, X2, 0);
+    // The timeout stays in x15 for the call, which Linux does not read there.
+    asm.emit(Mov(X15, X2));
+    ops::constant(asm, X12, FOR_EVER);
+    asm.emit(Alu(AluOp::Add, X12, X12, X2));
+    ops::constant(asm, X13, 0);
     ops::compare(asm, X10, 0);
     asm.jump(RelativeOp::BranchIf(Condition::Less), to_call);
 
@@ -78,10 +88,10 @@ pub fn poll(asm: &mut Assembler, number: u16)
     asm.emit(MulSub(X13, X12, X11, X10));
     ops::constant(asm, X14, NANOSECONDS_PER_MILLISECOND);
     asm.emit(Mul(MulOp::Multiply, X13, X13, X14));
-    asm.emit(StorePair(PairMode::Offset, X12, X13, ops::at(Sp, 0)));
-    asm.emit(Mov(X2, Sp));
 
     asm.bind(call);
+    asm.emit(StorePair(PairMode::Offset, X12, X13, ops::at(Sp, 0)));
+    asm.emit(Mov(X2, Sp));
     ops::constant(asm, X3, 0);
     ops::constant(asm, X4, 0);
     linux::call_named(asm, number, POLL_ROW);
@@ -93,12 +103,12 @@ pub fn poll(asm: &mut Assembler, number: u16)
 /// `pselect6` with no mask. The timeout is a `struct timeval`, which the call updates with the time
 /// left, as `select` does on x86-64.
 ///
-/// x86-64 turns the timeval into a timespec of `tv_sec + tv_usec / 10^6` seconds and
-/// `(tv_usec % 10^6) * 1000` nanoseconds, in signed 64 bits with C's division, so that microseconds
-/// of a second or more carry into the seconds (`kern_select` of `fs/select.c`). Linux then refuses a
-/// time with a negative part, with `EINVAL` and before it touches the descriptors, and leaves the
-/// timeval as it was. This does the same sum, so the time is the same, and writes nothing back for a
-/// time that Linux refuses.
+/// The timeval's two words become a timespec of its own two, so that the timespec says which timeval
+/// it was made from: with `tv_usec` below 10^9, unsigned, `tv_sec + tv_usec / 10^6` seconds and
+/// `(tv_usec % 10^6) * 1000 + tv_usec / 10^6` nanoseconds, which is less than a microsecond more than
+/// x86-64 asks for, and else the same two words, which Linux refuses (`EINVAL`). x86-64 also takes
+/// 10^9 microseconds and more, which are refused here. The timeval is written only if Linux has
+/// changed the timespec.
 pub fn select(asm: &mut Assembler, number: u16)
     ensures settles { SettlesWithin asm.old asm.new 512 }
     ensures kept { asm.old.failed ≡ false → asm.new.failed ≡ false }
@@ -114,26 +124,32 @@ pub fn select(asm: &mut Assembler, number: u16)
     asm.jump(RelativeOp::BranchIfZero(X4), to_call);
     asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(X4, 0)));
     ops::constant(asm, X13, MICROSECONDS_PER_SECOND);
-    asm.emit(Mul(MulOp::DivideSigned, X14, X12, X13));
+    asm.emit(Mul(MulOp::Divide, X14, X12, X13));
     asm.emit(MulSub(X15, X14, X13, X12));
-    asm.emit(Alu(AluOp::Add, X11, X11, X14));
     ops::constant(asm, X13, NANOSECONDS_PER_MICROSECOND);
-    asm.emit(Mul(MulOp::Multiply, X12, X15, X13));
-    asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(Sp, 0)));
+    asm.emit(Mul(MulOp::Multiply, X15, X15, X13));
+    asm.emit(Alu(AluOp::Add, X15, X15, X14));
+    asm.emit(Alu(AluOp::Add, X14, X11, X14));
+    ops::constant(asm, X13, NANOSECONDS_PER_SECOND);
+    ops::compare_registers(asm, X12, X13);
+    asm.emit(Select(Condition::Below, X11, X14, X11));
+    asm.emit(Select(Condition::Below, X13, X15, X12));
+    asm.emit(StorePair(PairMode::Offset, X11, X13, ops::at(Sp, 0)));
     asm.emit(Mov(X4, Sp));
-
-    // A negative second or nanosecond is a time that Linux refuses, so nothing is written back.
-    asm.emit(Alu(AluOp::Or, X13, X11, X12));
-    ops::compare(asm, X13, 0);
-    asm.emit(Select(Condition::Less, X10, Zr, X10));
 
     asm.bind(call);
     ops::constant(asm, X5, 0);
     linux::call_named(asm, number, SELECT_ROW);
     asm.jump(RelativeOp::BranchIfZero(X10), to_done);
+    asm.emit(Load(Width::Bits64, X12, ops::at(Sp, 0)));
+    asm.emit(Alu(AluOp::Xor, X11, X11, X12));
+    asm.emit(Load(Width::Bits64, X12, ops::at(Sp, 8)));
+    asm.emit(Alu(AluOp::Xor, X13, X13, X12));
+    asm.emit(Alu(AluOp::Or, X11, X11, X13));
+    asm.jump(RelativeOp::BranchIfZero(X11), to_done);
     asm.emit(LoadPair(PairMode::Offset, X11, X12, ops::at(Sp, 0)));
     ops::constant(asm, X13, NANOSECONDS_PER_MICROSECOND);
-    asm.emit(Mul(MulOp::DivideSigned, X12, X12, X13));
+    asm.emit(Mul(MulOp::Divide, X12, X12, X13));
     asm.emit(StorePair(PairMode::Offset, X11, X12, ops::at(X10, 0)));
 
     asm.bind(done);

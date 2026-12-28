@@ -4,9 +4,10 @@ The AArch64 text of `codegen/{specs,lemmas}`. A file here replaces the x86-64 fi
 `//compiler/backend/aarch64/proofs/codegen:codegen_test` checks them.
 
 - `specs/Program.antt`: `IsBuiltFrom` is x86-64's with one more premise on both fields, `IsPlain` of the program:
-  no function makes a call of form 2 or more in `runtime/specs/Calls.antt` (40 of the language's calls).
+  no function makes a call whose form `is_covered` of `runtime/specs/Calls.antt` rejects (`runtime/README.md` lists them).
   Reason: AArch64's Linux has no such call, so the runtime's routine makes another one (`open` arrives as
-  `openat`), and the trace would name a call that the program did not make. A program that makes one of them is
+  `openat`), and the trace would name a call that the program did not make. The covered forms say at their `svc` what is asked for
+  the program. A program that makes a call that is left out is
   outside the theorem.
 - `specs/Internal/Copies.antt`: `IsBuiltBeside.if_closed` takes `IsPlain` of the program too, for the same
   reason.

@@ -1,0 +1,462 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `DivideLong` does on the chip what x86-64's unsigned `div` does, whatever RDX holds: where x86-64
+-- has a quotient, the high half is below the divisor, which is what the instruction needs.
+-- The rows are in `Rows/LongDivide.antt`.
+
+pub from Rattle.o3_bytes.specs.Rows.LongDivide use LongDividing
+
+from Prim use ⊥
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use Allows, AllPass, Chip, Follows, HasCode, Shows
+from Rattle.assembler.specs.Instructions use
+    Bits32, Bits64, DivideLong, Instruction, Rax, Rdx, Reg, Register, Source, Width as Bits
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, byte_count, compute, destination, effective, execute,
+    indexed_effective, load, operand_word, read_of, register_number, set_register
+from Rattle.machine.types use Reg as Gpr, Size
+from Rattle.o3_bytes.specs.Behaves use
+    Are, Covers, Fits, From, IsBytes, IsShown, Matches, Setter, kept
+from Rattle.o3_bytes.specs.Lemmas.Accesses use covered4, covered8, load_same, loads_below
+from Rattle.o3_bytes.specs.Lemmas.Moves use Quiet, Quietly, quiet_line
+from Rattle.o3_bytes.specs.Lemmas.Single use virtual_runs
+from Rattle.o3_bytes.specs.Rows.FromMemory use Operand
+from Rattle.o3_bytes.specs.Rows.Moves use div32_of, div_of, wide_memory
+from Rattle.x64.specs.Exec use exec, meaning
+from Rattle.x64.specs.Values use undefined
+from Rattle.x64.specs.Wide use divided
+use Rattle.x64.specs.State as S
+use Rattle.x64.types as X
+from Rattle.x64_theory.specs.Lemmas.Quotient use divided_unsigned
+from RattleFunction.Processor use Access, Image, plain, reads
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use only_if
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at
+from RattleLemmas.Widths use Width as Word, w32, w64
+from RattleLemmas.Words use divide, low_part
+from X86.Syntax.General use Sign
+from native.Bool use ltb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from native.Nat use div-lt_iff_lt-mul
+
+-- ## The quotient
+
+passes : (test : Bool) (pair : ℕ × ℕ) → (only_if test pair ≡ none → ⊥) → test ≡ true
+passes true _ _ = refl
+passes false _ found = absurd (found refl)
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false e = (refl, e)
+both false _ e = absurd (false≢true e)
+
+-- Where there is a quotient that fits, the divisor isn't zero and the quotient is below the word.
+fits64 : (n d : ℕ) → (divide w64 n d ≡ none → ⊥)
+    → (0 < d) × (n / d < 2 ^ 64) × (divide w64 n d ≡ some (n / d, n % d))
+unfolding divide
+fits64 n d found =
+    let passed = passes (ltb 0 d && ltb (n / d) (2 ^ 64)) (n / d, n % d) found in
+    let parts = both (ltb 0 d) (ltb (n / d) (2 ^ 64)) passed in
+    let positive : 0 < d = grind_qf only (parts.0) in
+    let small : n / d < 2 ^ 64 = grind_qf only (parts.1) in
+    (positive, small, grind_qf only (positive, small))
+
+fits32 : (n d : ℕ) → (divide w32 n d ≡ none → ⊥)
+    → (0 < d) × (n / d < 2 ^ 32) × (divide w32 n d ≡ some (n / d, n % d))
+unfolding divide
+fits32 n d found =
+    let passed = passes (ltb 0 d && ltb (n / d) (2 ^ 32)) (n / d, n % d) found in
+    let parts = both (ltb 0 d) (ltb (n / d) (2 ^ 32)) passed in
+    let positive : 0 < d = grind_qf only (parts.0) in
+    let small : n / d < 2 ^ 32 = grind_qf only (parts.1) in
+    (positive, small, grind_qf only (positive, small))
+
+high_below64 : (hi lo d : ℕ) → 0 < d → (hi * 2 ^ 64 + lo) / d < 2 ^ 64 → hi < d
+high_below64 hi lo d positive small =
+    let n : hi * 2 ^ 64 + lo < 2 ^ 64 * d = (div-lt_iff_lt-mul positive).0 small in
+    omega only n
+
+high_below32 : (hi lo d : ℕ) → 0 < d → (hi * 2 ^ 32 + lo) / d < 2 ^ 32 → hi < d
+high_below32 hi lo d positive small =
+    let n : hi * 2 ^ 32 + lo < 2 ^ 32 * d = (div-lt_iff_lt-mul positive).0 small in
+    omega only n
+
+trunc64 : (a : ℕ) → a < 2 ^ 64 → low_part w64 a % 2 ^ 64 ≡ a
+trunc64 a is_word = grind
+
+trunc32 : (a : ℕ) → low_part w32 a % 2 ^ 32 ≡ a % 2 ^ 32
+trunc32 a = grind
+
+-- x86-64's division as one quotient of `n` by `d`.
+divided64 : (hi lo by n d : ℕ)
+    → low_part w64 hi % 2 ^ 64 * 2 ^ 64 + low_part w64 lo % 2 ^ 64 ≡ n
+    → low_part w64 by % 2 ^ 64 ≡ d
+    → divided Sign.unsigned 64 (low_part w64 hi) (low_part w64 lo) (low_part w64 by)
+      ≡ divide w64 n d
+divided64 hi lo by n d whole divisor =
+    divided_unsigned w64 (low_part w64 hi) (low_part w64 lo) (low_part w64 by)
+    ∙ (λ i. divide w64 (whole i) (divisor i))
+
+divided32 : (hi lo by n d : ℕ)
+    → low_part w32 hi % 2 ^ 32 * 2 ^ 32 + low_part w32 lo % 2 ^ 32 ≡ n
+    → low_part w32 by % 2 ^ 32 ≡ d
+    → divided Sign.unsigned 32 (low_part w32 hi) (low_part w32 lo) (low_part w32 by)
+      ≡ divide w32 n d
+divided32 hi lo by n d whole divisor =
+    divided_unsigned w32 (low_part w32 hi) (low_part w32 lo) (low_part w32 by)
+    ∙ (λ i. divide w32 (whole i) (divisor i))
+
+-- ## x86-64's side
+
+abbrev Found : ℕ → Word → ℕ → S.Core → Option (ℕ × ℕ)
+Found bits w by core =
+    divided Sign.unsigned bits (low_part w (core.gpr 2)) (low_part w (core.gpr 0)) (low_part w by)
+
+abbrev divided_to : ℕ × ℕ → S.Core → S.Core
+divided_to y core = record core {
+  gpr = update (update core.gpr 0 y.0) 2 y.1;
+  flags = undefined;
+}
+
+reg64_ran : (s : Gpr) (next : ℕ) (core : S.Core) (after : S.State)
+    → exec (div_of s) next core ≡ some after → (Found 64 w64 (core.gpr s.n) core ≡ none → ⊥)
+unfolding exec meaning perform
+reg64_ran _ _ _ _ ran = grind_qf
+
+reg64_run : (s : Gpr) (next : ℕ) (core : S.Core) (y : ℕ × ℕ)
+    → Found 64 w64 (core.gpr s.n) core ≡ some y
+    → exec (div_of s) next core ≡ some (at next (divided_to y core))
+unfolding exec meaning perform
+reg64_run _ _ _ _ e = rw e refl
+
+reg32_ran : (s : Gpr) (next : ℕ) (core : S.Core) (after : S.State)
+    → exec (div32_of s) next core ≡ some after → (Found 32 w32 (core.gpr s.n) core ≡ none → ⊥)
+unfolding exec meaning perform
+reg32_ran _ _ _ _ ran = grind_qf
+
+reg32_run : (s : Gpr) (next : ℕ) (core : S.Core) (y : ℕ × ℕ)
+    → Found 32 w32 (core.gpr s.n) core ≡ some y
+    → exec (div32_of s) next core ≡ some (at next (divided_to y core))
+unfolding exec meaning perform
+reg32_run _ _ _ _ e = rw e refl
+
+mem64_ran : (place : X.Mem-Type) (next : ℕ) (core : S.Core) (after : S.State)
+    → exec (wide_memory X.WideOp.Div Size.S64 place) next core ≡ some after
+    → let start = S.address core.gpr place in
+      (allowed can_read core.perm 8 start ≡ true)
+      × (Found 64 w64 (load_bytes core.mem 8 start) core ≡ none → ⊥)
+unfolding exec meaning perform
+mem64_ran _ _ _ _ ran = grind_qf
+
+mem64_run : (place : X.Mem-Type) (next : ℕ) (core : S.Core) (y : ℕ × ℕ)
+    → allowed can_read core.perm 8 (S.address core.gpr place) ≡ true
+    → Found 64 w64 (load_bytes core.mem 8 (S.address core.gpr place)) core ≡ some y
+    → exec (wide_memory X.WideOp.Div Size.S64 place) next core ≡ some (at next (divided_to y core))
+unfolding exec meaning perform
+mem64_run _ _ _ _ a e = rw (a, e) refl
+
+mem32_ran : (place : X.Mem-Type) (next : ℕ) (core : S.Core) (after : S.State)
+    → exec (wide_memory X.WideOp.Div Size.S32 place) next core ≡ some after
+    → let start = S.address core.gpr place in
+      (allowed can_read core.perm 4 start ≡ true)
+      × (Found 32 w32 (load_bytes core.mem 4 start) core ≡ none → ⊥)
+unfolding exec meaning perform
+mem32_ran _ _ _ _ ran = grind_qf
+
+mem32_run : (place : X.Mem-Type) (next : ℕ) (core : S.Core) (y : ℕ × ℕ)
+    → allowed can_read core.perm 4 (S.address core.gpr place) ≡ true
+    → Found 32 w32 (load_bytes core.mem 4 (S.address core.gpr place)) core ≡ some y
+    → exec (wide_memory X.WideOp.Div Size.S32 place) next core ≡ some (at next (divided_to y core))
+unfolding exec meaning perform
+mem32_run _ _ _ _ a e = rw (a, e) refl
+
+-- ## The two sides together
+
+matches_after : {k : Setter} → (core : S.Core) (v : Core) (q r : ℕ) → Matches k core v
+    → Matches Setter.nothing (divided_to (q, r) core) (compute Rax q (set_register Rdx r v))
+unfolding update
+matches_after core v q r matches = record {
+  registers = λ other. grind_qf only (matches.registers other);
+  flags = tt;
+  bytes = matches.bytes;
+  vectors = matches.vectors;
+}
+
+from_some : S.State → Option S.State → S.State
+from_some _ (some state) = state
+from_some other none = other
+
+-- What both widths conclude: the instruction may run, and x86-64 writes what it writes.
+abbrev Divided : (w : Bits) (from : Source) (v : Core) → ℕ → ℕ → Type 0
+Divided w from v q r =
+    ((next : ℕ) → CanExecute (DivideLong w from) next v)
+    × ((next result : ℕ) → execute (DivideLong w from) next result v
+        ≡ compute Rax q (set_register Rdx r v))
+
+long64 : (from : Source) (v : Core) (n d : ℕ)
+    → v.register Rdx * 2 ^ 64 + v.register Rax ≡ n
+    → operand_word Bits64 from v ≡ d
+    → v.register Rax < 2 ^ 64 → 0 < d → n / d < 2 ^ 64
+    → Divided Bits64 from v (n / d) (n % d)
+long64 from v n d whole divisor small positive fits =
+    let below : v.register Rdx < d =
+      high_below64 (v.register Rdx) (v.register Rax) d positive
+        (subst⁻¹ (λ (a : ℕ). a / d < 2 ^ 64) whole fits) in
+    (λ _. subst⁻¹ (λ (a : ℕ). v.register Rdx < a) divisor below,
+     λ _ _. (λ i. compute Rax (whole i / divisor i) (set_register Rdx (whole i % divisor i) v)))
+
+long32 : (from : Source) (v : Core) (n d : ℕ)
+    → v.register Rdx % 2 ^ 32 * 2 ^ 32 + v.register Rax % 2 ^ 32 ≡ n
+    → operand_word Bits32 from v ≡ d
+    → 0 < d → n / d < 2 ^ 32
+    → Divided Bits32 from v (n / d) (n % d)
+long32 from v n d whole divisor positive fits =
+    let below : v.register Rdx % 2 ^ 32 < d =
+      high_below32 (v.register Rdx % 2 ^ 32) (v.register Rax % 2 ^ 32) d positive
+        (subst⁻¹ (λ (a : ℕ). a / d < 2 ^ 32) whole fits) in
+    (λ _. subst⁻¹ (λ (a : ℕ). v.register Rdx % 2 ^ 32 < a) divisor below,
+     λ _ _. (λ i. compute Rax (whole i / divisor i) (set_register Rdx (whole i % divisor i) v)))
+
+abbrev place_of : Source → Core → ℕ
+place_of (Source.Mem a) v = effective a v
+place_of (Source.Indexed a) v = indexed_effective a v
+place_of _ _ = 0
+
+in_memory : (src : Source) (place : X.Mem-Type) → Operand src place → (w : Bits) (v : Core)
+    → (read_of w src v ≡ some (reads (range (place_of src v) (byte_count w))))
+      × (operand_word w src v ≡ load (byte_count w) (place_of src v) v.bytes)
+in_memory _ _ (Operand.based a place _) w v = (refl, refl)
+in_memory _ _ (Operand.indexed a place _) w v = (refl, refl)
+
+stands_at : (src : Source) (place : X.Mem-Type) → Operand src place
+    → (known : Setter) (core : S.Core) (v : Core) → Matches known core v
+    → S.address core.gpr place ≡ place_of src v
+stands_at _ _ (Operand.based a place stands) known core v matches = stands known core v matches
+stands_at _ _ (Operand.indexed a place stands) known core v matches =
+    stands known core v matches
+
+mod _ {chip : Chip} (follows : Follows chip) {image : Image} {text : Placement}
+    (has_code : HasCode image text.image)
+    (image_bytes : (address n : ℕ) → image.bytes address ≡ some n → n < 256) where
+  register64_line : {from to : ℕ} {before : Setter} (s : Gpr) (right : Register)
+      → s.n ≡ register_number right
+      → Are text ([ DivideLong Bits64 (Reg right) ]) from to
+      → From chip image before from (exec (div_of s) to) Setter.nothing
+  unfolding from_some
+  register64_line {to = to} s right is_right are =
+      quiet_line follows has_code image_bytes are λ core v next formed matches fits ran.
+        let x = v.register Rax in
+        let hi = v.register Rdx in
+        let x_small : x < 2 ^ 64 =
+          subst (λ (n : ℕ). n < 2 ^ 64) (matches.registers Rax) (formed.0 (register_number Rax)) in
+        let hi_small : hi < 2 ^ 64 =
+          subst (λ (n : ℕ). n < 2 ^ 64) (matches.registers Rdx) (formed.0 (register_number Rdx)) in
+        let y_is : core.gpr s.n ≡ v.register right =
+          ap core.gpr is_right ∙ matches.registers right in
+        let n = hi * 2 ^ 64 + x in
+        let d = v.register right % 2 ^ 64 in
+        let y_small : v.register right < 2 ^ 64 =
+          subst (λ (a : ℕ). a < 2 ^ 64) (matches.registers right)
+            (formed.0 (register_number right)) in
+        let hi_is : low_part w64 (core.gpr 2) % 2 ^ 64 ≡ hi =
+          ap (λ (a : ℕ). low_part w64 a % 2 ^ 64) (matches.registers Rdx) ∙ trunc64 hi hi_small in
+        let x_is : low_part w64 (core.gpr 0) % 2 ^ 64 ≡ x =
+          ap (λ (a : ℕ). low_part w64 a % 2 ^ 64) (matches.registers Rax) ∙ trunc64 x x_small in
+        let d_is : low_part w64 (core.gpr s.n) % 2 ^ 64 ≡ d =
+          ap (λ (a : ℕ). low_part w64 a % 2 ^ 64) y_is
+          ∙ trunc64 (v.register right) y_small ∙ omega only y_small in
+        let args : Found 64 w64 (core.gpr s.n) core ≡ divide w64 n d =
+          divided64 (core.gpr 2) (core.gpr 0) (core.gpr s.n) n d
+            (λ i. hi_is i * 2 ^ 64 + x_is i) d_is in
+        let good = fits64 n d (λ e. reg64_ran s to core next ran (args ∙ e)) in
+        let q = n / d in
+        let r = n % d in
+        let run = reg64_run s to core (q, r) (args ∙ good.2) in
+        let does = long64 (Reg right) v n d refl refl x_small good.0 good.1 in
+        let end_ = compute Rax q (set_register Rdx r v) in
+        let quiet : Quiet (DivideLong Bits64 (Reg right)) v end_ = record {
+          unaccessed = refl;
+          can = does.0;
+          goes_on = λ _. refl;
+          does = λ next_ result _. does.1 next_ result;
+          same_bytes = refl;
+          same_link = refl;
+        } in
+        let is_next : at to (divided_to (q, r) core) ≡ next =
+          ap (λ (it : Option S.State). from_some next it) (sym run ∙ ran) in
+        (end_, Quietly.step quiet (Quietly.nothing _),
+          (divided_to (q, r) core, is_next, matches_after core v q r matches, Fits.anything))
+
+  register32_line : {from to : ℕ} {before : Setter} (s : Gpr) (right : Register)
+      → s.n ≡ register_number right
+      → Are text ([ DivideLong Bits32 (Reg right) ]) from to
+      → From chip image before from (exec (div32_of s) to) Setter.nothing
+  unfolding from_some
+  register32_line {to = to} s right is_right are =
+      quiet_line follows has_code image_bytes are λ core v next formed matches fits ran.
+        let y_is : core.gpr s.n ≡ v.register right =
+          ap core.gpr is_right ∙ matches.registers right in
+        let hi = v.register Rdx % 2 ^ 32 in
+        let x = v.register Rax % 2 ^ 32 in
+        let n = hi * 2 ^ 32 + x in
+        let d = v.register right % 2 ^ 32 in
+        let hi_is : low_part w32 (core.gpr 2) % 2 ^ 32 ≡ hi =
+          ap (λ (a : ℕ). low_part w32 a % 2 ^ 32) (matches.registers Rdx) ∙ trunc32 (v.register Rdx) in
+        let x_is : low_part w32 (core.gpr 0) % 2 ^ 32 ≡ x =
+          ap (λ (a : ℕ). low_part w32 a % 2 ^ 32) (matches.registers Rax) ∙ trunc32 (v.register Rax) in
+        let d_is : low_part w32 (core.gpr s.n) % 2 ^ 32 ≡ d =
+          ap (λ (a : ℕ). low_part w32 a % 2 ^ 32) y_is ∙ trunc32 (v.register right) in
+        let args : Found 32 w32 (core.gpr s.n) core ≡ divide w32 n d =
+          divided32 (core.gpr 2) (core.gpr 0) (core.gpr s.n) n d
+            (λ i. hi_is i * 2 ^ 32 + x_is i) d_is in
+        let good = fits32 n d (λ e. reg32_ran s to core next ran (args ∙ e)) in
+        let q = n / d in
+        let r = n % d in
+        let run = reg32_run s to core (q, r) (args ∙ good.2) in
+        let does = long32 (Reg right) v n d refl refl good.0 good.1 in
+        let end_ = compute Rax q (set_register Rdx r v) in
+        let quiet : Quiet (DivideLong Bits32 (Reg right)) v end_ = record {
+          unaccessed = refl;
+          can = does.0;
+          goes_on = λ _. refl;
+          does = λ next_ result _. does.1 next_ result;
+          same_bytes = refl;
+          same_link = refl;
+        } in
+        let is_next : at to (divided_to (q, r) core) ≡ next =
+          ap (λ (it : Option S.State). from_some next it) (sym run ∙ ran) in
+        (end_, Quietly.step quiet (Quietly.nothing _),
+          (divided_to (q, r) core, is_next, matches_after core v q r matches, Fits.anything))
+
+  memory64_line : {from to : ℕ} {before : Setter} (src : Source) (place : X.Mem-Type)
+      → Operand src place
+      → Are text ([ DivideLong Bits64 src ]) from to
+      → From chip image before from (exec (wide_memory X.WideOp.Div Size.S64 place) to)
+          Setter.nothing
+  unfolding load_bytes load from_some
+  memory64_line {to = to} src place operand (Are.more code (Are.done _))
+      readable writable core cpu next permits formed small shown ran =
+      let v = shown.virtual in
+      let start = S.address core.gpr place in
+      let same : start ≡ place_of src v = stands_at src place operand _ core v shown.matches in
+      let did = mem64_ran place to core next ran in
+      let may = covered8 readable start core permits.reads did.0 in
+      let m = load_bytes core.mem 8 start in
+      let m_small : m < 2 ^ 64 = omega only (loads_below 8 start core.mem formed.2) in
+      let at_source = in_memory src place operand Bits64 v in
+      let is_word : operand_word Bits64 src v ≡ m =
+        at_source.1
+        ∙ grind_qf only (load_same 8 start core.mem formed.2, same, shown.matches.bytes) in
+      let x = v.register Rax in
+      let hi = v.register Rdx in
+      let x_small : x < 2 ^ 64 =
+        subst (λ (n : ℕ). n < 2 ^ 64) (shown.matches.registers Rax)
+          (formed.0 (register_number Rax)) in
+      let hi_small : hi < 2 ^ 64 =
+        subst (λ (n : ℕ). n < 2 ^ 64) (shown.matches.registers Rdx)
+          (formed.0 (register_number Rdx)) in
+      let n = hi * 2 ^ 64 + x in
+      let hi_is : low_part w64 (core.gpr 2) % 2 ^ 64 ≡ hi =
+        ap (λ (a : ℕ). low_part w64 a % 2 ^ 64) (shown.matches.registers Rdx)
+        ∙ trunc64 hi hi_small in
+      let x_is : low_part w64 (core.gpr 0) % 2 ^ 64 ≡ x =
+        ap (λ (a : ℕ). low_part w64 a % 2 ^ 64) (shown.matches.registers Rax)
+        ∙ trunc64 x x_small in
+      let args : Found 64 w64 m core ≡ divide w64 n m =
+        divided64 (core.gpr 2) (core.gpr 0) m n m (λ i. hi_is i * 2 ^ 64 + x_is i)
+          (trunc64 m m_small) in
+      let good = fits64 n m (λ e. did.1 (args ∙ e)) in
+      let q = n / m in
+      let r = n % m in
+      let run = mem64_run place to core (q, r) did.0 (args ∙ good.2) in
+      let does = long64 src v n m refl is_word x_small good.0 good.1 in
+      let is_next : at to (divided_to (q, r) core) ≡ next =
+        ap (λ (it : Option S.State). from_some next it) (sym run ∙ ran) in
+      virtual_runs follows has_code image_bytes code readable writable cpu shown.shows
+        shown.same_bytes small (does.0 to)
+        (subst⁻¹ (λ (a : Option Access). Allows (plain readable writable) a) at_source.0
+          (subst (λ x_. AllPass readable (range x_ 8)) same may))
+        λ result may_give later shows bytes.
+          kept chip is_next
+            (record {
+              virtual = compute Rax q (set_register Rdx r v);
+              shows = subst (λ (it : Core). Shows chip later.registers to it) (does.1 to result)
+                  shows;
+              same_bytes = bytes ∙ ap (λ (it : Core). it.bytes) (does.1 to result);
+              matches = matches_after core v q r shown.matches;
+              fits = Fits.anything;
+            }) refl
+
+  memory32_line : {from to : ℕ} {before : Setter} (src : Source) (place : X.Mem-Type)
+      → Operand src place
+      → Are text ([ DivideLong Bits32 src ]) from to
+      → From chip image before from (exec (wide_memory X.WideOp.Div Size.S32 place) to)
+          Setter.nothing
+  unfolding load_bytes load from_some
+  memory32_line {to = to} src place operand (Are.more code (Are.done _))
+      readable writable core cpu next permits formed small shown ran =
+      let v = shown.virtual in
+      let start = S.address core.gpr place in
+      let same : start ≡ place_of src v = stands_at src place operand _ core v shown.matches in
+      let did = mem32_ran place to core next ran in
+      let may = covered4 readable start core permits.reads did.0 in
+      let m = load_bytes core.mem 4 start in
+      let m_small : m < 2 ^ 32 = omega only (loads_below 4 start core.mem formed.2) in
+      let at_source = in_memory src place operand Bits32 v in
+      let is_word : operand_word Bits32 src v ≡ m =
+        at_source.1
+        ∙ grind_qf only (load_same 4 start core.mem formed.2, same, shown.matches.bytes) in
+      let hi = v.register Rdx % 2 ^ 32 in
+      let x = v.register Rax % 2 ^ 32 in
+      let n = hi * 2 ^ 32 + x in
+      let hi_is : low_part w32 (core.gpr 2) % 2 ^ 32 ≡ hi =
+        ap (λ (a : ℕ). low_part w32 a % 2 ^ 32) (shown.matches.registers Rdx)
+        ∙ trunc32 (v.register Rdx) in
+      let x_is : low_part w32 (core.gpr 0) % 2 ^ 32 ≡ x =
+        ap (λ (a : ℕ). low_part w32 a % 2 ^ 32) (shown.matches.registers Rax)
+        ∙ trunc32 (v.register Rax) in
+      let m_is : low_part w32 m % 2 ^ 32 ≡ m = trunc32 m ∙ omega only m_small in
+      let args : Found 32 w32 m core ≡ divide w32 n m =
+        divided32 (core.gpr 2) (core.gpr 0) m n m (λ i. hi_is i * 2 ^ 32 + x_is i) m_is in
+      let good = fits32 n m (λ e. did.1 (args ∙ e)) in
+      let q = n / m in
+      let r = n % m in
+      let run = mem32_run place to core (q, r) did.0 (args ∙ good.2) in
+      let does = long32 src v n m refl is_word good.0 good.1 in
+      let is_next : at to (divided_to (q, r) core) ≡ next =
+        ap (λ (it : Option S.State). from_some next it) (sym run ∙ ran) in
+      virtual_runs follows has_code image_bytes code readable writable cpu shown.shows
+        shown.same_bytes small (does.0 to)
+        (subst⁻¹ (λ (a : Option Access). Allows (plain readable writable) a) at_source.0
+          (subst (λ x_. AllPass readable (range x_ 4)) same may))
+        λ result may_give later shows bytes.
+          kept chip is_next
+            (record {
+              virtual = compute Rax q (set_register Rdx r v);
+              shows = subst (λ (it : Core). Shows chip later.registers to it) (does.1 to result)
+                  shows;
+              same_bytes = bytes ∙ ap (λ (it : Core). it.bytes) (does.1 to result);
+              matches = matches_after core v q r shown.matches;
+              fits = Fits.anything;
+            }) refl
+
+pub covers_long_divides : Covers LongDividing
+covers_long_divides chip follows image text has_code image_bytes _ _ _ _
+    (LongDividing.by_register s right is_right) from to are =
+    register64_line follows has_code image_bytes s right is_right are
+covers_long_divides chip follows image text has_code image_bytes _ _ _ _
+    (LongDividing.by_register32 s right is_right) from to are =
+    register32_line follows has_code image_bytes s right is_right are
+covers_long_divides chip follows image text has_code image_bytes _ _ _ _
+    (LongDividing.by_memory src place operand) from to are =
+    memory64_line follows has_code image_bytes src place operand are
+covers_long_divides chip follows image text has_code image_bytes _ _ _ _
+    (LongDividing.by_memory32 src place operand) from to are =
+    memory32_line follows has_code image_bytes src place operand are

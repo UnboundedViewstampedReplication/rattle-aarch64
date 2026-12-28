@@ -1,0 +1,527 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A live `Jcc`'s words and its `Translated`, from what `jump_if` ensures.
+from Prim use ⊥
+from Prim.Native.Nat use ◌^◌, ◌<◌, ◌≤◌, ◌+◌, ◌%◌, ℕ
+from Rattle.assembler.specs.Assembler use
+    Appends, Draft, Is, IsPlaced, IsValid, Label, Placement, RefersToLabel, ◌▹◌, resolve
+from Rattle.assembler.specs.Instructions use Condition, Instruction, JumpIf, JumpIfNear, Relative, RelativeOp
+from Rattle.assembler.specs.Lowering use condition, opposite
+from Rattle.assembler.specs.Encoding use AllEncode, encode, encode_all
+from Rattle.assembler.specs.Loaded use HasText, displace, sign_extend
+from Rattle.assembler.specs.Lemmas.Appends use length-resolved
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.a64_assembler.types use instruction-Condition as C
+from Rattle.ids.types use Label as Name
+from Rattle.o3_bytes.specs.Behaves use Live, Setter, Translates, Upper, Weakens
+from Rattle.o3_bytes.specs.Lines use item
+from Rattle.o3_bytes.specs.Rows.Translated use Translated
+from Rattle.x64.types use Cond
+from Rattle.x64_asm.types use Item
+from Rattle.x64_assemble.specs.Control use Jumped, OnCondition, kept, one, over, tested
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.a64_assembler.specs.Encoding as AE
+from Rattle.x64_assemble.specs.Settle use L1_jump, TranslatesMono, lost, setter_of
+from Rattle.x64_assemble.specs.Settled use JumpShape, ToLabel
+from Rattle.x64_assemble_theory.specs.Assembled use Words
+from Rattle.x64_lower.types use flags-Flags as Flags, flags-Test as Test
+from native.List use length, length-append
+from std.Bool use Bool, false, true, true≢false
+from std.List use append-nil, List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+same_words : (words : List A.Instruction) → N.encode_all words ≡ encode_all words
+same_words [] = refl
+same_words (a ∷ rest) = ap (λ (more : List ℕ). AE.encode a ++ more) (same_words rest)
+
+-- ## A branch on a condition with the same AArch64 code
+
+pub recast : (s : Bool) → (t u : Condition) → condition t ≡ condition u → (label : Label)
+    → (at : Placement) → (from to : ℕ) → ToLabel s t label at from to → ToLabel s u label at from to
+unfolding encode AE.encode Rattle.assembler.specs.Lowering.lower_spec
+recast true t u same label at from to w =
+    let is = w.1 in
+    let words = λ (c : A.Condition). [ A.Relative (A.BranchIf c) ((w.0 + 4) % 2 ^ 32) ] in
+    (w.0, record {
+      has_text = subst (λ (c : A.Condition). HasText at.image.text from (encode_all (words c))) same
+          is.has_text;
+      ends = subst (λ (c : A.Condition). to ≡ from + length (encode_all (words c))) same is.ends;
+      in_range = (is.in_range.0, is.in_range.1,
+          subst (λ (c : A.Condition). AllEncode (words c)) same is.in_range.2);
+      is_aligned = is.is_aligned;
+    }, w.2)
+recast false t u same label at from to w =
+    let is = w.1 in
+    let words = λ (c : A.Condition).
+          [ A.Relative (A.BranchIf (opposite c)) 8, A.Relative A.Branch ((w.0 + 4) % 2 ^ 32) ] in
+    (w.0, record {
+      has_text = subst (λ (c : A.Condition). HasText at.image.text from (encode_all (words c))) same
+          is.has_text;
+      ends = subst (λ (c : A.Condition). to ≡ from + length (encode_all (words c))) same is.ends;
+      in_range = (is.in_range.0, is.in_range.1,
+          subst (λ (c : A.Condition). AllEncode (words c)) same is.in_range.2);
+      is_aligned = is.is_aligned;
+    }, w.2)
+
+pub on_condition : (s : Bool) → (c : A.Condition) → (t : Condition) → condition t ≡ c → (label : Label)
+    → (at : Placement) → (from to : ℕ) → OnCondition s c label at from to → ToLabel s t label at from to
+on_condition s c t is label at from to found =
+    recast s found.0 t (found.1 ∙ sym is) label at from to found.2
+
+-- ## The two-branch shapes
+
+either_shape : (s : Bool) → (label : Label) → (at : Placement) → (from to : ℕ)
+    → (OnCondition s C.Equal label ▹ OnCondition s C.Unordered label) at from to
+    → JumpShape Condition.FloatEqual s label at from to
+either_shape s label at from to found = record {
+  middle = found.middle;
+  first = on_condition s C.Equal Condition.FloatEqual refl label at from found.middle found.first;
+  rest = on_condition s C.Unordered Condition.Parity refl label at found.middle to found.rest;
+}
+
+-- The skip is `b.eq` over the branch on `vc`, which the walk's shape reads as a branch to where it ends.
+both_shape : (s : Bool) → (label : Label) → (at : Placement) → (from to : ℕ) → to < 2 ^ 48
+    → (Words [ A.Relative (A.BranchIf C.Equal) (over s) ] ▹ OnCondition s C.Ordered label) at from to
+    → JumpShape Condition.FloatNotEqual s label at from to
+unfolding encode sign_extend AE.encode Rattle.assembler.specs.Lowering.lower_spec
+both_shape true label at from to low found =
+    let skip = found.first in
+    let branch = on_condition true C.Ordered Condition.NoParity refl label at found.middle to found.rest in
+    let is = branch.1 in
+    let size : to ≡ found.middle + 4 =
+      is.ends ∙ ap (λ (n : ℕ). found.middle + n)
+        (ap length (append-nil _) ∙ is.in_range.2.0) in
+    let word = A.Relative (A.BranchIf C.Equal) 8 in
+    (found.middle, (4, record {
+      has_text = subst (λ (bytes : List ℕ). HasText at.image.text from bytes) (same_words [ word ])
+          skip.has_text;
+      ends = skip.ends ∙ ap (λ (bytes : List ℕ). from + length bytes) (same_words [ word ]);
+      in_range = (refl, omega, (skip.in_range 0 word omega, tt));
+      is_aligned = skip.is_aligned;
+    }, omega only (size, low)), branch)
+both_shape false label at from to low found =
+    let skip = found.first in
+    let branch = on_condition false C.Ordered Condition.NoParity refl label at found.middle to found.rest in
+    let is = branch.1 in
+    let first = AE.encode (A.Relative (A.BranchIf (opposite C.Ordered)) 8) in
+    let second = AE.encode (A.Relative A.Branch ((branch.0 + 4) % 2 ^ 32)) in
+    let size : to ≡ found.middle + 8 =
+      is.ends ∙ ap (λ (n : ℕ). found.middle + n)
+        (length-append first (second ++ []) ∙ omega only
+          (is.in_range.2.0, ap length (append-nil second), is.in_range.2.1.0)) in
+    let word = A.Relative (A.BranchIf C.Equal) 12 in
+    (found.middle, (8, record {
+      has_text = subst (λ (bytes : List ℕ). HasText at.image.text from bytes) (same_words [ word ])
+          skip.has_text;
+      ends = skip.ends ∙ ap (λ (bytes : List ℕ). from + length bytes) (same_words [ word ]);
+      in_range = (refl, omega, (skip.in_range 0 word omega, tt));
+      is_aligned = skip.is_aligned;
+    }, omega only (size, low)), branch)
+
+-- ## Which test a kept condition has
+
+abbrev Cased : Flags → Cond → Test → Type 0
+Cased _ _ (Test.If _) = Unit
+Cased flags cond (Test.Either a b) =
+    (flags ≡ Flags.Floats) × (cond ≡ Cond.E) × (a ≡ C.Equal) × (b ≡ C.Unordered)
+Cased flags cond (Test.Both a b) =
+    (flags ≡ Flags.Floats) × (cond ≡ Cond.Ne) × (a ≡ C.NotEqual) × (b ≡ C.Ordered)
+Cased _ _ _ = ⊥
+
+cased : (flags : Flags) → (cond : Cond) → kept flags cond ≡ true
+    → Cased flags cond (one flags cond (tested flags cond))
+cased Flags.Unknown Cond.O off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.No off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.B off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Ae off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.E off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Ne off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Be off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.A off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.S off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Ns off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.P off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.L off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Ge off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.Le off = absurd (true≢false (sym off))
+cased Flags.Unknown Cond.G off = absurd (true≢false (sym off))
+cased Flags.Subtracted Cond.O _ = tt
+cased Flags.Subtracted Cond.No _ = tt
+cased Flags.Subtracted Cond.B _ = tt
+cased Flags.Subtracted Cond.Ae _ = tt
+cased Flags.Subtracted Cond.E _ = tt
+cased Flags.Subtracted Cond.Ne _ = tt
+cased Flags.Subtracted Cond.Be _ = tt
+cased Flags.Subtracted Cond.A _ = tt
+cased Flags.Subtracted Cond.S _ = tt
+cased Flags.Subtracted Cond.Ns _ = tt
+cased Flags.Subtracted Cond.P off = absurd (true≢false (sym off))
+cased Flags.Subtracted Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Subtracted Cond.L _ = tt
+cased Flags.Subtracted Cond.Ge _ = tt
+cased Flags.Subtracted Cond.Le _ = tt
+cased Flags.Subtracted Cond.G _ = tt
+cased Flags.Added Cond.O _ = tt
+cased Flags.Added Cond.No _ = tt
+cased Flags.Added Cond.B _ = tt
+cased Flags.Added Cond.Ae _ = tt
+cased Flags.Added Cond.E _ = tt
+cased Flags.Added Cond.Ne _ = tt
+cased Flags.Added Cond.Be off = absurd (true≢false (sym off))
+cased Flags.Added Cond.A off = absurd (true≢false (sym off))
+cased Flags.Added Cond.S _ = tt
+cased Flags.Added Cond.Ns _ = tt
+cased Flags.Added Cond.P off = absurd (true≢false (sym off))
+cased Flags.Added Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Added Cond.L _ = tt
+cased Flags.Added Cond.Ge _ = tt
+cased Flags.Added Cond.Le _ = tt
+cased Flags.Added Cond.G _ = tt
+cased Flags.Logical Cond.O off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.No off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.B off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.Ae off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.E _ = tt
+cased Flags.Logical Cond.Ne _ = tt
+cased Flags.Logical Cond.Be _ = tt
+cased Flags.Logical Cond.A _ = tt
+cased Flags.Logical Cond.S _ = tt
+cased Flags.Logical Cond.Ns _ = tt
+cased Flags.Logical Cond.P off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Logical Cond.L _ = tt
+cased Flags.Logical Cond.Ge _ = tt
+cased Flags.Logical Cond.Le _ = tt
+cased Flags.Logical Cond.G _ = tt
+cased Flags.NoCarry Cond.O _ = tt
+cased Flags.NoCarry Cond.No _ = tt
+cased Flags.NoCarry Cond.B off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.Ae off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.E _ = tt
+cased Flags.NoCarry Cond.Ne _ = tt
+cased Flags.NoCarry Cond.Be off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.A off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.S _ = tt
+cased Flags.NoCarry Cond.Ns _ = tt
+cased Flags.NoCarry Cond.P off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.Np off = absurd (true≢false (sym off))
+cased Flags.NoCarry Cond.L _ = tt
+cased Flags.NoCarry Cond.Ge _ = tt
+cased Flags.NoCarry Cond.Le _ = tt
+cased Flags.NoCarry Cond.G _ = tt
+cased Flags.Result Cond.O off = absurd (true≢false (sym off))
+cased Flags.Result Cond.No off = absurd (true≢false (sym off))
+cased Flags.Result Cond.B off = absurd (true≢false (sym off))
+cased Flags.Result Cond.Ae off = absurd (true≢false (sym off))
+cased Flags.Result Cond.E _ = tt
+cased Flags.Result Cond.Ne _ = tt
+cased Flags.Result Cond.Be off = absurd (true≢false (sym off))
+cased Flags.Result Cond.A off = absurd (true≢false (sym off))
+cased Flags.Result Cond.S _ = tt
+cased Flags.Result Cond.Ns _ = tt
+cased Flags.Result Cond.P off = absurd (true≢false (sym off))
+cased Flags.Result Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Result Cond.L off = absurd (true≢false (sym off))
+cased Flags.Result Cond.Ge off = absurd (true≢false (sym off))
+cased Flags.Result Cond.Le off = absurd (true≢false (sym off))
+cased Flags.Result Cond.G off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.O off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.No off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.B _ = tt
+cased Flags.Floats Cond.Ae _ = tt
+cased Flags.Floats Cond.E _ = (refl, refl, refl, refl)
+cased Flags.Floats Cond.Ne _ = (refl, refl, refl, refl)
+cased Flags.Floats Cond.Be _ = tt
+cased Flags.Floats Cond.A _ = tt
+cased Flags.Floats Cond.S off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.Ns off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.P _ = tt
+cased Flags.Floats Cond.Np _ = tt
+cased Flags.Floats Cond.L off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.Ge off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.Le off = absurd (true≢false (sym off))
+cased Flags.Floats Cond.G off = absurd (true≢false (sym off))
+cased Flags.Product Cond.O _ = tt
+cased Flags.Product Cond.No _ = tt
+cased Flags.Product Cond.B off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Ae off = absurd (true≢false (sym off))
+cased Flags.Product Cond.E off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Ne off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Be off = absurd (true≢false (sym off))
+cased Flags.Product Cond.A off = absurd (true≢false (sym off))
+cased Flags.Product Cond.S off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Ns off = absurd (true≢false (sym off))
+cased Flags.Product Cond.P off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Product Cond.L off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Ge off = absurd (true≢false (sym off))
+cased Flags.Product Cond.Le off = absurd (true≢false (sym off))
+cased Flags.Product Cond.G off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.O off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.No off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.B _ = tt
+cased Flags.Carried Cond.Ae _ = tt
+cased Flags.Carried Cond.E off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Ne off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Be off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.A off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.S off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Ns off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.P off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Np off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.L off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Ge off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.Le off = absurd (true≢false (sym off))
+cased Flags.Carried Cond.G off = absurd (true≢false (sym off))
+
+-- No setter has a jump on a float comparison's equality as one branch.
+plain_shape : (t : Condition) → (t ≡ Condition.FloatEqual → ⊥) → (t ≡ Condition.FloatNotEqual → ⊥)
+    → (s : Bool) → (label : Label) → (at : Placement) → (from to : ℕ)
+    → ToLabel s t label at from to → JumpShape t s label at from to
+plain_shape Condition.Below _ _ _ _ _ _ _ found = found
+plain_shape Condition.AboveOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.Equal _ _ _ _ _ _ _ found = found
+plain_shape Condition.NotEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.BelowOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.Above _ _ _ _ _ _ _ found = found
+plain_shape Condition.Parity _ _ _ _ _ _ _ found = found
+plain_shape Condition.NoParity _ _ _ _ _ _ _ found = found
+plain_shape Condition.Less _ _ _ _ _ _ _ found = found
+plain_shape Condition.GreaterOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.LessOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.Greater _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatLess _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatLessOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatGreater _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatGreaterOrEqual _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatEqual off _ _ _ _ _ _ _ = absurd (off refl)
+plain_shape Condition.FloatNotEqual _ off _ _ _ _ _ _ = absurd (off refl)
+plain_shape Condition.Carry _ _ _ _ _ _ _ found = found
+plain_shape Condition.NoCarry _ _ _ _ _ _ _ found = found
+plain_shape Condition.Overflow _ _ _ _ _ _ _ found = found
+plain_shape Condition.NoOverflow _ _ _ _ _ _ _ found = found
+plain_shape Condition.Negative _ _ _ _ _ _ _ found = found
+plain_shape Condition.NotNegative _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatBelow _ _ _ _ _ _ _ found = found
+plain_shape Condition.FloatBelowOrEqual _ _ _ _ _ _ _ found = found
+
+floated_only : (known : Setter) → Weakens known Setter.floated → Live known → known ≡ Setter.floated
+floated_only _ (Weakens.unchanged _) _ = refl
+floated_only _ (Weakens.from_unreached _) live = absurd (live refl)
+
+abbrev Plain : Condition → Type 0
+Plain Condition.FloatEqual = ⊥
+Plain Condition.FloatNotEqual = ⊥
+Plain Condition.Below = Unit
+Plain Condition.AboveOrEqual = Unit
+Plain Condition.Equal = Unit
+Plain Condition.NotEqual = Unit
+Plain Condition.BelowOrEqual = Unit
+Plain Condition.Above = Unit
+Plain Condition.Parity = Unit
+Plain Condition.NoParity = Unit
+Plain Condition.Less = Unit
+Plain Condition.GreaterOrEqual = Unit
+Plain Condition.LessOrEqual = Unit
+Plain Condition.Greater = Unit
+Plain Condition.FloatLess = Unit
+Plain Condition.FloatLessOrEqual = Unit
+Plain Condition.FloatGreater = Unit
+Plain Condition.FloatGreaterOrEqual = Unit
+Plain Condition.Carry = Unit
+Plain Condition.NoCarry = Unit
+Plain Condition.Overflow = Unit
+Plain Condition.NoOverflow = Unit
+Plain Condition.Negative = Unit
+Plain Condition.NotNegative = Unit
+Plain Condition.FloatBelow = Unit
+Plain Condition.FloatBelowOrEqual = Unit
+
+plain_of : (s : Setter) → (c : Cond) → (t : Condition) → Translates s c t → Plain t
+plain_of _ _ _ Translates.added_b = tt
+plain_of _ _ _ Translates.added_ae = tt
+plain_of _ _ _ Translates.added_o = tt
+plain_of _ _ _ Translates.added_no = tt
+plain_of _ _ _ Translates.added_e = tt
+plain_of _ _ _ Translates.added_ne = tt
+plain_of _ _ _ Translates.added_s = tt
+plain_of _ _ _ Translates.added_ns = tt
+plain_of _ _ _ Translates.added_l = tt
+plain_of _ _ _ Translates.added_ge = tt
+plain_of _ _ _ Translates.added_le = tt
+plain_of _ _ _ Translates.added_g = tt
+plain_of _ _ _ Translates.borrowed_b = tt
+plain_of _ _ _ Translates.borrowed_ae = tt
+plain_of _ _ _ Translates.borrowed_e = tt
+plain_of _ _ _ Translates.borrowed_ne = tt
+plain_of _ _ _ Translates.borrowed_be = tt
+plain_of _ _ _ Translates.borrowed_a = tt
+plain_of _ _ _ Translates.borrowed_l = tt
+plain_of _ _ _ Translates.borrowed_ge = tt
+plain_of _ _ _ Translates.borrowed_le = tt
+plain_of _ _ _ Translates.borrowed_g = tt
+plain_of _ _ _ Translates.borrowed_s = tt
+plain_of _ _ _ Translates.borrowed_ns = tt
+plain_of _ _ _ Translates.borrowed_o = tt
+plain_of _ _ _ Translates.borrowed_no = tt
+plain_of _ _ _ Translates.subtracted_o = tt
+plain_of _ _ _ Translates.subtracted_no = tt
+plain_of _ _ _ Translates.subtracted_s = tt
+plain_of _ _ _ Translates.subtracted_ns = tt
+plain_of _ _ _ Translates.tested_s = tt
+plain_of _ _ _ Translates.tested_ns = tt
+plain_of _ _ _ Translates.subtracted_b = tt
+plain_of _ _ _ Translates.subtracted_ae = tt
+plain_of _ _ _ Translates.subtracted_e = tt
+plain_of _ _ _ Translates.subtracted_ne = tt
+plain_of _ _ _ Translates.subtracted_be = tt
+plain_of _ _ _ Translates.subtracted_a = tt
+plain_of _ _ _ Translates.subtracted_l = tt
+plain_of _ _ _ Translates.subtracted_ge = tt
+plain_of _ _ _ Translates.subtracted_le = tt
+plain_of _ _ _ Translates.subtracted_g = tt
+plain_of _ _ _ Translates.unreached_b = tt
+plain_of _ _ _ Translates.unreached_ae = tt
+plain_of _ _ _ Translates.unreached_o = tt
+plain_of _ _ _ Translates.unreached_no = tt
+plain_of _ _ _ Translates.unreached_s = tt
+plain_of _ _ _ Translates.unreached_ns = tt
+plain_of _ _ _ Translates.unreached_e = tt
+plain_of _ _ _ Translates.unreached_ne = tt
+plain_of _ _ _ Translates.unreached_be = tt
+plain_of _ _ _ Translates.unreached_a = tt
+plain_of _ _ _ Translates.unreached_l = tt
+plain_of _ _ _ Translates.unreached_ge = tt
+plain_of _ _ _ Translates.unreached_le = tt
+plain_of _ _ _ Translates.unreached_g = tt
+plain_of _ _ _ Translates.unreached_p = tt
+plain_of _ _ _ Translates.unreached_np = tt
+plain_of _ _ _ Translates.exchanged_e = tt
+plain_of _ _ _ Translates.exchanged_ne = tt
+plain_of _ _ _ Translates.multiplied_o = tt
+plain_of _ _ _ Translates.multiplied_no = tt
+plain_of _ _ _ Translates.resulted_e = tt
+plain_of _ _ _ Translates.resulted_ne = tt
+plain_of _ _ _ Translates.resulted_s = tt
+plain_of _ _ _ Translates.resulted_ns = tt
+plain_of _ _ _ Translates.carried_b = tt
+plain_of _ _ _ Translates.carried_ae = tt
+plain_of _ _ _ Translates.stepped_e = tt
+plain_of _ _ _ Translates.stepped_ne = tt
+plain_of _ _ _ Translates.stepped_s = tt
+plain_of _ _ _ Translates.stepped_ns = tt
+plain_of _ _ _ Translates.stepped_o = tt
+plain_of _ _ _ Translates.stepped_no = tt
+plain_of _ _ _ Translates.stepped_l = tt
+plain_of _ _ _ Translates.stepped_ge = tt
+plain_of _ _ _ Translates.stepped_le = tt
+plain_of _ _ _ Translates.stepped_g = tt
+plain_of _ _ _ Translates.tested_e = tt
+plain_of _ _ _ Translates.tested_be = tt
+plain_of _ _ _ Translates.tested_a = tt
+plain_of _ _ _ Translates.tested_ne = tt
+plain_of _ _ _ Translates.tested_l = tt
+plain_of _ _ _ Translates.tested_ge = tt
+plain_of _ _ _ Translates.tested_le = tt
+plain_of _ _ _ Translates.tested_g = tt
+plain_of _ _ _ Translates.equality_e = tt
+plain_of _ _ _ Translates.equality_ne = tt
+plain_of _ _ _ Translates.ordered_e = tt
+plain_of _ _ _ Translates.ordered_ne = tt
+plain_of _ _ _ Translates.ordered_l = tt
+plain_of _ _ _ Translates.ordered_ge = tt
+plain_of _ _ _ Translates.ordered_le = tt
+plain_of _ _ _ Translates.ordered_g = tt
+plain_of _ _ _ Translates.floated_a = tt
+plain_of _ _ _ Translates.floated_ae = tt
+plain_of _ _ _ Translates.floated_b = tt
+plain_of _ _ _ Translates.floated_be = tt
+plain_of _ _ _ Translates.floated_p = tt
+plain_of _ _ _ Translates.floated_np = tt
+
+no_equal : (s : Setter) → (c : Cond) → (t : Condition) → Translates s c t
+    → t ≡ Condition.FloatEqual → ⊥
+no_equal s c t found is = subst Plain is (plain_of s c t found)
+
+no_differ : (s : Setter) → (c : Cond) → (t : Condition) → Translates s c t
+    → t ≡ Condition.FloatNotEqual → ⊥
+no_differ s c t found is = subst Plain is (plain_of s c t found)
+
+-- ## A live `Jcc`
+
+pub jcc_live : L1_jump → TranslatesMono → (s : Bool) → (label : Label) → (to_name : Name)
+    → (flags : Flags) → (k : Cond) → (met odd : Bool) → (test : Test)
+    → kept flags k ≡ true → test ≡ one flags k (tested flags k) → lost flags k met odd ≡ false
+    → (known : Setter) → Live known → Weakens known (setter_of flags met odd)
+    → (upper : Upper) → (code : List Instruction) → (old new : Draft) → IsValid new
+    → Appends old new (Jumped s label test)
+    → (t : Condition) × (Appends old new (JumpShape t s label)
+        × Translated known known upper (item (Item.Jcc k to_name)) code t)
+jcc_live l1 mono s label to_name flags k met odd test is_kept is_test found known live weak upper code
+    old new valid appends =
+    let seen = subst (λ (x : Test). Cased flags k x) (sym is_test) (cased flags k is_kept) in
+    let at_test : (x : Test) → test ≡ x → Cased flags k x
+          → (t : Condition) × (Appends old new (JumpShape t s label)
+              × Translated known known upper (item (Item.Jcc k to_name)) code t) =
+      λ x. elim x as (λ (y : Test). test ≡ y → Cased flags k y
+            → (t : Condition) × (Appends old new (JumpShape t s label)
+                × Translated known known upper (item (Item.Jcc k to_name)) code t)) [
+      | Test.If c ↦ λ is _.
+          let given = l1 flags k met odd c is_kept found (sym is_test ∙ is) in
+          let t = given.0 in
+          let reads = mono known (setter_of flags met odd) k t live weak given.1.1 in
+          (t, (record {
+            keeps = appends.keeps;
+            adds = λ at placed.
+              let words = subst (λ (y : Test).
+                      Jumped s label y at (at.base + length old.code.bytes) (at.base + length new.code.bytes))
+                    is (appends.adds at placed) in
+              plain_shape t (no_equal _ _ _ reads) (no_differ _ _ _ reads) s label at _ _
+                (on_condition s c t given.1.0 label at _ _ words);
+          }, Translated.branches to_name reads))
+      | Test.Either a b ↦ λ is shown.
+          let floats : known ≡ Setter.floated =
+            floated_only known
+              (subst (λ (g : Setter). Weakens known g) (ap (λ (f : Flags). setter_of f met odd) shown.0) weak)
+              live in
+          (Condition.FloatEqual, (record {
+            keeps = appends.keeps;
+            adds = λ at placed.
+              let words = subst (λ (y : Test).
+                      Jumped s label y at (at.base + length old.code.bytes) (at.base + length new.code.bytes))
+                    (is ∙ (λ i. Test.Either (shown.2 i) (shown.3 i))) (appends.adds at placed) in
+              either_shape s label at _ _ words;
+          }, subst⁻¹ (λ (g : Setter). Translated g g upper (item (Item.Jcc k to_name)) code Condition.FloatEqual)
+              floats
+              (subst⁻¹ (λ (c : Cond). Translated Setter.floated Setter.floated upper (item (Item.Jcc c to_name))
+                    code Condition.FloatEqual)
+                shown.1 (Translated.branches_e to_name))))
+      | Test.Both a b ↦ λ is shown.
+          let floats : known ≡ Setter.floated =
+            floated_only known
+              (subst (λ (g : Setter). Weakens known g) (ap (λ (f : Flags). setter_of f met odd) shown.0) weak)
+              live in
+          (Condition.FloatNotEqual, (record {
+            keeps = appends.keeps;
+            adds = λ at placed.
+              let words = subst (λ (y : Test).
+                      Jumped s label y at (at.base + length old.code.bytes) (at.base + length new.code.bytes))
+                    (is ∙ (λ i. Test.Both (shown.2 i) (shown.3 i))) (appends.adds at placed) in
+              let fits : at.base + length new.code.bytes < 2 ^ 48 =
+                let inside : at.base + length (resolve at.offset new.jumps new.code.bytes) ≤ at.image.end =
+                  placed.is_loaded.is_inside.1 in
+                let top : at.image.end < 2 ^ 48 = at.image.in_user_space in
+                let same = length-resolved at valid placed.is_reached in
+                omega only (inside, top, same) in
+              both_shape s label at _ _ fits words;
+          }, subst⁻¹ (λ (g : Setter). Translated g g upper (item (Item.Jcc k to_name)) code Condition.FloatNotEqual)
+              floats
+              (subst⁻¹ (λ (c : Cond). Translated Setter.floated Setter.floated upper (item (Item.Jcc c to_name))
+                    code Condition.FloatNotEqual)
+                shown.1 (Translated.branches_ne to_name))))
+      | Test.Always ↦ λ _ shown. elim shown [ ]
+      | Test.Never ↦ λ _ shown. elim shown [ ]
+      ] in
+    at_test test refl seen

@@ -102,31 +102,32 @@ It writes `OUT/results.json`. The builds alone take about half a minute each.
 
 ## A failed compare-exchange
 
-A proof about the lowering, in
-[`virtual/specs/Ordered.antt`](../../rattle/compiler/backend/aarch64/virtual/specs/Ordered.antt).
-For each width, address and register:
+A proof about the lowering. The baseline, Quick and O3 generators write one
+sequence for a compare-exchange
+([`compare_swap_is_casal`](../../rattle/compiler/backend/aarch64/virtual/specs/Ordered.antt)):
 
-- the baseline generator's words are `compare_swap_is_casal`'s. No branch is among them.
-- the ordered path of Quick and O3 (`ordered_compare_swap_is_casal`) has one branch before
-  `casal`, to the next word, so both of its outcomes execute `casal`. The proof of the crate
-  also ties the Rust function to this list.
-- the word has the acquire and release bits (`compare_swap_encodes_as_casal`,
-  `casal_acquires_and_releases`).
-
-So the failed path needs no barrier after it: by Arm's rules a `casal` that writes nothing still
-acquires, and no later access passes it. The sequences call nothing.
+- a `cbz` on the expected value whose distance is the next word, then `casal`.
+  Both outcomes of the branch run `casal` (`skip_none`, and the run proof of
+  the sequence). Nothing is called between them.
+- the word of `casal` has the acquire and release bits, whether the compare
+  succeeds or fails (`casal_acquires_and_releases`).
+- the branch is there for the failed compare, which releases nothing: with
+  plain accesses around `casal`, the model runs in `../ow/ordering` show an
+  outcome that the branch forbids.
 
 On an Apple Silicon Mac with the Linux proof container:
 
 ```sh
 rattle-bazel test --define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on \
-    //compiler/backend/aarch64/virtual:assembler_test
+    //compiler/backend/aarch64/virtual:assembler_test \
+    //compiler/backend/aarch64/proofs/virtual_theory:virtual_theory_test
 ```
 
-A branch that goes one word further, over `casal`, is refused. Not covered: that a generator uses
-these sequences for each compare-exchange of the source (the finite test above reads that), Arm's
-rule itself, which is assumed, and a program that never starts a thread, where O3 makes a
-read-modify-write of plain accesses.
+An emitter without the branch is refused. Not covered: Arm's rule itself, which
+is assumed (the model runs are tests of it, not part of this proof), that a
+generator uses this sequence for each compare-exchange of the source (the
+finite test above reads that), and a program that never starts a thread, where
+O3 makes a read-modify-write of plain accesses.
 
 ## What it does not show
 

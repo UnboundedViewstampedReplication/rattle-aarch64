@@ -26,6 +26,7 @@ ghost { from Rattle.object.specs.Code use AreInside };
 ghost { from Rattle.object.types use Branch26, Low12, Page21 };
 ghost { from Rattle.a64_assembler.specs.Loaded use is_branch };
 ghost { from Rattle.assembler.specs.Assembler use IsLinkable, is_entry };
+ghost { from Rattle.assembler.specs.Assembler use IsOrdered };
 ghost { from Prim.Native.Nat use ◌%◌ };
 
 use crate::lower::{
@@ -52,9 +53,11 @@ enum Flags {
     Added,
     /// `And`, `Or` or `Xor`.
     Logical,
+    /// `ShiftMemory`: zero and the sign. x86-64's overflow and carry aren't the lowering's.
+    Shifted,
     /// `Inc` or `Dec`, which keep the carry on x86-64 and not here.
     Counted,
-    /// `ImulChecked`, of which only zero is known.
+    /// `ImulChecked`, the other checked products and a compare-exchange, of which only zero is known.
     Product,
     /// `Ucomis`.
     Floats,
@@ -111,7 +114,7 @@ fn same(a: Register, b: Register) -> bool {
 
 /// The numbers of an instruction fit their types, which the specs of its bytes ask for.
 #[inline(always)]
-fn in_range(instruction: Instruction)
+pub fn in_range(instruction: Instruction)
     requires { is_lowered instruction ≡ true }
     ensures { RattleRange instruction }
 {
@@ -128,6 +131,7 @@ fn in_range(instruction: Instruction)
         | Instruction::ImulChecked(_, _, _, from)
         | Instruction::Extend(_, _, from, _)
         | Instruction::FloatFrom(_, _, _, _, from)
+        | Instruction::VectorFrom(_, _, _, from)
         | Instruction::MulAddFrom(_, _, _, from)
         | Instruction::UcomisFrom(_, _, from)
         | Instruction::IntToFloatFrom(_, _, _, from)
@@ -278,11 +282,27 @@ fn in_range(instruction: Instruction)
         Instruction::MoveFloat(_, _) => return,
         Instruction::LoadVector(_, _) => return,
         Instruction::StoreVector(_, _) => return,
+        Instruction::LoadVectorIndexed(_, _) => return,
+        Instruction::StoreVectorIndexed(_, _) => return,
         Instruction::MoveVector(_, _) => return,
         Instruction::VectorLogic(_, _, _, _) => return,
         Instruction::VectorLanewise(_, _, _, _, _) => return,
         Instruction::VectorLaneShift(_, _, _, _, _) => return,
         Instruction::VectorFloatwise(_, _, _, _, _) => return,
+        Instruction::VectorShuffle(_, _, _, _, _) => return,
+        Instruction::VectorRepeat(_, _, _) => return,
+        Instruction::VectorShiftAll(_, _, _, _, _) => return,
+        Instruction::VectorShiftBy(_, _, _, _, _) => return,
+        Instruction::VectorBlend(_, _, _) => return,
+        Instruction::VectorSigns(_, _, _) => return,
+        Instruction::VectorOrder(_, _, _) => return,
+        Instruction::VectorJoin(_, _, _, _) => return,
+        Instruction::VectorPick(_, _, _, _, _) => return,
+        Instruction::VectorDistance(_, _, _) => return,
+        Instruction::VectorPack(_, _, _, _, _) => return,
+        Instruction::VectorUnequal(_, _, _, _) => return,
+        Instruction::VectorMagnitude(_, _, _) => return,
+        Instruction::VectorExtend(_, _, _) => return,
         Instruction::ClearFloat(_) => return,
         Instruction::IntToFloat32(_, _, _) => return,
         Instruction::FloatToInt32(_, _, _) => return,
@@ -443,6 +463,10 @@ fn accepts(flags: Flags, c: Condition) -> bool {
                 | Condition::LessOrEqual
                 | Condition::Greater
         ),
+        Flags::Shifted => matches!(
+            c,
+            Condition::Negative | Condition::NotNegative | Condition::Equal | Condition::NotEqual
+        ),
         Flags::Floats => matches!(
             c,
             Condition::Parity
@@ -541,7 +565,12 @@ impl Assembler {
                 // A carry from an add is the same flag here, and one from a subtract is its opposite.
                 if matches!(
                     self.flags,
-                    Flags::Subtracted | Flags::Counted | Flags::Product | Flags::Floats | Flags::Spoiled
+                    Flags::Subtracted
+                        | Flags::Shifted
+                        | Flags::Counted
+                        | Flags::Product
+                        | Flags::Floats
+                        | Flags::Spoiled
                 ) {
                     return Err(Unfaithful {
                         why: "Adc needs the carry of an Add, an Adc or a logical instruction",
@@ -556,6 +585,7 @@ impl Assembler {
                     self.flags,
                     Flags::Added
                         | Flags::Logical
+                        | Flags::Shifted
                         | Flags::Counted
                         | Flags::Product
                         | Flags::Floats
@@ -631,7 +661,7 @@ impl Assembler {
             },
             Instruction::ShiftMemory(kind, _, _, _, wanted) => {
                 self.flags = match kind {
-                    ShiftKind::ShiftedAs(_) if wanted => Flags::Logical,
+                    ShiftKind::ShiftedAs(_) if wanted => Flags::Shifted,
                     _ => Flags::Spoiled,
                 };
             }
@@ -643,6 +673,12 @@ impl Assembler {
             }
             // x86-64 keeps the others here, and the lowering gives them only the carry.
             Instruction::ShiftClMemory(..) | Instruction::Bit(..) => self.flags = Flags::Spoiled,
+            Instruction::CompareImm(op, ..) => {
+                self.flags = match op {
+                    AluOp::Cmp => Flags::Subtracted,
+                    _ => Flags::Logical,
+                };
+            }
             Instruction::CompareAt(..) => self.flags = Flags::Subtracted,
             Instruction::CompareMemory(op, ..) => {
                 self.flags = match op {
@@ -667,7 +703,9 @@ impl Assembler {
             Instruction::ImulChecked(..)
             | Instruction::MulChecked(_)
             | Instruction::MulSignedChecked(_) => self.flags = Flags::Product,
-            Instruction::Locked(LockedOp::CompareSwap, ..) => self.flags = Flags::Subtracted,
+            // The lowering compares the old value with `rax`, the other way round from x86-64, so only
+            // equality says the same.
+            Instruction::Locked(LockedOp::CompareSwap, ..) => self.flags = Flags::Product,
             // x86-64 sets the flags here and the lowering doesn't.
             Instruction::Locked(LockedOp::Add, ..)
             | Instruction::Imul(..)
@@ -736,7 +774,13 @@ impl Assembler {
     /// Quick's integer loads and stores may name shared data. Keep the
     /// virtual flags and refusal rules while selecting ordered transfers.
     /// The baseline emitter keeps its original exact-code contract.
-    pub fn try_emit_ordered(&mut self, instruction: Instruction) -> Result<(), Unfaithful> {
+    pub fn try_emit_ordered(&mut self, instruction: Instruction) -> Result<(), Unfaithful>
+        ensures appends { IfOk result λ _. Appends self.old self.new (IsOrdered instruction) }
+        ensures labels { IfOk result λ _. Settles self.old self.new }
+        ensures size { IfOk result λ _. AddsAtMost self.old self.new 96 }
+        ensures refused { IsOk result ⊎ (self.new ≡ self.old) }
+        ensures sound { NeedsNoFlags instruction ≡ true → IsOk result × Stays self.old self.new }
+    {
         self.inner.is_valid();
         self.can_emit(instruction)?;
         check(instruction)?;

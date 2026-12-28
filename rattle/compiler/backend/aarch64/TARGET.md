@@ -15,11 +15,11 @@ Every step that reads source takes it, and every step of one build has to be giv
 An `asm fn`'s machine code is x86-64's, so it is never linked into an AArch64 executable.
 
 - **An unproved build runs the reference.** The machine code isn't in the crate's MIR. It is made only by the `theorem` step (`theorem/assembly.rt`, kept in `Theorem.assembly`) and linked only by a verdict (`cli/rattle/src/proved.rt`, `executable`, as `Program.assembly`). `object`, `link` and `build` read MIR, where an `asm fn` is its body, and `build/whole.rt` and `cli/verified/src/back.rt` pass `assembly: &[]`. The interpreter runs the body too.
-- **A verdict has a stub in the function's place.** The stub calls the machine code, which has an id of its own and no MIR (`prover/src/link/stubs.rt`, `code_id`). `Verdict::references` has the function's body under that id. A function whose code needs AVX-512 and isn't allowed keeps its body, with no stub (`kept`).
-- **On an AArch64 compiler** `executable` takes a verdict that has machine code (`verdict.assembly()` isn't empty) to `executable_running_references`. It builds `Verdict::crates_with_references`, which puts each reference in its stub's place (the stub has the reference's header, so nothing else changes), and passes no machine code. The verdict notes each such function: "`f` is an `asm fn`, and its machine code is x86-64's, so its body runs here". Without an `asm fn`, nothing differs.
-- A reference is proved to meet its function's contract, and the callers see only that. But no theorem covers the program with the references in place, and none covers the AArch64 executable, which the other note says.
+- **On x86-64 a verdict has a stub in the function's place.** The stub calls the machine code, which has an id of its own and no MIR (`prover/src/link/stubs.rt`, `code_id`). A function whose code needs AVX-512 and isn't allowed keeps its body, with no stub (`kept`).
+- **For AArch64 every `asm fn` keeps its body**, as one that needs AVX-512 does on an x86-64 processor without it. The `theorem` step links no machine code unless its target is x86-64 (`Selection.runs_assembly`), so the program that antt checks has the bodies, `verdict.assembly()` is empty, and the theorem covers the executable as it does without an `asm fn`. The proof about the machine code is still checked. The verdict notes each such function: "`f` is an `asm fn`, and its machine code is x86-64's, so its body runs here".
+- A `theorem` step and its verdict have to be run for the same target. A verdict for AArch64 refuses a crate that was proved for x86-64 and has machine code (`check_processor`).
 - **A program with foreign code** that names an `asm fn` has no verdict, on either machine (`NoAxiom`, in `prover/src/verdict/assuming.rt`).
-- `verdict --mir` still refuses a program with machine code, for any target: a file of MIR holds no machine code, and a stub would call nothing.
+- `verdict --mir` refuses a program with machine code: a file of MIR holds none, and a stub would call nothing. For AArch64 there is none.
 
 - `Arguments.target` holds it. `cli/src/steps.rt` and the build step's `new_session` (`cli/rattle/src/build/jobs.rt`) give it to the `Session` with `set_target`, before the first `load`.
 - The `Session` keeps it in `Configuration.processor`, so `cfg` and the layout check read one value. `lay_out` refuses a crate whose `#![targets]` lacks the session's target (`UnsupportedTarget`).
@@ -50,7 +50,6 @@ A crate with no `#![targets]` line, such as each of the library's and each that 
 
 ## Limits
 
-- `verdict --mir` of a program with an `asm fn` is refused for `aarch64-linux` too.
 - `cli/verified` builds its `Session` for x86-64.
 - `tests/language/errors/target.stderr` names `x86_64-linux`, the default of an x86-64 compiler, so an AArch64 compiler says `aarch64-linux` there.
 

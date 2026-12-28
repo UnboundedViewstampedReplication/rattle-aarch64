@@ -3,6 +3,8 @@
 //! Order Linux traps and slot updates for unproved links only. The input
 //! is always the runtime's own assembler output before relocation.
 //! Proof-producing links retain their original instruction sequences.
+//! Nothing here panics. If a branch can't be moved, the object comes out
+//! empty, and the link then fails for want of its entry.
 
 use object::{Code, Contents, Definition, Object, Relocation};
 
@@ -16,13 +18,14 @@ fn casal(word: u32) -> bool {
     word & 0x3fe0_fc00 == 0x08e0_fc00
 }
 
+/// The word of a chunk of four bytes.
 fn word(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    if bytes.len() == 4 { u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) } else { 0 }
 }
 
 // A jump to an instruction must also execute its new prefix. Count only
 // earlier insertions. The map has one entry per trap or slot update.
-fn mapped(sites: &[(u32, u32)], offset: u32) -> u32 {
+fn mapped(sites: &[(u32, u32)], offset: u32) -> u64 {
     let mut extra = 0;
     for &(at, size) in sites {
         if at >= offset {
@@ -30,54 +33,71 @@ fn mapped(sites: &[(u32, u32)], offset: u32) -> u32 {
         }
         extra = size;
     }
-    offset + extra
+    offset as u64 + extra as u64
 }
 
 // Branches and ADR name labels at word boundaries. ADR's low two bits
 // are therefore zero. Symbol references are still linker placeholders.
 // The runtime assembler emits no literal loads and no local ADRP.
-fn adjust(sites: &[(u32, u32)], offset: u32, op: u32) -> u32 {
+fn adjust(sites: &[(u32, u32)], offset: u32, op: u32) -> Option<u32> {
     let (bits, shift) = if op & 0x7c00_0000 == 0x1400_0000 {
         (26u32, 0u32) // B and BL
     } else if op & 0xff00_0010 == 0x5400_0000 || op & 0x7e00_0000 == 0x3400_0000 {
         (19, 5) // B.cond, CBZ and CBNZ
     } else if op & 0x9f00_0000 == 0x1000_0000 {
-        assert!(op & 0x6000_0000 == 0);
+        if op & 0x6000_0000 != 0 {
+            return None;
+        }
         (19, 5) // ADR, in four-byte units
     } else {
-        return op;
+        return Some(op);
     };
     let sign = 1u32 << (bits - 1);
     let mask = sign * 2 - 1;
     let field = (op >> shift) & mask;
     let distance = ((field ^ sign) as i64 - sign as i64) * 4;
     let target = offset as i64 + distance;
-    assert!(target >= 0 && target <= i32::MAX as i64);
-    let delta = mapped(sites, target as u32) as i64 - mapped(sites, offset) as i64;
-    let units = delta / 4;
-    assert!(units >= -(sign as i64) && units < sign as i64);
-    (op & !(mask << shift)) | (((units as u32) & mask) << shift)
+    if target < 0 || target > i32::MAX as i64 {
+        return None;
+    }
+    let (from, to) = (mapped(sites, offset), mapped(sites, target as u32));
+    if from > i32::MAX as u64 || to > i32::MAX as u64 {
+        return None;
+    }
+    let units = (to as i64 - from as i64) / 4;
+    if units < -(sign as i64) || units >= sign as i64 {
+        return None;
+    }
+    let moved = (units as i32).cast_unsigned() & mask;
+    Some((op & !(mask << shift)) | (moved << shift))
 }
 
-fn ordered_code(input: &Code) -> Code {
+fn ordered_code(input: &Code) -> Option<Code> {
     let source = input.bytes();
-    assert!(source.len() % 4 == 0 && source.len() <= i32::MAX as usize);
+    if source.len() % 4 != 0 || source.len() > i32::MAX as usize {
+        return None;
+    }
     let mut sites = Vec::new();
     let mut extra = 0u32;
-    for (i, chunk) in source.chunks_exact(4).enumerate() {
+    let mut at = 0u32;
+    for chunk in source.chunks_exact(4) {
         let op = word(chunk);
         if trap(op) || casal(op) {
-            extra += if trap(op) { 8 } else { 4 };
-            sites.push((4 * i as u32, extra));
+            extra = extra.checked_add(if trap(op) { 8 } else { 4 })?;
+            sites.push((at, extra));
         }
+        at = at.checked_add(4)?;
     }
     if sites.is_empty() {
-        return input.clone();
+        return Some(input.clone());
     }
     let size = source.len() + extra as usize;
-    assert!(size <= i32::MAX as usize);
+    if size > i32::MAX as usize {
+        return None;
+    }
     let mut bytes = Vec::with_capacity(size);
-    for (i, chunk) in source.chunks_exact(4).enumerate() {
+    at = 0;
+    for chunk in source.chunks_exact(4) {
         let op = word(chunk);
         if trap(op) {
             bytes.extend_from_slice(&DMB_ISH.to_le_bytes());
@@ -89,14 +109,24 @@ fn ordered_code(input: &Code) -> Code {
             bytes.extend_from_slice(&guard.to_le_bytes());
             bytes.extend_from_slice(chunk);
         } else {
-            bytes.extend_from_slice(&adjust(&sites, 4 * i as u32, op).to_le_bytes());
+            bytes.extend_from_slice(&adjust(&sites, at, op)?.to_le_bytes());
         }
+        at = at.checked_add(4)?;
     }
+    relocated(input, &sites, bytes)
+}
+
+/// The new code with the relocations at their new places.
+fn relocated(input: &Code, sites: &[(u32, u32)], bytes: Vec<u8>) -> Option<Code> {
     let mut relocations = Vec::new();
     for r in input.relocations() {
-        relocations.push(Relocation::new(mapped(&sites, r.offset()), r.field(), r.target()));
+        let offset = mapped(sites, r.offset());
+        if offset > i32::MAX as u64 || offset as usize + r.field().width() as usize > bytes.len() {
+            return None;
+        }
+        relocations.push(Relocation::new(offset as u32, r.field(), r.target()));
     }
-    Code::new(bytes, relocations)
+    Some(Code::new(bytes, relocations))
 }
 
 pub fn wrap(input: Object) -> Object {
@@ -104,8 +134,10 @@ pub fn wrap(input: Object) -> Object {
     for batch in input.batches() {
         for item in batch.definitions() {
             if let Contents::Code(code) = item.contents() {
-                let body = Contents::Code(ordered_code(code));
-                definitions.push(Definition::new(item.declaration().clone(), body));
+                let Some(code) = ordered_code(code) else {
+                    return Object::new(Vec::new(), Vec::new());
+                };
+                definitions.push(Definition::new(item.declaration().clone(), Contents::Code(code)));
             } else {
                 definitions.push(item.clone());
             }

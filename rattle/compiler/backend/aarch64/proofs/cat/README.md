@@ -56,6 +56,32 @@ compiler/backend/aarch64/proofs/cat/verify.sh run /tmp/cat.changed   # "not the 
 `cat.arm64` isn't the file that `bazel build` writes for `cat`: that one comes from `backend::build`, whose contracts are not
 checked on AArch64.
 
+## One theorem of each generator
+
+From `rattle/`:
+
+```sh
+bazel test --define=a64_logic=on --test_env=RATTLE_REVISION=$(git rev-parse HEAD) \
+  //compiler/backend/aarch64/proofs/cat:replay_baseline \
+  //compiler/backend/aarch64/proofs/cat:replay_quick \
+  //compiler/backend/aarch64/proofs/cat:replay_o3
+```
+
+| Target | Theorem of |
+|---|---|
+| `replay_baseline` | `baseline_driver`: the driver over the baseline generator's functions |
+| `replay_quick` | `proofs/flat`: the dev generator, whose `compile` ensures `is_compiled` |
+| `replay_o3` | `proofs/o3_emit`: O3's writing of bytes, not the whole of O3 |
+| `replay_encode` | `quick/encode`: a small one, to try the test itself |
+
+Each takes the checked terms that Bazel built and has `antt-core` check them with `--kernel new` and with `--kernel proved`. It
+passes only if both pass and print the same statement and axioms, the theorem rests on no axiom but those that the target lists,
+and both refuse a claim that the theorem proves an empty type. Its outputs
+(`bazel-testlogs/compiler/backend/aarch64/proofs/cat/replay_NAME/test.outputs/`) are `manifest.json` (statement, target,
+revision, SHA-256 of the terms, axioms, what the theorem does not say, the inputs), `statement.core.antt` with the whole
+statement, `term.sha256` and the checker's output. Which inputs came from a cache can't be told from inside a test. The two
+kernels are not independent: one was ported from the other.
+
 ## What stays trusted
 
 No one checked term joins the steps above.

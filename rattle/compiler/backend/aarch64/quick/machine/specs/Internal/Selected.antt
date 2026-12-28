@@ -4,7 +4,8 @@
 -- The lines that are chosen for each operation. x86-64's, but for calls, the prologue and the epilogue.
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.flat_ir.specs.Meaning use State, act, after_call, giving, number, stack_words, test
+from Rattle.flat_ir.specs.Meaning use
+    State, act, after_call, compares_floats, giving, number, stack_words, test
 from Rattle.flat_ir.specs.Operators use is_width
 from Rattle.flat_ir.specs.Program use
     Binds, atomic_of, gives_value, is_label, is_loop, is_silent, is_static, op_at, parameter_keys,
@@ -15,10 +16,10 @@ from Rattle.flat_machine.specs.Internal.Shows use
     Keeps, Sees, Setup, Shows, Waiting, in_register, in_slot, is_spill, settled, word_in
 from Rattle.flat_machine.specs.Lines use
     Line, Slot, address_of, branch, branch_to, call_to, calls_register, calls_through, effect,
-    entry, exchanges, here, jump, jump_to, measured, plain, pops_pair, pushes_pair, spreads
+    divides, entry, exchanges, sets, here, jump, jump_to, measured, plain, pops_pair, pushes_pair, releases, spreads, through
 from Rattle.flat_machine.specs.Live use goes_on, is_last, jumps
-from Rattle.machine.types use Reg, Size, Width
-from Rattle.o3_bytes.specs.Behaves use width_bytes
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.o3_bytes.specs.Behaves use Cut, width_bytes
 from Rattle.o3_interface.specs.Names use access_of, answer, may_overflow, to_symbol, written
 from Rattle.object.types use
     symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
@@ -31,7 +32,7 @@ from Rattle.x64.types use
     AluOp, Coding, Cond, Imm, Inst, Mem-Type as Memory-Mem, Op-Type as Operation-Op, Rm, SyncOp
 from RattleIntegers.Integer use neg_ℤ, pos
 from RattleLanguage.Options use all, is_some, ◌>>=◌
-from RattleFunction.Processor use Access, reads, updates
+from RattleFunction.Processor use Access, reads, updates, writes
 from RattleLanguage.Bytes use range
 from RattleLemmas.Memory use Permission, load_bytes, store_bytes
 from RattleLemmas.Processor use IsWellFormed
@@ -48,6 +49,8 @@ abbrev pub is_straight : Line → Bool
 is_straight (plain (Inst.Op _ _)) = true
 is_straight (plain Inst.Pause) = true
 is_straight (exchanges _ _) = true
+is_straight (sets _ _) = true
+is_straight (divides _ _ _) = true
 is_straight (spreads _ _ _) = true
 is_straight (address_of _ _) = true
 is_straight _ = false
@@ -63,14 +66,26 @@ condition_of number =
         Cond.P, Cond.Np, Cond.L, Cond.Ge, Cond.Le ]
       number Cond.G
 
--- The one access of an atomic instruction. An update is aligned, as x86-64's `Accesses` asks.
+-- The one access of an atomic instruction. An update is aligned, as x86-64's `Accesses` asks, and so
+-- is a release store, for `stlr`.
 abbrev pub Makes : Core → Inst → Access → Type 0
-Makes core (Inst.Sync SyncOp.Load _ place _) access =
-    access ≡ reads (range (address core.gpr place) 8)
+Makes core (Inst.Sync SyncOp.Load w place _) access =
+    access ≡ reads (range (address core.gpr place) (width_bytes w))
 Makes core (Inst.Sync _ w place _) access =
     (address core.gpr place % width_bytes w ≡ 0)
     × (access ≡ updates (range (address core.gpr place) (width_bytes w)))
+Makes core (Inst.Op Coding.Plain (Operation-Op.Store w place _)) access =
+    (address core.gpr place % width_bytes w ≡ 0)
+    × (access ≡ writes (range (address core.gpr place) (width_bytes w)))
 Makes _ _ _ = ⊥
+
+-- The line that makes an access: the instruction's own, or `stlr` for a store that releases.
+pub data IsAccessLine : Line → Inst → Type 0 where
+  synced : (operation : SyncOp) → (w : Width) → (place : Memory-Mem) → (value : Reg)
+      → IsAccessLine (plain (Inst.Sync operation w place value)) (Inst.Sync operation w place value)
+  released : (w : Width) → (place : Memory-Mem) → (value : Reg)
+      → IsAccessLine (releases w place value)
+          (Inst.Op Coding.Plain (Operation-Op.Store w place value))
 
 abbrev pub register : ℕ → Reg
 register number = record { n = number }
@@ -118,14 +133,17 @@ reversed (first ∷ rest) = reversed rest ++ [ first ]
 abbrev pub pick : (n key count : ℕ) → ℕ
 pick n key count = cond (leb key n && ltb (n - key) count) (n - key) count
 
+-- `add r11, r11, rax, lsl #2`: each entry is one word.
 abbrev pub adding_base : Inst
 adding_base =
-    Inst.Op Coding.Plain (Operation-Op.Alu AluOp.Add Width.W64 (register 0) (Rm.Reg (register 11)))
+    Inst.Op Coding.Plain
+      (Operation-Op.Lea Size.S64 (register 11)
+        (Memory-Mem.Indexed (register 11) (register 0) Scale.X4 (pos 0)))
 
--- They jump as far into the lines that follow as the first register says.
+-- `adr r11`, that and `br r11`, as `quick/encode` writes them. They jump to the entry of the table
+-- that follows whose number the first register holds.
 abbrev pub entering : List Line
-entering = [ plain (Inst.LeaRip (register 11) (pos 5)), measured adding_base 3,
-    measured (Inst.JmpTo (register 0)) 2 ]
+entering = [ plain (Inst.LeaRip (register 11) (pos 8)), measured adding_base 4, through 11 ]
 
 -- Only the flags and the two scratch registers may differ.
 pub record IsEntered (old new : Core) : Type 0 where
@@ -189,6 +207,19 @@ mod _ (it : Setup) where
       moving_rsp AluOp.Add it.layout.size ++ restore_saved ++ [ plain Inst.Ret ]
 
   -- The lines run from a state at this position, and this holds after them.
+  -- `==` and `!=` of floats: the lines put the answer in a register and jump if that isn't zero.
+  abbrev pub is_materialized : Op → Bool
+  is_materialized op =
+      compares_floats it.program it.placement op && (eqb op.x 4 || eqb op.x 5)
+
+  -- The condition of a test's jump, and of the test written again where a loop goes back, which `emit`
+  -- writes for the opposite condition.
+  abbrev pub jumps_on : Op → Cond
+  jumps_on op = cond (is_materialized op) Cond.Ne (condition_of op.x)
+
+  abbrev pub turns_on : Op → Cond
+  turns_on op = cond (is_materialized op) Cond.E (condition_of op.x)
+
   mod _ (position : ℕ) (has_sent : Bool) (before : Waiting) (lines : List Line) where
     pub record Runs (Then : State → Mem → (old new : Core) → Type 0) (If : State → Mem → Type 0)
         : Type 0 where
@@ -224,11 +255,11 @@ mod _ (it : Setup) where
             × Keeps it old new memory memory)
           λ now _. now.outgoing ≡ []
 
-    abbrev pub Tests : Op → Type 0
-    Tests op =
+    abbrev pub Tests : Cond → Op → Type 0
+    Tests shown op =
         Runs
           (λ now memory old new.
-            (holds (condition_of op.x) new.flags ≡ test it.program it.placement now op)
+            (holds shown new.flags ≡ test it.program it.placement now op)
             × Shows it settled new (record now { incoming = λ _. none })
             × Keeps it old new memory memory)
           Goes
@@ -241,7 +272,7 @@ mod _ (it : Setup) where
             (n : ℕ)
             → number it.program it.placement now op.width op.a ≡ some n
             → IsWellFormed new
-              × (new.gpr 0 ≡ 5 * pick n key count)
+              × (new.gpr 0 ≡ pick n key count)
               × ((later : Core)
                   → IsEntered new later
                   → Shows it settled later (record now { incoming = λ _. none })
@@ -283,8 +314,10 @@ mod _ (it : Setup) where
   pub record Syncs (position : ℕ) (op : Op) (before : Waiting) (lines : List Line) : Type 1 where
     pub first : List Line
     pub instruction : Inst
+    pub line : Line
+    pub is_access : IsAccessLine line instruction
     pub last : List Line
-    pub has_lines : lines ≡ first ++ plain instruction ∷ last
+    pub has_lines : lines ≡ first ++ line ∷ last
     pub last_is_straight : all is_straight last ≡ true
     pub Ready : State → Core → Type 0
     pub prepares :
@@ -316,7 +349,7 @@ mod _ (it : Setup) where
           × ((memory : Mem)
               → Sees it place (record core { mem = later; perm = rights }) memory
               → ((at : ℕ) → is_spill it (core.gpr 4) at ≡ true → later at ≡ core.mem at)
-              → (new : Core) × (run place last (record after.core { mem = later; perm = rights })
+              → (new : Core) × (run place last (record (Cut instruction after.core) { mem = later; perm = rights })
                   ≡ some new)
                 × Keeps it (record core { mem = later; perm = rights }) new memory memory
                 × Shows it settled new (
@@ -429,10 +462,11 @@ mod _ (it : Setup) where
         → IsCopied from (suc left) position before (own ++ rest)
     tests_again : {left position : ℕ} {before : Waiting} (first : List Line) (other : Cond)
         → IsMarked position × (position < from)
-        → Tests position false before first (op_at it.program position)
+        → Tests position false before first (turns_on (op_at it.program position))
+            (op_at it.program position)
         → ((core : Core)
             → holds other core.flags ≡ (
-                holds (condition_of (op_at it.program position).x) core.flags >>= λ taken.
+                holds (turns_on (op_at it.program position)) core.flags >>= λ taken.
                 some (not taken)))
         → IsCopied from left position before
             (first ++ [ branch other (mark position), jump (op_at it.program position).c ])
@@ -477,14 +511,14 @@ mod _ (it : Setup) where
     to_branch :
         op.kind ≡ Kind.Branch
         → EndsWith lines
-            [ branch (condition_of op.x) op.c ]
-            (λ first. Tests position false before first op)
+            [ branch (jumps_on op) op.c ]
+            (λ first. Tests position false before first (jumps_on op) op)
         → IsChosen position op before lines settled
     to_mark :
         op.kind ≡ Kind.Branch
         → EndsWith lines
-            [ branch (condition_of op.x) op.c, here (mark position) ]
-            (λ first. Tests position false before first op)
+            [ branch (jumps_on op) op.c, here (mark position) ]
+            (λ first. Tests position false before first (jumps_on op) op)
         → IsChosen position op before lines settled
     to_turn : {after : Waiting} (head : ℕ) (copy : List Line)
         → (op.kind ≡ Kind.Jump) × (is_loop op.c (op_at it.program head) ≡ true)

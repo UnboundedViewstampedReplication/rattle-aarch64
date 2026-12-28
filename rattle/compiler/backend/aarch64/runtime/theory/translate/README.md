@@ -14,7 +14,7 @@ It needs the A64 model for `A64.Base` (`load`, bytes as a function from an addre
 | `Semid` | `struct semid64_ds`, 88 bytes to 104, with the field order of the 6.18 headers. |
 | `Epoll` | `struct epoll_event`: one event from the program's 12 bytes to Linux's 16 (`epoll_ctl`), and `n` events from Linux's 16 to the program's 12 (`epoll_wait`). |
 | `Dents` | The record of `getdents` from that of `getdents64`: the name moves down by a byte and the type goes to the end. The buffer is a walk through the records. |
-| `Times` | The timeout of `poll`, the timeval of `select` and what is left of it, the times of `utime`, `utimes` and `futimesat`. |
+| `Times` | The timeout of `poll`, the timespec made from the timeval of `select` and back, what is left of it, the times of `utime`, `utimes` and `futimesat`. |
 
 The layouts were checked against the 6.18 tag of the public Linux tree (fetched with `gh api repos/torvalds/linux/contents/PATH?ref=v6.18`): `arch/x86/include/uapi/asm/sembuf.h`, `arch/x86/include/uapi/asm/stat.h`, `include/uapi/asm-generic/{ipcbuf,sembuf,stat,posix_types}.h`, `include/uapi/linux/eventpoll.h`, `include/linux/dirent.h` and `fs/readdir.c`. What each gave:
 

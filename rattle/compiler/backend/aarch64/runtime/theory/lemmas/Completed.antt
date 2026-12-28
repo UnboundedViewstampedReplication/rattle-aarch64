@@ -1,0 +1,440 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A routine that finishes a reply runs on the chip, in the sense that `IsCompleted` asks for.
+
+from A64.Base use is_negative, load, stored, wrap
+from Rattle.a64_small.specs.Machine64 use magnitude, negate_if, signed_div
+from A64Native.Chip64 use AllPass, Chip64, Follows64, HasCode, core_of
+from A64Native.Running use Abi, processor_of
+from A64Small.Core64 use Core64, register_number
+from Prim.Native.Nat use bit_or, bit_xor
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from Rattle.runtime_theory.specs.Lemmas.Claiming use sets_constant
+from A64Translate.Moves use translate
+from A64Translate.Stat use stat_moves
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use Binds, Fragment, Is, Placement, RefersToLabel, ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Alu, Bits64, BranchIfZero, Divide, Load, LoadPair, Mov, Mul, Offset, Or, Register, Ret, Sp, StorePair, Xor, X0,
+    X10, X11, X12, X13, X9
+from Rattle.a64_assembler.specs.Sequences use AddNumber, Constant, offset_from
+from Rattle.a64_assembler.specs.Assembler use Label
+from Rattle.runtime_theory.specs.Lemmas.Simple use nothings
+from RattleIntegers.Integer use pos
+from Rattle.runtime.specs.Stat use ConvertsStat
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, before_run, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Fstat use fstat_returns
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Task, branches_if_zero, here, later, loads, loads_pair, looking_ahead, operates, operates_on, passes, plainly, regroups,
+    stops, stores_pair, ◌◁◌
+from RattleFunction.Processor use Cpu
+from RattleThreads.Completing use Finishes, finishing_rights
+from RattleThreads.Kernel use Transfer, kernel_writes, transfers
+from RattleThreads.Machine use Host, code_bytes
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from RattleLists.Cases use by_test
+from RattleLanguage.Options use is_some
+from std.Option use some
+from RattleLanguage.Bytes use range
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is left of `select`'s routine after its `pselect6`.
+abbrev pub SelectAfter : (done : Label) → Fragment
+SelectAfter done =
+    RefersToLabel (BranchIfZero X10) done
+    ▹ Is (Load Bits64 X12 (offset_from Sp (pos 0)))
+    ▹ Is (Alu Xor X11 X11 X12)
+    ▹ Is (Load Bits64 X12 (offset_from Sp (pos 8)))
+    ▹ Is (Alu Xor X13 X13 X12)
+    ▹ Is (Alu Or X11 X11 X13)
+    ▹ RefersToLabel (BranchIfZero X11) done
+    ▹ Is (LoadPair Offset X11 X12 (offset_from Sp (pos 0)))
+    ▹ Constant X13 1000
+    ▹ Is (Mul Divide X12 X12 X13)
+    ▹ Is (StorePair Offset X11 X12 (offset_from X10 (pos 0)))
+    ▹ Binds done
+    ▹ AddNumber Sp Sp (pos 16)
+    ▹ Is Ret
+
+-- `timeout` is null, or the room holds the time that the routine built.
+abbrev pub left_alone : (stack timeout seconds nanoseconds : ℕ) → (ℕ → ℕ) → Bool
+left_alone stack timeout seconds nanoseconds bytes =
+    eqb timeout 0
+    || (eqb (load 8 stack bytes) seconds && eqb (load 8 (stack + 8) bytes) nanoseconds)
+
+-- What the room holds goes back as a timeval.
+abbrev pub time_back : (stack timeout : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+time_back stack timeout bytes =
+    stored 8 (timeout + 8) (load 8 (stack + 8) bytes / 1000)
+      (stored 8 timeout (load 8 stack bytes) bytes)
+
+mod _ {chip : Chip64} (follows : Follows64 chip) {abi : Abi chip} (host : Host (processor_of chip abi))
+    (has_bytes : (address n : ℕ) → host.image.bytes address ≡ some n → n < 256) where
+  -- `mov x9, x0` and the conversion, as far as a `ret`.
+  pub fstat_finishes : (whole : Transfer) (at : Placement) (has_code : HasCode host.image at.image)
+      {from to : ℕ} (code : (Is (Mov X9 X0) ▹ ConvertsStat) at from to)
+      (cpu : Cpu chip.Registers)
+      → chip.program_counter cpu.registers ≡ from
+      → {stack buffer : ℕ}
+      → chip.register cpu.registers Sp ≡ stack
+      → chip.register cpu.registers X10 ≡ buffer
+      → stack % 16 ≡ 0
+      → stack + 128 ≤ 2 ^ 48
+      → buffer + 144 ≤ 2 ^ 48
+      → leb (stack + 128) buffer || leb (buffer + 144) stack ≡ true
+      → ((a : ℕ) → stack ≤ a → a < stack + 128 → kernel_writes (transfers whole) a ≡ true)
+      → ((a : ℕ) → buffer ≤ a → a < buffer + 144 → kernel_writes (transfers whole) a ≡ true)
+      → AreBytes cpu.bytes
+      → (Then : Cpu chip.Registers → Type 0)
+      → ((last : Cpu chip.Registers)
+          → (t : ℕ) → Is Ret at (chip.program_counter last.registers) t
+          → chip.register last.registers Sp ≡ stack + 128
+          → chip.register last.registers X9 ≡ chip.register cpu.registers X0
+          → ((a : ℕ) → last.bytes a
+                ≡ cond (eqb (chip.register cpu.registers X0) 0
+                        && (leb buffer a && ltb a (buffer + 144)))
+                    (translate stat_moves (λ i. cpu.bytes (stack + i)) (a - buffer))
+                    (cpu.bytes a))
+          → ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number X11) ≡ false
+                → eqb (register_number r) (register_number X12) ≡ false
+                → eqb (register_number r) (register_number X13) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → chip.register last.registers r ≡ chip.register cpu.registers r)
+          → Then last)
+      → Finishes host (finishing_rights host whole) Then cpu
+  fstat_finishes whole at has_code {from} code cpu is_at {stack} {buffer} sp x10 aligned low room far
+      readable writable are_bytes Then finish =
+      let writes = kernel_writes (transfers whole) in
+      let task : Task = record {
+        site = record { image = host.image; at = at; has_code = has_code };
+        readable = writes;
+        writable = writes;
+        Then = λ pc last.
+          (t : ℕ) × Is Ret at pc t × (last.register Sp ≡ stack + 128)
+          × (last.register X9 ≡ chip.register cpu.registers X0)
+          × ((a : ℕ) → last.bytes a
+                ≡ cond (eqb (chip.register cpu.registers X0) 0
+                        && (leb buffer a && ltb a (buffer + 144)))
+                    (translate stat_moves (λ i. cpu.bytes (stack + i)) (a - buffer))
+                    (cpu.bytes a))
+          × ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number X11) ≡ false
+                → eqb (register_number r) (register_number X12) ≡ false
+                → eqb (register_number r) (register_number X13) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → last.register r ≡ chip.register cpu.registers r);
+      } in
+      let routine = fstat_returns {task = task} {s = core_of chip cpu} {stack = stack}
+          {buffer = buffer} sp x10 aligned low room far readable writable are_bytes
+          (λ after answer raised memory _ keeps. record {
+            from = λ {from = f} {to = t} ret. stops (t, ret, raised, answer, memory, keeps);
+          }) in
+      before_run follows host.image has_bytes writes writes
+        (λ a. writes a || is_some (code_bytes host.image a)) writes
+        (λ a is. grind_qf only (is)) (λ a is. is)
+        (Finishes host (finishing_rights host whole) Then)
+        (λ _ may steps. Finishes.finishes_next may steps)
+        (routine.from code) are_bytes
+        (λ _ last (t, ret, raised, answer, memory, keeps) _ registers shows.
+          Finishes.has_finished
+            (finish (record { registers = registers; bytes = last.bytes }) t
+              (rw shows.is_at ret)
+              (ap (λ f. f Sp) shows.register ∙ raised)
+              (ap (λ f. f X9) shows.register ∙ answer)
+              memory
+              (λ r a b c d e. ap (λ f. f r) shows.register ∙ keeps r a b c d e)))
+        cpu.registers (rw (← is_at) (shows_itself follows cpu))
+
+  -- The room holds the time that the routine built, so Linux left it as it was.
+  same_words : (a b c d : ℕ)
+      → eqb (bit_or (bit_xor a b) (bit_xor c d)) 0 ≡ (eqb b a && eqb d c)
+  same_words a b c d =
+      by_test (eqb (bit_or (bit_xor a b) (bit_xor c d)) 0)
+        (λ is.
+          let zero : bit_or (bit_xor a b) (bit_xor c d) ≡ 0 = grind_qf only (is) in
+          let (first, second) = (bit_or-eq-zero_iff (bit_xor a b) (bit_xor c d)).0 zero in
+          let ab : a ≡ b = (bit_xor-eq-zero_iff a b).0 first in
+          let cd : c ≡ d = (bit_xor-eq-zero_iff c d).0 second in
+          is ∙ sym (grind_qf only (ab, cd)))
+        λ no.
+          by_test (eqb b a && eqb d c)
+            (λ both.
+              let ab : a ≡ b = grind_qf only (both) in
+              let cd : c ≡ d = grind_qf only (both) in
+              let zero : bit_or (bit_xor a b) (bit_xor c d) ≡ 0 =
+                (bit_or-eq-zero_iff (bit_xor a b) (bit_xor c d)).1
+                  ((bit_xor-eq-zero_iff a b).1 ab, (bit_xor-eq-zero_iff c d).1 cd) in
+              absurd (false≢true (sym no ∙ ap (λ w. eqb w 0) zero)))
+            λ either. no ∙ sym either
+
+
+  pub select_returns : {task : Task} {s : Core64} {stack timeout seconds nanoseconds : ℕ}
+      (done : Label)
+      → s.register Sp ≡ stack
+      → s.register X10 ≡ timeout
+      → (eqb timeout 0 ≡ false
+          → (s.register X11 ≡ seconds) × (s.register X13 ≡ nanoseconds))
+      → stack % 16 ≡ 0
+      → stack + 16 ≤ 2 ^ 48
+      → timeout + 16 ≤ 2 ^ 48
+      → (eqb timeout 0 ≡ false → (a : ℕ) → stack ≤ a → a < stack + 16 → task.readable a ≡ true)
+      → (eqb timeout 0 ≡ false → (a : ℕ) → timeout ≤ a → a < timeout + 16 → task.writable a ≡ true)
+      → ((after : Core64)
+          → after.register X9 ≡ s.register X0
+          → after.register Sp ≡ stack + 16
+          → after.bytes
+              ≡ cond (left_alone stack timeout seconds nanoseconds s.bytes) s.bytes
+                  (time_back stack timeout s.bytes)
+          → ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number X11) ≡ false
+                → eqb (register_number r) (register_number X12) ≡ false
+                → eqb (register_number r) (register_number X13) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → after.register r ≡ s.register r)
+          → Performs task (Is Ret) after)
+      → Performs task (Is (Mov X9 X0) ▹ SelectAfter done) s
+  unfolding load
+  select_returns {task = task} {s = s} {stack = stack} {timeout = timeout} {seconds = seconds}
+      {nanoseconds = nanoseconds} done sp x10 made aligned low far readable writable next =
+      let back : (stack + 16) % 2 ^ 64 ≡ stack + 16 = omega only (low) in
+      let raised : (s.register Sp + 16) % 2 ^ 64 ≡ stack + 16 =
+        ap (λ b. (b + 16) % 2 ^ 64) sp ∙ back in
+      let sp_aligned : s.register Sp % 16 ≡ 0 = ap (λ b. b % 16) sp ∙ aligned in
+      let alone = left_alone stack timeout seconds nanoseconds s.bytes in
+      let written = time_back stack timeout s.bytes in
+      plainly
+      ◁ looking_ahead (later (later (later (later (later (later (later (later (later (later (later here)))))))))))
+          λ there. branches_if_zero done
+            (λ is_zero.
+              let none : eqb timeout 0 ≡ true = sym (ap (λ t. eqb t 0) x10) ∙ is_zero in
+              let kept : s.bytes ≡ cond alone s.bytes written = rw (none) refl in
+              there _ (operates_on tt
+                ◁ next _ refl raised kept
+                    (λ r nine _ _ _ pointer. grind_qf only (nine, pointer))))
+            λ is_set.
+              let set : eqb timeout 0 ≡ false = sym (ap (λ t. eqb t 0) x10) ∙ is_set in
+              let (eleven_is, thirteen_is) = made set in
+              let stack_low : stack + 16 < 2 ^ 64 = omega only (low) in
+              let at_stack : wrap (s.register Sp + 0) ≡ stack =
+                rw sp (omega only (stack_low)) in
+              let at_timeout : wrap (s.register X10 + 0) ≡ timeout =
+                rw x10 (omega only (far)) in
+              let eight : wrap (s.register Sp + 8) ≡ stack + 8 = rw sp (omega only (stack_low)) in
+              let reads : AllPass task.readable (range (wrap (s.register Sp + 0)) 16) =
+                record {
+                  each = λ byte above below.
+                    readable set byte (omega only (above, at_stack)) (omega only (below, at_stack));
+                  is_low = omega only (at_stack, low);
+                } in
+              let first : AllPass task.readable (range (wrap (s.register Sp + 0)) 8) =
+                record {
+                  each = λ byte above below.
+                    readable set byte (omega only (above, at_stack)) (omega only (below, at_stack));
+                  is_low = omega only (at_stack, low);
+                } in
+              let second : AllPass task.readable (range (wrap (s.register Sp + 8)) 8) =
+                record {
+                  each = λ byte above below.
+                    readable set byte (omega only (above, eight)) (omega only (below, eight));
+                  is_low = omega only (eight, low);
+                } in
+              let writes : AllPass task.writable (range (wrap (s.register X10 + 0)) 16) =
+                record {
+                  each = λ byte above below.
+                    writable set byte (omega only (above, at_timeout)) (omega only (below, at_timeout));
+                  is_low = omega only (at_timeout, far);
+                } in
+              let test : Bool =
+                eqb
+                  (bit_or (bit_xor seconds (load 8 stack s.bytes))
+                    (bit_xor nanoseconds (load 8 (stack + 8) s.bytes)))
+                  0 in
+              let test_is : test ≡ alone =
+                same_words seconds (load 8 stack s.bytes) nanoseconds (load 8 (stack + 8) s.bytes)
+                ∙ sym (ap (λ n. n || (eqb (load 8 stack s.bytes) seconds
+                    && eqb (load 8 (stack + 8) s.bytes) nanoseconds)) set) in
+              let seen : eqb
+                    (bit_or (bit_xor (s.register X11) (load 8 (wrap (s.register Sp + 0)) s.bytes))
+                      (bit_xor (s.register X13) (load 8 (wrap (s.register Sp + 8)) s.bytes)))
+                    0 ≡ test =
+                rw (eleven_is, thirteen_is, at_stack, eight) refl in
+              loads sp_aligned first (
+              operates tt
+              ◁ loads sp_aligned second (
+              operates tt ◁ operates tt
+              ◁ branches_if_zero done
+                (λ unchanged.
+                  let holds : alone ≡ true = sym test_is ∙ sym seen ∙ unchanged in
+                  let kept : s.bytes ≡ cond alone s.bytes written = rw (holds) refl in
+                  there _ (operates_on tt
+                    ◁ next _ refl raised kept (λ r nine eleven twelve thirteen pointer.
+                        grind_qf only (nine, eleven, twelve, thirteen, pointer))))
+                λ changed.
+                  let differs : alone ≡ false = sym test_is ∙ sym seen ∙ changed in
+                  let moved : written ≡ cond alone s.bytes written = rw (differs) refl in
+                  let stored_back :
+                      stored 8 (wrap (s.register X10 + 0) + 8)
+                        (load 8 (wrap (s.register Sp + 0) + 8) s.bytes / 1000)
+                        (stored 8 (wrap (s.register X10 + 0))
+                          (load 8 (wrap (s.register Sp + 0)) s.bytes) s.bytes)
+                      ≡ cond alone s.bytes written =
+                    rw (at_stack, at_timeout) moved in
+                  loads_pair (sp_aligned, ((λ same. cc only same), tt)) reads (
+                  regroups ◁ plainly ◁ nothings
+                  ◁ plainly
+                  ◁ stores_pair (tt, tt) writes (
+                  passes done
+                  ◁ operates_on tt
+                  ◁ next _ refl raised stored_back
+                      (λ r nine eleven twelve thirteen pointer.
+                        grind_qf only (nine, eleven, twelve, thirteen, pointer))))))
+
+  pub select_finishes : (whole : Transfer) (at : Placement) (has_code : HasCode host.image at.image)
+      {from to : ℕ} (done : Label) (code : (Is (Mov X9 X0) ▹ SelectAfter done) at from to)
+      (cpu : Cpu chip.Registers)
+      → chip.program_counter cpu.registers ≡ from
+      → {stack timeout seconds nanoseconds : ℕ}
+      → chip.register cpu.registers Sp ≡ stack
+      → chip.register cpu.registers X10 ≡ timeout
+      → (eqb timeout 0 ≡ false
+          → (chip.register cpu.registers X11 ≡ seconds)
+            × (chip.register cpu.registers X13 ≡ nanoseconds))
+      → stack % 16 ≡ 0
+      → stack + 16 ≤ 2 ^ 48
+      → timeout + 16 ≤ 2 ^ 48
+      → (eqb timeout 0 ≡ false
+          → (a : ℕ) → stack ≤ a → a < stack + 16 → kernel_writes (transfers whole) a ≡ true)
+      → (eqb timeout 0 ≡ false
+          → (a : ℕ) → timeout ≤ a → a < timeout + 16 → kernel_writes (transfers whole) a ≡ true)
+      → AreBytes cpu.bytes
+      → (Then : Cpu chip.Registers → Type 0)
+      → ((last : Cpu chip.Registers)
+          → (t : ℕ) → Is Ret at (chip.program_counter last.registers) t
+          → chip.register last.registers Sp ≡ stack + 16
+          → chip.register last.registers X9 ≡ chip.register cpu.registers X0
+          → last.bytes
+              ≡ cond (left_alone stack timeout seconds nanoseconds cpu.bytes) cpu.bytes
+                  (time_back stack timeout cpu.bytes)
+          → ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number X11) ≡ false
+                → eqb (register_number r) (register_number X12) ≡ false
+                → eqb (register_number r) (register_number X13) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → chip.register last.registers r ≡ chip.register cpu.registers r)
+          → Then last)
+      → Finishes host (finishing_rights host whole) Then cpu
+  select_finishes whole at has_code {from} done code cpu is_at {stack} {timeout} {seconds}
+      {nanoseconds} sp x10 made aligned low far readable writable are_bytes Then finish =
+      let writes = kernel_writes (transfers whole) in
+      let task : Task = record {
+        site = record { image = host.image; at = at; has_code = has_code };
+        readable = writes;
+        writable = writes;
+        Then = λ pc last.
+          (t : ℕ) × Is Ret at pc t × (last.register Sp ≡ stack + 16)
+          × (last.register X9 ≡ chip.register cpu.registers X0)
+          × (last.bytes
+                ≡ cond (left_alone stack timeout seconds nanoseconds cpu.bytes) cpu.bytes
+                    (time_back stack timeout cpu.bytes))
+          × ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number X11) ≡ false
+                → eqb (register_number r) (register_number X12) ≡ false
+                → eqb (register_number r) (register_number X13) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → last.register r ≡ chip.register cpu.registers r);
+      } in
+      let routine = select_returns {task = task} {s = core_of chip cpu} {stack = stack}
+          {timeout = timeout} {seconds = seconds} {nanoseconds = nanoseconds} done sp x10 made
+          aligned low far readable writable
+          (λ after answer raised memory keeps. record {
+            from = λ {from = f} {to = t} ret. stops (t, ret, raised, answer, memory, keeps);
+          }) in
+      before_run follows host.image has_bytes writes writes
+        (λ a. writes a || is_some (code_bytes host.image a)) writes
+        (λ a is. grind_qf only (is)) (λ a is. is)
+        (Finishes host (finishing_rights host whole) Then)
+        (λ _ may steps. Finishes.finishes_next may steps)
+        (routine.from code) are_bytes
+        (λ _ last (t, ret, raised, answer, memory, keeps) _ registers shows.
+          Finishes.has_finished
+            (finish (record { registers = registers; bytes = last.bytes }) t
+              (rw shows.is_at ret)
+              (ap (λ f. f Sp) shows.register ∙ raised)
+              (ap (λ f. f X9) shows.register ∙ answer)
+              memory
+              (λ r a b c d e. ap (λ f. f r) shows.register ∙ keeps r a b c d e)))
+        cpu.registers (rw (← is_at) (shows_itself follows cpu))
+
+-- What `poll` does after its call: the answer goes to `x9`, and the time's bytes are dropped.
+abbrev pub PollAfter : Fragment
+PollAfter = Is (Mov X9 X0) ▹ AddNumber Sp Sp (pos 16) ▹ Is Ret
+
+mod _ {chip : Chip64} (follows : Follows64 chip) {abi : Abi chip} (host : Host (processor_of chip abi))
+    (has_bytes : (address n : ℕ) → host.image.bytes address ≡ some n → n < 256) where
+  pub poll_finishes : (whole : Transfer) (at : Placement) (has_code : HasCode host.image at.image)
+      {from to : ℕ} (code : PollAfter at from to) (cpu : Cpu chip.Registers)
+      → chip.program_counter cpu.registers ≡ from
+      → {stack : ℕ}
+      → chip.register cpu.registers Sp ≡ stack
+      → stack + 16 ≤ 2 ^ 48
+      → AreBytes cpu.bytes
+      → (Then : Cpu chip.Registers → Type 0)
+      → ((last : Cpu chip.Registers)
+          → (t : ℕ) → Is Ret at (chip.program_counter last.registers) t
+          → chip.register last.registers Sp ≡ stack + 16
+          → chip.register last.registers X9 ≡ chip.register cpu.registers X0
+          → ((a : ℕ) → last.bytes a ≡ cpu.bytes a)
+          → ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → chip.register last.registers r ≡ chip.register cpu.registers r)
+          → Then last)
+      → Finishes host (finishing_rights host whole) Then cpu
+  poll_finishes whole at has_code {from} code cpu is_at {stack} sp low are_bytes Then finish =
+      let writes = kernel_writes (transfers whole) in
+      let task : Task = record {
+        site = record { image = host.image; at = at; has_code = has_code };
+        readable = writes;
+        writable = writes;
+        Then = λ pc last.
+          (t : ℕ) × Is Ret at pc t × (last.register Sp ≡ stack + 16)
+          × (last.register X9 ≡ chip.register cpu.registers X0)
+          × ((a : ℕ) → last.bytes a ≡ cpu.bytes a)
+          × ((r : Register)
+                → eqb (register_number r) (register_number X9) ≡ false
+                → eqb (register_number r) (register_number Sp) ≡ false
+                → last.register r ≡ chip.register cpu.registers r);
+      } in
+      let s = core_of chip cpu in
+      let raised : (s.register Sp + 16) % 2 ^ 64 ≡ stack + 16 =
+        ap (λ b. (b + 16) % 2 ^ 64) sp ∙ (omega only (low)) in
+      let routine : Performs task PollAfter s =
+        plainly
+        ◁ operates_on tt
+        ◁ record {
+          from = λ {from = f} {to = t} ret.
+            stops (t, ret, raised, refl, λ _. refl, λ r nine pointer. grind_qf only (nine, pointer));
+        } in
+      before_run follows host.image has_bytes writes writes
+        (λ a. writes a || is_some (code_bytes host.image a)) writes
+        (λ a is. grind_qf only (is)) (λ a is. is)
+        (Finishes host (finishing_rights host whole) Then)
+        (λ _ may steps. Finishes.finishes_next may steps)
+        (routine.from code) are_bytes
+        (λ _ last (t, ret, raised, answer, memory, keeps) _ registers shows.
+          Finishes.has_finished
+            (finish (record { registers = registers; bytes = last.bytes }) t
+              (rw shows.is_at ret)
+              (ap (λ f. f Sp) shows.register ∙ raised)
+              (ap (λ f. f X9) shows.register ∙ answer)
+              memory
+              (λ r a b. ap (λ f. f r) shows.register ∙ keeps r a b)))
+        cpu.registers (rw (← is_at) (shows_itself follows cpu))

@@ -18,7 +18,8 @@ from RattleFunction.Frames use call_frame
 from RattleFunction.Operations use
     Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsShared, at_builtin,
     perform_atomic, perform_local, resumed, touched_after
-from RattleFunction.Processor use Access, Cpu, Processor, Rights, atomic, plain, updates, writes
+from RattleFunction.Processor use
+    Access, Cpu, Processor, Rights, Setting, atomic, plain, updates, writes
 from RattleFunction.Simulation use
     Executes, HoldsTables, InSync, IsValid, State, Synchronizes, TablesGrow, after_instruction,
     after_step, is_cache_word, plain_rights, the_cache, with_tables
@@ -36,7 +37,7 @@ from RattleMachine.Thread use Caller, Computation, Thread, at_node, new_thread
 from RattleMachine.World use World, plain_access, start_call
 from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, load_bytes, pointer_into
 from RattleMemory.Result use done, impossible
-from RattleThreads.Buffers use Holds
+from RattleThreads.Buffers use Holds, IsWithin, Log, lets_read, written_by
 from RattleThreads.Build use
     ArePages, Build, IsRegionSize, IsSlotValue, Region, kept_at, locals_in, pages_under, region_in,
     setting_of, slot_at, slot_value, source_in
@@ -51,7 +52,7 @@ from RattleThreads.Stubs use Loads, loads_of, transfer_of, with_built, with_foun
 from RattleTrees.Node use ret
 from native.Bool use eqb
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -204,6 +205,54 @@ mod _ {processor : Processor} (build : Build processor) (id : ThreadId) (region 
           with_registers build
             (after_step processor (setting_of build region) later thread later.memory) registers)
 
+-- What an instruction's actions so far have written lies here.
+abbrev pub WritesWithin : Log → (area : ℕ → Bool) → Type 0
+WritesWithin [] _ = Unit
+WritesWithin (latest ∷ earlier) area = IsWithin (written_by latest) area × WritesWithin earlier area
+
+-- MIR's next step makes this request.
+pub record AtRequest {processor : Processor} (build : Build processor) (thread : Thread)
+    (memory : Memory) : Type 0 where
+  pub name : String
+  pub operands : List Value
+  pub next : ℤ → Computation
+  pub callers : List Caller
+  pub row : SystemCall
+  pub footprint : Footprint
+  pub is_at : thread ≡ at_builtin (system_call name operands) next callers
+  pub is_row : build.source.program.system_calls name ≡ some row
+  pub has_footprint : HasFootprint memory row operands footprint
+  pub is_shared : AreShared memory footprint.sent
+
+abbrev pub sent_at :
+    {processor : Processor} {build : Build processor} {thread : Thread} {memory : Memory}
+    → AtRequest build thread memory
+    → List Range
+sent_at it = (transfer_of it.name it.footprint).sent
+
+-- MIR could make this call now, so the bytes that it sends are in memory that MIR can reach.
+abbrev pub FindsSent :
+    {processor : Processor} (build : Build processor) → Setting → State processor → Type 0
+FindsSent {processor} build setting now =
+    (it : AtRequest build now.thread now.memory)
+    → InSync processor setting now
+    → (address : ℕ)
+    → in_ranges (sent_at it) address ≡ true
+    → (is_private setting now.memory address ≡ false) × (address < 2 ^ 48)
+
+-- What a routine's instruction may use before that request. MIR could make it now, so nothing races
+-- with what the call sends.
+abbrev pub peek_rights :
+    {processor : Processor} (build : Build processor) (region : Region) (now : State processor)
+    → AtRequest build now.thread now.memory
+    → Rights
+peek_rights {processor} build region now it =
+    plain
+      (λ address.
+        lets_read (plain_rights processor (setting_of build region) now) address
+        || in_ranges (sent_at it) address)
+      (is_private (setting_of build region) now.memory)
+
 mod _ {processor : Processor} (build : Build processor) (id : ThreadId) (region : Region)
     (sequel : Sequel build) (spare : Spare) (now : State processor) where
   abbrev pub GoesOnAs : (result : ℤ) (new_spare : Spare) → Computation → List Caller → Type 0
@@ -223,7 +272,7 @@ mod _ {processor : Processor} (build : Build processor) (id : ThreadId) (region 
         → AreShared now.memory footprint.filled
         → row.exits ≡ false
         → MayLend (setting_of build region) now.memory lent
-        → MayShow (setting_of build region) now.memory lent built
+        → MayShow (setting_of build region) now.memory built
         → ((bytes : ℕ → ℕ) (result : ℤ)
             → SameBeside lent now.cpu.bytes bytes
             → fits i64 result ≡ true
@@ -234,6 +283,10 @@ mod _ {processor : Processor} (build : Build processor) (id : ThreadId) (region 
         → (find : (ℕ → ℕ) → Option Transfer)
         → build.host.kernel.service_at now.cpu.registers ≡ some (finds_transfer find)
         → (row.accepts (sent_from now.cpu.bytes (transfer_of name footprint)) ≡ true
+            → ((address : ℕ)
+                → in_ranges (transfer_of name footprint).sent address ≡ true
+                → (is_private (setting_of build region) now.memory address ≡ false)
+                  × (now.cpu.bytes address < 256))
             → IsFound find now.cpu.bytes
                 (transfer_with built (loads_of row operands found.0) lent name footprint))
         → MayTransfer (transfer_with built (loads_of row operands found.0) lent name footprint)
@@ -418,6 +471,18 @@ mod _ {processor : Processor} (build : Build processor) (id : ThreadId) (region 
           now
           (λ cpu.
             sequel.AfterCode spare (after_instruction processor (setting_of build region) now cpu))
+        → CodeMove
+    peeks :
+        (it : AtRequest build now.thread now.memory)
+        → InSync processor (setting_of build region) now
+        → processor.MayRun build.host.image (peek_rights build region now it) now.cpu
+        → ((cpu : Cpu processor.Registers)
+            → processor.Step build.host.image (peek_rights build region now it) now.cpu cpu
+            → ((address : ℕ)
+                → is_private (setting_of build region) now.memory address ≡ false
+                → cpu.bytes address ≡ now.cpu.bytes address)
+            → sequel.AfterCode spare
+                (after_instruction processor (setting_of build region) now cpu))
         → CodeMove
     on_cache :
         (access : Access) (callee : Callee) (depth : ℕ)
@@ -648,6 +713,7 @@ pub record Protocol {processor : Processor} (build : Build processor) : Type 1 w
       (id : ThreadId) (region : Region) (code mir : Rank) (spare : Spare) (now : State processor)
       → Obeys id region code mir spare now
       → IsValid processor (setting_of build region) now
+      → FindsSent build (setting_of build region) now
       → let sequel : Sequel build = record {
         AfterCode = λ kept after. (a b : Rank) × Less a code × Obeys id region a b kept after;
         AfterMir = λ kept after. (a b : Rank) × Less b mir × Obeys id region a b kept after;

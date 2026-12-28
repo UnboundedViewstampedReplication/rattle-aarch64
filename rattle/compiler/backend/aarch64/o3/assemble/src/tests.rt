@@ -16,7 +16,7 @@ use image::Image;
 use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
 use refusal::Outcome;
 use x64::{
-    LaneOp, Whole,
+    LaneOp, Mix, Whole,
     AluOp as XAlu, Coding, Cond, FloatOp as XFloat, Imm, Inst, Mem, Op, R15, RAX, RCX, RDX, RDI, RSP,
     Rel, Rm, SyncOp, WideOp, Xm,
 };
@@ -136,7 +136,7 @@ fn a_set_after_a_meet_leaves_the_sign_lost() {
 // ---- jumps, calls and returns
 
 #[test]
-fn a_jump_that_no_way_reaches_is_nothing_and_leaves_its_label_the_flags() {
+fn a_jump_that_no_way_reaches_is_still_a_branch_and_leaves_its_label_the_flags() {
     let items = [
         op(Op::Alu { op: XAlu::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
         jmp(0),
@@ -149,7 +149,8 @@ fn a_jump_that_no_way_reaches_is_nothing_and_leaves_its_label_the_flags() {
         ret(),
     ];
     let got = assembled(&items, 3).expect("assembled");
-    assert!(got.sizes[3] == 0);
+    // `relocate` may wait for a jump's word, so it is written all the same.
+    assert!(got.sizes[3] == 1);
 }
 
 #[test]
@@ -421,6 +422,16 @@ fn the_sign_is_refused_where_a_shift_meets_a_compare_or_an_addition() {
     assert!(!is_refused(&[shift, jcc(Cond::S, 0), here(0), ret()], 1));
 }
 
+/// x86-64 leaves `SF` undefined after these two, and no state of the flags holds `ZF` alone.
+#[test]
+fn a_test_after_lzcnt_or_tzcnt_is_refused_and_after_popcnt_is_not() {
+    let count = |by| op(Op::Bits { op: by, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let items = |by| [count(by), jcc(Cond::E, 0), here(0), ret()];
+    assert!(is_refused(&items(x64::BitsOp::Lzcnt), 1));
+    assert!(is_refused(&items(x64::BitsOp::Tzcnt), 1));
+    assert!(!is_refused(&items(x64::BitsOp::Popcnt), 1));
+}
+
 #[test]
 fn the_sign_is_read_after_an_increment_and_refused_where_a_compare_meets_an_addition() {
     for o in [x64::UnaryOp::Inc, x64::UnaryOp::Dec] {
@@ -586,7 +597,7 @@ fn float_loads_and_stores_of_each_precision() {
 }
 
 #[test]
-fn a_float_operation_with_memory_loads_it_into_v16_first() {
+fn a_float_operation_with_memory_loads_it_first() {
     let item = op(Op::FloatArith {
         op: XFloat::Add,
         f: Float::F64,
@@ -595,8 +606,9 @@ fn a_float_operation_with_memory_loads_it_into_v16_first() {
         src: Xm::Mem { mem: base(RDI, 8) },
     });
     let got = assembled(&[item], 0).expect("assembled");
-    assert!(got.list.len() == 2);
-    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V16, a64_assembler::Address { base: R::X0, offset: 8 })));
+    let at = a64_assembler::Address { base: a64_assembler::Register::X0, offset: 8 };
+    assert!(got.sizes[0] == 2);
+    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V16, at)));
     assert!(got.list[1] == word(A::Float(FloatOp::FAdd, Precision::Double, Fp::V0, Fp::V0, Fp::V16)));
 }
 
@@ -715,18 +727,25 @@ fn a_load_acquires_and_the_others_exchange_add_and_compare_with_both() {
 }
 
 #[test]
-fn a_shared_word_at_an_offset_or_an_index_is_addressed_through_x17() {
+fn a_shared_word_at_an_offset_is_addressed_through_x17() {
     let offset = inst(Inst::Sync { op: SyncOp::Load, w: Width::W64, mem: base(RDI, 24), reg: RAX });
-    let indexed = inst(Inst::Sync {
-        op: SyncOp::Swap,
-        w: Width::W64,
-        mem: Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 },
-        reg: RAX,
-    });
-    let got = assembled(&[offset, indexed], 0).expect("assembled");
+    let got = assembled(&[offset], 0).expect("assembled");
     assert!(got.list[0] == word(A::AluImm(AluOp::Add, R::X17, R::X0, 24, false)));
     assert!(got.list[1] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::X17, offset: 0 })));
-    assert!(got.list[2] == word(A::AluShifted(AluOp::Add, R::X17, R::X0, R::X3, 3)));
+}
+
+/// Items that have no virtual line are not written, so that their function goes to the baseline generator.
+#[test]
+fn an_item_with_no_virtual_line_is_refused() {
+    let at = || Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 };
+    let swap = inst(Inst::Sync { op: SyncOp::Swap, w: Width::W64, mem: at(), reg: RAX });
+    assert!(is_refused(&[swap, ret()], 0));
+    let cmp = op(Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let set = op(Op::Set { cond: Cond::E, dst: Rm::Mem { mem: base(RDI, 0) } });
+    assert!(is_refused(&[cmp, set, ret()], 0));
+    let add = op(Op::Alu { op: x64::AluOp::Add, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let adc = op(Op::Alu { op: x64::AluOp::Adc, w: Width::W8, dst: RDX, src: Rm::Reg { reg: RCX } });
+    assert!(is_refused(&[add, adc, ret()], 0));
 }
 
 #[test]
@@ -1639,7 +1658,7 @@ fn said(name: &str, op: &Op, wanted: bool, row: &a64_assembler::Assembler) -> u3
 
 #[test]
 fn the_walk_writes_the_words_of_each_row() {
-    use assembler::{Address, AluOp as A2, BitsOp as VBits, Condition as VC, Instruction as V, Register as G, ShiftOp as VS, Source, Xmm, lower_instruction};
+    use assembler::{Address, AluOp as A2, BitsOp as VBits, Condition as VC, Instruction as V, LaneWidth, Register as G, ShiftOp as VS, Source, Xmm, lower_instruction};
     use a64_assembler::{Precision, Width as B};
     use machine::Vreg;
     use x64::{BitsOp, Narrow, ShiftOp, WideOp};
@@ -1717,13 +1736,96 @@ fn the_walk_writes_the_words_of_each_row() {
     row!("vecstore", Op::VecStore { dst: mem, src: x1 }, true, V::StoreVector(at(), Xmm::Xmm1));
     row!("fromxmm32", Op::FromXmm { s: s32, dst: RAX, src: x1 }, true, V::FromXmm(Precision::Single, G::Rax, Xmm::Xmm1));
     row!("fromxmm64", Op::FromXmm { s: s64, dst: RAX, src: x1 }, true, V::FromXmm(Precision::Double, G::Rax, Xmm::Xmm1));
+    for (w, lanes) in [(Width::W8, LaneWidth::Lanes8), (Width::W16, LaneWidth::Lanes16), (Width::W32, LaneWidth::Lanes32), (Width::W64, LaneWidth::Lanes64)] {
+        let spread = Op::Vector { by: x64::Whole::Spread { w }, dst: x1, first: x1, src: x64::Xm::Xmm { xmm: x2 } };
+        row!("spread", spread, true, V::VectorRepeat(lanes, Xmm::Xmm1, Xmm::Xmm2));
+    }
+    for (w, lanes) in [(Width::W8, assembler::LaneWidth::Lanes8), (Width::W32, assembler::LaneWidth::Lanes32), (Width::W64, assembler::LaneWidth::Lanes64)] {
+        row!("signs", Op::Signs { w, dst: RAX, src: x1 }, true, V::VectorSigns(lanes, G::Rax, Xmm::Xmm1));
+    }
+    row!("order", Op::Pshufd { dst: x1, src: x2, order: 27 }, true, V::VectorOrder(27, Xmm::Xmm1, Xmm::Xmm2));
+    for skip in [0, 1, 8, 15] {
+        let join = Op::Vector { by: x64::Whole::Align { skip }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("join", join, true, V::VectorJoin(skip, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    }
+    let distance = Op::Vector { by: x64::Whole::Packed { op: x64::PackedOp::Psadbw }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+    row!("distance", distance, true, V::VectorDistance(Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    for (w, lanes) in [
+        (Width::W8, LaneWidth::Lanes8),
+        (Width::W16, LaneWidth::Lanes16),
+        (Width::W32, LaneWidth::Lanes32),
+    ] {
+        let by = x64::Whole::Lanes { op: x64::LaneOp::Magnitude, w };
+        let magnitude = Op::Vector { by, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("magnitude", magnitude, true, V::VectorMagnitude(lanes, Xmm::Xmm1, Xmm::Xmm3));
+        let by = x64::Whole::Lanes { op: x64::LaneOp::Extend, w };
+        let extend = Op::Vector { by, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("extend", extend, true, V::VectorExtend(lanes, Xmm::Xmm1, Xmm::Xmm3));
+    }
+    let packs = [
+        (x64::PackedOp::Packsswb, true, false),
+        (x64::PackedOp::Packssdw, true, true),
+        (x64::PackedOp::Packuswb, false, false),
+        (x64::PackedOp::Packusdw, false, true),
+    ];
+    for (op, signed, words) in packs {
+        let pack = Op::Vector { by: x64::Whole::Packed { op }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("pack", pack, true, V::VectorPack(signed, words, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    }
     row!("toxmm", Op::ToXmm { s: s64, dst: x1, src: RCX }, true, V::ToXmm(Xmm::Xmm1, G::Rcx));
     row!("ucomis32", Op::Ucomis { f: Float::F32, a: x1, b: x64::Xm::Xmm { xmm: x2 } }, true, V::Ucomis(Precision::Single, Xmm::Xmm1, Xmm::Xmm2));
     row!("ucomis64", Op::Ucomis { f: Float::F64, a: x1, b: x64::Xm::Xmm { xmm: x2 } }, true, V::Ucomis(Precision::Double, Xmm::Xmm1, Xmm::Xmm2));
+    // A vector at an index: each scale, and a displacement of none, of a word below and of a far one.
+    for (scale, n) in [(Scale::X1, 0), (Scale::X2, 1), (Scale::X4, 2), (Scale::X8, 3)] {
+        for disp in [0, -16, 0x12340] {
+            let src = Mem::Indexed { base: RDI, index: RCX, scale, disp };
+            let at = assembler::Indexed { base: G::Rdi, index: G::Rcx, scale: n, offset: disp };
+            row!("vecload at index", Op::VecLoad { dst: x1, src }, true, V::LoadVectorIndexed(Xmm::Xmm1, at));
+            row!("vecstore at index", Op::VecStore { dst: src, src: x1 }, true, V::StoreVectorIndexed(at, Xmm::Xmm1));
+        }
+    }
+    // `test` of a word at an index, with a register and with a number.
+    let at_index = || Source::Indexed(assembler::Indexed { base: G::Rdi, index: G::Rcx, scale: 3, offset: 0 });
+    let indexed = Rm::Mem { mem: Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 } };
+    row!("test at index", Op::Test { w: Width::W64, a: indexed, b: RCX }, true, V::TestAt(B::Bits64, at_index(), reg()));
+    row!("test number at index", Op::TestImm { a: indexed, imm: Imm::I32 { bits: 0x100 } }, true, V::TestAt(B::Bits32, at_index(), Source::Imm(0x100)));
     assert!(differ == 0, "{differ} rows differ");
 }
 
 // ---- lanes
+
+#[test]
+fn a_vector_instruction_with_no_virtual_line_is_refused() {
+    let f = Float::F64;
+    let no_base = Mem::Scaled { index: RCX, scale: Scale::X8, disp: 8 };
+    let lanes = |lane| Whole::Lanes { op: lane, w: Width::W64 };
+    let second = Xm::Xmm { xmm: X1 };
+    let forms = [
+        Op::VecLoad { dst: X0, src: no_base },
+        Op::FloatLoad { f, dst: X0, src: no_base },
+        Op::FloatStore { f, dst: no_base, src: X0 },
+        Op::Prefetch { at: no_base },
+        Op::Vector { by: lanes(LaneOp::Mul), dst: X0, first: X8, src: second },
+        Op::Vector { by: lanes(LaneOp::MinSigned), dst: X0, first: X8, src: second },
+        Op::Vector { by: lanes(LaneOp::MaxUnsigned), dst: X0, first: X8, src: second },
+        Op::FromXmm { s: Size::S64, dst: RSP, src: X0 },
+    ];
+    for k in 0..forms.len() {
+        assert!(is_refused(&[op(forms[k]), ret()], 0), "form {k}");
+    }
+}
+
+#[test]
+fn a_vector_instruction_with_no_proof_row_is_refused() {
+    let src = Xm::Xmm { xmm: X1 };
+    let blend = |f| [op(Op::MixLanes { f, dst: X0, first: X8, src }), ret()];
+    assert!(!is_refused(&blend(Mix::Tops), 0));
+    assert!(is_refused(&blend(Mix::Singles), 0));
+    assert!(is_refused(&[op(Op::Signs { w: Width::W16, dst: RAX, src: X1 }), ret()], 0));
+    let join = |skip| [op(Op::Vector { by: Whole::Align { skip }, dst: X0, first: X8, src }), ret()];
+    assert!(!is_refused(&join(15), 0));
+    assert!(is_refused(&join(16), 0));
+}
 
 #[test]
 fn arithmetic_on_lanes_is_one_word() {
@@ -1885,4 +1987,64 @@ fn an_operation_on_float_lanes_keeps_x86s_operand_order() {
     let single = Precision::Single;
     let below = A::VectorFloats(FloatLanesOp::FloatsAbove, single, d, m, n);
     assert!(lanes(x64::FloatLaneOp::Lt).list == vec![word(below)]);
+    let v16 = Fp::V16;
+    for (kind, above, under) in [(x64::FloatLaneOp::Min, m, n), (x64::FloatLaneOp::Max, n, m)] {
+        let code = [
+            A::VectorFloats(FloatLanesOp::FloatsAbove, single, v16, above, under),
+            A::VectorSelect(v16, n, m),
+            A::MoveVector(d, v16),
+        ];
+        assert!(lanes(kind).list == code.into_iter().map(word).collect::<Vec<_>>());
+    }
+    let v17 = Fp::V17;
+    let unequal = [
+        A::VectorFloats(FloatLanesOp::FloatsEqual, single, v16, n, m),
+        A::VectorLanes(a64_assembler::LanesOp::LanesEqual, a64_assembler::Width::Bits8, v17, v17, v17),
+        A::VectorBits(a64_assembler::VectorOp::VectorXor, d, v16, v17),
+    ];
+    assert!(lanes(x64::FloatLaneOp::Ne).list == unequal.into_iter().map(word).collect::<Vec<_>>());
+}
+
+// Numbers that an instruction holds shifted by 12: the walk has a line for them too.
+#[test]
+fn a_compare_of_memory_with_a_shifted_number_has_a_line() {
+    use assembler::{Address, Instruction as V, Register as G, Source, lower_instruction};
+    use a64_assembler::Width as B;
+    for n in [4096, -4096, 0x10000, 0xFF_F000] {
+        for (imm, bits) in [(Imm::I64 { value: n }, B::Bits64), (Imm::I32 { bits: n.cast_unsigned() }, B::Bits32)] {
+            let it = Op::AluImm { op: XAlu::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm };
+            let lower = x64_lower::Lower::new();
+            let mut ours = a64_assembler::Assembler::new();
+            assert!(!crate::virt::write(&mut ours, &lower, &it, true));
+            assert!(crate::virt_memory::write(&mut ours, &lower, &it, true));
+            let mut line = a64_assembler::Assembler::new();
+            let at = Source::Mem(Address { base: G::Rcx, offset: 16 });
+            assert!(lower_instruction(&mut line, V::CompareAt(bits, at, Source::Imm(n))).is_ok());
+            match (ours.finish(), line.finish()) {
+                (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+                _ => panic!("finished"),
+            }
+        }
+    }
+}
+
+// Where nothing says that `rdx` is zero, an unsigned division is the long one, and a signed one is refused.
+#[test]
+fn a_division_of_both_halves_is_the_long_one() {
+    use assembler::{Instruction as V, Register as G, Source, lower_instruction};
+    use a64_assembler::Width as B;
+    for (s, bits) in [(Size::S64, B::Bits64), (Size::S32, B::Bits32)] {
+        let lower = x64_lower::Lower::new();
+        let it = Op::Wide { op: x64::WideOp::Div, s, src: Rm::Reg { reg: RCX } };
+        let mut ours = a64_assembler::Assembler::new();
+        assert!(crate::virt_memory::write(&mut ours, &lower, &it, false));
+        let mut line = a64_assembler::Assembler::new();
+        assert!(lower_instruction(&mut line, V::DivideLong(bits, Source::Reg(G::Rcx))).is_ok());
+        match (ours.finish(), line.finish()) {
+            (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+            _ => panic!("finished"),
+        }
+        let signed = Op::Wide { op: x64::WideOp::Idiv, s, src: Rm::Reg { reg: RCX } };
+        assert!(!crate::virt_memory::write(&mut ours, &lower, &signed, false));
+    }
 }

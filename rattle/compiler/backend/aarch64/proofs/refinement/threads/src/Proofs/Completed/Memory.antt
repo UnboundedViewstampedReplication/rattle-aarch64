@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a step of one thread leaves alone: what the kernel uses for another, and the code.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleFunction.Processor use Processor, Rights, atomic, plain, updates
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMachine.Proofs.Progress use by_option
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsPlain, Log, Patch, Permits, Store, after_action, after_move,
+    assigned, lets_write, loads, locks, moved_store, no_patch, patched, seen_by, stores, through,
+    written_by
+from RattleThreads.Kernel use Service, claims_stack, kernel_writes, remaps, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, MayRetire, Phase, Process, ProcessStep, Task, UserStep, acts, begins,
+    by_kernel, by_user, clobbers, clobbers_early, code_bytes, copies, copying, entered, executing,
+    flushes, flushes_early, grants_pages, grants_stack, in_kernel, moves_pages, removes_pages,
+    retires, stack_above, starts_discard, uses_stack
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Runs use
+    IsSound, MayWrite, is_being_filled, is_buffered, is_pinned, is_update, service_of
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Buffers
+
+pub through_at : (buffer : List Store) (a b : ℕ → ℕ) (address : ℕ)
+    → a address ≡ b address
+    → through buffer a address ≡ through buffer b address
+through_at [] _ _ _ same = same
+through_at (first ∷ rest) a b address same =
+    through_at rest (patched first.patch a) (patched first.patch b) address
+      λ i. patched first.patch (λ _. same i) address
+
+through_last : (buffer : List Store) (last : Store) (ram : ℕ → ℕ)
+    → through (buffer ++ [ last ]) ram ≡ patched last.patch (through buffer ram)
+through_last [] _ _ = refl
+through_last (first ∷ rest) last ram = through_last rest last (patched first.patch ram)
+
+abbrev pub covers : List Store → (address : ℕ) → Bool
+covers buffer address = any (λ (it : Store). is_some (it.patch address)) buffer
+
+pub through_uncovered : (buffer : List Store) (ram : ℕ → ℕ) (address : ℕ)
+    → covers buffer address ≡ false
+    → through buffer ram address ≡ ram address
+through_uncovered [] _ _ _ = refl
+through_uncovered (first ∷ rest) ram address apart =
+    through_uncovered rest (patched first.patch ram) address (grind_qf only apart)
+    ∙ grind_qf only apart
+
+covers_middle : (older : List Store) (it : Store) (newer : List Store) (address : ℕ)
+    → is_some (it.patch address) ≡ true
+    → covers (older ++ it ∷ newer) address ≡ true
+covers_middle [] _ _ _ is_in = rw is_in
+covers_middle (_ ∷ rest) it newer address is_in =
+    grind_qf only (covers_middle rest it newer address is_in)
+
+through_moved : (buffer : List Store) (old new : Range) (ram other : ℕ → ℕ) (address : ℕ)
+    → in_range old address ≡ false
+    → in_range new address ≡ false
+    → other address ≡ ram address
+    → through (map (moved_store old new) buffer) other address ≡ through buffer ram address
+through_moved [] _ _ _ _ _ _ _ same = same
+through_moved (first ∷ rest) old new ram other address not_old not_new same =
+    through_moved rest old new (patched first.patch ram)
+      (patched (moved_store old new first).patch other) address not_old not_new
+      (rw (not_old, not_new) λ i. patched first.patch (λ _. same i) address)
+
+-- The thread sees its own action at once.
+pub own_after : (memory : Buffered) (id : ThreadId) (action : Action)
+    → CanAct memory id action
+    → seen_by (after_action memory id action) id ≡ patched (written_by action) (seen_by memory id)
+own_after _ _ (loads _) _ = refl
+own_after memory id (stores it) _ =
+    ap (λ buffer. through buffer memory.ram)
+      (assigned_here memory.buffers id (memory.buffers id ++ [ it ]))
+    ∙ through_last (memory.buffers id) it memory.ram
+own_after memory id (locks _ new) can =
+    ap (λ it. through it (patched new memory.ram)) (can.is_drained tt)
+    ∙ ap (λ it. patched new (through it memory.ram)) (sym (can.is_drained tt))
+
+-- ## Rights
+
+plain_is_no_update : (rights : Rights) → IsPlain rights → is_update rights ≡ false
+plain_is_no_update (plain _ _) _ = refl
+plain_is_no_update (atomic _) never = absurd never
+
+pub permits_write : (rights : Rights) (action : Action) (address : ℕ)
+    → IsPlain rights
+    → Permits rights action
+    → is_some (written_by action address) ≡ true
+    → lets_write rights address ≡ true
+permits_write (plain _ _) _ address _ permits does = permits.1 address does
+permits_write (atomic _) _ _ never _ _ = absurd never
+
+permits_update : (rights : Rights) (old new : Patch) (address : ℕ)
+    → Permits rights (locks old new)
+    → is_some (new address) ≡ true
+    → lets_write rights address ≡ true
+permits_update (plain _ _) _ _ address permits does = permits.1 address does
+permits_update (atomic (updates _)) _ _ address permits does = sym (permits.1 address) ∙ does
+permits_update (atomic _) _ _ _ never _ = absurd never
+
+-- What reaches memory at once.
+abbrev writes_ram : Action → Patch
+writes_ram (locks _ new) = new
+writes_ram _ = no_patch
+
+-- ## One step
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor) (mover : ThreadId)
+    (address : ℕ) where
+  -- The byte isn't the thread's to change.
+  pub record IsKept : Type 0 where
+    pub is_there : host.is_loaded address || now.mapped address ≡ true
+    pub no_write : ¬ MayWrite host now mover address
+    pub no_update : (start registers : processor.Registers) (log : Log) (old new : Patch)
+        → now.tasks mover ≡ executing start log
+        → CanAct now.memory mover (locks old new)
+        → MayRetire host (now.stable mover) start log (locks old new) registers
+        → (n : ℕ) → new address ≡ some n
+        → now.memory.ram address ≡ n
+    pub not_moved : (registers : processor.Registers) (part : Range) (size : ℕ)
+        → now.tasks mover ≡ in_kernel registers (remaps part size) entered
+        → in_range (whole_pages part) address ≡ false
+    pub not_claimed : (registers : processor.Registers) (probe : ℕ)
+        → now.tasks mover ≡ in_kernel registers (claims_stack probe) entered
+        → host.is_loaded address ≡ true
+
+  pub record Keeps (memory : Buffered) (mapped : ℕ → Bool) : Type 0 where
+    pub ram : memory.ram address ≡ now.memory.ram address
+    pub seen : (other : ThreadId)
+        → ¬ (other ≡ mover)
+        → seen_by memory other address ≡ seen_by now.memory other address
+    pub was_mapped : mapped address ≡ true → now.mapped address ≡ true
+
+  unchanged : Keeps now.memory now.mapped
+  unchanged = record { ram = refl; seen = λ _ _. refl; was_mapped = λ is. is }
+
+  action_keeps : (action : Action)
+      → ((n : ℕ) → writes_ram action address ≡ some n → now.memory.ram address ≡ n)
+      → Keeps (after_action now.memory mover action) now.mapped
+  action_keeps (loads _) _ = unchanged
+  action_keeps (stores it) _ = record {
+    ram = refl;
+    seen = λ other differs.
+        ap (λ buffer. through buffer now.memory.ram address)
+          (assigned_elsewhere now.memory.buffers mover (now.memory.buffers mover ++ [ it ]) other
+            differs);
+    was_mapped = λ is. is;
+  }
+  action_keeps (locks _ new) same =
+      let equal : patched new now.memory.ram address ≡ now.memory.ram address =
+        by_option (new address) (λ missing. rw missing) λ n found. rw found (sym (same n found)) in
+      record {
+        ram = equal;
+        seen = λ other _.
+            through_at (now.memory.buffers other) (patched new now.memory.ram) now.memory.ram
+              address equal;
+        was_mapped = λ is. is;
+      }
+
+  flush_keeps : (patch : Patch) (rest : List Store)
+      → patch address ≡ none
+      → Keeps
+          (record {
+            ram = patched patch now.memory.ram;
+            buffers = assigned now.memory.buffers mover rest;
+          })
+          now.mapped
+  flush_keeps patch rest missing =
+      let equal : patched patch now.memory.ram address ≡ now.memory.ram address = rw missing in
+      record {
+        ram = equal;
+        seen = λ other differs.
+            ap (λ buffer. through buffer (patched patch now.memory.ram) address)
+              (assigned_elsewhere now.memory.buffers mover rest other differs)
+            ∙ through_at (now.memory.buffers other) (patched patch now.memory.ram) now.memory.ram
+              address equal;
+        was_mapped = λ is. is;
+      }
+
+  mod _ (sound : IsSound host now mover) (kept : IsKept) where
+    not_buffered : (patch : Patch)
+        → (is_some (patch address) ≡ true → is_buffered now.memory mover address ≡ true)
+        → patch address ≡ none
+    not_buffered patch is_in =
+        by_option (patch address) (λ missing. missing)
+          λ _ found. absurd (kept.no_write (sound.buffer address (is_in (ap is_some found))))
+
+    user_keeps : {task : Task processor} {label : Label} {after : Process processor}
+        → UserStep host now mover task label after
+        → now.tasks mover ≡ task
+        → Keeps after.memory after.mapped
+    user_keeps (acts {start} {log} action can guard) is_task = action_keeps action λ n found.
+        let (rights, bytes, alone, _, writes, _, _) = sound.instruction start log is_task in
+        let (is_plain, permits) = guard rights bytes alone in
+        absurd (kept.no_write (
+            writes address
+              (permits_write rights action address is_plain permits (was_written action n found))
+              (plain_is_no_update rights is_plain)))
+      where
+        was_written : (action : Action) (n : ℕ)
+            → writes_ram action address ≡ some n
+            → is_some (written_by action address) ≡ true
+        was_written (locks _ _) _ found = ap is_some found
+        was_written (loads _) n never = absurd (none-ne-some n never)
+        was_written (stores _) n never = absurd (none-ne-some n never)
+    user_keeps (retires {start} {log} last registers can may) is_task =
+        action_keeps last (at_last last can may)
+      where
+        at_last : (last : Action)
+            → CanAct now.memory mover last
+            → MayRetire host (now.stable mover) start log last registers
+            → (n : ℕ) → writes_ram last address ≡ some n
+            → now.memory.ram address ≡ n
+        at_last (locks old new) can may n found =
+            kept.no_update start registers log old new is_task can may n found
+        at_last (loads _) _ _ n never = absurd (none-ne-some n never)
+        at_last (stores _) _ _ n never = absurd (none-ne-some n never)
+    user_keeps _ _ = unchanged
+
+    kernel_keeps :
+        {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → KernelStep host now mover registers service phase next after
+        → now.tasks mover ≡ in_kernel registers service phase
+        → Keeps after.memory after.mapped
+    kernel_keeps (grants_pages {size} start _ _ _ free) _ =
+        let outside : in_range (whole_pages (range start size)) address ≡ false =
+          by_test (in_range (whole_pages (range start size)) address)
+            (λ inside. grind_qf only (free address inside, kept.is_there)) λ is_not. is_not in
+        record {
+          ram = rw outside;
+          seen = λ other _. through_at (now.memory.buffers other) _ _ address (rw outside);
+          was_mapped = λ is. grind_qf only (outside, is);
+        }
+    kernel_keeps (removes_pages _ _) _ =
+        record { ram = refl; seen = λ _ _. refl; was_mapped = λ is. grind_qf only is }
+    kernel_keeps (starts_discard _) _ =
+        record { ram = refl; seen = λ _ _. refl; was_mapped = λ is. grind_qf only is }
+    kernel_keeps {registers} (moves_pages {part} {size} start _ _ _ free) is_task =
+        let not_old = kept.not_moved registers part size is_task in
+        let not_new : in_range (whole_pages (range start size)) address ≡ false =
+          by_test (in_range (whole_pages (range start size)) address)
+            (λ inside. grind_qf only (free address inside, kept.is_there, not_old))
+            λ is_not. is_not in
+        record {
+          ram = rw (not_old, not_new);
+          seen = λ other _.
+              through_moved (now.memory.buffers other) (whole_pages part)
+                (whole_pages (range start size)) now.memory.ram
+                (after_move (whole_pages part) (whole_pages (range start size)) 0 now.memory.ram)
+                address not_old not_new (rw (not_old, not_new));
+          was_mapped = λ is. grind_qf only (not_new, is);
+        }
+    kernel_keeps {registers} (grants_stack {probe} bytes free) is_task =
+        let outside : in_range (stack_above host probe) address ≡ false =
+          by_test (in_range (stack_above host probe) address)
+            (λ inside.
+              absurd (false≢true (
+                  sym (free address inside).0 ∙ kept.not_claimed registers probe is_task)))
+            λ is_not. is_not in
+        record {
+          ram = rw outside;
+          seen = λ other _. through_at (now.memory.buffers other) _ _ address (rw outside);
+          was_mapped = λ inside. absurd (false≢true (sym outside ∙ inside));
+        }
+    kernel_keeps (uses_stack piece _ _) _ =
+        action_keeps (stores piece) λ n never. absurd (none-ne-some n never)
+    kernel_keeps (clobbers piece _ _) _ =
+        action_keeps (stores piece) λ n never. absurd (none-ne-some n never)
+    kernel_keeps (clobbers_early piece _ _) _ =
+        action_keeps (stores piece) λ n never. absurd (none-ne-some n never)
+    kernel_keeps {registers} {service} (copies {wanted} {result} action _ _ within) is_task =
+        action_keeps action (at_copy action within)
+      where
+        at_copy : (action : Action)
+            → ((address : ℕ)
+                → is_some (written_by action address) ≡ true
+                → kernel_writes service address ≡ true)
+            → (n : ℕ) → writes_ram action address ≡ some n
+            → now.memory.ram address ≡ n
+        at_copy (locks _ _) within _ found = absurd (kept.no_write (
+              sound.fills address (
+                ap (λ it. is_being_filled it address) is_task
+                ∙ within address (ap is_some found))))
+        at_copy (loads _) _ n never = absurd (none-ne-some n never)
+        at_copy (stores _) _ n never = absurd (none-ne-some n never)
+    kernel_keeps _ _ = unchanged
+
+    pub step_keeps : {label : Label} {after : Process processor}
+        → ProcessStep host now mover label after
+        → Keeps after.memory after.mapped
+    step_keeps (by_user is_task step) = user_keeps step is_task
+    step_keeps (by_kernel is_task step) =
+        let it = kernel_keeps step is_task in
+        record { ram = it.ram; seen = it.seen; was_mapped = it.was_mapped }
+    step_keeps (flushes oldest rest is_buffer) =
+        flush_keeps oldest.patch rest (
+          not_buffered oldest.patch λ is_in.
+            ap (λ buffer. covers buffer address) is_buffer ∙ covers_middle [] oldest rest address is_in)
+    step_keeps (flushes_early older patch newer stays is_buffer _) =
+        flush_keeps patch
+          (older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer) (
+          not_buffered patch λ is_in.
+            ap (λ buffer. covers buffer address) is_buffer
+            ∙ covers_middle older (record { patch = patch; is_unordered = true }) newer address
+                is_in)
+
+-- ## Which bytes these are
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor) (mover : ThreadId)
+    (sound : (id : ThreadId) → IsSound host now id) (address : ℕ) where
+  pub pinned_is_kept : (id : ThreadId)
+      → ¬ (id ≡ mover)
+      → is_pinned (now.tasks id) address ≡ true
+      → IsKept host now mover address
+  pinned_is_kept id differs pinned = record {
+    is_there = ((sound id).pins address pinned).is_mapped;
+    no_write = λ may. differs (may.no_race id pinned);
+    no_update = λ start registers log old new is_task can may n found.
+        elim ((sound mover).update start registers log old new is_task can may id address
+          (rw (found, pinned))) [
+          | inl same ↦ absurd (differs same)
+          | inr holds ↦ holds address n found
+        ];
+    not_moved = λ registers part size is_task.
+        by_test (in_range (whole_pages part) address)
+          (λ inside.
+            absurd (differs (
+                ((sound mover).remapping registers part size is_task).no_race address inside id
+                  pinned)))
+          λ is_not. is_not;
+    not_claimed = λ registers probe is_task.
+        elim ((sound mover).claims_alone probe id (ap service_of is_task)) [
+          | inl same ↦ absurd (differs same)
+          | inr gone ↦
+              absurd (false≢true (ap (λ it. is_pinned it address) (sym gone) ∙ pinned))
+        ];
+  }
+
+  -- Code is loaded, not writable, and in no pages that the thread has mapped.
+  pub code_is_kept :
+      (host.is_loaded address ≡ true) × (host.is_loaded_writable address ≡ false)
+      → (now.mapped address ≡ true → host.is_loaded address ≡ false)
+      → ((start : processor.Registers) (log : Log)
+          → now.tasks mover ≡ executing start log
+          → now.stable mover address ≡ true
+          → host.is_loaded address ≡ false)
+      → IsKept host now mover address
+  code_is_kept (is_loaded, is_fixed) apart still = record {
+    is_there = rw is_loaded;
+    no_write = λ may.
+        false≢true (sym (apart (grind_qf only (may.is_mapped, is_fixed))) ∙ is_loaded);
+    no_update = λ start registers log old new is_task can may n found.
+        let (rights, bytes, alone, _, _, _, _) = (sound mover).instruction start log is_task in
+        let writes =
+          alone.can_write address
+            (permits_update rights old new address (may rights bytes alone).0 (ap is_some found)) in
+        absurd (false≢true (
+            sym (still start log is_task (grind_qf only (writes, is_fixed))) ∙ is_loaded));
+    not_moved = λ registers part size is_task.
+        by_test (in_range (whole_pages part) address)
+          (λ inside.
+            absurd (false≢true (
+                sym (apart (
+                    grind_qf only (
+                      ((sound mover).remapping registers part size is_task).is_mapped address
+                        inside)))
+                ∙ is_loaded)))
+          λ is_not. is_not;
+    not_claimed = λ _ _ _. is_loaded;
+  }

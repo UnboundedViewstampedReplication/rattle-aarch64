@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Several steps that one thread takes in a row, seen as one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Snapshot
+use RattleBehavior.Behavior as Behavior
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Source
+from RattleLanguage.Options use any
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State, halted, running
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Machine use Host, Label, Process, ProcessStep
+from RattleThreads.Proofs.Endless.Dues use by_assigned, old_or_last
+from RattleThreads.Proofs.Endless.Ghost use running_history
+from RattleThreads.Proofs.Endless.Growth use HasHistory, step_grows
+from RattleThreads.Proofs.Foresight use
+    Foresees, Foresight, Retags, Tag, Tags, adds_tag, drops_tag, keeps_tags
+from RattleThreads.Proofs.Forward use
+    Forward, IsAccessible, IsRecent, IsRecentFrom, Stretch, accessible, history_length, is_replied,
+    loosened, no_stretch, starts_with
+from RattleThreads.Proofs.Steps.Mir use Leads, leads_then
+from RattleThreads.Proofs.Steps.Moves use assigned_here
+from RattleThreads.Runs use is_advance_of
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Falling more than once
+
+mod _ {A : Type 0} (Less : A → A → Type 0) where
+  pub data Below (low : A) : A → Type 0 where
+    falls_once : {high : A} → Less low high → Below low high
+    falls_more : {middle high : A} → Below low middle → Less middle high → Below low high
+
+  pub below_then : {low middle high : A} → Below low middle → Below middle high → Below low high
+  below_then first (falls_once less) = falls_more first less
+  below_then first (falls_more rest less) = falls_more (below_then first rest) less
+
+  lower_is_accessible : {high : A} → IsAccessible Less high
+      → (low : A) → Below low high
+      → IsAccessible Below low
+  lower_is_accessible (accessible lower) low (falls_once less) =
+      accessible (lower_is_accessible (lower low less))
+  lower_is_accessible (accessible lower) low (falls_more {middle} rest less) =
+      lower_is_accessible (lower middle less) low rest
+
+  pub below_is_accessible : {it : A} → IsAccessible Less it → IsAccessible Below it
+  below_is_accessible it = accessible (lower_is_accessible it)
+
+-- ## The stretches of MIR
+
+stretch_grows :
+    {source : Source} {MayMiss : Message → Type 0} {first last : State} {used at_end : Usage}
+    {movers : List ThreadId} (n : ℕ)
+    → Stretch source MayMiss first used movers last at_end
+    → HasHistory n first
+    → HasHistory n last
+stretch_grows _ no_stretch long = long
+stretch_grows n (starts_with step _ rest) long = stretch_grows n rest (step_grows n step long)
+
+has_own_history : (state : State) → HasHistory (history_length state) state
+has_own_history (running _ world) = omega
+has_own_history (halted _ _) = tt
+
+-- A store that is still buffered after a step was there before, or the step has made it.
+recent_before : {old : Tags} {id : ThreadId} {stamp before after : ℕ} {new : Tags} (write : Message)
+    → Retags old id stamp before after new
+    → IsRecent new write
+    → IsRecentFrom old stamp write
+recent_before _ (keeps_tags _) recent = inl recent
+recent_before {old} {id} {stamp} write (adds_tag _ due _) (other, i, tag, found, is_newer) =
+    let last : Tag = record { due = due; stamp = stamp } in
+    by_assigned
+      (λ (it : ThreadId) (own : List Tag).
+        get_elem? own i ≡ some tag → IsRecentFrom old stamp write)
+      old id (old id ++ [ last ])
+      (λ is_there. elim (old_or_last (old id) last i tag is_there) [
+        | inl earlier ↦ inl (id, i, tag, earlier, is_newer)
+        | inr (_, same) ↦
+            inr (subst (λ (it : Tag). it.stamp ≤ write.access) (sym same) is_newer)
+      ])
+      (λ it _ is_there. inl (it, i, tag, is_there, is_newer)) other found
+recent_before {old} {id} {stamp} write (drops_tag _ _ rest is_own _)
+      (other, i, tag, found, is_newer) =
+    by_assigned
+      (λ (it : ThreadId) (own : List Tag).
+        get_elem? own i ≡ some tag → IsRecentFrom old stamp write)
+      old id rest
+      (λ is_there.
+        inl (id, suc i, tag, ap (λ (it : List Tag). get_elem? it (suc i)) is_own ∙ is_there,
+          is_newer))
+      (λ it _ is_there. inl (it, i, tag, is_there, is_newer)) other found
+
+twice_assigned : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (first second : A)
+    → assigned (assigned table id first) id second ≡ assigned table id second
+twice_assigned table id first second = fun_ext λ other.
+    elim (eqb other id)
+      as (λ test. cond test second (cond test first (table other)) ≡ cond test second (table other)) [
+        | true ↦ refl
+        | false ↦ refl
+      ]
+
+mod _ {processor : Processor} {host : Host processor} {source : Source} {first : Process processor}
+    (inner : Forward host source first) (id : ThreadId) where
+  abbrev pub Falls : (new old : inner.Measure) → Type 0
+  Falls = Below inner.Less
+
+  -- What MIR does for some steps of the thread. If nothing happens for it, then `MayWait` holds.
+  pub record Matched (tags : Tags) (state : State) (used : Usage)
+      (measures : ThreadId → inner.Measure) (MayWait : Type 0) (after : Process processor)
+      (new : Foresight) : Type 0 where
+    pub last : State
+    pub at_end : Usage
+    pub movers : List ThreadId
+    pub measure : inner.Measure
+    pub stretch :
+        Stretch source (IsRecentFrom tags (history_length state)) state used movers last at_end
+    pub related : inner.Related after new last at_end (assigned measures id measure)
+    pub gets_on :
+        (any (eqb id) movers ≡ true)
+        ⊎ ((is_replied (after.tasks id) ≡ false)
+            × ((may_hang : HangingCalls) → is_runnable (in_calls may_hang) last id ≡ false))
+        ⊎ Falls measure (measures id)
+        ⊎ ((measure ≡ measures id) × MayWait)
+
+  pub one_step :
+      (now after : Process processor) (old new : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → inner.Measure) (label : Label)
+      → inner.Related now old state used measures
+      → now.ended ≡ none
+      → ProcessStep host now id label after
+      → Foresees id (history_length state) now after old new
+      → Matched old.tags state used measures (is_advance_of id label ≡ false) after new
+  one_step now after old new state used measures label related is_alive step foresees =
+      let (last, at_end, movers, measure, stretch, still, progress) =
+        inner.follows now after old new state used measures id label related is_alive step
+          foresees in
+      record {
+        last = last;
+        at_end = at_end;
+        movers = movers;
+        measure = measure;
+        stretch = stretch;
+        related = still;
+        gets_on = elim progress [
+          | inl moves ↦ inl moves
+          | inr (inl rests) ↦ inr (inl rests)
+          | inr (inr (inl less)) ↦ inr (inr (inl (falls_once less)))
+          | inr (inr (inr waits)) ↦ inr (inr (inr waits))
+        ];
+      }
+
+  -- MIR's history is no shorter in a later state that still runs.
+  history_grows :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → inner.Measure) (n : ℕ)
+      → inner.Related now foresight state used measures
+      → now.ended ≡ none
+      → HasHistory n state
+      → n ≤ history_length state
+  history_grows now foresight state used measures n related is_alive long =
+      let seen : Snapshot = record { status = Behavior.running; trace = now.trace; ledger = now.ledger } in
+      let shown =
+        inner.looks_alike now foresight state used measures related seen
+          (record {
+            status = is_alive;
+            trace = refl;
+            asked = λ _. omega;
+            refused_maps = λ _. omega;
+            refused_threads = omega;
+          }) in
+      running_history n shown.0 tt long
+
+  mod _ {MayWait : Type 0} {tags : Tags} {state : State} {used : Usage}
+      {measures : ThreadId → inner.Measure} {now after : Process processor}
+      {middle new : Foresight} {before after_it : ℕ} where
+    pub then_matched :
+        Retags tags id (history_length state) before after_it middle.tags
+        → now.ended ≡ none
+        → is_replied (now.tasks id) ≡ true
+        → (one : Matched tags state used measures MayWait now middle)
+        → Matched middle.tags one.last one.at_end (assigned measures id one.measure) Unit after new
+        → Matched tags state used measures MayWait after new
+    then_matched retags is_alive replied one two =
+        let n = history_length state in
+        let grown =
+          history_grows now middle one.last one.at_end (assigned measures id one.measure) n
+            one.related is_alive (stretch_grows n one.stretch (has_own_history state)) in
+        let later =
+          loosened
+            (λ write recent. elim recent [
+              | inl is_there ↦ recent_before write retags is_there
+              | inr is_newer ↦ inr (omega (grown, is_newer))
+            ])
+            two.stretch in
+        let (movers, stretch, moves) =
+          leads_then source (IsRecentFrom tags n) id (any (eqb id) one.movers)
+            (any (eqb id) two.movers) (one.movers, one.stretch, λ does. does)
+            (two.movers, later, λ does. does) in
+        let is_first : assigned measures id one.measure id ≡ one.measure =
+          assigned_here measures id one.measure in
+        record {
+          last = two.last;
+          at_end = two.at_end;
+          movers = movers;
+          measure = two.measure;
+          stretch = stretch;
+          related =
+              subst (inner.Related after new two.last two.at_end)
+                (twice_assigned measures id one.measure two.measure) two.related;
+          gets_on = elim two.gets_on [
+            | inl does ↦ inl (moves (grind_qf only does))
+            | inr (inl rests) ↦ inr (inl rests)
+            | inr (inr (inl falls)) ↦
+                let lower : Falls two.measure one.measure =
+                  subst (Falls two.measure) is_first falls in
+                elim one.gets_on [
+                  | inl did ↦ inl (moves (grind_qf only did))
+                  | inr (inl (is_calm, _)) ↦ absurd (false≢true (sym is_calm ∙ replied))
+                  | inr (inr (inl fell)) ↦ inr (inr (inl (below_then inner.Less lower fell)))
+                  | inr (inr (inr (same, _))) ↦
+                      inr (inr (inl (subst (Falls two.measure) same lower)))
+                ]
+            | inr (inr (inr (stays, _))) ↦
+                let equal : one.measure ≡ two.measure = sym (stays ∙ is_first) in
+                elim one.gets_on [
+                  | inl did ↦ inl (moves (grind_qf only did))
+                  | inr (inl (is_calm, _)) ↦ absurd (false≢true (sym is_calm ∙ replied))
+                  | inr (inr (inl fell)) ↦
+                      inr (inr (inl (subst (λ it. Falls it (measures id)) equal fell)))
+                  | inr (inr (inr (same, may_wait))) ↦ inr (inr (inr (sym equal ∙ same, may_wait)))
+                ]
+          ];
+        }

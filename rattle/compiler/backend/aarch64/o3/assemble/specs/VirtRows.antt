@@ -8,7 +8,7 @@ from Rattle.assembler.specs.Instructions use
     Address, AluOp, And, Bits16, Bits32, Bits64, Bits8, Cmp, CompareMemory, Instruction, Reg as Operand, Register, Source
 from Rattle.assembler.types use instruction-Indexed as IndexedAddress
 from Rattle.assembler.specs.Lowering use is_rsp
-from std.Bool use false
+from std.Bool use false, true
 from Rattle.assembler.specs.Machine use effective, indexed_effective, immediate_word, register_number
 from Rattle.o3_bytes.specs.Behaves use Matches, Setter
 from Rattle.o3_bytes.specs.Rows.Accesses use StandsFor
@@ -26,11 +26,16 @@ use Rattle.x64.specs.State as S
 use Rattle.x64.types as X
 from RattleIntegers.Integer use ℤ
 from RattleLemmas.Widths use of_ℤ, w64
-from Rattle.x64_assemble.specs.VirtGives use GivesOp, sets_flags
-from Rattle.x64_assemble.specs.Walk use Exact
+from Rattle.x64_assemble.specs.VirtGives use GivesOp, keeps, sets_flags, unread_line
+from Rattle.x64_assemble.specs.Walk use Exact, shift_after
 from Rattle.o3_bytes.specs.Behaves use Upper
 use Rattle.x64_lower.types as L
-from std.Bool use Bool
+from std.Bool use Bool, cond
+from Prim.Native.Nat use suc
+from native.Bool use eqb
+from Rattle.assembler.specs.Instructions use Test
+from Rattle.assembler.specs.Lemmas.Running use register_number-injective
+from Rattle.x64_assemble.specs.Virt use size_width
 from std.List use List, [], ◌∷◌
 from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -139,46 +144,83 @@ compares_memory op w mem right a stands flags wanted upper s value is_right is_v
 
 -- ## Shifts by a number
 
--- The row of a shift or a rotation by a number.
-abbrev pub ShiftRow : X.ShiftOp → Size → Reg → ℕ → List Instruction → Type 0
-ShiftRow op s dst count code = HasRow (X.Op-Type.Shift op s (X.Rm.Reg dst) count) code
+-- What `shift` returns: virtual's shift by the count, which isn't 0 there.
+pub data Shifted : X.ShiftOp → Size → Reg → ℕ → Instruction → Type 0 where
+  half : {op : X.ShiftOp} {dst : Reg} {count : ℕ} (vop : A.ShiftOp) (left : Register) (less : ℕ)
+      → Plain op vop → dst.n ≡ register_number left → count % 32 ≡ suc less
+      → Shifted op Size.S32 dst count (ShiftImm32 vop left (count % 32))
+  whole : {op : X.ShiftOp} {dst : Reg} {count : ℕ} (vop : A.ShiftOp) (left : Register) (less : ℕ)
+      → Plain op vop → dst.n ≡ register_number left → count % 64 ≡ suc less
+      → Shifted op Size.S64 dst count (ShiftImm vop left (count % 64))
 
--- What `by_number` returns. Only `by_row` has a row of emit's: the others are left out by name.
-pub data ByNumber : X.ShiftOp → Size → Reg → ℕ → List Instruction → Type 0 where
-  by_row : {op : X.ShiftOp} {s : Size} {dst : Reg} {count : ℕ} {code : List Instruction}
-      → ShiftRow op s dst count code → ByNumber op s dst count code
-  -- A shift whose flags are read is the shift and a `test`.
-  tested_left_out : {op : X.ShiftOp} {s : Size} {dst : Reg} {count : ℕ} (shifted tested : Instruction)
-      → ByNumber op s dst count [ shifted, tested ]
+-- What `by_number` returns.
+abbrev pub ByNumber : X.ShiftOp → Size → Reg → ℕ → Bool → List Instruction → Type 0
+ByNumber op s dst count wanted code = (flags : L.flags-Flags) (upper : Upper)
+    → GivesOp flags wanted upper (X.Op-Type.Shift op s (X.Rm.Reg dst) count) code
 
-pub wide_shift : (op : X.ShiftOp) (vop : A.ShiftOp) (dst : Reg) (left : Register) (count : ℕ)
+wide_moved : (op : X.ShiftOp) (vop : A.ShiftOp) (dst : Reg) (left : Register) (count : ℕ) (before : Setter)
     → Plain op vop → dst.n ≡ register_number left
-    → ShiftRow op Size.S64 dst count [ ShiftImm vop left (count % 64) ]
-wide_shift _ _ dst left count Plain.shl_ is_left =
-    λ before _. (Setter.nothing, Row.moved (MoveLine.shl_imm dst left count is_left))
-wide_shift _ _ dst left count Plain.shr_ is_left =
-    λ before _. (Setter.nothing, Row.moved (MoveLine.shr_imm dst left count is_left))
-wide_shift _ _ dst left count Plain.sar_ is_left =
-    λ before _. (Setter.nothing, Row.moved (MoveLine.sar_imm dst left count is_left))
+    → Row before (X.Inst.Op X.Coding.Plain (X.Op-Type.Shift op Size.S64 (X.Rm.Reg dst) count))
+        [ ShiftImm vop left (count % 64) ] Setter.nothing
+wide_moved _ _ dst left count _ Plain.shl_ is_left = Row.moved (MoveLine.shl_imm dst left count is_left)
+wide_moved _ _ dst left count _ Plain.shr_ is_left = Row.moved (MoveLine.shr_imm dst left count is_left)
+wide_moved _ _ dst left count _ Plain.sar_ is_left = Row.moved (MoveLine.sar_imm dst left count is_left)
 
-pub narrow_shift : (op : X.ShiftOp) (vop : A.ShiftOp) (dst : Reg) (left : Register) (count : ℕ)
-    → Plain op vop → dst.n ≡ register_number left
-    → ShiftRow op Size.S32 dst count [ ShiftImm32 vop left (count % 32) ]
-narrow_shift op vop dst left count plain is_left =
-    λ before _. (Setter.nothing, Row.shifts (Shifting.by_number before op vop dst left count plain is_left))
+-- The shift alone, where nothing reads the flags.
+pub shift_unread : (op : X.ShiftOp) (s : Size) (dst : Reg) (count : ℕ) (i : Instruction)
+    → Shifted op s dst count i → ByNumber op s dst count false [ i ]
+shift_unread _ _ dst count _ (Shifted.half {op} vop left _ plain is_left _) flags upper =
+    unread_line flags false upper _ _ Setter.nothing refl refl
+      (λ before. Row.shifts (Shifting.by_number before op vop dst left count plain is_left))
+shift_unread _ _ dst count _ (Shifted.whole {op} vop left _ plain is_left _) flags upper =
+    unread_line flags false upper _ _ Setter.nothing refl refl
+      (λ before. wide_moved op vop dst left count before plain is_left)
 
--- 32 bits by 0 mod 32: the upper half is cleared.
-pub narrow_nothing : (op : X.ShiftOp) (dst : Reg) (left : Register) (count : ℕ)
+result_exact : (op : X.ShiftOp) (vop : A.ShiftOp) (before : L.flags-Flags) → Plain op vop
+    → Exact (shift_after op false true before) Setter.resulted
+result_exact _ _ _ Plain.shl_ = Exact.after_result
+result_exact _ _ _ Plain.shr_ = Exact.after_result
+result_exact _ _ _ Plain.sar_ = Exact.after_result
+
+-- With the flags read, the shift and a `test` of its result.
+pub shift_flagged : (op : X.ShiftOp) (s : Size) (dst : Reg) (count : ℕ) (i : Instruction) (r : Register)
+    → Shifted op s dst count i → dst.n ≡ register_number r
+    → ByNumber op s dst count true [ i, Test (size_width s) r (Operand r) ]
+shift_flagged _ _ dst count _ r (Shifted.half {op} vop left less plain is_left nonzero) is_r flags upper =
+    subst (λ x. GivesOp flags true upper (X.Op-Type.Shift op Size.S32 (X.Rm.Reg dst) count)
+          [ ShiftImm32 vop left (count % 32), Test Bits32 x (Operand x) ])
+      (register_number-injective left r (let same : register_number left ≡ register_number r = sym is_left ∙ is_r in grind_qf only same))
+      (sets_flags flags true upper _ _ Setter.resulted refl
+        (subst⁻¹ (λ (z : Bool). Exact (shift_after op z true flags) Setter.resulted)
+          (let not_zero : eqb (count % 32) 0 ≡ false = grind_qf only nonzero in not_zero)
+          (result_exact op vop flags plain))
+        (λ before. Row.shifts (Shifting.flagged before op vop dst left count less plain is_left nonzero)))
+shift_flagged _ _ dst count _ r (Shifted.whole {op} vop left less plain is_left nonzero) is_r flags upper =
+    subst (λ x. GivesOp flags true upper (X.Op-Type.Shift op Size.S64 (X.Rm.Reg dst) count)
+          [ ShiftImm vop left (count % 64), Test Bits64 x (Operand x) ])
+      (register_number-injective left r (let same : register_number left ≡ register_number r = sym is_left ∙ is_r in grind_qf only same))
+      (sets_flags flags true upper _ _ Setter.resulted refl
+        (subst⁻¹ (λ (z : Bool). Exact (shift_after op z true flags) Setter.resulted)
+          (let not_zero : eqb (count % 64) 0 ≡ false = grind_qf only nonzero in not_zero)
+          (result_exact op vop flags plain))
+        (λ before. Row.shifts (Shifting.flagged64 before op vop dst left count less plain is_left nonzero)))
+
+-- 32 bits by 0 mod 32: the upper half is cleared, and no flag changes.
+pub narrow_nothing : (op : X.ShiftOp) (dst : Reg) (left : Register) (count : ℕ) (wanted : Bool)
     → dst.n ≡ register_number left → count % 32 ≡ 0
-    → ByNumber op Size.S32 dst count [ ZeroExtend left Bits32 ]
-narrow_nothing op dst left count is_left zero =
-    ByNumber.by_row (λ before _.
-      (before, Row.shifts (Shifting.by_nothing before op dst left count is_left zero)))
+    → ByNumber op Size.S32 dst count wanted [ ZeroExtend left Bits32 ]
+narrow_nothing op dst left count wanted is_left zero flags upper =
+    keeps flags wanted upper _ _ refl
+      (subst⁻¹ (λ (n : ℕ). shift_after op (eqb n 0) wanted flags ≡ flags) zero refl)
+      (subst⁻¹ (λ (n : ℕ). cond (eqb n 0) false true ≡ false) zero refl)
+      (λ before. Row.shifts (Shifting.by_nothing before op dst left count is_left zero))
 
 -- 64 bits by 0 mod 64: nothing changes.
-pub wide_nothing : (op : X.ShiftOp) (dst : Reg) (left : Register) (count : ℕ)
+pub wide_nothing : (op : X.ShiftOp) (dst : Reg) (left : Register) (count : ℕ) (wanted : Bool)
     → dst.n ≡ register_number left → is_rsp left ≡ false → count % 64 ≡ 0
-    → ByNumber op Size.S64 dst count [ Instruction.Mov left (Operand left) ]
-wide_nothing op dst left count is_left not_stack zero =
-    ByNumber.by_row (λ before _.
-      (before, Row.shifts (Shifting.by_nothing64 before op dst left count is_left not_stack zero)))
+    → ByNumber op Size.S64 dst count wanted [ Instruction.Mov left (Operand left) ]
+wide_nothing op dst left count wanted is_left not_stack zero flags upper =
+    keeps flags wanted upper _ _ refl
+      (subst⁻¹ (λ (n : ℕ). shift_after op (eqb n 0) wanted flags ≡ flags) zero refl)
+      (subst⁻¹ (λ (n : ℕ). cond (eqb n 0) false true ≡ false) zero refl)
+      (λ before. Row.shifts (Shifting.by_nothing64 before op dst left count is_left not_stack zero))
