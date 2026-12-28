@@ -96,8 +96,28 @@ builder says that it falls back to Apple's tools.
 The program still needs the Darwin runtime for its system calls. It is inside
 the linker, made from `shim.c` and `gate.s` when the kit was built, so a user
 build compiles and adds neither. Object files and mixed C or Rust builds do not
-go through this path. `--quick` and `--prove` still use Apple's tools, since
-their compiler writes assembly.
+go through this path. `--quick` still uses Apple's tools, since it writes
+assembly.
+
+## A proved program without Apple's tools
+
+```sh
+python3 -B macos/native/proved.py "$HOSTED_PREFIX"
+```
+
+`rattle-mac --prove` in a kit that has the linker runs the verdict, writes its
+MIR, then runs the same verdict again without `--mir`, so the compiler writes its
+own AArch64 executable with the baseline generator. `rattle-native --image` links
+that. `--record FILE` names the compiler, linker, verdict MIR, executable image
+and project sources by SHA-256. The check builds [a printing project](proved) with
+the standard library, in a kit with no C or assembly source that cannot start a
+compiler. It refuses the project with a changed proof, and removes the linker to
+see the fallback named. A first run proves the whole standard library.
+
+The theorem is about the MIR only. No step reads the MIR file back: the second
+verdict compiles from the same theorems. The C runtime is inside the linker,
+compiled when the kit was built. Foreign code, mixed builds and object-only
+builds are not covered here. Measured on macOS 27.3, M2 Max.
 
 ## Linker scope
 

@@ -60,7 +60,10 @@ A verdict concerns the ARM64 Linux model used by Rattle. The driver keeps
 the exact whole-program MIR in memory and sends it on standard input to
 [`rattle-emit`](emit.rt). The emitter decodes that program, uses the baseline
 generator and translates its ARM64 image to Mac assembly. It has no project
-path or source fallback. Only the separate Quick path calls `build --unproved`.
+path or source fallback. A kit with `bin/rattle-native` does not use the emitter:
+a second run of the verdict writes the compiler's own AArch64 executable, and the
+[native linker](../../../native/README.md#a-proved-program-without-apples-tools)
+links it. Only the separate Quick path calls `build --unproved`.
 
 Before linking and again before publishing the signed executable, the
 driver checks SHA-256 digests of the verdict file, emitter, manifest,
