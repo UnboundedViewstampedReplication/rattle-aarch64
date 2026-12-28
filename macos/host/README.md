@@ -21,3 +21,22 @@ by a macro, by another crate's re-export or by a renamed import of a single call
 the standard library makes for the program. The functions and the effect of a row are what the compiled shim can
 reach, error paths included, measured with the SDK of macOS 27; `fcntl` rows depend on the command. Wrappers
 listed as `untested` are answered and have no test.
+
+## The supported profile
+
+The wrappers that the table marks `supported` or `partial` are the profile. `profile.py` writes one theorem for
+each statement about them, in
+[macrun/profile](../../rattle/compiler/backend/aarch64/proofs/refinement/macrun/profile/src/Lib.antt):
+the registers that the library's wrapper passes are those of the call's signature; the signature accepts just
+the arguments stated; the model of descriptors gives, copies or closes a number just where stated, and only where
+the table's code can. `Lemmas/Moved.antt` of `macrun` holds the calls that a Mac proof chain moves to
+`Trusted.antt`'s list.
+
+    python3 -B macos/host/test_profile.py ANTT
+
+checks the theorems with the `antt` given, and that an altered permission, argument kind or descriptor effect of
+the logic is refused. The same theorems are the Bazel target `.../macrun/profile:profile_test`, and the library's
+wrappers are checked against the signatures by `//library/std` as on Linux.
+
+Limits: the permissions and effects are stated in `profile.py`, from the Linux model; the theorems say nothing
+of what macOS does; no Mac prover runs the standard library's proofs.
