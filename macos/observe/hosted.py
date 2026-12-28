@@ -14,9 +14,11 @@ import cross  # noqa: E402
 GENERATORS = {"baseline": "--baseline", "quick": None, "O3": "-O3"}
 
 
-def build(prefix, source, output, generator, target, notes=False, extra=()):
+def build(prefix, source, output, generator, target, notes=False, extra=(), inside=False):
     """Build `source` for `target`, linux (an ELF file with symbols) or macos (assembly).
 
+    A program keeps the path of its source for its panics. With `inside` the compiler runs in
+    the source's folder and gets the bare name, so the program has no path of this machine.
     Returns what the compiler said on standard error."""
     arguments = argparse.Namespace(
         compiler=str(prefix / "bin/rattle-host"), library=prefix / "share/rattle/library",
@@ -28,8 +30,10 @@ def build(prefix, source, output, generator, target, notes=False, extra=()):
         command.insert(command.index("--unproved"), "--notes")
     for flag in extra:
         command.insert(command.index("--unproved"), flag)
+    if inside:
+        command = [word.replace(f"={source.parent}/", "=") for word in command]
     done = subprocess.run(command, capture_output=True, text=True, timeout=3600,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, cwd=source.parent if inside else None)
     common.need(done.returncode == 0, f"{generator} build failed: {done.stderr[-2000:]}")
     return done.stderr
 

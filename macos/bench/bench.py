@@ -70,7 +70,7 @@ def tool(*command):
     return subprocess.check_output(command, timeout=30, text=True, stdin=subprocess.DEVNULL).strip()
 
 
-def build_blood(args, work, baseline, source):
+def build_blood(args, work, baseline, source, extra=()):
     """Keep the pinned compiler, std-store, source and caches in the private job."""
     archive = work / "blood.tar.gz"
     if args.fetch_blood:
@@ -98,7 +98,7 @@ def build_blood(args, work, baseline, source):
     if BLOOD not in version:
         raise ValueError(f"unexpected Blood version {version}")
     output = work / "blood"
-    flags = ["build", "--dev" if baseline else "--release"]
+    flags = ["build", "--dev" if baseline else "--release", *extra]
     subprocess.run([compiler, *flags, "-o", output], check=True, env=env, cwd=project,
                    stdin=subprocess.DEVNULL, timeout=600)
     return output, {"compiler": version, "flags": flags, "archive_sha256": BLOOD_SHA,
