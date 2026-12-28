@@ -6,9 +6,10 @@ what each function gives. It also names the functions that Quick leaves to
 the baseline generator.
 
 On an Apple M2 Max with macOS 27.3, Quick, the baseline and rustc 1.100.1
-agreed on every function and every trap case, with the compiler of current
-main ([main.json](main.json)) and with the released 0.3.0 kit
-([released.json](released.json)).
+agreed on every function and every trap case, with main's compiler of
+27 December 2026 ([main.json](main.json)) and with the released 0.3.0 kit
+([released.json](released.json)). The trap cases ran 11 times more with the same
+results. Later versions of Quick are [not covered](#what-it-does-not-show).
 
 | Class | What it runs | Functions | Values | Trap cases |
 | --- | --- | ---: | ---: | ---: |
@@ -86,4 +87,7 @@ its own. It then starts again after 20 seconds, and the log says so.
 - The vector code that falls back isn't tested here beyond what the programs
   use.
 - Main's `rattle-host` is the `rattle/` tree 77c423930871, compiled by the
-  kit's compiler. Main has changed only the Mac runtime there since.
+  kit's compiler. Quick stayed the same until commit 0e862899b, which adds its
+  proofs, changes its source and gives it four more crates. The comparison has
+  not been repeated since. [generations.py](../../macos/hosted/GENERATIONS.md)
+  can't build that compiler yet: it expects 214 crates and finds 218.
