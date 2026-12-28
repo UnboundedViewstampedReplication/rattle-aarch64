@@ -8,6 +8,9 @@ Every `#[unsafe(no_mangle)] pub extern "C" fn` of the crates is exported. The ou
 
 With `--contain` the host gets `bool try_<function>(..., result *)` in place of each function, and
 `const char *<name>_panic(void)`. A panic makes that call false and retires the library.
+
+With `--explicit-start` the library starts when the host calls `void <name>_start(void)`, and not as
+it loads. An earlier call of a function ends the host.
 """
 import argparse
 import os
@@ -156,10 +159,18 @@ def contained(header, names, name):
                   *["    *rattle_result = call.rattle_result;"] * gives, "    return true;", "}"]
     kept += [f"/* False if the library panicked, in this call or before. {name}_panic then has the message,",
              "   and is NULL until then. */", *tries, f"const char *{name}_panic(void);"]
-    source = [f'#include "{name}.h"', "bool rat_contained(void (*call)(void *), void *box);",
-              "const char *rat_last_words(void);", *calls,
-              f"const char *{name}_panic(void) {{ return rat_last_words(); }}", ""]
-    return kept, "\n".join(source), [f"try_{n}" for n in names] + [f"{name}_panic"]
+    source = ["bool rat_contained(void (*call)(void *), void *box);", "const char *rat_last_words(void);",
+              *calls, f"const char *{name}_panic(void) {{ return rat_last_words(); }}"]
+    return kept, source, [f"try_{n}" for n in names] + [f"{name}_panic"]
+
+
+def redirect(assembly, function, ours, output):
+    """Have the runtime call `ours` in place of a libc function."""
+    text, call = assembly.read_text(), f"\nb _{function}\n"
+    if text.count(call) != 1:
+        raise ValueError(f"the runtime doesn't call {function} as expected")
+    output.write_text(text.replace(call, f"\nb _{ours}\n"))
+    return output
 
 
 def plain_text_section(path):
@@ -189,7 +200,8 @@ def shared(archive, flags, names, output):
                     *(f"-Wl,-exported_symbol,_{name}" for name in names), "-o", output], check=True)
 
 
-def library(manifest, compile_command, assembly, name, output, dylib=False, contain=False):
+def library(manifest, compile_command, assembly, name, output, dylib=False, contain=False,
+            explicit_start=False):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("the library's name takes lower case letters, digits and _")
     if output.exists():
@@ -212,19 +224,23 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         if int(platform.mac_ver()[0].split(".")[0]) >= 26:
             os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")
         clang = ["/usr/bin/xcrun", "clang", "-arch", "arm64", "-O1", "-Wall", "-c"]
-        shim = ["-DRAT_LIBRARY"]
-        more = []
+        shim, more, ours = ["-DRAT_LIBRARY"], [], []
         if contain:
-            header, source, names = contained(header, names, name)
-            key, ours = "\nb _pthread_key_create\n", "\nb _rat_contain_key\n"
-            text = assembly.read_text()
-            if text.count(key) != 1:
-                raise ValueError("the runtime's key isn't where --contain expects it")
-            assembly = work / "contained.s"
-            assembly.write_text(text.replace(key, ours))
-            (work / "tries.c").write_text(source)
+            header, ours, names = contained(header, names, name)
+            assembly = redirect(assembly, "pthread_key_create", "rat_contain_key", work / "contained.s")
             shim.append("-DRAT_CONTAIN")
-            more = [(work / "tries.c", ["-I", work]), (RUNTIME / "contain.s", [])]
+            more.append((RUNTIME / "contain.s", []))
+        if explicit_start:
+            header = [*header, "/* Call this before any other. Only the first call does anything. */",
+                      f"void {name}_start(void);"]
+            ours += ["void rat_start(void);", f"void {name}_start(void) {{ rat_start(); }}"]
+            names = [*names, f"{name}_start"]
+            bindings += (f'pub fn {name}_start() {{\n    extern "C" {{ fn {name}_start(); }}\n'
+                         f"    unsafe {{ {name}_start() }}\n}}\n")
+            shim.append("-DRAT_EXPLICIT_START")
+        if ours:
+            (work / "host.c").write_text("\n".join([f'#include "{name}.h"', *ours, ""]))
+            more.append((work / "host.c", ["-I", work]))
         guard = f"RATTLE_{name.upper()}_H"
         declared = "\n".join(
             [f"#ifndef {guard}", f"#define {guard}", "#include <stdbool.h>", "#include <stddef.h>",
@@ -286,8 +302,11 @@ def main():
     parser.add_argument("--dylib", action="store_true", help="write a dynamic library too")
     parser.add_argument("--contain", action="store_true",
                         help="let a panic fail the call and retire the library, and not end the host")
+    parser.add_argument("--explicit-start", action="store_true",
+                        help="start the library when the host asks, and not as it loads")
     args = parser.parse_args()
-    run(parser, args, lambda *made: library(*made, dylib=args.dylib, contain=args.contain))
+    run(parser, args, lambda *made: library(*made, dylib=args.dylib, contain=args.contain,
+                                            explicit_start=args.explicit_start))
 
 
 if __name__ == "__main__":

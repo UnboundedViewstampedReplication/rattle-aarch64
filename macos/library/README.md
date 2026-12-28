@@ -13,6 +13,10 @@ With `--dylib` there is also a `librattle_exports.dylib`, which exports the same
 
 The library starts when the host loads. Its runtime is the one of Rattle's hosted programs on Linux: a thread that calls in gets its own thread locals and borrows a stack.
 
+With `--explicit-start` it starts when the host calls `void LIBRARY_start(void)`. Only the first such call does anything, on any thread. A call of another function before it ends the host with SIGILL and doesn't enter the library's functions.
+
+A host can load several dynamic libraries beside one static one, each with its own state, heap and thread locals. A second copy of the same one has to be a file of its own.
+
 ## Calls from Python
 
 ```console
@@ -34,7 +38,7 @@ A buffer has to be contiguous, aligned, of one dimension and of exactly this ele
 
 ## A panic that the host survives
 
-With `--contain` the host gets `bool try_NAME(..., result *)` in place of each function `NAME`, and `const char *LIBRARY_panic(void)`. A panic in such a call makes it false. The library is then retired: `LIBRARY_panic` has the message, which also went to standard error, every later call is false without entering the library, and as threads end their locals there aren't dropped. Other libraries in the process, and other copies of this one, go on. A copy has to be a file of its own.
+With `--contain` the host gets `bool try_NAME(..., result *)` in place of each function `NAME`, and `const char *LIBRARY_panic(void)`. A panic in such a call makes it false. The library is then retired: `LIBRARY_panic` has the message, which also went to standard error, every later call is false without entering the library, and as threads end their locals there aren't dropped. Other libraries in the process, and other copies of this one, go on. 
 
 What this costs and doesn't do:
 
@@ -52,11 +56,11 @@ Any thread may call, also at the same time and on a small stack: the library's c
 
 Limits:
 
-- A host has room for one such library: its parts are at fixed distances, which `link-flags` states.
+- A host has room for one static library: its parts are at fixed distances, which `link-flags` states. The parts of a dynamic one are at such distances within it.
 - A Rattle panic ends the host, unless the library was built with `--contain`.
 - The exports can't call foreign functions.
 - The declarations take scalars, pointers, references, C-layout structs and slices. They are read off the sources' text, so a type behind an alias or a macro is not found.
 - `--compile-with "CMD"` runs any command that takes `MANIFEST -o FILE` as the compiler.
 - A static constructor of the host's may run before the library starts, so it must not call it.
 
-Test: `python3 macos/library/test_panics.py --image MY_IMAGE` panics in one of two copies of [`fragile.rt`](panics/fragile.rt) and goes on with the other. `python3 macos/library/test_python.py --image MY_IMAGE` calls [`shapes.rt`](python/shapes.rt) from Python in place, and checks that what doesn't fit is refused before the library is called. `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.
+Test: `python3 macos/library/test_instances.py --image MY_IMAGE` uses one static and two dynamic copies of [`counter.rt`](instances/counter.rt) at once. `python3 macos/library/test_panics.py --image MY_IMAGE` panics in one of two copies of [`fragile.rt`](panics/fragile.rt) and goes on with the other. `python3 macos/library/test_python.py --image MY_IMAGE` calls [`shapes.rt`](python/shapes.rt) from Python in place, and checks that what doesn't fit is refused before the library is called. `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.
