@@ -143,12 +143,30 @@ python3 -B macos/package/dev/host/isolated_control.py
 The test has stand-ins for the two stages and the four inputs outside the checkout. The sandbox refuses a
 stage the checkout and the home folder. An edit of an excluded file reuses the result; one of the library, the
 logic, the checker, the compiler, a script, the seed or the vendor folder, or another macOS build, runs again.
-A missing library file, script or seed fails, and a changed record is refused. It needs about 15 GB for its
-copies, which it removes.
+A missing library file, script or seed fails, and a changed record is refused. It removes each
+copy after its check.
 
 Limits. The installed tools and the system stay readable, and the key names them by version or digest only,
 not every file of them. `sandbox-exec` is deprecated by Apple. A record carries a checksum, not a signature.
 The result is the library check, not a program's verdict.
+
+## Check new library sources with a pinned toolchain
+
+```sh
+HOST=macos/package/dev/host
+python3 -B "$HOST/pinned.py" pin "$KEY" > pin.json
+python3 -B "$HOST/pinned.py" check pin.json --kit "$OUT/kit" "$NEW"
+```
+
+`KEY` and `OUT` are those of an `isolated.py` run. The check takes that run's compiler, checker and logic
+and the library sources of this checkout, in the same sandbox. The pin names the run, its commit and the
+digests of both binaries. It refuses a run that has no whole record, was of uncommitted sources or of a
+commit outside this history, a binary with another digest, changed logic, and another set of library crates
+or dependencies. It lists every file under `antt` and `rattle/compiler` that differs from the pinned commit.
+
+The result says that it was checked by a pinned toolchain, was not accepted by the current compiler and is
+not a full run. It goes to `NEW/pinned-check.json`, never to the store of runs, so it can't be reused as one
+or pinned. `python3 -B "$HOST/pinned_control.py"` tests the refusals with a stand-in for the run.
 
 ## Rebuild the hosted inputs
 

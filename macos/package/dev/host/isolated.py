@@ -228,6 +228,17 @@ def stored(entry):
         return None
 
 
+def origin(repo):
+    """Where the inputs came from, for `pinned.py`. It isn't part of the key."""
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    sys.path.insert(0, str(repo / "macos"))
+    import cross
+    return {"commit": git("rev-parse", "HEAD"),
+            "modified": bool(git("status", "--porcelain", "-uno", "--", *TREES)),
+            "graph": {name: list(deps) for name, deps in cross.LIBRARY.items()}}
+
+
 def check(repo, given, out, store, jobs=4):
     """Return the record of the run that proved these inputs, running it if there is none."""
     require(not os.path.lexists(out), "choose a new output directory")
@@ -251,7 +262,7 @@ def check(repo, given, out, store, jobs=4):
     for name, path in given.items():
         require(path.exists(), f"missing required input {name}: {path}")
     record = {"run": run, "started": started, "seconds": round(time.monotonic() - begin),
-              "key": key, "parts": parts, "image": system, **outputs}
+              "key": key, "parts": parts, "image": system, **origin(repo), **outputs}
     store.mkdir(parents=True, exist_ok=True)
     partial = entry.with_suffix(".partial")
     partial.write_text(json.dumps({"record": record, "sha256": identity(record)}, indent=2) + "\n")

@@ -10,6 +10,7 @@ and a stand-in for the two stages. The sandbox, the copy, the key and the record
 import contextlib
 import io
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,8 @@ class Runs:
         with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
             record = isolated.check(self.repo, self.given, self.work / f"out{self.count}",
                                     self.work / "store")
+        # Each check holds a whole copy of the inputs.
+        shutil.rmtree(self.work / f"out{self.count}")
         return record["run"], self.proved != before, text.getvalue()
 
     def edited(self, label, path, first):
