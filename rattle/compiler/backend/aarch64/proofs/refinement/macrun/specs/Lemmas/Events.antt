@@ -16,14 +16,18 @@ from RattleMemory.Memory use ThreadId
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Quantifiers use All
 from RattleThreads.Kernel use
-    Service, Transfer, filled_with, fits_buffers, request_for, transfers
+    Service, Transfer, filled_with, fits_buffers, found_in, kernel_fills, request_for, sent_from,
+    transfers
 from RattleThreads.Machine use
-    Host, KernelStep, Label, Phase, Process, UserStep, asking, copying, holding
-from std.Bool use Bool, false, false≢true, true
+    Host, KernelStep, Label, Phase, Process, Task, UserStep, absent, answered, asking, copying,
+    entered, executing, holding, in_kernel, ready, woken_up
+from std.Bool use Bool, cond, false, false≢true, true
+from native.Bool use eqb
+from RattleThreads.Buffers use assigned, seen_by
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use some
 from std.Option use none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub IsBy : ThreadId → Event → Type 0
 IsBy id (requested thread _) = thread ≡ id
@@ -181,6 +185,224 @@ mod _ {processor : Processor} {host : Host processor} where
   turns_are_by_their_thread MacIoSteps.stays = λ _ _ inside. absurd (omega only inside)
   turns_are_by_their_thread (MacIoSteps.then_steps _ _ step rest) =
       own_cons _ _ (turn_adds step).2 (turns_are_by_their_thread rest)
+
+-- ## Each event is of the call that its thread is in
+--
+-- A request shows a call's name, arguments (the descriptor and the size) and bytes, and no address.
+-- So each event is tied to the call itself, `it`, which has the addresses of its buffers in
+-- `it.sent` and `it.filled`: the event is the request, or the reply to the request, of that call.
+mod _ {processor : Processor} where
+  pub data OfCall (task : Task processor) (id : ThreadId) : List Event → Type 0 where
+    silent : OfCall task id []
+    requests : {registers : processor.Registers} {it : Transfer} {sent : List (List ℕ)}
+        → task ≡ in_kernel registers (transfers it) (holding sent)
+        → OfCall task id [ requested id (request_for it sent) ]
+    replies : {registers : processor.Registers} {it : Transfer} {sent : List (List ℕ)}
+        (received : List (List ℕ)) (result : ℤ)
+        → task ≡ in_kernel registers (transfers it) (asking sent)
+        → OfCall task id
+            [ replied id (record {
+                request = request_for it sent;
+                received = it.shown received result;
+                result = result;
+              }) ]
+
+mod _ {processor : Processor} {host : Host processor} where
+  of_adds : {id : ThreadId} {task : Task processor} {registers : processor.Registers}
+      {it : Transfer} {phase next : Phase} {before added : List Event}
+      → task ≡ in_kernel registers (transfers it) phase
+      → Adds host id before (transfers it) phase next added
+      → OfCall task id added
+  of_adds _ Adds.nothing = OfCall.silent
+  of_adds at_task Adds.asks = OfCall.requests at_task
+  of_adds {id = id} {task = task} at_task (Adds.answers _ received event is_event _ _ _) =
+      subst (λ said. OfCall task id [ replied id said ]) (sym is_event)
+        (OfCall.replies received _ at_task)
+
+  pub turn_is_of_its_call : {now : Process processor} {id : ThreadId} {label : Label}
+      {next : Process processor}
+      → (step : MacIoStep host now id label next)
+      → OfCall (now.tasks id) id (turn_adds step).0
+  unfolding turn_adds
+  turn_is_of_its_call (MacIoStep.plain _) = OfCall.silent
+  turn_is_of_its_call (MacIoStep.moves at_task _ _ step) =
+      of_adds at_task (kernel_adds host _ step).2
+
+-- ## Its buffers are those of the call's registers
+--
+-- A thread in a call holds what was decoded from its own registers when it entered: the service that
+-- the next instruction asks for there, completed from the memory that the thread saw then. Every
+-- turn keeps that, so the addresses in `it.sent` and `it.filled` are the registers' addresses.
+mod _ {processor : Processor} (host : Host processor) where
+  pub IsDecoded : Task processor → Type 0
+  IsDecoded (in_kernel registers service _) =
+      (asked : Service) × (bytes : ℕ → ℕ)
+      × (host.kernel.service_at registers ≡ some asked) × (found_in bytes asked ≡ service)
+  IsDecoded _ = Unit {0}
+
+  pub Decodes : Process processor → Type 0
+  Decodes now = (thread : ThreadId) → IsDecoded (now.tasks thread)
+
+mod _ {processor : Processor} {host : Host processor} where
+  in_either : (flag : Bool) {one other : Task processor}
+      → IsDecoded host one → IsDecoded host other → IsDecoded host (cond flag one other)
+  in_either true holds _ = holds
+  in_either false _ holds = holds
+
+  with_new : (table : ThreadId → Task processor) (id : ThreadId) (task : Task processor)
+      → IsDecoded host task
+      → ((thread : ThreadId) → IsDecoded host (table thread))
+      → (thread : ThreadId) → IsDecoded host (assigned table id task thread)
+  with_new _ id _ new old thread = in_either (eqb thread id) new (old thread)
+
+  woken : (task : Task processor) → IsDecoded host task → IsDecoded host (woken_up task)
+  unfolding IsDecoded woken_up
+  woken (ready _) holds = holds
+  woken (executing _ _) holds = holds
+  woken (in_kernel _ _ _) holds = holds
+  woken absent holds = holds
+
+  kernel_keeps : {now : Process processor} {id : ThreadId} {registers : processor.Registers}
+      {service : Service} {phase next : Phase} {after : Process processor}
+      → KernelStep host now id registers service phase next after
+      → Decodes host now → Decodes host after
+  unfolding Decodes IsDecoded
+  kernel_keeps (KernelStep.grants_thread child _ _ _) old = with_new _ _ (ready child) tt old
+  kernel_keeps (KernelStep.wakes_some is_woken _ _ _ _) old =
+      λ thread. in_either (is_woken thread) (woken _ (old thread)) (old thread)
+  kernel_keeps KernelStep.reserves_pages old = old
+  kernel_keeps (KernelStep.grants_pages _ _ _ _ _) old = old
+  kernel_keeps (KernelStep.refuses_pages _) old = old
+  kernel_keeps (KernelStep.removes_pages _ _) old = old
+  kernel_keeps (KernelStep.keeps_pages _ _) old = old
+  kernel_keeps (KernelStep.moves_pages _ _ _ _ _) old = old
+  kernel_keeps (KernelStep.refuses_move _) old = old
+  kernel_keeps KernelStep.takes_advice old = old
+  kernel_keeps (KernelStep.has_advised _) old = old
+  kernel_keeps (KernelStep.starts_discard _) old = old
+  kernel_keeps (KernelStep.has_discarded _) old = old
+  kernel_keeps (KernelStep.refuses_thread _) old = old
+  kernel_keeps KernelStep.set_up old = old
+  kernel_keeps (KernelStep.has_set_up _) old = old
+  kernel_keeps (KernelStep.tells_size _ _) old = old
+  kernel_keeps (KernelStep.has_told _) old = old
+  kernel_keeps (KernelStep.grants_stack _ _) old = old
+  kernel_keeps KernelStep.refuses_stack old = old
+  kernel_keeps KernelStep.ends old = old
+  kernel_keeps (KernelStep.sleeps _ _) old = old
+  kernel_keeps KernelStep.retries old = old
+  kernel_keeps KernelStep.settles old = old
+  kernel_keeps (KernelStep.skips_sleep _) old = old
+  kernel_keeps (KernelStep.stops_sleeping _) old = old
+  kernel_keeps (KernelStep.has_yielded _) old = old
+  kernel_keeps KernelStep.gathers old = old
+  kernel_keeps (KernelStep.uses_stack _ _ _) old = old
+  kernel_keeps KernelStep.sends old = old
+  kernel_keeps (KernelStep.replies _ _ _ _ _ _ _ _ _) old = old
+  kernel_keeps (KernelStep.copies _ _ _ _) old = old
+  kernel_keeps (KernelStep.has_copied _) old = old
+  kernel_keeps KernelStep.abandons old = old
+  kernel_keeps (KernelStep.clobbers _ _ _) old = old
+  kernel_keeps KernelStep.withdraws old = old
+  kernel_keeps (KernelStep.clobbers_early _ _ _) old = old
+
+  user_keeps : {now : Process processor} {id : ThreadId} {task : Task processor}
+      {label : Label} {after : Process processor}
+      → UserStep host now id task label after
+      → Decodes host now → Decodes host after
+  unfolding Decodes IsDecoded
+  user_keeps (UserStep.begins _) old = with_new _ _ (executing _ []) tt old
+  user_keeps (UserStep.acts _ _ _) old = with_new _ _ (executing _ _) tt old
+  user_keeps (UserStep.retires _ registers _ _) old = with_new _ _ (ready registers) tt old
+  user_keeps {now = now} {id = id} (UserStep.enters found) old =
+      with_new _ _ (in_kernel _ _ entered) (_, seen_by now.memory id, found, refl) old
+  user_keeps (UserStep.resumes _) old = with_new _ _ (ready _) tt old
+  user_keeps UserStep.leaves old = with_new _ _ absent tt old
+
+  -- Every turn keeps it.
+  pub turn_keeps : {now : Process processor} {id : ThreadId} {label : Label}
+      {next : Process processor}
+      → MacIoStep host now id label next
+      → Decodes host now → Decodes host next
+  unfolding Decodes IsDecoded
+  turn_keeps (MacIoStep.plain (MacStep.runs _ step)) old = user_keeps step old
+  turn_keeps {id = id} (MacIoStep.plain (MacStep.calls {registers = registers} {service = service}
+      {phase = phase} {next = next} at_task _ step)) old =
+      with_new _ _ (in_kernel registers service next)
+        (subst (IsDecoded host) at_task (old id)) (kernel_keeps step old)
+  turn_keeps (MacIoStep.plain (MacStep.flushes _ _ _)) old = old
+  turn_keeps (MacIoStep.plain (MacStep.flushes_early _ _ _ _ _ _)) old = old
+  turn_keeps {id = id} (MacIoStep.moves {registers = registers} {it = it} {next = next} at_task _ _
+      step) old =
+      with_new _ _ (in_kernel registers (transfers it) next)
+        (subst (IsDecoded host) at_task (old id)) (kernel_keeps step old)
+
+  -- What it takes to say so of a process that no turn has led to, as at a launch.
+  pub ready_decodes : (registers : processor.Registers) → IsDecoded host (ready registers)
+  unfolding IsDecoded
+  ready_decodes _ = tt
+
+  pub absent_decodes : IsDecoded host Task.absent
+  unfolding IsDecoded
+  absent_decodes = tt
+
+  pub each_decodes : {now : Process processor}
+      → ((thread : ThreadId) → IsDecoded host (now.tasks thread))
+      → Decodes host now
+  unfolding Decodes
+  each_decodes holds = holds
+
+  -- ## Each turn of a chain
+  --
+  -- Against the process that the turn starts from: every call there is decoded from its registers,
+  -- and what the turn adds is the request or the reply of the call that its thread is in. At launch
+  -- no thread is in a call: `mac_io_turns_are_of_their_calls` in macrun_theorem.
+  pub AllOfTheirCalls : {now last : Process processor} {labels : List Label}
+      → MacIoSteps host now labels last → Type 0
+  AllOfTheirCalls MacIoSteps.stays = Unit {0}
+  AllOfTheirCalls {now = now} (MacIoSteps.then_steps id _ step rest) =
+      Decodes host now × OfCall (now.tasks id) id (turn_adds step).0 × AllOfTheirCalls rest
+
+  pub turns_are_of_their_calls : {now last : Process processor} {labels : List Label}
+      → (steps : MacIoSteps host now labels last)
+      → Decodes host now
+      → AllOfTheirCalls steps
+  unfolding AllOfTheirCalls
+  turns_are_of_their_calls MacIoSteps.stays _ = tt
+  turns_are_of_their_calls (MacIoSteps.then_steps _ _ step rest) old =
+      (old, turn_is_of_its_call step, turns_are_of_their_calls rest (turn_keeps step old))
+
+-- ## The bytes at those addresses
+--
+-- A request's bytes are those at `it.sent` when the thread gathered them. A reply's are stored for
+-- the thread, and once the call has copied them the thread sees them at `it.filled`. That nothing
+-- changes a buffer between gathering and the request is not said here.
+mod _ {processor : Processor} {host : Host processor} {now : Process processor}
+    {id : ThreadId} {registers : processor.Registers} {it : Transfer} where
+  pub gathers_what_is_there : {sent : List (List ℕ)} {after : Process processor}
+      → KernelStep host now id registers (transfers it) entered (holding sent) after
+      → sent ≡ sent_from (seen_by now.memory id) it
+  gathers_what_is_there KernelStep.gathers = refl
+
+  pub reply_is_what_is_copied : {sent : List (List ℕ)} {wanted : ℕ → ℕ} {result : ℤ}
+      {after : Process processor}
+      → KernelStep host now id registers (transfers it) (asking sent) (copying wanted result) after
+      → (received : List (List ℕ))
+        × (wanted ≡ filled_with it.filled received (seen_by now.memory id))
+        × (after.trace ≡ now.trace ++ [ replied id (record {
+              request = request_for it sent;
+              received = it.shown received result;
+              result = result;
+            }) ])
+  reply_is_what_is_copied (KernelStep.replies _ received _ _ is_event _ _ _ _) =
+      (received, refl, ap (λ said. now.trace ++ [ replied id said ]) is_event)
+
+  pub copied_is_there : {wanted : ℕ → ℕ} {result final : ℤ} {after : Process processor}
+      → KernelStep host now id registers (transfers it) (copying wanted result) (answered final)
+          after
+      → (address : ℕ) → kernel_fills (transfers it) address ≡ true
+      → seen_by now.memory id address ≡ wanted address
+  copied_is_there (KernelStep.has_copied has) = has
 
 -- What the rows of the two calls allow, on a request for one byte: that byte or a small error
 -- number, and no more.

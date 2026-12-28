@@ -32,8 +32,14 @@ for `refinement/macrun:macrun_test`.
 `MacIoStep` adds the two calls that move bytes, and a panic's report. `mac_io_follows` (`../macrun_theorem`) is
 `mac_follows` over such chains, and `specs/Lemmas/Events.antt` proves that the trace is what the
 turns added, one turn after another, each event under the number of its thread. A reply longer than
-the count is not allowed (`no_longer_write`, `no_longer_read`). A buffer's address is the call's own
-(`it.sent`, `it.filled`), which the trace doesn't show. Global order between threads, `join` and
+the count is not allowed (`no_longer_write`, `no_longer_read`). Each event is the request, or the reply,
+of the very call that its thread was in, and that call was decoded from the thread's registers
+(`turns_are_of_their_calls`; from the launch on,
+`mac_io_turns_are_of_their_calls` beside `mac_io_follows`), so it has the descriptor, the size and the buffer addresses
+(`it.sent`, `it.filled`), which the trace doesn't show. A request's bytes are those there when the
+thread gathered them (`gathers_what_is_there`; that the buffer still holds them when the request is
+shown is a separate statement, not part of these), and a reply's are there once the call has copied
+them (`reply_is_what_is_copied`, `copied_is_there`). Global order between threads, `join` and
 exit are not claimed.
 
 What is believed about macOS, in plain words:
