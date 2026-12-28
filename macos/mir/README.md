@@ -196,3 +196,16 @@ division and the stack. A type error, a move error and a missing `unsafe` block
 are the compiler's messages, with no status, and a thread is refused by the
 module's writer. The browser's call stack is smaller than a process's, so a
 recursion that a Mac allows can overflow sooner here.
+
+### Stopping and starting again
+
+```sh
+node macos/mir/test-browser-page.mjs
+```
+
+The page itself, in a view 360 pixels wide, in headless Chrome and Firefox,
+each with a new profile (set `CHROME` or `FIREFOX` for other places). The
+server's log shows nothing of the compiler fetched before the first run and
+each of its 22 files fetched once over two runs. An endless loop is stopped
+after its first output, a changed text then runs alone, and nothing scrolls
+sideways. Safari isn't covered.

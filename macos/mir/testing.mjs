@@ -67,15 +67,14 @@ export async function serve(pages, drive) {
   }
 }
 
-export async function chrome(url, work) {
-  if (!existsSync(CHROME)) throw new Error('set CHROME to a Chrome or Chromium executable');
-  const profile = scratch();
-  const browser = spawn(CHROME, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-background-networking', '--remote-debugging-port=0', url], { stdio: 'ignore', detached: true });
+// A browser of its own on a fresh profile folder, gone after `work`.
+async function browse(program, args, profile, work) {
+  const browser = spawn(program, args, { stdio: 'ignore', detached: true });
   const closed = new Promise((done) => browser.on('exit', done));
   try {
     return await work(profile);
   } finally {
-    // The whole group, as Chrome's helpers write to the profile too.
+    // The whole group, as the browser's helpers write to the profile too.
     try { process.kill(-browser.pid, 'SIGKILL'); } catch {}
     await closed;
     for (let tries = 0; ; tries++) {
@@ -83,6 +82,29 @@ export async function chrome(url, work) {
       catch (error) { if (tries > 50) throw error; await new Promise((done) => setTimeout(done, 100)); }
     }
   }
+}
+
+export async function chrome(url, work) {
+  if (!existsSync(CHROME)) throw new Error('set CHROME to a Chrome or Chromium executable');
+  const profile = scratch();
+  return browse(CHROME, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-background-networking', '--remote-debugging-port=0', url], profile, work);
+}
+
+const FIREFOX = process.env.FIREFOX ?? '/Applications/Firefox.app/Contents/MacOS/firefox';
+// Nothing but this computer: a proxy that isn't there takes every other address.
+const PREFERENCES = {
+  'network.proxy.type': 1, 'network.proxy.http': '127.0.0.1', 'network.proxy.http_port': 9,
+  'network.proxy.ssl': '127.0.0.1', 'network.proxy.ssl_port': 9, 'network.proxy.no_proxies_on': '127.0.0.1',
+  'datareporting.healthreport.uploadEnabled': false, 'datareporting.policy.dataSubmissionEnabled': false,
+  'toolkit.telemetry.reportingpolicy.firstRun': false, 'browser.shell.checkDefaultBrowser': false,
+  'app.update.disabledForTesting': true, 'browser.aboutwelcome.enabled': false,
+};
+
+export async function firefox(url, work) {
+  if (!existsSync(FIREFOX)) throw new Error('set FIREFOX to a Firefox executable');
+  const profile = scratch();
+  writeFileSync(join(profile, 'user.js'), Object.entries(PREFERENCES).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
+  return browse(FIREFOX, ['--headless', '--no-remote', '--profile', profile, url], profile, work);
 }
 
 export const within = (milliseconds, promise, what) => {
