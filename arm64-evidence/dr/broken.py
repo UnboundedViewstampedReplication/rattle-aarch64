@@ -102,7 +102,7 @@ CONTROLS = [
 
     # The recorded launch. ../launch/controls.py alters more of such a record.
     ("a record that starts one instruction later", "Recorded",
-     [("\npc = 280501852438528\n", "\npc = 280501852438532\n")], {"parsed"}, "Observed"),
+     [("\npc = 280745683845120\n", "\npc = 280745683845124\n")], {"parsed"}, "Observed"),
     ("a record of another file", "Recorded", [("65536, 64, 1024, ", "65536, 64, 1032, ")], {"in_headers"}, "Observed"),
 ]
 

@@ -51,7 +51,7 @@ for module in Pages Unwritten Fetching Launched Process Closed Canonical Linked 
     if grep -E '^axiom |rests on.*axiom' "$out/$module.log"; then exit 1; fi
 done
 python3 -I "$evidence/loop/literal.py" write src/LongestPieces.antt "$out/longest"
-echo "d23f5a8332b601b4c1a2e1b7c26637bb78014bd931fe03bf3628ecf53eece4e2  $out/longest" | sha256sum --check --strict --quiet
+echo "d403934ba8044c7e150de701e091560e9aebc53c67fdb3d7876830449ef7d979  $out/longest" | sha256sum --check --strict --quiet
 
 echo '== Altered'
 python3 -IB "$evidence/dr/broken.py" "$antt" "$project"

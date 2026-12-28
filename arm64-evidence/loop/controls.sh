@@ -38,7 +38,5 @@ refuse 'status 254 for the process' Longest '((snapshot now).status ≡ exited 2
 refuse 'the file of 1000 rounds' Longest 'AreComputed (source usual_limits (crates longest) 0)' \
     'AreComputed (source usual_limits (crates 1000) 0)' Longest "are_the_generator's" & b=$!
 in_pairs $a $b
-# The first word of the loop's code, with its lowest bit changed.
-word=$(sed -nE 's/^words_7_0 = \[ ([0-9]+),.*/\1/p' loop/src/LongestPieces.antt)
-other=$(python3 -Ic 'import sys; print(int(sys.argv[1]) ^ 1)' "$word")
-refuse 'one bit of the file' LongestPieces "words_7_0 = [ $word," "words_7_0 = [ $other," Longest "are_the_generator's"
+# One bit of the instruction that counts down, `subs x9, x9, #1`. Without it the instruction subtracts 0.
+refuse 'one bit of the file' LongestPieces 17878027911693337897 17878027911693336873 Longest "are_the_generator's"

@@ -57,7 +57,7 @@ bytes are in the proof.
 - `starts`: Linux as it is usually built can start it.
 
 [Recorded](src/Recorded.antt) is about one real launch of this file, on
-Linux 7.0.0-1020-azure on a Neoverse N2. [capture.py](../launch/capture.py)
+Linux 7.0.0-1020-azure on a Neoverse V3. [capture.py](../launch/capture.py)
 stopped it before its first instruction, and [the check of such
 records](../launch/README.md) accepts it. `is_exact` proves `LoadsExactly` of
 the recorded process.
