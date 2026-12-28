@@ -13,6 +13,17 @@ must have the same branch conditions, the same calls with the same arguments, an
 bit-vector terms of the same width. The record gives the file's SHA-256, the checked functions with their
 numbers of paths, and the assumed calls.
 
+The check also runs the MIR of `main` and of what it calls on their constants, one function inside the
+other, and runs the program: its exit status must be the byte that the MIR gives to `exit_group`.
+
+`chain.rt` is the small case of this: `main` makes two calls in a row, keeps the first result on its stack,
+and passes both to a third call. Each call must go to the function that the MIR names, each function must
+return to the address that its caller left, and the program exits with 114.
+
+```sh
+python3 -B arm64-evidence/validate/validate.py "$PREFIX" arm64-evidence/validate/chain.rt --controls
+```
+
 It is a checking tool, not a proof: the Python script states what each instruction does, and nothing
 relates that to the processor model.
 

@@ -712,6 +712,72 @@ def validate(code, mir):
     return checked, assumed
 
 
+def evaluate(mir, name, arguments, calls_left=1000):
+    """The exit byte that the MIR gives: runs it on constants, one function inside the other."""
+    by_name = {f["name"]: f for f in mir.functions.values()}
+
+    def run(name, arguments):
+        nonlocal calls_left
+        outcomes = mir.outcomes(by_name[name], arguments)
+        # On constants each condition folds, but a call's result is a name until the call is run.
+        known = {}
+        while True:
+            live = [outcome for outcome in outcomes
+                    if all(not is_const(f) or f[2] == v for p, v in outcome[0] for f in [folded(p, known)])]
+            calls = live[0][1]
+            index = len(known)
+            if any(calls[:index + 1] != other[1][:index + 1] for other in live):
+                raise Refused(f"{name}: the MIR's paths don't agree on a call")
+            if index == len(calls):
+                break
+            called, passed = calls[index]
+            values = [folded(p, known) for p in passed]
+            if called == NEVER_RETURNS:
+                raise Exit(values[0][2] & 0xFF)
+            calls_left -= 1
+            if calls_left < 0:
+                raise Refused("too many calls to evaluate")
+            known[f"ret{index}"] = None if called in ASSUMED else run(called, values)
+        if len(live) != 1:
+            raise Refused(f"{name}: the MIR doesn't decide its path")
+        result = live[0][2]
+        return None if result is None else folded(result, known)
+
+    try:
+        run(name, [])
+    except Exit as stop:
+        return stop.args[0]
+    raise Refused(f"{name}: the MIR doesn't exit")
+
+
+class Exit(Exception):
+    pass
+
+
+def folded(term, known):
+    """The term with the known results of calls put in."""
+    op = term[0]
+    if op == "const":
+        return term
+    if op == "var":
+        value = known.get(term[2])
+        return term if value is None else zext(value, 64)
+    parts = [folded(t, known) if isinstance(t, tuple) else t for t in term[2:]]
+    if op == "trunc":
+        return trunc(parts[0], term[1])
+    if op == "zext":
+        return zext(parts[0], term[1])
+    if op == "sext":
+        return sext(parts[0], term[1])
+    if op == "not":
+        return negate(parts[0])
+    if op in ("eq", "ult", "slt"):
+        return compare(op, *parts)
+    if op == "insert":
+        return ("insert", term[1], *parts)
+    return binary(op, *parts)
+
+
 # Building the inputs.
 def quiet(command, cwd):
     done = subprocess.run(list(map(str, command)), cwd=cwd, capture_output=True, text=True)
@@ -801,9 +867,10 @@ def patched(code, name, find, make, label):
     raise SystemExit(f"control {label}: {name} has no word to change")
 
 
-def controls(kit, code, mir, source):
+def calls_controls(code):
+    """What --controls changes in calls.rt's program."""
     bl = lambda w: w >> 26 == 0b100101
-    for name, find, make, label in [
+    return [
         ("app::mix", lambda w: w & 0xFF200000 == 0xCA000000, lambda w, a: w ^ 0x60000000 ^ 0x40000000,
          "eor made orr"),
         ("app::bigger", lambda w: w == 0x9A9F97F0, lambda w, a: w ^ 0x1000, "condition hi made hs"),
@@ -812,13 +879,37 @@ def controls(kit, code, mir, source):
          "another bl target"),
         ("app::main", bl, lambda w, a: w + 1, "bl past a function's start"),
         ("app::add", lambda w: w == 0xA8C17BFD, lambda w, a: 0x910043FF, "saved frame and return address not restored"),
-    ]:
+    ], ("app::mix", "(a ^ b) << 3", "(a ^ b) << 4")
+
+
+def chain_controls(code):
+    """The same for chain.rt: the calls of `main`, their return and the value kept between them."""
+    bl = lambda w: w >> 26 == 0b100101
+    start = lambda name: code.starts[name][0]
+    to = lambda name: lambda w, a: 0x94000000 | ((start(name) - a) // 4 & 0x3FFFFFF)
+    stored = lambda w: w & 0xFFC00C1F == 0xF8000009 and w >> 5 & 31 == 29
+    # The first call of `triple`: the word that follows the constant 40.
+    first = next(a for a in range(start("app::main"), sum(code.starts["app::main"]), 4)
+                 if bl(code.word(a)) and code.word(a - 4) == 0xD2800500)
+    call = code.word(first)
+    return [
+        ("app::main", lambda w: w == call, to("app::minus"), "another target of a call"),
+        ("app::main", lambda w: w == call, lambda w, a: w & 0x7FFFFFFF, "a call that gives no return address"),
+        ("app::main", stored, lambda w, a: w - (8 << 12), "the result kept in another slot"),
+        ("app::triple", lambda w: w == 0xA8C17BFD, lambda w, a: 0x910043FF, "return address not restored"),
+    ], ("app::main", "triple(2)", "triple(3)")
+
+
+def controls(kit, code, mir, source):
+    chosen = chain_controls if "app::minus" in code.starts else calls_controls
+    changes, (changed_name, before, after) = chosen(code)
+    for name, find, make, label in changes:
         refused(patched(code, name, find, make, label), mir, f"{name}:", label)
-    changed = source.read_text().replace("(a ^ b) << 3", "(a ^ b) << 4")
+    changed = source.read_text().replace(before, after)
     if changed == source.read_text():
         raise SystemExit("control: the source has no expression to change")
     (kit.work / "changed.rt").write_text(changed)
-    refused(code, kit.mir("changed", kit.work / "changed.rt"), "app::mix:", "MIR of a changed source")
+    refused(code, kit.mir("changed", kit.work / "changed.rt"), f"{changed_name}:", "MIR of a changed source")
 
 
 def main():
@@ -837,13 +928,17 @@ def main():
         code = Code(elf, data)
         try:
             checked, assumed = validate(code, mir)
+            expected = evaluate(mir, "app::main", [])
         except Refused as reason:
             raise SystemExit(f"refused: {reason}")
+        status = subprocess.run([str(program)], stdin=subprocess.DEVNULL, timeout=60).returncode
+        if status != expected:
+            raise SystemExit(f"refused: the MIR gives exit byte {expected}, the program {status}")
         record = {"program_sha256": hashlib.sha256(data).hexdigest(),
                   "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                   "codesign": "verified", "macos": platform.mac_ver()[0],
                   "paths_of_checked_functions": checked, "assumed_calls": sorted(assumed),
-                  "assumed": "the stack check at each entry passes"}
+                  "assumed": "the stack check at each entry passes", "exit_byte": status}
         print(json.dumps(record, indent=2))
         if "--controls" in sys.argv:
             controls(kit, code, mir, source)
