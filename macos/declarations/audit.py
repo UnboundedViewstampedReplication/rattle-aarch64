@@ -24,7 +24,9 @@ IDENTITY = ROOT / "macos/darwin/library/lib.rt"
 TABLE = HERE / "darwin.tsv"
 HEADER = ["kind", "name", "declared", "linux", "since"]
 KINDS = "call", "type", "field", "constant", "function", "value", "macro", "unchecked"
-START = "start"  # the row for what runs before the program, under no call number
+# What is defined for shim.c: nothing for a program, and library/build.py's flags, so that each is on once.
+BUILDS = (), ("RAT_LIBRARY",), ("RAT_LIBRARY", "RAT_CONTAIN", "RAT_EXPLICIT_START")
+START, LIBRARY = "start", "library"  # the rows for what runs under no call number, in a program and in a library
 
 # For --linux. These have the rows marked "same" on Linux with the GNU C library.
 LINUX_HEADERS = """dirent.h errno.h fcntl.h netinet/in.h netinet/tcp.h poll.h sys/file.h sys/ioctl.h
@@ -49,7 +51,7 @@ class Sdk(NamedTuple):
 
 class Uses(NamedTuple):
     """What the layer's sources take from the SDK, as the compiler sees them."""
-    calls: dict       # "openat" and so on for each call number
+    calls: dict       # "openat" and so on for each call number, START and LIBRARY
     names: set        # functions, macros, enumerators and types that the sources name
     fields: set       # "stat.st_size"
     passed: set       # error names whose number goes to the program as it is
@@ -106,6 +108,11 @@ def headers(runtime=RUNTIME):
     return list(dict.fromkeys(found))
 
 
+def body(function):
+    """Its block, which attributes can follow, or None for a declaration."""
+    return next((n for n in function.get("inner", ()) if n["kind"] == "CompoundStmt"), None)
+
+
 def nodes(tree):
     stack = [tree]
     while stack:
@@ -149,7 +156,7 @@ class Reach:
         self.entry = key
         parameters = [n for n in function["inner"] if n["kind"] == "ParmVarDecl"]
         self.known = {p["id"]: v for p, v in zip(parameters, arguments) if v is not None}
-        self.changed, self.body = self.assigned[name], function["inner"][-1]
+        self.changed, self.body = self.assigned[name], body(function)
         self.visit(self.body)
         self.known, self.changed, self.body, self.entry = outer
 
@@ -269,22 +276,39 @@ class Reach:
 
 
 def used(sdk, runtime=RUNTIME):
-    """Reads the layer's sources with the compiler's own preprocessor and parser."""
+    """What the builds of the layer use together. A call has the functions that it uses in any of them."""
     texts = sources(runtime)
+    flags = set(re.findall(r"\bRAT_\w+", " ".join(re.findall(r"(?m)^#(?:el)?if.*$", "\n".join(texts.values())))))
+    if missed := flags - {f for build in BUILDS for f in build}:
+        raise ValueError(f"no build in BUILDS defines {', '.join(sorted(missed))}")
+    uses, *others = [built(sdk, runtime, texts, build) for build in BUILDS]
+    for other in others:
+        uses.names.update(other.names)
+        uses.fields.update(other.fields)
+        for number, found in other.calls.items():
+            uses.calls.setdefault(number, set()).update(found)
+    return uses
+
+
+def built(sdk, runtime, texts, build):
+    """Reads one build of the layer's sources with the compiler's own preprocessor and parser."""
     words = {w for t in texts.values() for w in re.findall(r"[A-Za-z_]\w*", re.sub(r"(?m)^#include.*$", "", t))}
     shim = runtime / "shim.c"
     # Without fortified copies, so that memcpy keeps its name.
-    options = "-D_FORTIFY_SOURCE=0", "-I", str(runtime), str(shim)
+    options = "-D_FORTIFY_SOURCE=0", *(f"-D{flag}" for flag in build), "-I", str(runtime), str(shim)
     listing = command(sdk, "-E", "-dD", *options)
     parsed = command(sdk, "-fsyntax-only", "-Xclang", "-ast-dump=json", *options)
-    if listing.returncode or parsed.returncode:
-        raise ValueError(f"the SDK refuses shim.c\n{listing.stderr or parsed.stderr}")
-    names, errors, theirs, where = set(), set(), set(), ""
+    for result in listing, parsed:
+        if result.returncode:
+            raise ValueError(f"the SDK refuses shim.c {' '.join(build)}\n{result.stderr}")
+    names, errors, theirs, paths, where = set(), set(), set(), {}, ""
     for line in listing.stdout.splitlines():
         if marker := re.match(r'# \d+ "(.*)"', line):
             where = marker[1]
         elif where.startswith(sdk.root):
-            if macro := re.match(r"#define (\w+)", line):
+            if (path := re.fullmatch(r"#define (\w+) (\w+)\.(\w+)", line)) and path[1] in words:
+                paths[path[2], path[3]] = path[1]  # sa_handler, a field that is a macro
+            elif macro := re.match(r"#define (\w+)", line):
                 names.add(macro[1])
                 if where.endswith("/sys/errno.h") and re.match(r"#define E(?!LAST)\w+\s+\(?\d", line):
                     errors.add(macro[1])
@@ -294,7 +318,7 @@ def used(sdk, runtime=RUNTIME):
     functions, records, enumerators = {}, {}, {}
     for node in tree:
         name, inner = node.get("name", ""), node.get("inner", ())
-        if node["kind"] == "FunctionDecl" and inner and inner[-1]["kind"] == "CompoundStmt" and name in words:
+        if node["kind"] == "FunctionDecl" and body(node) and name in words:
             functions[name] = node
         if node["kind"] == "TypedefDecl" and not node.get("isImplicit") and name in theirs:
             names.add(name)
@@ -309,17 +333,21 @@ def used(sdk, runtime=RUNTIME):
                         records[item["id"]] = record.get("name", ""), item.get("name", "")
     layouts = {}
     for record, item in records.values():
-        layouts.setdefault(record, []).append(item)
+        layouts.setdefault(record, []).extend([macro for (outer, _), macro in paths.items() if outer == item] or [item])
     ours = {m for t in texts.values() for m in re.findall(r"\bstruct\s+(\w+)\s*\{", t)} | {""}
     own = {n for i in enumerators.values() for n in [i["name"]]
            if any(re.search(rf"enum[^;{{]*\{{[^}}]*\b{n}\b", t) for t in texts.values())}
     names |= {i["name"] for i in enumerators.values()} - own
     names |= {f"struct {n}" for n in layouts if n not in ours}
-    fields, called = set(), set()
+    fields, called, inside = set(), set(), set()
     for function in functions.values():
         for node in nodes(function):
-            if node["kind"] == "MemberExpr":
+            if node["kind"] == "MemberExpr" and id(node) not in inside:
                 record, item = records.get(node["referencedMemberDecl"], ("", ""))
+                base, outer = records.get(node["inner"][0].get("referencedMemberDecl"), ("", ""))
+                if (outer, item) in paths:
+                    record, item = base, paths[outer, item]
+                    inside.add(id(node["inner"][0]))
                 if record not in ours:
                     fields.add(f"{record}.{item}")
             elif node["kind"] == "DeclRefExpr" and node["referencedDecl"]["kind"] == "FunctionDecl":
@@ -327,8 +355,9 @@ def used(sdk, runtime=RUNTIME):
     # The tree has no names for { .l_type = ... }.
     for name in {n for t in texts.values() for n in re.findall(r"[{,]\s*\.(\w+)\s*=", t)}:
         fields |= {f"{r}.{name}" for r, items in layouts.items() if r in words - ours and name in items}
-    gate = (runtime / "gate.s").read_text()
-    called -= functions.keys() | set(re.findall(r"\.globl _(\w+)", gate))
+    gate, *others = [(runtime / name).read_text() for name in ("gate.s", "library.s", "contain.s")]
+    defined = functions.keys() | set(re.findall(r"\.globl _(\w+)", "\n".join([gate, *others])))
+    called -= defined
     words |= {f"struct {n}" for t in texts.values() for n in re.findall(r"\bstruct\s+(\w+)", t)}
     words -= {n for n in ours if n}
     values = {k: int(v) for k, i in enumerators.items() for v in re.findall(r"'value': '(-?\d+)'", str(i))[:1]}
@@ -337,7 +366,11 @@ def used(sdk, runtime=RUNTIME):
     calls = {str(n): outside(reach.of("rat_linux_call", n)) for n in answered(functions["rat_linux_call"], reach)}
     for number, label in re.findall(r"cmp x8, #(\d+)\s+b\.eq (L_\w+)", gate):
         calls[number] = set(re.findall(rf"{label}:\s+bl _(\w+)", gate))
-    calls[START] = outside(reach.of("main"))
+    entries = [n for n, f in functions.items() if n != "rat_linux_call" and (
+        f.get("storageClass") != "static" or any(i["kind"] == "ConstructorAttr" for i in f["inner"]))]
+    calls[LIBRARY if build else START] = set().union(*(outside(reach.of(n)) for n in entries))
+    if build:
+        calls[LIBRARY] |= set(re.findall(r"\bbl _(\w+)", "\n".join(others))) - defined
     names -= {"NULL"}  # C's own, and the compiler has a header for it too
     names = (names & words) | (called & words) | set().union(*calls.values())
     group = re.search(r"switch \(errno\) \{(.*?)return -errno;", texts["linux-error.h"], re.S)

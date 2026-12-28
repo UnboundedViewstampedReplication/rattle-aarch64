@@ -5,6 +5,8 @@
    came through rat_contained that becomes the call's failure, and the library is retired: no code of it
    runs in a later call, or as a thread ends. Nothing is unwound, so what the call held stays held. */
 
+#include <stdbool.h>
+
 /* What contain.s keeps of C's registers: x19 to x30, sp and d8 to d15. */
 struct contained {
     uint64_t kept[12], sp;

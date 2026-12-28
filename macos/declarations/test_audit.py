@@ -30,6 +30,7 @@ CHANGES = {
         "sys/_types/_socklen_t.h", r"typedef\s+\w+\s+socklen_t;", "typedef unsigned long socklen_t;", SOCKLEN),
     "a result": ("unistd.h", r"\bpid_t(\s+getpid\(void\))", r"long\1", ["getpid", "lib.rt"]),
     "an argument": ("sys/unistd.h", r"(\bsymlinkat\(const char \*, )int", r"\1long", ["symlinkat"]),
+    "a field that is a macro": ("sys/signal.h", r"(\(\*__sa_handler\)\()int", r"\1long", ["sigaction.sa_handler"]),
     "a macro": ("sys/wait.h", r"(#define\s+WEXITSTATUS\(x\).*)0x000000ff", r"\g<1>0x0000007f", ["WEXITSTATUS"]),
 }
 
@@ -69,7 +70,7 @@ class Case(unittest.TestCase):
 class Table(Case):
     def test_rows(self):
         rows = audit.read()
-        self.assertEqual(sum(r.kind == "call" for r in rows), 89)
+        self.assertEqual(sum(r.kind == "call" for r in rows), 90)
         lines = audit.TABLE.read_text().splitlines()
         for wrong in ([*lines, lines[1]], [*lines, "constant\tEPERM\t1"], ["kind\tname", *lines[1:]],
                       [*lines, "number\tX\t1\t-\t-"], [*lines, "constant\tX\t1\tno\t-"]):
@@ -143,13 +144,14 @@ class Audit(Case):
 
     def test_missing_row(self):
         for name in ("56 openat", "struct stat", "stat.st_size", "EAGAIN", "openat", "errno", "WEXITSTATUS", "DIR",
-                     "OS_CLOCK_MACH_ABSOLUTE_TIME"):
+                     "OS_CLOCK_MACH_ABSOLUTE_TIME", "sigaction.sa_handler", "__darwin_mcontext64.__ss"):
             with self.subTest(name):
                 found = audit.gaps([r for r in self.rows if r.name != name], self.uses, self.sdk)
                 self.assertEqual(found, ["call 56 has no row"] if name == "56 openat" else [f"{name} is used and has no row"])
 
     def test_changed_layer(self):
         """The table has to follow the sources: new uses, new calls and calls that are gone."""
+        library = next(r.declared for r in self.rows if r.name == "library")
         cases = {
             "a function": ("shim.c", "case 124: sched_yield();", "case 124: usleep(1);",
                            ["call 124 uses usleep", "usleep is used and has no row", "sched_yield has a row and is not used"]),
@@ -164,6 +166,18 @@ class Audit(Case):
             "an error that is passed on": ("linux-error.h", "        return -errno;\n    case EAGAIN: return -11;",
                                            "    case EAGAIN: return -errno;",
                                            ["EAGAIN goes to the program as it is and is not marked same"]),
+            "a library's start": ("library.h", "pthread_once(&once, start_library);", "start_library();",
+                                  [f"call library uses {library.replace(' pthread_once', '')}",
+                                   "pthread_once has a row and is not used"]),
+            "a library's assembly": ("library.s", "bl _rat_adopt_frame", "bl _rat_adopt_frame\n    bl _sync",
+                                     [f"call library uses {library} sync", "sync is used and has no row"]),
+            "a library that contains panics": (
+                "contain.h", "memcmp(text, ", "strncmp(text, ",
+                ["call 287 uses fcntl memcpy pwritev strncmp writev", "call 64 uses memcpy strncmp write",
+                 "memcmp has a row and is not used", "strncmp is used and has no row"]),
+            "a field in a library": ("contain.h", "->uc_mcontext->__ss;", "->uc_mcontext->__ns;",
+                                     ["__darwin_mcontext64.__ns is used and has no row",
+                                      "__darwin_mcontext64.__ss has a row and is not used"]),
         }
         for what, (name, old, new, expected) in cases.items():
             with self.subTest(what):
@@ -174,6 +188,10 @@ class Audit(Case):
                 (runtime / name).write_text(text.replace(old, new))
                 found = audit.gaps(self.rows, audit.used(self.sdk, runtime), self.sdk)
                 self.assertEqual(sorted(found), sorted(expected))
+        with (self.work / "a function" / "shim.c").open("a") as shim:
+            shim.write("#ifdef RAT_OTHER\n#endif\n")
+        with self.assertRaisesRegex(ValueError, "RAT_OTHER"):
+            audit.used(self.sdk, self.work / "a function")
 
 
 if __name__ == "__main__":
