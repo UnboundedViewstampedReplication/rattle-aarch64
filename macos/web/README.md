@@ -69,3 +69,7 @@ The Pages workflow builds the ZIP from the public list plus the project
 license and notices. To create it locally, run
 `python3 -B macos/web/pack.py meetup.zip` at the repository root with a
 fresh output path. See the [print source](../walkthrough/handout.html).
+
+The train scene is the [ray tracer’s town](../raytracer/README.md#two-larger-pictures-and-their-speed).
+From this folder, `cwebp -lossless -m 6 ../raytracer/town.png -o town.webp`
+reproduces the smaller web file with the same RGB pixels.

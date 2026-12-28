@@ -41,7 +41,7 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 ## Bring a result
 
-Which 7 wins when a program asks for the larger of two sevens? [See two ARM64 answers](community/maximum/README.md), then show us what your compiler does. A single disagreement is worth reporting.
+Which 7 wins when a program asks for the larger of two sevens? [See two ARM64 answers](community/maximum/README.md), then [try your compiler](community/maximum/README.md#try-another-compiler). A single disagreement is worth reporting.
 
 [Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 

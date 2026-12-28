@@ -37,7 +37,25 @@ examples. That proof does not cover these modified functions.
 ## Try another compiler
 
 Can your compiler pick the larger of two unsigned 64-bit numbers without a
-branch? Start from the repository root with a C99 compiler. The [example](maximum.c)
+branch? On macOS or Linux with Python 3 and a native C99 compiler,
+run this from the repository root. No Rattle build is needed.
+
+```sh
+python3 -B community/maximum/report.py
+```
+
+Look for `7/7 matched`. The [report](report.py) builds the C example in
+a temporary directory. It prints the first difference, if any, and tries
+to show the linked function with `otool` or `objdump`. To switch compilers,
+add `--cc clang` or `--cc gcc`.
+
+Nothing is uploaded. Review the output and [share your comparison](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml&title=%5BResult%5D%20Unsigned%20maximum).
+Include your CPU model, any virtualization or translation, and local changes.
+An exact match is useful too. A result alone cannot distinguish the two sevens.
+
+### Build manually or supply another implementation
+
+Start at the repository root. The [example](maximum.c)
 and [comparison tool](compare.c) build separately so you can swap in your own function.
 
 ```sh
