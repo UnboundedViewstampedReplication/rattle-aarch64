@@ -40,7 +40,7 @@ allows unless the program promises not to.
 | `library/io/extensions` | run | 770, not 259 | The device number of `/dev/null` differs between the systems. |
 | `library/pointers/heap/rebuild` | run | `false`, not `true` | It asks whether blocks of the heap lie next to each other. |
 
-All five also differ in [unproved builds of the whole set](../levels/README.md#what-differs-from-linux).
+All five also differ in [unproved builds of the whole set](../levels/README.md#what-differs-from-linux). A small program for each, with when to expect it, is in [mismatches](../mismatches/README.md).
 They say something about macOS or its runtime, and nothing about the proofs.
 
 Four programs ask for a limit on their address space, which macOS refuses. They ran

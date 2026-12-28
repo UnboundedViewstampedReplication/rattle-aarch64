@@ -37,7 +37,7 @@ set against a number here one to one. The two that differ there also differ here
 
 ## What differs from Linux
 
-All six do so at both levels.
+All six do so at both levels. A small program for each, with when to expect it, is in [mismatches](../mismatches/README.md).
 
 | Program | On the Mac | Why |
 |---|---|---|
