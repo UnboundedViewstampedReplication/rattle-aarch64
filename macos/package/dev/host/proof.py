@@ -21,6 +21,12 @@ OMITTED = {
 }
 
 
+# What the second verdict is given for each kind of code.
+LEVELS = {"baseline": ("--baseline",), "quick": (), "o3": ("-O3", "--whole-program")}
+# The compiler says this after every verdict that writes an executable.
+ALWAYS = "note: the theorem covers"
+
+
 def pairs(flag, names):
     return [word for name in names for word in (flag, name)]
 
@@ -136,11 +142,12 @@ def schedule(units, jobs, check):
 
 
 def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None,
-           executable=None, library=False, jobs=None):
+           executable=None, library=False, level="baseline", strict=False, notes=None, jobs=None):
     # A library has no program: each of its crates is checked, and no verdict makes a MIR.
     # Without a cache directory every step runs. The verdict is never cached.
     # With `executable`, a second run of the same verdict writes the compiler's
-    # own AArch64 program there, with its baseline generator.
+    # own AArch64 program there, at `level`, and adds its notes to `notes`. A
+    # `strict` build fails instead of retrying with less.
     # `jobs` crates that need nothing of each other are checked at once,
     # RATTLE_PROOF_JOBS of them if it is not given, and one by default.
     jobs = jobs or worker_limit(os.environ.get("RATTLE_PROOF_JOBS", "1"))
@@ -240,7 +247,26 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
     if not mir:
         raise ValueError("the proof verdict wrote no MIR")
     if executable is not None:
-        step("verdict", main, executable, *options, "--baseline", *linked)
+        flags = list(LEVELS[level])
+        if level != "baseline":
+            # The generators take the hints that a normal build gives them.
+            for name, source, deps in crates:
+                step("bodies", name, name + ".bodies", source,
+                     *pairs("--interface", [d + ".interface" for d in deps]),
+                     *pairs("--codegen-interface", [d + ".rtc" for d in deps]))
+                flags.extend(["--bodies", name + ".bodies"])
+            flags.extend(["--notes", *(["--no-fallback"] if strict else [])])
+        cmd = command("verdict", main, executable, *options, *flags, *linked)
+        print(f"Rattle verdict {main}, {level}", file=sys.stderr, flush=True)
+        result = subprocess.run(cmd, cwd=work, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                text=True, errors="replace")
+        sys.stderr.write(result.stderr)
+        if result.returncode or not (work / executable).exists():
+            raise subprocess.CalledProcessError(result.returncode or 1, cmd)
+        if notes is not None:
+            # Each other note names something that got less than the level asks.
+            notes.extend(line.removeprefix("note: ") for line in result.stderr.splitlines()
+                         if line.startswith("note: ") and not line.startswith(ALWAYS))
     if cache is not None:
         cache.publish()
     return mir

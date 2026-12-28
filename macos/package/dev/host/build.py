@@ -20,6 +20,13 @@ COMPILER = PREFIX / "bin/rattle-host"
 LIBRARY = SHARE / "library"
 EMITTER = HERE / "rattle-emit"
 NATIVE = PREFIX / "bin/rattle-native"
+# What a proved build claims of its machine code, by the kind of code. Each line claims only
+# what a theorem on this branch says, and changes when one lands.
+COVERAGE = {
+    "baseline": "No Mac process theorem covers the executable.",
+    "quick": "No theorem on this branch covers these Quick objects.",
+    "o3": "No Mac process theorem covers the executable.",
+}
 
 
 def roots(source):
@@ -65,23 +72,30 @@ def emit_mir(work, image, mir, checked):
         subprocess.run([EMITTER], input=mir, stdout=assembly, cwd=work, check=True)
 
 
-def link_verdict(work, program, crates, checked, fixture, projects, cache):
+def link_verdict(work, program, crates, checked, fixture, projects, cache, level, strict):
     """Link the executable that the verdict compiled, with no assembly, C or Apple tool."""
     from proof import verify
+    notes = []
     mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects,
-                 cache=cache, executable="image.elf")
+                 cache=cache, executable="image.elf", level=level, strict=strict, notes=notes)
+    if strict and notes:
+        raise ValueError("--no-fallback: " + notes[0])
     checked[work / "program.mir"] = hashlib.sha256(mir).digest()
     checked[work / "image.elf"] = digest(work / "image.elf")
     require_unchanged(checked, "during proof check")
-    print("Program MIR checked. The Mac executable and runtime remain unproved.",
-          file=sys.stderr, flush=True)
+    print(f"Program MIR checked. {COVERAGE[level]}", file=sys.stderr, flush=True)
+    for note in notes:
+        print(f"fallback: {note}", file=sys.stderr)
     subprocess.run([NATIVE, "--image", work / "image.elf", "-o", program], cwd=work, check=True,
                    stdin=subprocess.DEVNULL)
     require_unchanged(checked, "during linking")
     files = {"compiler": COMPILER, "linker": NATIVE, "verdict.mir": work / "program.mir",
              "image": work / "image.elf"}
     files.update({"source/" + name: path for name, path, _ in crates if name not in cross.LIBRARY})
-    return {"writer": "rattle-native", "compiled_by": "rattle-host verdict --baseline",
+    from proof import LEVELS
+    return {"writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
+            "verified": "the program's MIR, under the ARM64 Linux model",
+            "coverage": COVERAGE[level], "fallbacks": notes,
             "inputs": {name: digest(path).hex() for name, path in files.items()}}
 
 
@@ -94,15 +108,18 @@ def emit_quick(work, image, crates):
     subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
 
 
-def build(source, output, prove, record=None):
-    compile_graph(source, output, roots(source), prove, record=record)
+def build(source, output, prove, record=None, level="baseline", strict=False):
+    compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict)
 
 
-def compile_graph(source, output, crates, prove, *, fixture=False, record=None):
+def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
+                  level="baseline", strict=False):
     for path in (output, record):
         if path and (path.exists() or path.is_symlink()):
             raise ValueError("choose a new output file")
     native = prove and NATIVE.is_file()
+    if prove and not native and (level != "baseline" or strict):
+        raise ValueError("a checked Quick or O3 build needs a kit with bin/rattle-native")
     if record and not native:
         raise ValueError("--record needs --prove and a kit with bin/rattle-native")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -120,7 +137,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None):
         else:
             emit_quick(work, image, crates)
         if native:
-            entry = link_verdict(work, program, crates, checked, fixture, projects, directory())
+            entry = link_verdict(work, program, crates, checked, fixture, projects, directory(),
+                                 level, strict)
         else:
             if prove:
                 print("note: no kit linker here, so the checked MIR becomes assembly and "
@@ -151,6 +169,10 @@ def main(argv):
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--quick", action="store_true", help="use hosted Quick code generation")
     parser.add_argument("--prove", action="store_true", help="require a Rattle MIR verdict first")
+    parser.add_argument("--o3", action="store_true",
+                        help="with --prove, compile the checked program at O3")
+    parser.add_argument("--no-fallback", action="store_true",
+                        help="with a checked Quick or O3 build, fail if anything got less")
     parser.add_argument("--record", type=Path,
                         help="with --prove, write the linker's inputs to a new JSON file")
     parser.add_argument("--run", action="store_true", help="run the result with arguments after --")
@@ -158,10 +180,15 @@ def main(argv):
     args = parser.parse_args(argv[:at])
     if not (args.quick or args.prove) or (at < len(argv) and not args.run):
         parser.error("select --quick or --prove, and use --run before program arguments")
+    if args.o3 and (args.quick or not args.prove):
+        parser.error("--o3 goes with --prove, without --quick")
+    level = "o3" if args.o3 else "quick" if args.quick else "baseline"
+    if args.no_fallback and not (args.prove and level != "baseline"):
+        parser.error("--no-fallback goes with --prove and --quick or --o3")
     try:
         output = args.output.absolute()
         build(args.source.resolve(strict=True), output, args.prove,
-              args.record and args.record.absolute())
+              args.record and args.record.absolute(), level, args.no_fallback)
         if args.run:
             os.execv(output, [str(output), *argv[at + 1:]])
     except subprocess.CalledProcessError as error:

@@ -119,6 +119,27 @@ verdict compiles from the same theorems. The C runtime is inside the linker,
 compiled when the kit was built. Foreign code, mixed builds and object-only
 builds are not covered here. Measured on macOS 27.3, M2 Max.
 
+## A checked Quick build
+
+```sh
+python3 -B macos/native/checked.py "$HOSTED_PREFIX"
+```
+
+`rattle-mac --prove --quick` in a kit that has the linker runs the verdict first
+and writes its MIR. The same verdict then runs without `--mir`, with every crate's
+hints and with no level flag, so it compiles with the normal Quick generator and
+its default specialization fuel. As in every dev verdict, the library's code is
+also optimized. The report and `--record` name what got less and say what is
+covered: no theorem on this branch covers these Quick objects. What is proved
+about [specialized Quick objects](../../rattle/compiler/backend/aarch64/proofs/specialized/README.md)
+is about the Linux specialized driver, not this build. `--no-fallback`
+publishes nothing if anything got less.
+
+The check builds [the printing project](proved), names a function that Quick
+declines and refuses it with `--no-fallback`, and refuses an `extern` function and
+a changed proof. The theorem is about the MIR only. A first run proves the whole
+standard library. Measured on macOS 27.3, M2 Max.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
