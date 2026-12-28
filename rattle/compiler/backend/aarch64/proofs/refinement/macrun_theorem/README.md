@@ -20,3 +20,22 @@ launch, the host, the process, its slide, the stack's range and the memory at en
 reaches a byte of one of the image's segments. Three things that a Mac process also has are no part of
 `MacLaunch`, so neither theorem says anything of them: the Mach-O file and its writer, the addresses that
 its imports are bound to, and the stubs. The stubs belong to the one `svc` step, a premise below.
+
+## Outside the theorem
+
+- The writer of the Mac file. The theorem is about the linked ELF file. `macos/link.sh`, with `macos.rt` and
+  Apple's assembler and linker (or `macos/macho.py`), makes the Mach-O from the program's assembly, and no
+  theorem covers any of them. That the Mach-O has the linked words is a premise.
+- Tables, statics and foreign code. The theorem adds no premise about them to the accepted build's own, and it
+  widens none: it is for builds with no added copies of functions in their tables (`no_copies`), statics as the
+  program declares them, and foreign code only where the proof has a meaning for it and it makes no system
+  call. The shim and `gate.s` are not the program's foreign code: they are the premise of the `svc` step, and
+  nothing is proved of their words.
+- dyld loads the shim and `libSystem` and runs their initialisers before `main`. Assumed: nothing that they do
+  changes the image's words, its data or the stack that the shim makes for it.
+- The operating system (XNU and `libSystem`) changes no memory and no register of the program between its own
+  steps, but for `x18`. Its calls do what the premises of the calls say.
+- The CPU runs each word as the A64 model decodes it, and shows no more on its weaker memory than the model's
+  store buffers.
+- Startup. `main` of the shim lays out the stack and `rat_enter` jumps to the start routine. Nothing is proved
+  of them: what they leave is what `MacLaunch` asks.
