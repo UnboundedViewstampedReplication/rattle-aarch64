@@ -12,7 +12,7 @@ files of FOLDERS, needs a row in linked_words.tsv: its file and name, and one of
   linked SOURCE    they are in the program built from SOURCE. `SOURCE first N`
                    compares the first N words of the longest list
   recorded SCRIPT  they were read from a file, and SCRIPT compares them with it
-  given PAGE       they were chosen for the proof, and PAGE says so
+  given PAGE       no script compares them, and PAGE says where they come from
   other PAGE       they are no code in a row: opcodes, or words before linking
 
 A row that matches nothing is refused too. Only words written as numbers count, not
@@ -65,7 +65,7 @@ def entries(code):
     return max(lists, key=lambda entry: sum(map(bool, map(words, entry))), default=[])
 
 
-OFFSET = re.compile(r"\b(?:at|start|pc)(?: \+ (\d+))?\)*\s*\(?(0x[0-9A-F]{8})\b")
+OFFSET = re.compile(r"\b(?:at|start|pc)(?: \+ (\d+))?\)*\s*\(?(0x[0-9A-Fa-f]{8})\b")
 
 
 def inventory(files):
