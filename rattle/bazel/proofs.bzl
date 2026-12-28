@@ -123,7 +123,11 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
     if step == "theorem" or not is_large:
         megabytes = max(megabytes, given)
     reserved = {"cpu:%d" % min(threads, _MOST_PROCESSORS.get(step, threads)): "", "resources:memory:%d" % megabytes: ""}
-    if step == "theorem" and is_large and not is_library(ctx) and not is_compilers:
+    # `--define=proof_one_thread=//a:b,//c:d` checks only those crates' steps on one thread, which takes less memory.
+    # The other steps keep their command lines, so Bazel's cache still answers them.
+    if "//%s:%s" % (ctx.label.package, ctx.label.name) in ctx.var.get("proof_one_thread", "").split(","):
+        common.add("--threads", 1)
+    elif step == "theorem" and is_large and not is_library(ctx) and not is_compilers:
         common.add("--threads", _LARGE_THEOREM_THREADS)
     else:
         common.add("--threads", max(threads, _PROOF_THREADS))

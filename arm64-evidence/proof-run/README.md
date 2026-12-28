@@ -81,3 +81,35 @@ theirs, and no test of this record covers them:
 - `axioms allowed`: the axioms that the target's rule lets the checker accept. An empty cell means none.
 
 To make such a record: [proof_run.py](../proof_run.py).
+
+## Running, planning and judging a run
+
+[proof_runner.py](../proof_runner.py) runs proof targets and keeps what `proof_run.py` cannot see. From `rattle/`, on Linux,
+in a git checkout:
+
+```sh
+P=../arm64-evidence/proof_runner.py REV=$(git rev-parse HEAD)
+python3 -B $P plan --jobs 1 --out /tmp/plan.json                       # every proof target, once
+python3 -B $P run --revision $REV --out /tmp/run --fresh --plan /tmp/plan.json --job 0
+python3 -B $P verdict --revision $REV --plan /tmp/plan.json /tmp/run/record.json
+```
+
+- **A record** (`record.json`) has, for each Bazel command, its duration, the peak memory of its processes together and of the
+  largest one, the threads of the checker and the jobs; for each proof step whether it ran or was reused, its duration and its
+  action's key; and whether the sources were the revision's before and after.
+- **Memory.** If every failed step of a command ran out of memory (it was killed, or says that it could not allocate), there is
+  one more try, with a new Bazel server, one job, and one checker thread for those crates
+  (`--define=proof_one_thread=`, which leaves the other steps' keys as they were). The first failure stays in the record. A
+  refused proof is not retried, and a second failure ends the run. `--kill-over MB` makes the failure: the runner kills a
+  checker that grows past it (`--kill-both`: in both tries).
+- **The verdict** is refused if the tests in [proof_runner_test.py](../proof_runner_test.py) fail, a planned target has no
+  passing result, a record is of another revision, or its sources differed. It says `full fresh pass` only if `--fresh` was
+  given, every step ran and no test result was cached. A reused step is listed with its key, and with the run and commit that
+  proved it if a record given with `--origin` has that key, else `unknown`. A step that Bazel still had in the workspace
+  (`kept`) has no key.
+- **The plan** deals each target to exactly one job, the slowest first by the timing records given with `--timing`. Reused
+  steps count by their own short time, after those that ran, and a target with no usable time counts as the median. The
+  predicted time of a job is the sum of its steps, so an upper bound: in one trial of four small crates in two jobs, the
+  longest was predicted at 27 s and took 8 s.
+
+The record above (`run.tsv`) was made before this tool: all of its results are reused, and it is not a fresh run.
