@@ -160,7 +160,8 @@ def run(args, bazel="bazel"):
     if args.fresh:
         # A new output base and no other cache: nothing can be answered from an earlier run.
         startup = [f"--output_base={out / 'base'}"]
-        command += ["--disk_cache=", "--remote_cache=", "--noremote_accept_cached", "--nocache_test_results"]
+        command += ["--disk_cache=", "--remote_cache=", "--noremote_accept_cached", "--nocache_test_results",
+                    "--run_validations"]
     before = source_state(args.revision)
     record = dict(run=args.run_id or f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}",
                   revision=args.revision, fresh=args.fresh, targets=targets, attempts=[])
