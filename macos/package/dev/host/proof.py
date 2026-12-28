@@ -25,6 +25,14 @@ OMITTED = {
 LEVELS = {"baseline": ("--baseline",), "quick": (), "o3": ("-O3", "--whole-program")}
 # The compiler says this after every verdict that writes an executable.
 ALWAYS = "note: the theorem covers"
+# The MIR that the second verdict's code generator was given.
+TRANSFORMED = "transformed.mir"
+
+
+def writes_transformed(compiler):
+    """Whether this compiler can say which MIR a verdict made its executable of."""
+    help_text = subprocess.run([compiler, "--help"], capture_output=True, stdin=subprocess.DEVNULL)
+    return b"--transformed" in help_text.stdout
 
 
 def pairs(flag, names):
@@ -266,6 +274,8 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
                      *pairs("--codegen-interface", [d + ".rtc" for d in deps]))
                 flags.extend(["--bodies", name + ".bodies"])
             flags.extend(["--notes", *(["--no-fallback"] if strict else [])])
+            if writes_transformed(compiler):
+                flags.extend(["--transformed", TRANSFORMED])
         cmd = command("verdict", main, executable, *options, *flags, *linked)
         print(f"Rattle verdict {main}, {level}", file=sys.stderr, flush=True)
         result = subprocess.run(cmd, cwd=work, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,

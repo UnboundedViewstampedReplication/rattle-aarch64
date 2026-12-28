@@ -41,7 +41,7 @@ def assemble(prefix, work):
     for name in ("macos", "host"):
         (share / name).mkdir()
     shutil.copy(boundary.ROOT / "macos/cross.py", share / "macos")
-    for name in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "Lib.antt"):
+    for name in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "Lib.antt"):
         shutil.copy(HOST / name, share / "host")
     boundary.must("/bin/sh", boundary.ROOT / "macos/native/build.sh", kit)
     shutil.rmtree(kit / "lib")

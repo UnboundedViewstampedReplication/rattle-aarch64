@@ -27,6 +27,9 @@ COVERAGE = {
     "quick": "No theorem on this branch covers these Quick objects.",
     "o3": "No Mac process theorem covers the executable.",
 }
+# How the compiler words the loss of a try that failed, after which it made another.
+RETRIES = ("a try failed", "two tries failed", "the first try failed",
+           "the specialized program failed", "the optimized MIR failed")
 
 
 def roots(source):
@@ -86,16 +89,26 @@ def link_verdict(work, program, crates, checked, fixture, projects, cache, level
     print(f"Program MIR checked. {COVERAGE[level]}", file=sys.stderr, flush=True)
     for note in notes:
         print(f"fallback: {note}", file=sys.stderr)
+    from elf import thread_starts
+    from proof import LEVELS, TRANSFORMED
+    threads = thread_starts(work / "image.elf")
+    for caller in threads:
+        print(f"excluded from any process claim: {caller} starts a thread", file=sys.stderr)
     subprocess.run([NATIVE, "--image", work / "image.elf", "-o", program], cwd=work, check=True,
                    stdin=subprocess.DEVNULL)
     require_unchanged(checked, "during linking")
     files = {"compiler": COMPILER, "linker": NATIVE, "verdict.mir": work / "program.mir",
              "image": work / "image.elf"}
+    if (work / TRANSFORMED).is_file():
+        files[TRANSFORMED] = work / TRANSFORMED
     files.update({"source/" + name: path for name, path, _ in crates if name not in cross.LIBRARY})
-    from proof import LEVELS
+    files["output"] = program
+    # Only the try that succeeded wrote the image, so the record is that try's.
+    retries = [note for note in notes if note.startswith(RETRIES)]
     return {"writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
             "verified": "the program's MIR, under the ARM64 Linux model",
             "coverage": COVERAGE[level], "fallbacks": notes,
+            "attempt": len(retries) + 1, "retries": retries, "thread_starts": threads,
             "inputs": {name: digest(path).hex() for name, path in files.items()}}
 
 
