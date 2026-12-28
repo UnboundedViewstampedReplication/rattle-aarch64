@@ -9,7 +9,28 @@ The crates of the manifest have no `main`, and one of them sets the `#[global_al
 
 `out/rattle_exports.rs` has the same declarations for Rust, with a safe function for each export that takes no raw pointer and states no `requires`. The sources' `pub const` items with a literal value and their `#[repr(C)] pub struct`s are in both files. [`cargo/`](cargo) is an application that builds the library from its `build.rs`, again only when a source under `rattle/` changes.
 
+With `--dylib` there is also a `librattle_exports.dylib`, which exports the same functions and nothing else.
+
 The library starts when the host loads. Its runtime is the one of Rattle's hosted programs on Linux: a thread that calls in gets its own thread locals and borrows a stack.
+
+## Calls from Python
+
+```console
+python3 macos/library/python/package.py --image MY_IMAGE --name shapes macos/library/python/shapes.crates -o shapes
+python3 -c 'import array, shapes; shapes.doubled(array.array("d", [1.5]), report := shapes.Sample()); print(report)'
+```
+
+`package.py` makes a Python package whose functions run in Python's own process, on Python's own memory, through the standard library's `ctypes`. [`calls.py`](python/calls.py) checks every argument before the library is called:
+
+| Rattle | Python |
+| --- | --- |
+| integers, `bool`, `f32`, `f64`, `char` | `int` in range, `bool`, `float`, a `str` of one character, and no other type |
+| `#[repr(C)]` struct, by value or as a result | the package's class of the same name |
+| `&T`, `Option<&T>` | a value of `T`, or `None` |
+| `&mut T` | the package's record, or `ctypes.c_uint64(0)` and the like for a number |
+| `&[T]`, `&mut [T]` | any buffer of `T` (`array`, `memoryview`, `bytearray`, NumPy), or a `ctypes` array of records |
+
+A buffer has to be contiguous, aligned, of one dimension and of exactly this element, and writable for `&mut`. Memory that is lent as mutable may not overlap another argument. A `bool` or `char` in a lent record or buffer has to hold a value of its type. Python's lock is held while memory is lent, so no other Python thread changes it. An export that is `unsafe`, takes a raw pointer or states a `requires` is left out, and `package.py` says so. A Rattle panic still ends Python.
 
 **No theorem covers a library**, nor the adapters and the runtime in it.
 
@@ -24,4 +45,4 @@ Limits:
 - `--compile-with "CMD"` runs any command that takes `MANIFEST -o FILE` as the compiler.
 - A static constructor of the host's may run before the library starts, so it must not call it.
 
-Test: `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.
+Test: `python3 macos/library/test_python.py --image MY_IMAGE` calls [`shapes.rt`](python/shapes.rt) from Python in place, and checks that what doesn't fit is refused before the library is called. `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.

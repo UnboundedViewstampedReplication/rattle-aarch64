@@ -3,7 +3,8 @@
 """Make a static library for C and Rust of the crates of a manifest, none of which has a `main`.
 
 Every `#[unsafe(no_mangle)] pub extern "C" fn` of the crates is exported. The output directory gets
-`lib<name>.a`, `<name>.h` and `link-flags`, which the host's link needs.
+`lib<name>.a`, `<name>.h` and `link-flags`, which the host's link needs, and with `--dylib` a
+`lib<name>.dylib` that exports those functions alone.
 """
 import argparse
 from pathlib import Path
@@ -21,10 +22,11 @@ import cross
 RUNTIME = HERE.parents[1] / "rattle/compiler/backend/aarch64/macos"
 SCALARS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
            "usize": "size_t", "i8": "int8_t", "i16": "int16_t", "i32": "int32_t",
-           "i64": "int64_t", "isize": "ptrdiff_t", "bool": "bool", "f32": "float", "f64": "double"}
+           "i64": "int64_t", "isize": "ptrdiff_t", "bool": "bool", "f32": "float", "f64": "double",
+           "char": "uint32_t"}
 FUNCTION = re.compile(
     r'#\[(?:unsafe\()?no_mangle\)?\]\s*pub\s+(unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)'
-    r'\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*(\{|\brequires\b|\bensures\b)')
+    r'\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*(?:\{|\b(?:requires|ensures|panics_only_if|total_if)\b)')
 STRUCT = re.compile(r"#\[repr\(C\)\]\s*(?:#\[derive\([^)]*\)\]\s*)?pub\s+struct\s+(\w+)\s*\{([^}]*)\}")
 CONSTANT = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*(\w+)\s*=\s*(-?\d[\d_]*|0x[\da-fA-F_]+|true|false)\s*;")
 
@@ -36,6 +38,8 @@ def c_type(spelled, structs):
         return SCALARS[spelled]
     if spelled in structs:
         return spelled
+    if found := re.fullmatch(r"Option\s*<\s*(&.+)>", spelled):
+        spelled = found[1].strip()
     if found := re.fullmatch(r"(\*const|\*mut|&mut|&)\s*(\w+)", spelled):
         constness = "const " if found[1] in ("*const", "&") else ""
         return f"{constness}{c_type(found[2], structs)} *"
@@ -54,13 +58,27 @@ def split(listed):
         yield label.strip().removeprefix("pub ").removeprefix("mut ").strip(), spelled.strip()
 
 
+def read(sources):
+    return [re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8")) for path in sources]
+
+
+def exports(text):
+    """Of each exported function: whether its caller has to meet what it assumes, which no host can
+    check, then its name, its parameters and what it returns."""
+    for found in FUNCTION.finditer(text):
+        unsafe, name, listed, returned = found.groups()
+        # Its contract and body, up to the next function.
+        rest = re.split(r"\bfn\b", text[found.start(2):], maxsplit=1)[0]
+        yield bool(unsafe) or bool(re.search(r"\brequires\b", rest)), name, list(split(listed)), returned or ""
+
+
 def declarations(sources):
     """The C header's lines and the Rust bindings of the public constants, `#[repr(C)]` structs and
-    exported functions of the sources."""
-    texts = [re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8")) for path in sources]
+    exported functions of the sources, and the names of those functions."""
+    texts = read(sources)
     records = [found for text in texts for found in STRUCT.findall(text)]
     structs = {name for name, _ in records}
-    header, rust, raw, wrappers = [], [], [], []
+    header, rust, raw, wrappers, names = [], [], [], [], []
     for text in texts:
         for name, kind, value in CONSTANT.findall(text):
             if kind in SCALARS:
@@ -74,11 +92,9 @@ def declarations(sources):
         rust.append("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\n"
                     f"pub struct {name} {{ " + " ".join(f"pub {f}: {t}," for f, t in listed) + " }")
     for text in texts:
-        for unsafe, name, listed, returned, opening in FUNCTION.findall(text):
+        for assumes, name, listed, returned in exports(text):
             c_parameters, raw_parameters, parameters, arguments = [], [], [], []
-            # A caller has to meet what the function assumes, which Rust can't check.
-            assumes = bool(unsafe) or opening == "requires"
-            for label, spelled in split(listed):
+            for label, spelled in listed:
                 if found := re.fullmatch(r"&\s*(mut\s+)?\[(\w+)\]", spelled):
                     mutable = "mut " if found[1] else ""
                     pointer = f"*{mutable or 'const '}{found[2]}"
@@ -93,6 +109,7 @@ def declarations(sources):
                     raw_parameters.append(f"{label}: {spelled}")
                     parameters.append(f"{label}: {spelled}")
                     arguments.append(label)
+            names.append(name)
             returned = returned.strip()
             result = c_type(returned, structs) if returned else "void"
             arrow = f" -> {returned}" if returned else ""
@@ -102,9 +119,10 @@ def declarations(sources):
                             f"{arrow} {{\n    unsafe {{ raw::{name}({', '.join(arguments)}) }}\n}}")
     if not raw:
         raise ValueError('the crates export no `#[unsafe(no_mangle)] pub extern "C" fn`')
-    rust += ["mod raw {", "    #[allow(unused_imports)]", "    use super::*;", '    extern "C" {',
+    rust += ["mod raw {", "    #[allow(unused_imports)]", "    use super::*;",
+             "    #[allow(improper_ctypes)]", '    extern "C" {',
              *raw, "    }", "}", *wrappers]
-    return header, "\n".join(rust) + "\n"
+    return header, "\n".join(rust) + "\n", names
 
 
 def plain_text_section(path):
@@ -126,14 +144,23 @@ def plain_text_section(path):
     path.write_bytes(data)
 
 
-def library(manifest, compile_command, assembly, name, output):
+def shared(archive, flags, names, output):
+    """Link the archive as a dylib. Its parts keep their distances, from the address 0 on."""
+    flags = [re.sub("0x[0-9a-f]+", lambda at: hex(int(at[0], 16) - (1 << 32)), flag) for flag in flags]
+    subprocess.run(["/usr/bin/xcrun", "clang", "-arch", "arm64", "-dynamiclib",
+                    f"-Wl,-force_load,{archive}", *flags, "-install_name", f"@rpath/{output.name}",
+                    *(f"-Wl,-exported_symbol,_{name}" for name in names), "-o", output], check=True)
+
+
+def library(manifest, compile_command, assembly, name, output, dylib=False):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("the library's name takes lower case letters, digits and _")
     if output.exists():
         raise ValueError(f"choose a new output directory, found {output}")
     units = cross.project(manifest)
     roots = [manifest.parent / root for _, root, _ in units]
-    header, bindings = declarations(sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
+    header, bindings, names = declarations(
+        sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         if assembly is None:
@@ -159,11 +186,15 @@ def library(manifest, compile_command, assembly, name, output):
             [f"#ifndef {guard}", f"#define {guard}", "#include <stdbool.h>", "#include <stddef.h>",
              "#include <stdint.h>", *header, "#endif", ""]))
         (output / f"{name}.rs").write_text(bindings)
-        (output / "link-flags").write_text("\n".join(link.removeprefix("// link:").split()) + "\n")
+        flags = link.removeprefix("// link:").split()
+        (output / "link-flags").write_text("\n".join(flags) + "\n")
+        if dylib:
+            shared(output / f"lib{name}.a", flags, names, output / f"lib{name}.dylib")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__,
+def options(description):
+    """A parser of what every library needs to be built."""
+    parser = argparse.ArgumentParser(description=description,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("manifest", type=Path, help="a .crates file of library crates")
     made = parser.add_mutually_exclusive_group(required=True)
@@ -174,21 +205,31 @@ def main():
     made.add_argument("--assembly", type=Path, help="what such a compiler already wrote")
     parser.add_argument("-o", "--output", type=Path, required=True, help="a directory to create")
     parser.add_argument("--name", default="rattle_exports", help="the library's name")
-    args = parser.parse_args()
+    return parser
+
+
+def run(parser, args, make):
+    """Call `make` with the manifest, the compiler's command and the assembly that `args` choose."""
     try:
         cross_py = [sys.executable, "-B", str(HERE.parent / "cross.py"), "--baseline"]
         command = (shlex.split(args.compile_with) if args.compile_with
                    else [*cross_py, "--compiler", args.compiler] if args.compiler
                    else [*cross_py, "--image", args.image] if args.image else [])
         assembly = args.assembly.resolve(strict=True) if args.assembly else None
-        library(args.manifest.resolve(strict=True), command, assembly, args.name,
-                args.output.absolute())
+        make(args.manifest.resolve(strict=True), command, assembly, args.name, args.output.absolute())
     except subprocess.CalledProcessError as error:
         words = [str(word) for word in error.cmd]
         step = shlex.join(words[:4])
         parser.exit(1, f"library: {step} failed with status {error.returncode}\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"library: {error}\n")
+
+
+def main():
+    parser = options(__doc__)
+    parser.add_argument("--dylib", action="store_true", help="write a dynamic library too")
+    args = parser.parse_args()
+    run(parser, args, lambda *made: library(*made, dylib=args.dylib))
 
 
 if __name__ == "__main__":
