@@ -46,7 +46,10 @@ lower.set_state(joined); lower.forget();            // at a label; after a call
 
 `tests/run.sh [SECTION...]` runs them on AArch64 Linux. `lowering_words` is a Rust program that reads a case per line (x86-64 instructions as tokens) and prints the words that `Lower` writes, or the cause that it refuses. `cases.py` makes about 6,900 cases, puts the words in a C program that sets the registers and memory, runs each on 1 to 100 sets of values (85,000 runs), and compares every register and each byte that `reference.py` (an x86-64 model with the manual's widths and flags) wrote, or might have. Where the Rust has to accept or refuse, the case says so, and a refusal is counted by its cause.
 
-The sections are `moves`, `alu` (each operation at each width with each operand form), `tests` (each state of the flags with each test), `carries` (`adc` and `sbb` after each other instruction), `stack`, `unary`, `shifts`, `counts`, `products`, `divides`, `choices` (`setcc`, `cmovcc`, `jcc` after each kind), `automatic` (the backward pass: an `imul` before a `cmp` makes no flags, one before a `set` does) and `floatflags` (`ucomis` with NaNs and zeros of both signs).
+The sections are `moves`, `alu` (each operation at each width with each operand form), `tests` (each state of the flags with each test), `carries` (`adc` and `sbb` after each other instruction), `stack`, `unary`, `shifts`, `counts`, `products`, `divides`, `choices` (`setcc`, `cmovcc`, `jcc` after each kind), `automatic` (the backward pass: an `imul` before a `cmp` makes no flags, one before a `set` does), `floatflags` (`ucomis` with NaNs and zeros of both signs), `scalars` (one float in a vector register)
+and `paths`: a condition picks one of two ways that set the flags differently, and each of 14 tests
+reads them after the join, by `setcc`, `cmovcc` and `jcc`. Its control turns one condition in the built
+code of each case, which has to show.
 
 ### On a Mac
 

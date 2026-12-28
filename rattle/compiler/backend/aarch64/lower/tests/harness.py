@@ -34,6 +34,7 @@ SHAPES = {
     'imul': 'S R O', 'imulimm': 'S R O V', 'wide': 'X S O', 'cdq': 'S', 'set': 'C O', 'cmov': 'C S R O',
     'bits': 'B S R O', 'three': 'T S R O R', 'rorx': 'S R O V', 'mulx': 'S R R O', 'bit': 'Y S R R', 'jcc': 'C',
     'toxmm': 'S Q R', 'ucomis': 'F Q Q', 'auto': '',
+    'fork': 'C', 'else': '', 'join': '',
     'fload': 'S Q M', 'fstore': 'S M Q', 'movaps': 'Q Q', 'vload': 'Q M', 'vstore': 'M Q', 'fromxmm': 'S R Q',
     'farith': 'A S Q Q Z', 'fma': 'S Q Q Z', 'i2f': 'S S Q Q O', 'f2i': 'S S R Z', 'f2f': 'S Q Q Z',
     'shiftlanes': 'H W Q Q V', 'pshufd': 'Q Q V', 'signs': 'W R Q',
@@ -114,8 +115,17 @@ class Case:
 
 def reference(case, regs):
     x = X86(regs[:16], regs[16:])
+    active, other = True, False
     for ins in case.ops:
-        x.run((ins[0].lstrip('~'),) + tuple(ins[1:]))
+        if ins[0] == 'fork':  # the second way where the condition holds, the first elsewhere
+            other = x.cond(ins[1])
+            active = not other
+        elif ins[0] == 'else':
+            active = other
+        elif ins[0] == 'join':
+            active = True
+        elif active:
+            x.run((ins[0].lstrip('~'),) + tuple(ins[1:]))
     return x
 
 
@@ -245,7 +255,7 @@ class Tally:
         self.errors = []
 
 
-def run_all(cases, tag):
+def run_all(cases, tag, alter=lambda words: words):
     """Runs the cases, and returns the tally. A case's `must` says whether it has to be accepted or refused."""
     expect_refused = lambda c: {'accept': False, 'refuse': True}.get(c.must)
     os.makedirs(WORK, exist_ok=True)
@@ -284,7 +294,7 @@ def run_all(cases, tag):
         wins = windows(written)
         expect[i] = (c, refs, wins)
         runs.append((i, c.inits, wins))
-        asm.append(asm_for(i, a[1]))
+        asm.append(asm_for(i, alter(a[1])))
     if not runs:
         return tally
     with open(f'{WORK}/{tag}.S', 'w') as f:

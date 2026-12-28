@@ -11,11 +11,16 @@ reference wrote or might have.
 
 | | Forms run | Cases | Vectors | Cases refused | Vectors differing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `x64_lower` (O3 and Quick), seed 11 | 182 | 10,089 | 114,560 | 852 | 0 |
+| `x64_lower` (O3 and Quick), seed 11 | 181 | 10,509 | 133,172 | 876 | 0 |
 | The emit layer (baseline), seed 7 | 80 | 2,836 | 68,617 | 0 | 0 |
 
 A second run with seed 20261228 for both gave the same counts, with nothing differing.
 [forms.tsv](forms.tsv) has the counts for each form.
+
+**A condition after two ways.** 420 of the cases take one of two paths, each of which sets the flags
+with other instructions or widths, and read a condition after the paths meet. 396 run clean over
+18,612 vectors and 24 are refused (a carry after an addition on one path). Then one condition is turned
+in the built code of each of the 396: all 396 differ from the reference.
 
 A refused case is one that the library declines to lower, so the function is compiled by the baseline
 instead. The causes: a carry that AArch64 doesn't have at that place, flags that nothing left, a test

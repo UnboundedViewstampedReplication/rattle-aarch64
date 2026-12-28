@@ -9,6 +9,7 @@ import random
 import struct
 import sys
 
+import harness
 from harness import *
 
 SEED = int(os.environ.get('SEED', '11'))
@@ -837,6 +838,61 @@ def scalars():
     return cs
 
 
+def one_condition():
+    """One condition after two ways that set the flags differently."""
+    cs = []
+    cmp_ = lambda w, a, b: [('alu', 'cmp', w, a, R(b))]
+    op = lambda o, w, a, b: [('alu', o, w, a, R(b))]
+    # name, the first way, the second way, whether one test of AArch64's can stand after both
+    ways = [
+        ('cmp | cmp', cmp_('w64', DST, SRC), cmp_('w64', 10, 11), 'accept'),
+        ('cmp | sub', cmp_('w64', DST, SRC), op('sub', 'w64', 10, 11), 'accept'),
+        ('cmp | cmp32', cmp_('w64', DST, SRC), cmp_('w32', 10, 11), 'accept'),
+        ('cmp8 | cmp16', cmp_('w8', DST, SRC), cmp_('w16', 10, 11), 'accept'),
+        ('add | add32', op('add', 'w64', DST, SRC), op('add', 'w32', 10, 11), 'accept'),
+        ('and | test', op('and', 'w64', DST, SRC), [('test', 'w64', R(10), 11)], 'accept'),
+        ('or32 | xor', op('or', 'w32', DST, SRC), op('xor', 'w64', 10, 11), 'accept'),
+        ('mov | cmp after cmp', [('mov', 's64', 14, R(11))], cmp_('w64', 10, 11), 'accept'),
+        ('cmp | add', cmp_('w64', DST, SRC), op('add', 'w64', 10, 11), None),
+        ('add | and', op('add', 'w64', DST, SRC), op('and', 'w64', 10, 11), None),
+    ]
+    consumers = [('set', lambda c: [('set', c, R(9))]), ('cmov', lambda c: [('cmov', c, 's64', 9, R(15))]),
+                 ('jcc', lambda c: [('jcc', c), ('const', 9, 1234)])]
+    for name, first, second, must in ways:
+        inits = [{12: a, 13: b, DST: x, SRC: y, 10: z, 11: w, 9: rnd(), 15: rnd()}
+                 for (a, b), (x, y), (z, w) in zip(pairs(64, 40), pairs(32, 40), pairs(64, 40))]
+        for c in CONDS14:
+            for kind, after in consumers:
+                ops = cmp_('w64', 12, 13) + [('fork', 'b')] + first + [('else',)] + second + [('join',)] + after(c)
+                cs.append(Case(f'{name} ; {kind} {c}', ops, inits, must))
+    return cs
+
+
+SECTIONS['paths'] = one_condition
+
+
+def inverted(words):
+    """The words with the last condition turned into its opposite: a `b.cond`, or a `csel` or `cset`."""
+    words = list(words)
+    for i in reversed(range(len(words))):
+        if words[i] & 0xFF000010 == 0x54000000:
+            words[i] ^= 1
+            return words
+        if words[i] & 0x1FE00000 == 0x1A800000:
+            words[i] ^= 1 << 12
+            return words
+    raise ValueError('no condition to turn')
+
+
+def control(cases):
+    """A copy of the built code with one condition turned in each case has to be seen in each case."""
+    tally = harness.run_all(cases, 'paths_altered', alter=inverted)  # its differences are meant
+    accepted = len(cases) - sum(len(v) for v in tally.refused.values())
+    seen = len({name for name, _, _ in tally.failed})
+    print(f'control: one condition turned in each of {accepted} cases, {seen} of them differ')
+    return accepted > 0 and seen == accepted and not tally.errors
+
+
 def main():
     names = sys.argv[1:] or list(SECTIONS)
     ok = True
@@ -845,6 +901,8 @@ def main():
         cases = SECTIONS[name]()
         tally = run_all(cases, name)
         ok &= report(name, tally, cases)
+        if name == 'paths':
+            ok &= control(cases)
     sys.exit(0 if ok else 1)
 
 

@@ -86,7 +86,7 @@ def layer(which):
             else:
                 total[1] += len(c.inits)
                 total[3] += differing[c.name]
-            for f in {form(i) for i in ops(c)}:
+            for f in {form(i) for i in ops(c) if i[0] not in ('fork', 'else', 'join', 'auto')}:
                 row = rows[f]
                 row[0] += 1
                 if c.name in refused:
@@ -101,8 +101,9 @@ def layer(which):
     sys.argv = [which]
     try:
         cases.main()
-    except SystemExit:
-        pass
+    except SystemExit as end:
+        if end.code and not wrong:
+            wrong.append('its own run failed; for the reason, run its cases.py')
     print(json.dumps({'rows': rows, 'total': total, 'wrong': wrong}), file=real)
 
 
