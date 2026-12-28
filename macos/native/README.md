@@ -140,6 +140,19 @@ declines and refuses it with `--no-fallback`, and refuses an `extern` function a
 a changed proof. The theorem is about the MIR only. A first run proves the whole
 standard library. Measured on macOS 27.3, M2 Max.
 
+## Verified projects with no fallback
+
+```sh
+python3 -B macos/native/strict.py "$HOSTED_PREFIX"
+```
+
+An arithmetic project and a threaded one ([strict](strict)) are each proved, built at baseline and at O3 with
+`--no-fallback`, and run. Both builds' records name no fallback, and both programs print the same total and end
+with the same status. A third project has a recursive function that asks always to be inlined. O3 keeps the
+call and says so, and `--no-fallback` refuses it and publishes nothing. These are runs of two programs, not a
+claim that O3 declines nothing else. The theorem is about the MIR only. A first run proves the whole standard
+library. Passed on macOS 27.3, M2 Max.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
