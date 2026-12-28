@@ -3,10 +3,13 @@
 
 import os
 import shutil
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,10 +49,32 @@ def build(prefix, source, output, *flags):
     return Path(output)
 
 
+def end_children(parent):
+    """Kill every process below `parent`, so none is left writing."""
+    found = subprocess.run(["pgrep", "-P", str(parent)], capture_output=True, text=True).stdout
+    for child in map(int, found.split()):
+        with suppress(ProcessLookupError):
+            os.kill(child, signal.SIGSTOP)
+            end_children(child)
+            os.kill(child, signal.SIGKILL)
+
+
+def terminate(number, _frame):
+    end_children(os.getpid())
+    sys.exit(128 + number)
+
+
 @contextmanager
 def scratch():
-    with tempfile.TemporaryDirectory(prefix="rattle-observe-") as folder:
-        yield Path(folder)
+    """A temporary folder, removed also when the check fails or gets SIGTERM. A proof puts gigabytes here."""
+    main = threading.current_thread() is threading.main_thread()
+    before = signal.signal(signal.SIGTERM, terminate) if main else None
+    try:
+        with tempfile.TemporaryDirectory(prefix="rattle-observe-") as folder:
+            yield Path(folder)
+    finally:
+        if before is not None:
+            signal.signal(signal.SIGTERM, before)
 
 
 def host():
