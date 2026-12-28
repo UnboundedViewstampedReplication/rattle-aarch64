@@ -43,3 +43,6 @@ intermediate files and executables on success. Its `results.json` records
 the tested values, outputs, compiler options and diagnostics, tool versions,
 and digests. The library digests cover crate root files only. The comparison
 is a finite execution check, with no speed or general correctness claim.
+
+A [wider comparison](../../arm64-evidence/quick/README.md) runs 3,658 functions
+in Quick, the baseline and rustc, and lists what Quick leaves to the baseline.
