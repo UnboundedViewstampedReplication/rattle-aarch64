@@ -73,6 +73,21 @@ your files can: run an editor that can't read this database or your page. The
 compiler runs unconfined on the editor's source, and `include_str!` there can
 read any file you can.
 
+## Private values
+
+`Private` in [demo/page/lib.rt](demo/page/lib.rt) wraps text whose field no other
+module can read: `map` and `join` give Private again, and `secret!` is the only
+way onto the page. The server sends "[private]" instead, until that viewing
+session asks with "Show". A session is one loaded document: a reload, closing
+it, or 30 seconds of silence end it and its disclosures. The server no longer
+sends the state to the page. See [demo/private.rt](demo/private.rt) and
+`test_private.py`.
+
+This keeps a program from showing such text by accident, not on purpose: the
+function given to `map` sees it and could print it elsewhere. The program's
+output, the database and the journal hold it in clear, and the source view shows
+literals written in the source.
+
 ## From an address in a running program
 
 `resolve.py record PREFIX PROJECT.crates RECORD` keeps the program it builds,
