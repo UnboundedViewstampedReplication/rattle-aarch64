@@ -132,3 +132,22 @@ linker binds on first use.
 
 Limits: one program on one Mac, and it is a test. It doesn't cover the other calls of the
 runtime's switch, or what `libSystem` and the kernel then do.
+
+## barriers
+
+Arm may move a plain load or store across a system call unless the kernel's path orders it. The Mac
+runtime therefore has a `dmb ish` on both sides of each `mmap` and `munmap`, and one before each
+`pthread_create`. This check links [paths.rt](paths.rt) with the runtime of this checkout, runs it,
+and reads the linked words. It finds every direct branch to the stubs of the three functions in the
+executable segments, requires each to be a call of the runtime's own code, and requires that each
+function is bound once, for its stub. Between a call and its barrier there may be no branch and no
+load or store. No direct branch may land behind the barrier and before the call. It refuses the file
+with any one of the barriers replaced by `nop`, and with a branch that skips one.
+
+It assumes two things that it doesn't check. Of incoming jumps: no `br`, `blr` or `ret` lands behind
+a barrier. Of execution: a processor that runs into the barrier runs the words up to the call, and
+the call returns to the next word.
+
+Limits: the words of one file, no proof. `mprotect`, `madvise` and `mach_vm_copy` are not looked at.
+Neither are the threads and mappings of [hosted](../hosted) and [mir](../mir), which have runtimes of
+their own.

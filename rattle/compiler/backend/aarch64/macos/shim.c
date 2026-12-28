@@ -30,6 +30,25 @@ extern void rat_enter(void *sp, uint64_t entry) __attribute__((noreturn));
 #define STACK_LIMIT (64ull << 20)
 static char *stack_low;
 
+/* Arm may move a plain load or store across a system call, unless the kernel's path orders it, which
+   no interface promises. So each change of the address space has a full barrier on both sides, and a
+   new thread one before it. macos/observe/barriers.py finds them in the linked file. */
+#define ORDER() atomic_thread_fence(memory_order_seq_cst)
+
+static void *map_ordered(void *at, size_t length, int prot, int flags, int fd, off_t offset) {
+    ORDER();
+    void *p = mmap(at, length, prot, flags, fd, offset);
+    ORDER();
+    return p;
+}
+
+static int unmap_ordered(void *at, size_t length) {
+    ORDER();
+    int r = munmap(at, length);
+    ORDER();
+    return r;
+}
+
 #include "linux-error.h"
 #include "fs.h"
 #include "io.h"
@@ -84,6 +103,7 @@ static int64_t spawn(const struct frame *parent) {
     pthread_attr_init(&detached);
     pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
     pthread_t t;
+    ORDER();
     int e = pthread_create(&t, &detached, run_thread, f);
     pthread_attr_destroy(&detached);
     if (e != 0) { free(f); return -11; }
@@ -179,7 +199,7 @@ static int64_t map(uint64_t *x) {
     if (!x[1] || x[1] > UINT64_MAX - page ||
         ((flags & MAP_FIXED) && ((x[0] & (page - 1)) || x[0] > UINT64_MAX - x[1] - page)))
         return -22;
-    void *p = mmap((void *)x[0], x[1], (int)x[2], flags, (int)x[4], (off_t)x[5]);
+    void *p = map_ordered((void *)x[0], x[1], (int)x[2], flags, (int)x[4], (off_t)x[5]);
     if (p == MAP_FAILED) return fail();
     uint64_t low = (uint64_t)p, high;
     if (flags & MAP_FIXED) forget(low, (low + x[1] + page - 1) & -page);
@@ -187,7 +207,7 @@ static int64_t map(uint64_t *x) {
         struct guest_range *r = malloc(sizeof *r);
         if (!r || !guest_end(low, x[1], &high)) {
             free(r);
-            munmap(p, x[1]);
+            unmap_ordered(p, x[1]);
             return -12;
         }
         *r = (struct guest_range){low, high, (int)x[2], ranges};
@@ -216,7 +236,7 @@ static int64_t unmap(uint64_t at, uint64_t length) {
     uint64_t low = at & -page, high = (end + page - 1) & -page;
     if (low < at && !emptied(low, page, at, end)) low += page;
     if (low < high && end < high && !emptied(high - page, page, at, end)) high -= page;
-    if (low < high && munmap((void *)low, high - low) != 0) return fail();
+    if (low < high && unmap_ordered((void *)low, high - low) != 0) return fail();
     forget(at, end);
     return 0;
 }
@@ -228,7 +248,7 @@ static int64_t copy_zeros(uint64_t low, uint64_t high) {
     if (low >= high) return 0;
     size_t chunk = high - low;
     if (chunk > (64u << 20)) chunk = 64u << 20;
-    void *zeros = mmap(NULL, chunk, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *zeros = map_ordered(NULL, chunk, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (zeros == MAP_FAILED) return fail();
     kern_return_t rc = KERN_SUCCESS;
     while (low < high) {
@@ -237,7 +257,7 @@ static int64_t copy_zeros(uint64_t low, uint64_t high) {
         if (rc != KERN_SUCCESS) break;
         low += n;
     }
-    munmap(zeros, chunk);
+    unmap_ordered(zeros, chunk);
     if (rc == KERN_PROTECTION_FAILURE) return -13;
     return rc == KERN_SUCCESS ? 0 : -12;
 }
@@ -369,7 +389,8 @@ void rat_linux_call(struct frame *f) {
 /* Builds what Linux puts on a new stack: argc, argv, 0, envp, 0, auxv, then the strings and the path,
    and above them the room that the start code expects. */
 int main(int argc, char **argv, char **envp) {
-    stack_low = mmap(NULL, STACK_REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    stack_low = map_ordered(NULL, STACK_REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1,
+                            0);
     if (stack_low == MAP_FAILED) return 125;
     mprotect(stack_low, getpagesize(), PROT_NONE);
     int envc = 0;

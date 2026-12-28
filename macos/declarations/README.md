@@ -24,7 +24,7 @@ This needs a Mac with the Xcode command line tools and no Rattle compiler.
 | 3 | `value` | The type of `errno`, `stderr` and `mach_task_self()` |
 | 44 | `type` | The C type behind a name, or a structure's size and alignment |
 | 63 | `field` | Offset and type, and so the size and the sign |
-| 257 | `constant` | The number, as 128 bits, so that -1 is not the largest unsigned number |
+| 258 | `constant` | The number, as 128 bits, so that -1 is not the largest unsigned number |
 | 13 | `macro` | What it computes for a few numbers, such as `WEXITSTATUS` |
 | 3 | `unchecked` | Nothing. The row says why |
 

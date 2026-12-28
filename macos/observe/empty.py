@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import common
 
@@ -28,15 +29,15 @@ EXPECTED.update({
 })
 
 
-def program(prefix, runtime, folder):
+def program(prefix, runtime, folder, source="empty.rt"):
     """The program linked by a driver that carries the Mac runtime of the folder `runtime`."""
     (folder / "bin").mkdir(parents=True)
     shutil.copy2(prefix / "bin/rattle-bootstrap", folder / "bin")
     os.symlink(prefix / "lib", folder / "lib")
     common.run("sh", common.ROOT / "macos/native/build.sh", folder,
                env={**os.environ, "RATTLE_RUNTIME": str(runtime)})
-    built = folder / "empty"
-    common.run(folder / "bin/rattle-native", HERE / "empty.rt", "-o", built)
+    built = folder / Path(source).stem
+    common.run(folder / "bin/rattle-native", HERE / source, "-o", built)
     return built
 
 
