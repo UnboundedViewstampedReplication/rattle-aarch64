@@ -73,3 +73,8 @@ fresh output path. See the [print source](../walkthrough/handout.html).
 The train scene is the [ray tracer’s town](../raytracer/README.md#two-larger-pictures-and-their-speed).
 From this folder, `cwebp -lossless -m 6 ../raytracer/town.png -o town.webp`
 reproduces the smaller web file with the same RGB pixels.
+
+[Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html)
+uses JavaScript to encode a store at 40 aligned distances below X29.
+The two sample offsets come from the [Linux experiment](../../community/stack).
+The browser displays the encodings without executing ARM64 code.

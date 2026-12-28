@@ -33,6 +33,11 @@ This independent experiment checks the assembler's rejection and two
 instruction sequences on one input each. It does not run Owen's compiler,
 test its generated code or establish a proof.
 
+## Owen’s compiler on an M2 Max
+
+We ran [Christopher Owen’s separate test](owen/README.md) in an ARM64
+Linux guest. All 102 words matched. [Try the two offsets in a browser](https://parasxos.github.io/rattle-arm64/slots.html).
+
 ## Try another compiler
 
 Ask your compiler for a 64-bit store at both offsets, then inspect the linked

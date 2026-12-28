@@ -42,3 +42,9 @@ try {
 } finally {
   fs.rmSync(folder, {recursive:true, force:true});
 }
+
+// The two encodings recorded in community/stack, presented in slots.html.
+const {storeAt} = require("./slots.js");
+assert.deepEqual(storeAt(256).map(s => s.word), ["f81003a1"]);
+assert.deepEqual(storeAt(264).map(s => s.word), ["d10423aa", "f9000141"]);
+for (const n of [0, 7, 257, 328]) assert.throws(() => storeAt(n), RangeError);
