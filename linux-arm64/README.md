@@ -48,3 +48,21 @@ unnamed write are each refused.
 Limits: one program, at one moment after startup, so a write that restored a value doesn't show.
 Memory that the runtime maps elsewhere isn't compared, only checked for writable and executable
 pages. The file has no `PT_GNU_RELRO`, so relocated words stay writable.
+
+## A dynamic program with a C library
+
+```sh
+python3 -B linux-arm64/dynamic-glibc/check.py --rattle PATH
+```
+
+[hosted.rt](dynamic-glibc/hosted.rt) links [a local shared library](dynamic-glibc/host.c) into a
+position-independent executable that glibc's loader starts. It checks the arguments and the
+environment, thread-local storage in C and in Rattle on the main thread, on spawned threads and on a
+thread that C started, a struct by value, `qsort` with a Rattle callback, and leaving by returning
+from `main` and by `exit`, with C's `atexit` handler and destructor. It does this with every crate
+compiled by the baseline generator and at `-O3 --no-fallback` as one whole program. With the
+library's counter shared between threads, the check refuses the counts.
+
+Limits: built on the ARM64 Linux machine itself, not cross-built from another one. `rattle build`
+refuses C imports, so [common.py](common.py) runs the steps and the C compiler links, as
+[the calling guide](../rattle/compiler/backend/abi/ffi/README.md#building) describes.
