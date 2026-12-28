@@ -21,6 +21,7 @@ for script in \
     macos/test_macho.py \
     macos/test_reach.py \
     macos/test_sections.py \
+    macos/test_collisions.py \
     macos/frames/test_frames.py \
     macos/bootstrap/test_bootstrap.py \
     macos/bootstrap/test_cache.py \
@@ -53,6 +54,7 @@ for script in \
     macos/hosted/test_generations.py \
     macos/hosted/test_resume.py \
     macos/hosted/test_mixed.py \
+    macos/manifest/test_foreign.py \
     macos/hosted/test_modes.py \
     macos/hosted/test_sessions.py \
     macos/faults/test_faults.py \

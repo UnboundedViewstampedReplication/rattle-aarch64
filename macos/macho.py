@@ -210,6 +210,36 @@ def sign_large(target):
     subprocess.run(["/usr/bin/codesign", "--sign", "-", target], check=True)
 
 
+def names(flags, path):
+    return set(subprocess.check_output(["xcrun", "nm", flags, path], text=True).split())
+
+
+def clang_library():
+    """What Clang adds to a link. Its test of the macOS version has imports of its own."""
+    rt = subprocess.check_output(["xcrun", "clang", "--print-resource-dir"], text=True).strip()
+    return Path(rt) / "lib/darwin/libclang_rt.osx.a"
+
+
+def runtime_imports(runtime):
+    """The names that the runtime's object files import, and the parts of Clang's library that they need."""
+    with tempfile.TemporaryDirectory() as tmp:
+        joined = Path(tmp) / "runtime.o"
+        subprocess.run(["xcrun", "ld", "-r", "-arch", "arm64", *runtime, clang_library(), "-o", joined], check=True)
+        return {name for obj in (*runtime, joined) for name in names("-uj", obj)}
+
+
+def check_imports(runtime, image):
+    """Refuse an image that defines a name which the runtime imports.
+
+    The linker would give it the runtime's calls without a warning. Names that
+    start with _rat_ are the runtime's and the image's own.
+    """
+    taken = sorted(name for name in runtime_imports(runtime) & names("-gUj", image)
+                   if not name.startswith("_rat_"))
+    if taken:
+        raise ValueError("the image defines names that the runtime imports: " + " ".join(taken))
+
+
 def link(obj, work, sdk_path):
     sizes = extent(layout(obj, 1)[1])
     check_size(*sizes)
@@ -218,13 +248,12 @@ def link(obj, work, sdk_path):
     gate = work / "gate.o"
     compile_one(RUNTIME / "shim.c", shim, sdk_path)
     compile_one(RUNTIME / "gate.s", gate, sdk_path)
+    check_imports((shim, gate), obj)
     driver = find_lld()
     command = [driver]
     if Path(driver).name in ("rust-lld", "lld"):
         command.extend(["-flavor", "darwin"])
     version = json.loads((sdk_path / "SDKSettings.json").read_text())["Version"]
-    rt = subprocess.check_output(["xcrun", "clang", "--print-resource-dir"],
-                                 text=True).strip()
     large = sum(sizes) >= LARGE_IMAGE
     if large:
         # Absolute chained rebase targets cannot encode this address.
@@ -237,7 +266,7 @@ def link(obj, work, sdk_path):
                     "-syslibroot", sdk_path, "-lSystem",
                     "-segprot", "__RRO", "r", "r", "-segprot", "__RTEXT", "rx", "rx",
                     "-segprot", "__RDATA", "rw", "rw", "-o", target, shim, gate, obj,
-                    Path(rt) / "lib/darwin/libclang_rt.osx.a"], check=True)
+                    clang_library()], check=True)
     if large:
         sign_large(target)
     segments, _ = layout(target, 2)

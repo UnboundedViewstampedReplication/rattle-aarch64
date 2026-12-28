@@ -50,6 +50,13 @@ installed SDK while compiling. Add a row there for a new Darwin function, field 
 [What each call does to registers and stacks](../../../../../macos/frames/README.md) is measured
 separately. All are kept, except that a new thread doesn't get its parent's vector registers.
 
+## Names
+
+`link.sh` refuses an image that defines a name which the runtime imports, such as `_write`. The linker would
+give it the runtime's calls without a warning. Of a program, `macos.rt` names only `_rat_image` and
+`_rat_entry`, and of a library its exports too, so `macos/library/build.py` has the same check.
+[The checks](../../../../../macos/checks/COLLISIONS.md) try every name.
+
 ## Calls on lists of buffers
 
 `readv`, `writev`, `preadv`, `pwritev`, `sendmsg` and `recvmsg`. What MIR

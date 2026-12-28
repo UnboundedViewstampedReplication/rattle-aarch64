@@ -69,9 +69,11 @@ external definitions. Make other helpers static. The generated header is
 force-included when compiling the C file. A single optional `extern "Rust"`
 block follows with a `rust_path` crate name and a `rust_name` function name
 per import. Use the prefix `rust_` for local names. Supply one standalone
-Rust library file with public functions. Generated Rust adapters type-check
-the function signatures and use C calling conventions at the LLVM boundary.
-These imports accept only `u32` values.
+Rust library file with public functions. The build refuses one that exports a
+name which Rust's std takes from the system, such as `write`, since std would
+then call that function. Generated Rust adapters type-check the function
+signatures and use C calling conventions at the LLVM boundary. These imports
+accept only `u32` values.
 
 Define one or more `#[unsafe(no_mangle)] pub extern "C" fn` exports prefixed
 `rat_`. Functions take one to four parameters and return `u32`. Parameters

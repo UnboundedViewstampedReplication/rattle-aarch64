@@ -38,7 +38,8 @@ python3 -B macos/manifest/check.py "$KIT" collisions
 * `callbacks` calls a Rattle export that only C refers to, at all three levels.
   Without its definition the link fails.
 * `collisions` refuses an export named like a function that the Darwin runtime
-  takes from libSystem, at baseline and O3, and calls an unrelated export.
+  takes from libSystem, at baseline and O3, and calls an unrelated export. A C
+  or Rust function with such a name is refused too, after the link.
 
 ## Limits
 

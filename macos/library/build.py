@@ -27,6 +27,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "bootstrap"), str(HERE.parent)]
 import cross
+import macho
 
 sys.path.append(str(HERE.parent / "package/dev/host"))
 import proof
@@ -197,6 +198,16 @@ def plain_text_section(path):
     path.write_bytes(data)
 
 
+def check_names(image, *others):
+    """Refuse exports that would take the place of a function of the library's runtime, or of one that
+    it calls. The linker says nothing of the second, nor of the first in a static library."""
+    defined = {name for one in others for name in macho.names("-gUj", one)}
+    if twice := sorted(defined & macho.names("-gUj", image)):
+        raise ValueError("exports have names of the library's own functions: " + " ".join(twice))
+    # host.o has the functions for the host, which call the exports.
+    macho.check_imports([one for one in others if one.name != "host.o"], image)
+
+
 def shared(archive, flags, names, output):
     """Link the archive as a dylib. Its parts keep their distances, from the address 0 on."""
     flags = [re.sub("0x[0-9a-f]+", lambda at: hex(int(at[0], 16) - (1 << 32)), flag) for flag in flags]
@@ -277,6 +288,7 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         for source, extra in sources:
             objects.append(work / f"{source.stem if objects else 'rattle'}.o")
             subprocess.run([*clang, *extra, source, "-o", objects[-1]], check=True)
+        check_names(*objects)
         plain_text_section(objects[0])
         output.mkdir()
         subprocess.run(["/usr/bin/xcrun", "ar", "rcs", output / f"lib{name}.a", *objects], check=True)

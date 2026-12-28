@@ -45,7 +45,7 @@ def watching(runtime, copy):
     """A copy of the layer whose gate reports the registers after each C function that it calls."""
     shutil.copytree(runtime, copy)
     gate = copy / "gate.s"
-    code, calls = re.subn(r"(?m)^    bl (_\w+)$", r"    bl \1\n    bl _seen", gate.read_text())
+    code, calls = re.subn(r"(?m)^    bl (_\w+)$", r"    bl \1\n    bl _rat_seen", gate.read_text())
     if calls != 7:
         raise RuntimeError(f"expected 7 C calls in gate.s, found {calls}")
     gate.write_text(code)

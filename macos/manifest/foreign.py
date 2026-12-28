@@ -54,7 +54,19 @@ def joined(data, body, exports):
     filled = bytearray(body)
     for pos in exports.values():
         filled[pos:pos+layout.EXPORT] = layout.span(data, layout.TABLE + pos, layout.EXPORT)
-    return layout.unpack(data, bytes(filled))
+    fixed, program = layout.unpack(data, bytes(filled))
+    return fixed, unmarked(program)
+
+
+def unmarked(program):
+    """The program with other names for its exports, which the table reaches by address. The Mac's
+    writer takes a program with a symbol `export NAME` for a library, whose start and threads differ."""
+    h, program = layout.header(program, 3), bytearray(program)
+    rows = list(layout.SECTION.iter_unpack(layout.span(program, h[6], h[12] * layout.SECTION.size)))
+    for symbols in [row for row in rows if row[1] == 2]:
+        at, size = rows[symbols[6]][4:6]
+        program[at:at+size] = program[at:at+size].replace(b"\0export ", b"\0Export ")
+    return bytes(program)
 
 
 def blocks(source):

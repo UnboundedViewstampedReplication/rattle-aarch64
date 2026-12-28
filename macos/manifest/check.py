@@ -111,7 +111,7 @@ pub extern "C" fn rat_twice(x: u32) -> u32 {
 
 
 def collisions(copy):
-    """An export with the name of a function that the Darwin runtime takes from libSystem."""
+    """An export, or a C or Rust function, with a name that the Darwin runtime takes from libSystem."""
     copy.edit("app.rt", "fn main() {", '''#[unsafe(export_name = "write")]
 pub extern "C" fn shadow(x: u32) -> u32 {
     x
@@ -123,6 +123,13 @@ fn main() {''')
     copy.edit("app.rt", 'export_name = "write"', 'export_name = "rat_other"')
     for level in ("baseline", "o3"):
         copy.expect(OUTPUT, "unrelated exports, one of them called from C", level)
+    for name, old, new in (
+            ("helper.c", "uint32_t c_mix", "int getppid(void) { return 3; }\n\nuint32_t c_mix"),
+            ("local.rs", "pub struct Counted",
+             '#[unsafe(no_mangle)]\npub extern "C" fn getppid() -> i32 {\n    3\n}\n\npub struct Counted')):
+        copy.edit(name, old, new)
+        copy.refused("getppid: " + build.RUNTIME_FOREIGN, f"a function named getppid in {name}")
+        copy.edit(name, new, old)
 
 
 CHECKS = {f.__name__: f for f in (manifest, shims, callbacks, collisions)}

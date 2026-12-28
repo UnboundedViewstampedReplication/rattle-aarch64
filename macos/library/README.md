@@ -61,6 +61,7 @@ Limits:
 - A host has room for one static library: its parts are at fixed distances, which `link-flags` states. The parts of a dynamic one are at such distances within it.
 - A Rattle panic ends the host, unless the library was built with `--contain`.
 - The exports can't call foreign functions.
+- An export can't have the name of a function that the library's runtime calls, such as `write`. The build refuses it ([checks](../checks/COLLISIONS.md)).
 - The declarations take scalars, pointers, references, C-layout structs and slices. They are read off the sources' text, so a type behind an alias or a macro is not found.
 - `--compile-with "CMD"` runs any command that takes `MANIFEST -o FILE` as the compiler.
 - A static constructor of the host's may run before the library starts, so it must not call it.

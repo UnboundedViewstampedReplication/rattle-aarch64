@@ -141,8 +141,8 @@ L_back:
 // A copy of gate.s calls this right after each C function, before it restores anything. It records in
 // guest.c's struct native what a C function has to keep. It changes x9, x10 and x30 only, which the
 // gate loads again, and leaves the result in x0.
-.globl _seen
-_seen:
+.globl _rat_seen
+_rat_seen:
     adrp x9, _native@PAGE
     add x9, x9, _native@PAGEOFF
     stp x19, x20, [x9, #0]

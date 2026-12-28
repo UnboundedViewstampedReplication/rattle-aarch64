@@ -50,6 +50,27 @@ def rust(crate, work):
     return shlex.split(native[0])
 
 
+def check_std(lib, libs, work):
+    """Refuse a Rust file that exports a name which Rust's std takes from the system.
+
+    The linker gives such a function std's own calls without a warning. A library of
+    nothing but std shows which names those are.
+    """
+    def names(flags, path):
+        return set(run(["/usr/bin/nm", flags, path], work)[0].split())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, archive, std = (Path(tmp).resolve() / n for n in ("std.rs", "std.a", "std.dylib"))
+        root.touch()
+        run([*RUST, "--crate-name", "rattle_std", "--crate-type=staticlib", root, "-o", archive], work)
+        run([CLANG, "-arch", "arm64", "-dynamiclib", "-Wl,-all_load", archive, *libs, "-o", std], work)
+        wanted = names("-uj", std)
+    taken = sorted((wanted - names("-uj", lib)) & names("-Uj", lib))
+    if taken:
+        raise ValueError("the Rust file defines names that Rust's std takes from the system: "
+                         + " ".join(taken))
+
+
 def compile_inputs(source, c_source, rust_source, work):
     module = Module(source.decode("ascii"))
     if bool(module.c) != (c_source is not None) or bool(module.rust) != (rust_source is not None):
@@ -80,6 +101,8 @@ def compile_inputs(source, c_source, rust_source, work):
     lib = "librattle.dylib"
     run([*cc, "-dynamiclib", "-Wl,-install_name,@rpath/" + lib,
          "-Wl,-exported_symbols_list,exports.txt", *link, "-o", lib], work)
+    if rust_source is not None:
+        check_std(lib, libs, work)
     run(["/usr/bin/codesign", "--force", "--sign", "-", lib], work)
     run(["/usr/bin/codesign", "--verify", "--strict", lib], work)
     run(["/usr/bin/lipo", lib, "-verify_arch", "arm64"], work)
