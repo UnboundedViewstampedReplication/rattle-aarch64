@@ -4,7 +4,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { constants, tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { kit } from './build.mjs';
@@ -26,7 +26,8 @@ export function native(source, { input, args = [], files = {}, keep = [] } = {})
     execFileSync(join(kit(), 'bin/rattle-mac'), [resolve(source), '-o', app], { cwd: dir, stdio: 'pipe' });
     for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
     const ran = spawnSync(app, args, { input: input ?? '', cwd: dir, maxBuffer: 1 << 28 });
-    return { status: ran.status ?? 'trap', stdout: String(ran.stdout), stderr: String(ran.stderr), files: Object.fromEntries(keep.map((name) => [name, existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : null])) };
+    // A program that a signal stops has the shell's status for it.
+    return { status: ran.status ?? 128 + constants.signals[ran.signal], stdout: String(ran.stdout), stderr: String(ran.stderr), files: Object.fromEntries(keep.map((name) => [name, existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : null])) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

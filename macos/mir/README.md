@@ -181,3 +181,18 @@ generated sources aren't covered.
 To use the page, build a folder once and serve it:
 `front/page.html`, the `.mjs` files here and in `front/`, and `front.wasm` with
 the library's files under `front/assets/`.
+
+### Refusals and faults
+
+```sh
+node macos/mir/test-browser-examples.mjs
+```
+
+The 14 programs of [fixtures/examples](fixtures/examples) run in the page's
+compiler in a headless Chrome. The ten that run end with the native build's
+status and output: arithmetic, generics, empty and given input, deep recursion
+(3,000 calls) and a deep expression, and the faults of arithmetic, index,
+division and the stack. A type error, a move error and a missing `unsafe` block
+are the compiler's messages, with no status, and a thread is refused by the
+module's writer. The browser's call stack is smaller than a process's, so a
+recursion that a Mac allows can overflow sooner here.
