@@ -54,6 +54,16 @@ What this costs and doesn't do:
 
 Any thread may call, also at the same time and on a small stack: the library's code runs on a borrowed stack of the default size of a Rattle thread. A thread's locals are dropped as it ends. What the library allocates comes from its own heap, so the host hands it back through an export. [`threads/`](threads) is a Rust host that does all of this, and `test_threads.py` runs it.
 
+## Checking the proofs alone
+
+```console
+python3 macos/library/verify.py ~/rattle-kit parser.crates -o report
+```
+
+[`verify.py`](verify.py) has an installed kit check the contracts, theorems and typing of the crates, and writes `report/`: `result`, `goals.txt` with what the compiler said if a proof failed, `assumptions.txt`, the exports' C declarations and, if they passed, the MIR of each crate from the same copy of the sources. Before any proof it refuses a `main`, an unknown dependency, a type with no C declaration, and an export that is `unsafe`, takes a raw pointer or states a `requires`, since no C caller is held to that. `python3 macos/library/test_verify.py ~/rattle-kit` checks a [decision function](checked/policy.rt) against its [specification](checked/specs/Lib.antt), refuses a wrong one with its goal kept, and checks each refusal. It was run with kit 0.3.2.
+
+It doesn't write the MIR of the whole library as one verified file, and it says nothing about the code that a compiler makes. The sources are read as text to find the exports, as for `build.py`, so an export that a macro writes is missed.
+
 `--check-with PREFIX` has an installed kit check the contracts, theorems and typing of the crates first, on the same copy of the sources that is compiled. A proof that fails fails the build and prints its goal. It says nothing about the code that the compiler then makes of them. `cargo/` does this when `RATTLE_CHECK` names the kit, and `test_proofs.py KIT --image=MY_IMAGE` checks a false contract's way through Cargo.
 
 Limits:
