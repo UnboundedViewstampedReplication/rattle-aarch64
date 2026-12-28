@@ -20,5 +20,13 @@
   if (pick("result").textContent !== "pattern(x) = 63" ||
       !editor.value.slice(editor.selectionStart, editor.selectionEnd).endsWith("wrapping_mul(1)"))
     throw Error("wrong output after edit");
+  // The largest pair must survive without rounding to a JavaScript Number.
+  const pair = pick("pair");
+  pair.selectedIndex = 6;
+  pair.dispatchEvent(new Event("change"));
+  const rows = pick("branches").tBodies[0].rows;
+  if (!pick("answer").textContent.includes("18446744073709551615") ||
+      rows[0].cells[3].textContent !== "First" ||
+      rows[1].cells[3].textContent !== "Second") throw Error("wrong tie result");
   document.documentElement.dataset.sourceTest = "passed";
 })();

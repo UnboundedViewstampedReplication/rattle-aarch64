@@ -62,9 +62,20 @@ bash community/record-linux.sh ./my-run
 The [recorder script](record-linux.sh) checks the source, reference and
 input hashes against the [pinned workflow](../.github/workflows/github-hardware.yml)
 before running the instructions. It compares both recordings to the reference
-and to each other. Share `device.txt`, `first.tsv`, `second.tsv` and
-`SHA256SUMS` along with the command output. State whether the machine
-was physical, virtualized or emulated.
+and to each other. Share all six files in the manifest and the manifest itself so another
+person can check every digest. Review the machine details in `device.txt`
+and remove private paths from any terminal output you post. Editing a
+recorded file invalidates its checksum. To package the original files
+with GNU tar, run
+
+```sh
+tar --owner=0 --group=0 --numeric-owner -czf my-run.tar.gz -C my-run \
+  device.txt record.c cases.tsv input.cases first.tsv second.tsv SHA256SUMS
+```
+
+Include the command output. State whether the machine was physical,
+virtualized or emulated. Credit each contributor by their preferred
+public name and link the work they did.
 
 ## Compare another model
 

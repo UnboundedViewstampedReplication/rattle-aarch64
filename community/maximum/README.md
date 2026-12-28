@@ -24,7 +24,7 @@ say whether the branch was taken. A discrepancy gives a nonzero exit.
 | 6 | 7 | 7 | yes | yes |
 | 7 | 6 | 7 | no | no |
 
-On an M2 Max with macOS 27.3 both versions returned the correct unsigned
+In [one recorded run](observed.txt) on an M2 Max with macOS 27.3, both versions returned the correct unsigned
 maximum on all seven pairs, including cases with bit 63 set. They took
 different paths on all three ties. See the [inputs](check.c) and the
 [two functions](branches.S).
@@ -36,10 +36,46 @@ examples. That proof does not cover these modified functions.
 
 ## Try another compiler
 
-Compile unsigned maximum in your own project. The [seven fixed input pairs](cases.tsv)
-are unsigned 64-bit hexadecimal values with the expected maximum. Run all
-seven, then [share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
-and the linked instructions that select the answer. If you record a path,
-say exactly what “taken” or “selected” means in your implementation. A
-conditional select can compute the maximum without a branch. Identify which
-facts you observed and which follow from a proof.
+Can your compiler pick the larger of two unsigned 64-bit numbers without a
+branch? Start from the repository root with a C99 compiler. The [example](maximum.c)
+and [comparison tool](compare.c) build separately so you can swap in your own function.
+
+```sh
+cd community/maximum
+out=$(mktemp -d)
+cc -std=c99 -O2 -c maximum.c -o "$out/max.o"
+cc -std=c99 compare.c "$out/max.o" -o "$out/check"
+"$out/check" < cases.tsv
+```
+
+Look for `7/7 matched`. The [seven cases](cases.tsv) include three ties
+and values with the top bit set. To try another language, replace `max.o`
+with an object exporting `uint64_t maximum(uint64_t, uint64_t)` with the C
+calling convention, then link and run again.
+
+With `<` in place of `>` the example picks the smaller value. The comparison
+reports differences in cases 2, 3, 5 and 6 and exits with status 1. A bad
+header, row format or row count gives status 2.
+
+### See which input wins
+
+Find `_maximum` with `otool -tvV "$out/check"` on macOS, or `maximum` with
+`objdump -d "$out/check"` on Linux. On Apple Silicon with Apple Clang 21
+at `-O2`, the example gave
+
+```asm
+cmp  x0, x1
+csel x0, x0, x1, hi
+ret
+```
+
+The test is unsigned greater than. On a tie it is false, so this build
+chooses the second input without a branch. The return value alone cannot
+tell you that. Other compilers may choose differently.
+
+[Report your comparison](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml&title=%5BResult%5D%20Unsigned%20maximum).
+Include the CPU, OS, compiler version, source revision, commands, number
+of matches, differences and skips, and the linked instructions that pick
+the result. Give the first difference if there is one. Say which facts
+you observed and which follow from a proof. Your implementation can stay
+in your own repository.

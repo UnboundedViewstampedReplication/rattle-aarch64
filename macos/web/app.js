@@ -114,3 +114,34 @@ if (copy && navigator.clipboard) {
     }, 2500);
   };
 }
+
+
+// Replay the two branch flags from community/maximum/observed.txt.
+// Keep the unsigned 64-bit results as strings, including the largest value.
+const pairs = [
+  ["7", "7", "7", false, true],
+  ["6", "7", "7", true, true],
+  ["7", "6", "7", false, false],
+  ["0", "0", "0", false, true],
+  ["2⁶³", "1", "9223372036854775808", false, false],
+  ["1", "2⁶³", "9223372036854775808", true, true],
+  ["2⁶⁴−1", "2⁶⁴−1", "18446744073709551615", false, true]
+];
+const pair = byId("pair");
+function showPair() {
+  const [a, b, result, lower, lowerOrSame] = pairs[pair.selectedIndex];
+  const rows = byId("branches").tBodies[0].rows;
+  const picks = [lower, lowerOrSame].map(taken => taken ? "Second" : "First");
+  [lower, lowerOrSame].forEach((taken, i) => {
+    const cells = rows[i].cells;
+    cells[0].textContent = a + (i ? " ≤ " : " < ") + b;
+    cells[2].textContent = taken ? "Yes" : "No";
+    cells[3].textContent = picks[i];
+  });
+  const path = lower === lowerOrSame ? "Both pick the " + picks[0].toLowerCase() + " input."
+    : "The two branches pick different inputs.";
+  byId("answer").textContent = "Both return " + result + ". " + path;
+}
+pair.addEventListener("change", showPair);
+showPair();
+byId("pairs").hidden = false;
