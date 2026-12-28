@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Advanced SIMD instructions that move lanes about: a lane to all, to another place or to a general
+-- register, and what x86-64's `pshufd`, `palignr` and `movmsk` need with them.
+
+from A64.Base use field
+from Rattle.a64_assembler.specs.Encoding use fp_number
+from A64.Registers use fp_of, read_vec, read_zr, write_zr, zero_register_of
+from A64.State use Outcome, State, advance, set_vec, stepped
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Bits16, Bits32, Bits64, Bits8, Fp, Instruction, Width, VectorDupLane, VectorDup, VectorInsert, VectorReverse, VectorExtract, VectorNegative, VectorSum, VectorElement
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+from std.Option use Option, none, some
+
+abbrev pub bits_of : Width → ℕ
+bits_of Bits8 = 8
+bits_of Bits16 = 16
+bits_of Bits32 = 32
+bits_of Bits64 = 64
+
+-- Lane `i` of `k` bits.
+abbrev pub element : (k a i : ℕ) → ℕ
+element k a i = a / 2 ^ (k * i) % 2 ^ k
+
+-- The number, which fits a lane, in every lane.
+abbrev pub everywhere : Width → ℕ → ℕ
+everywhere Bits8 x = x * 0x01010101010101010101010101010101
+everywhere Bits16 x = x * 0x00010001000100010001000100010001
+everywhere Bits32 x = x + 2 ^ 32 * x + 2 ^ 64 * x + 2 ^ 96 * x
+everywhere Bits64 x = x + 2 ^ 64 * x
+
+-- `a` with its lane `i` of 32 bits replaced by `x`.
+abbrev pub replaced : (a i x : ℕ) → ℕ
+replaced a i x = a - element 32 a i * 2 ^ (32 * i) + x * 2 ^ (32 * i)
+
+abbrev pub reversed : ℕ → ℕ
+reversed a =
+    element 32 a 1 + 2 ^ 32 * element 32 a 0 + 2 ^ 64 * element 32 a 3 + 2 ^ 96 * element 32 a 2
+
+-- All ones in each of the low `count` bytes that is negative.
+unfoldable pub negative_bytes : (count a : ℕ) → ℕ
+negative_bytes zero a = 0
+negative_bytes (suc count) a =
+    cond (leb 128 (a % 256)) 255 0 + 256 * negative_bytes count (a / 256)
+
+-- The sum of the low `count` lanes of 16 bits.
+unfoldable pub sum_halves : (count a : ℕ) → ℕ
+sum_halves zero a = 0
+sum_halves (suc count) a = a % 65536 + sum_halves count (a / 65536)
+
+-- ## What one instruction does
+
+abbrev pub written : Fp → ℕ → State → Option Outcome
+written d value s = some (stepped (advance (set_vec (fp_number d) value s)))
+
+-- The state after the instruction, or `none` if this group doesn't describe it.
+abbrev pub exec : Instruction → State → Option Outcome
+exec (VectorDupLane w i d n) s = written d (everywhere w (element (bits_of w) (read_vec n s) i)) s
+exec (VectorDup w d r) s = written d (everywhere Bits64 (read_zr r s % 2 ^ 64)) s
+exec (VectorInsert i j d n) s =
+    written d (replaced (read_vec d s) i (element 32 (read_vec n s) j)) s
+exec (VectorReverse w d n) s = written d (reversed (read_vec n s)) s
+exec (VectorExtract k d n m) s =
+    written d ((read_vec n s + 2 ^ 128 * read_vec m s) / 2 ^ (8 * k) % 2 ^ 128) s
+exec (VectorNegative w d n) s = written d (negative_bytes 16 (read_vec n s)) s
+exec (VectorSum w d n) s = written d (sum_halves 8 (read_vec n s) % 65536) s
+exec (VectorElement w i r n) s =
+    some (stepped (advance (write_zr r (element (bits_of w) (read_vec n s) i) s)))
+exec _ _ = none
+
+-- ## Words
+
+abbrev pub has : (word opcode : ℕ) → Bool
+has word opcode = eqb (field word 10 22) (field opcode 10 22)
+
+-- What `make` builds from the float registers in the word's two places.
+abbrev pub with_two : (Fp → Fp → Instruction) → ℕ → Option Instruction
+with_two make w =
+    elim (fp_of (field w 0 5)) [
+      | some d ↦ elim (fp_of (field w 5 5)) [
+          | some n ↦ some (make d n)
+          | none ↦ none
+        ]
+      | none ↦ none
+    ]
+
+-- The lane of a `dup` is in the five bits from 16: the lowest one set gives the width.
+abbrev pub decode_dup_lane : ℕ → Option Instruction
+decode_dup_lane w =
+    cond (eqb (field w 16 1) 1) (with_two (λ d n. VectorDupLane Bits8 (field w 17 4) d n) w)
+      (cond (eqb (field w 16 2) 2) (with_two (λ d n. VectorDupLane Bits16 (field w 18 3) d n) w)
+      (cond (eqb (field w 16 3) 4) (with_two (λ d n. VectorDupLane Bits32 (field w 19 2) d n) w)
+      (cond (eqb (field w 16 4) 8) (with_two (λ d n. VectorDupLane Bits64 (field w 20 1) d n) w) none)))
+
+abbrev pub decode_dup : ℕ → Option Instruction
+decode_dup w =
+    elim (fp_of (field w 0 5)) [
+      | some d ↦ some (VectorDup Bits64 d (zero_register_of (field w 5 5)))
+      | none ↦ none
+    ]
+
+abbrev pub decode_element : Width → ℕ → ℕ → Option Instruction
+decode_element width i w =
+    elim (fp_of (field w 5 5)) [
+      | some n ↦ some (VectorElement width i (zero_register_of (field w 0 5)) n)
+      | none ↦ none
+    ]
+
+abbrev pub decode_umov : ℕ → Option Instruction
+decode_umov w =
+    cond (eqb (field w 30 1) 0)
+      (cond (eqb (field w 16 2) 2) (decode_element Bits16 (field w 18 3) w)
+        (cond (eqb (field w 16 3) 4) (decode_element Bits32 (field w 19 2) w) none))
+      (cond (eqb (field w 16 4) 8) (decode_element Bits64 (field w 20 1) w) none)
+
+abbrev pub decode_extract : ℕ → Option Instruction
+decode_extract w =
+    elim (fp_of (field w 16 5)) [
+      | some m ↦ with_two (λ d n. VectorExtract (field w 11 4) d n m) w
+      | none ↦ none
+    ]
+
+-- The instruction that has this word, if it is of this group.
+unfoldable pub decode : ℕ → Option Instruction
+decode w =
+    cond (has w 0x4EA00800) (with_two (VectorReverse Bits32) w)
+      (cond (has w 0x4E20A800) (with_two (VectorNegative Bits8) w)
+      (cond (has w 0x4E71B800) (with_two (VectorSum Bits16) w)
+      (cond (has w 0x4E080C00) (decode_dup w)
+      (cond (eqb (field w 10 6) 1 && eqb (field w 21 11) 624) (decode_dup_lane w)
+      (cond (eqb (field w 10 6) 15 && eqb (field w 21 9) 112 && eqb (field w 31 1) 0) (decode_umov w)
+      (cond (eqb (field w 21 11) 880)
+        (cond (eqb (field w 10 1) 1)
+          (cond (eqb (field w 15 1) 0 && eqb (field w 16 3) 4 && eqb (field w 11 2) 0)
+            (with_two (λ d n. VectorInsert (field w 19 2) (field w 13 2) d n) w)
+            none)
+          (cond (eqb (field w 15 1) 0) (decode_extract w) none))
+        none))))))

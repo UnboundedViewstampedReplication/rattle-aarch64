@@ -630,7 +630,7 @@ def cmd_reference(vec_dir):
             want = sum(bin(x).count('1') << (8 * b) for b, x in enumerate(data)) if w[0] == 'CountBytes' else sum(data) & 0xFF
         elif w[0] == 'MoveVector':
             want = wide(w[2])
-        elif w[0] in ('VectorLanes', 'VectorShift'):
+        elif w[0] not in ('VectorPermute', 'VectorBits'):
             # The model is what checks these.
             continue
         elif w[0] == 'VectorPermute':

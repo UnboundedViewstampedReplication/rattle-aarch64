@@ -1578,7 +1578,8 @@ ARRANGEMENTS = {'Bits8': ('16b', 8), 'Bits16': ('8h', 16), 'Bits32': ('4s', 32),
 LANES_ASM = {'LanesAdd': 'add', 'LanesSub': 'sub', 'LanesMul': 'mul', 'LanesEqual': 'cmeq', 'LanesGreater': 'cmgt',
              'LanesSignedMin': 'smin', 'LanesSignedMax': 'smax', 'LanesUnsignedMin': 'umin',
              'LanesUnsignedMax': 'umax', 'LanesUnsignedAdd': 'uqadd', 'LanesUnsignedSub': 'uqsub',
-             'LanesSignedAdd': 'sqadd', 'LanesSignedSub': 'sqsub'}
+             'LanesSignedAdd': 'sqadd', 'LanesSignedSub': 'sqsub', 'LanesUnsignedGreater': 'cmhi',
+             'LanesShift': 'ushl', 'LanesSignedShift': 'sshl'}
 NO_64 = ('LanesMul', 'LanesSignedMin', 'LanesSignedMax', 'LanesUnsignedMin', 'LanesUnsignedMax')
 LANE_SHIFT_ASM = {'LaneLeft': 'shl', 'LaneRight': 'ushr', 'LaneRightSigned': 'sshr'}
 
@@ -1593,6 +1594,25 @@ def lane_values(r, k):
             x |= (lane & (2 * top - 1)) << (i * k)
         if x >> 64 != x & M64:
             return x
+
+
+def shift_counts(r, k, case):
+    """Amounts for `ushl` and `sshl`, which read the low byte of each lane as a signed number: the edges of a
+    lane of `k` bits, in every lane in the first cases and mixed after them, under bits that are not read."""
+    edges = [0, 1, k - 1, k, k + 1, 127, -1, 1 - k, -k, -k - 1, -128, 255]
+    x = 0
+    for i in range(128 // k):
+        if case < len(edges):
+            count = edges[case]
+        elif r.chance(3, 4):
+            count = r.pick(edges)
+        else:
+            count = r.below(2 * k + 1) - k
+        lane = count & 0xFF
+        if k > 8 and r.chance(1, 2):
+            lane |= (r.next() & ((1 << k) - 1)) & ~0xFF
+        x |= lane << (i * k)
+    return x
 
 
 def lanes_form(op, width):
@@ -1615,6 +1635,8 @@ def lanes_form(op, width):
                     keep |= ((1 << k) - 1) << (i * k)
             b = (a & keep) | (b & ~keep)
             b ^= r.pick([0, 1, 1 << 64])
+        if op in ('LanesShift', 'LanesSignedShift'):
+            b = shift_counts(r, k, case)
         s.vsrc(n, a, 128)
         s.vsrc(m, b, 128)
         s.vdst(d)
@@ -1744,6 +1766,102 @@ def select_form(r, case):
                 v=s.v, nzcv=r.below(16), fpsr=fpsr_in(r))
 
 
+LANE_LETTER = {'Bits8': 'b', 'Bits16': 'h', 'Bits32': 's', 'Bits64': 'd'}
+NARROW_ASM = {'NarrowLow': 'xtn', 'NarrowHigh': 'xtn2', 'NarrowSigned': 'sqxtn', 'NarrowSignedHigh': 'sqxtn2',
+              'NarrowUnsigned': 'sqxtun', 'NarrowUnsignedHigh': 'sqxtun2'}
+
+
+def moved_form(kind, width):
+    """The forms that move, pick or sum lanes. `kind` is the constructor."""
+    arr, k = ARRANGEMENTS[width]
+    letter = LANE_LETTER[width]
+
+    def gen(r, case):
+        d, n, m = r.pick(FP), r.pick(FP), r.pick(FP)
+        if r.chance(1, 5):
+            d = n
+        if r.chance(1, 8):
+            m = n
+        s = State(r)
+        a = lane_values(r, k)
+        s.vdst(d)
+        x = {}
+        if kind == 'VectorDup':
+            reg = 31 if case == 0 else r.below(31)
+            if reg < 31:
+                x[reg] = r.next()
+            inst = 'VectorDup %s %s %s' % (width, V(d), X(reg))
+            text = 'dup v%d.2d, %s' % (d, xr(reg))
+        elif kind == 'VectorElement':
+            index = case if case < 128 // k else r.below(128 // k)
+            reg = 31 if case == 128 // k else r.below(31)
+            s.vsrc(n, a, 128)
+            if reg < 31:
+                x[reg] = r.next()
+            inst = 'VectorElement %s %d %s %s' % (width, index, X(reg), V(n))
+            text = 'umov %s, v%d.%s[%d]' % (xr(reg) if k == 64 else wr(reg), n, letter, index)
+        elif kind == 'VectorDupLane':
+            index = case if case < 128 // k else r.below(128 // k)
+            s.vsrc(n, a, 128)
+            inst = 'VectorDupLane %s %d %s %s' % (width, index, V(d), V(n))
+            text = 'dup v%d.%s, v%d.%s[%d]' % (d, arr, n, letter, index)
+        elif kind == 'VectorInsert':
+            i, j = (case // 4, case % 4) if case < 16 else (r.below(4), r.below(4))
+            s.vsrc(d, r.bits128(), 128)
+            s.vsrc(n, a, 128)
+            inst = 'VectorInsert %d %d %s %s' % (i, j, V(d), V(n))
+            text = 'ins v%d.s[%d], v%d.s[%d]' % (d, i, n, j)
+        elif kind == 'VectorExtract':
+            number = case if case < 16 else r.below(16)
+            s.vsrc(n, a, 128)
+            s.vsrc(m, lane_values(r, k), 128)
+            inst = 'VectorExtract %d %s %s %s' % (number, V(d), V(n), V(m))
+            text = 'ext v%d.16b, v%d.16b, v%d.16b, #%d' % (d, n, m, number)
+        else:
+            s.vsrc(n, a, 128)
+            inst = '%s %s %s %s' % (kind, width, V(d), V(n))
+            text = {'VectorReverse': 'rev64 v%d.4s, v%d.4s', 'VectorNegative': 'cmlt v%d.16b, v%d.16b, #0',
+                    'VectorSum': 'addv h%d, v%d.8h'}[kind] % (d, n)
+        return Case(inst, text, x=x, v=s.v, nzcv=r.below(16), fpsr=fpsr_in(r))
+    return gen
+
+
+def narrow_form(op, width):
+    """A narrowing to lanes of `width`, from lanes around the ends of what fits in one of them."""
+    arr, k = ARRANGEMENTS[width]
+    wide = 2 * k
+    source = {8: '8h', 16: '4s', 32: '2d'}[k]
+    high = op.endswith('High')
+    result = arr if high else {8: '8b', 16: '4h', 32: '2s'}[k]
+
+    def gen(r, case):
+        d, n = r.pick(FP), r.pick(FP)
+        if r.chance(1, 5):
+            d = n
+        edges = [0, 1, (1 << (k - 1)) - 1, 1 << (k - 1), (1 << k) - 1, 1 << k, (1 << (wide - 1)) - 1,
+                 1 << (wide - 1), (1 << wide) - 1, (1 << wide) - (1 << (k - 1)),
+                 (1 << wide) - (1 << (k - 1)) - 1]
+        a = 0
+        for i in range(128 // wide):
+            if case < len(edges):
+                lane = edges[(case + i) % len(edges)]
+            elif r.chance(2, 3):
+                lane = r.pick(edges)
+            else:
+                lane = r.next() & ((1 << wide) - 1)
+            a |= lane << (i * wide)
+        if len(edges) <= case < len(edges) + 4:
+            a = lane_values(r, k)
+        s = State(r)
+        s.vsrc(d, r.bits128(), 128)
+        s.vsrc(n, a, 128)
+        s.vdst(d)
+        return Case('VectorNarrow %s %s %s %s' % (op, width, V(d), V(n)),
+                    '%s v%d.%s, v%d.%s' % (NARROW_ASM[op], d, result, n, source),
+                    v=s.v, nzcv=r.below(16), fpsr=fpsr_in(r))
+    return gen
+
+
 def vector_forms():
     f = [('CountBytes', vector_form('CountBytes'), 2), ('AddBytes', vector_form('AddBytes'), 2),
          ('MoveVector', vector_form('MoveVector'), 1)]
@@ -1764,6 +1882,16 @@ def vector_forms():
         for way in ROUND_WAYS:
             f.append(('VectorRound %s %s' % (way, prec), float_lanes_form('VectorRound', way, prec), 1))
     f.append(('VectorSelect', select_form, 1))
+    for width in ARRANGEMENTS:
+        f.append(('VectorDupLane ' + width, moved_form('VectorDupLane', width), 1))
+    for width in ('Bits16', 'Bits32', 'Bits64'):
+        f.append(('VectorElement ' + width, moved_form('VectorElement', width), 1))
+    for kind, width in (('VectorDup', 'Bits64'), ('VectorInsert', 'Bits32'), ('VectorReverse', 'Bits32'),
+                        ('VectorExtract', 'Bits8'), ('VectorNegative', 'Bits8'), ('VectorSum', 'Bits16')):
+        f.append((kind, moved_form(kind, width), 1))
+    for op in NARROW_ASM:
+        for width in ('Bits8', 'Bits16', 'Bits32'):
+            f.append(('VectorNarrow %s %s' % (op, width), narrow_form(op, width), 1))
     return f
 
 

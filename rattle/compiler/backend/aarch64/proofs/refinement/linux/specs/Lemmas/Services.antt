@@ -8,20 +8,21 @@
 -- is reached by the number of `Rattle.runtime.specs.Calls`, and asks what x86-64's row asks. The
 -- registers are those of `State.Regs` of the AArch64 model.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌
+from A64Translate.Flags use swap_open_flags
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
 pub from Rattle.linux.specs.CallNumbers use numbers
 from Rattle.linux.specs.Executable use are_clear, name_or_report
 from Rattle.linux.specs.Lemmas.Listed use list_service
 from Rattle.linux.specs.Lemmas.Operands use
-    arguments_of, for_rows, is_apart, itself, may_ask, operands_of, service_among
+    arguments_of, for_rows, is_apart, itself, may_ask, operands_of, service_among, service_for, find_transfer, is_clear
 from Rattle.linux.specs.Observe use are_map_flags, is_page_advice
 pub from Rattle.linux.specs.Observe use thread_flags
 from Rattle.runtime.specs.Calls use routine_of
 from RattleBehavior.Behavior use Status, exited, overflowed, panicked
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use pos, ℤ
-from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Options use bind, find, only_if
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, bind, find, is_some, only_if
 from RattleLanguage.Proofs.Options use only_if_found
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
@@ -29,24 +30,25 @@ from RattleLinux.Proofs use Row, indirect_calls, indirect_row, rows
 from RattleLinux.SystemCalls use has_command, kinds_named, padded, passes_test
 from RattleLists.Cases use both_true, both_true as and_right
 from RattleThreads.Kernel use
-    Service, advises, claims_stack, discards, ends_process, ends_thread, finds_transfer, maps,
-    memory_size, reads_size, remaps, sets_up, stack_limit, starts_thread, transfers, unmaps,
-    waits, wakes, yields
+    Service, advises, claims_stack, discards, ends_process, ends_thread, finds_transfer, maps, memory_size, reads_size, remaps, sets_up, stack_limit, starts_thread, transfers, unmaps, waits, wakes, yields, Transfer
 from RattleThreads.Machine use code_bytes
+from Rattle.linux.specs.ReadBack use select_shown, stat_shown
+from A64Translate.Times use timeval_microseconds, timeval_seconds
 from X86.Base.Bits use toNat
 from X86.Init use ◌∈◌
-from Rattle.x86_processor.specs.Instruction use Registers
-from X86.State.Regs use Gpr, Gpr-number, eqGpr, x0, x1, x2, x3, x4, x5, x8
+from Rattle.x86_processor.specs.Instruction use Registers, covered_labels, has_named, svc_named_bytes
+from X86.State.Regs use Gpr, Gpr-number, eqGpr, x0, x1, x10, x11, x12, x13, x15, x2, x3, x4, x5, x8
 from X86User.Abi.Sysno use Sysno, number
 from X86User.Linux.External.Marshal use argNat
 from X86User.Machine.Interface use U64
 from native.Bool use eqb, leb, ltb
-from native.List use get_or
+from native.List use drop, get_or, length, take
+from A64.Base use load
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
-from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub register : Registers → Gpr → ℕ
 register registers name = registers.x (Gpr-number name)
@@ -164,8 +166,8 @@ probe_service value =
       (claims_stack (value x1))
 
 -- The rows whose routine passes the call on to Linux as it is, but for the number and the width of the
--- arguments (forms 0 and 1 of `runtime/specs/Calls.antt`). A translated call is outside the theorem,
--- so its row is not served.
+-- arguments (forms 0 and 1 of `runtime/specs/Calls.antt`). The covered translated calls are served
+-- by what follows under "Translated calls".
 abbrev pub is_passed : Row → Bool
 is_passed row = leb (routine_of row.name).2 1
 
@@ -299,12 +301,257 @@ abbrev pub has_code : Image → (start : ℕ) → List ℕ → Bool
 has_code _ _ [] = true
 has_code image start (first ∷ rest) = has_byte image start first && has_code image (start + 1) rest
 
--- `svc`, `udf`, or `brk` before a `udf`.
+-- ## Translated calls
+--
+-- The routine of a translated call makes another call, with `svc #n`, where n is x86-64's number of
+-- the program's call, which Linux ignores. What that call asks for, for the program, is here and in
+-- `ReadBack`, one entry for each form that is covered.
+
+-- A directory argument that is the working directory, `AT_FDCWD`, which is -100.
+abbrev pub is_working_directory : ℕ → Bool
+is_working_directory directory = eqb (directory % 4294967296) 4294967196
+
+-- The program's arguments, for a covered form, from `x8` and from `x0` to `x5`, `x12` and `x15` as
+-- they are at the `svc`: `words` is a first part of those eight, as long as the form reads or longer.
+-- `swap_open_flags` turns AArch64's open flags back into x86-64's.
+abbrev pub program_arguments : (form number : ℕ) → List ℕ → Option (List ℕ)
+program_arguments form number words =
+    let x = λ (i : ℕ). get_or words i 0 in
+    let has = λ (count : ℕ). leb count (length words) in
+    -- 2, `open`: `openat` of the working directory.
+    cond (eqb form 2)
+      (only_if (has 4 && eqb number 56 && is_working_directory (x 0))
+        [ x 1, swap_open_flags (x 2), x 3 ])
+    -- 3, `openat`.
+    (cond (eqb form 3)
+      (only_if (has 4 && eqb number 56) [ x 0, x 1, swap_open_flags (x 2), x 3 ])
+    -- 5, `pipe2`.
+    (cond (eqb form 5) (only_if (has 2 && eqb number 59) [ x 0, swap_open_flags (x 1) ])
+    -- 6, `pipe`: `pipe2` with no flags.
+    (cond (eqb form 6) (only_if (has 2 && eqb number 59 && eqb (x 1) 0) [ x 0 ])
+    -- 12, `access`: `faccessat` of the working directory.
+    (cond (eqb form 12)
+      (only_if (has 3 && eqb number 48 && is_working_directory (x 0)) [ x 1, x 2 ])
+    -- 18, `readlink`: `readlinkat` of the working directory.
+    (cond (eqb form 18)
+      (only_if (has 4 && eqb number 78 && is_working_directory (x 0)) [ x 1, x 2, x 3 ])
+    -- 24, `dup2`: `dup3` of two descriptors with no flags, or `fcntl(old, F_GETFD)` for equal ones.
+    (cond (eqb form 24)
+      (cond (eqb number 25) (only_if (has 2 && eqb (x 1) 1) [ x 0, x 0 ])
+        (only_if (has 3 && eqb number 24 && eqb (x 2) 0 && not (eqb (x 0) (x 1))) [ x 0, x 1 ]))
+    none))))))
+
+-- ## Calls whose memory the routine builds
+--
+-- `openat2` (form 4) gives Linux a copy of the program's `open_how`, with the flags swapped, and
+-- `poll` (form 30) gives `ppoll` 16 bytes that hold the time. The service carries those bytes as
+-- `built`, which the request doesn't show, and is there only if they hold what they stand for.
+
+-- Whether these `count` bytes at `copy` are those at `original`, from this one on.
+abbrev pub agree : (count index copy original : ℕ) → (ℕ → ℕ) → Bool
+agree zero _ _ _ _ = true
+agree (suc count) index copy original bytes =
+    (leb (suc index) 8 && leb 8 (suc (index + count))
+      || eqb (bytes (copy + index)) (bytes (original + index)))
+    && agree count (suc index) copy original bytes
+
+-- Whether these `count` bytes at `original`, from this one on, are the low bytes of `word`.
+abbrev pub spells : (count index word original : ℕ) → (ℕ → ℕ) → Bool
+spells zero _ _ _ _ = true
+spells (suc count) index word original bytes =
+    eqb (bytes (original + index)) (word % 256)
+    && spells count (suc index) (word / 256) original bytes
+
+-- The time that `ppoll` gets for a timeout of this many milliseconds, an `int`: a negative one, which
+-- waits for ever, is 2^62 seconds and its 32 bits.
+abbrev pub poll_seconds : ℕ → ℕ
+poll_seconds timeout = cond (leb (2 ^ 31) timeout) (2 ^ 62 + timeout) (timeout / 1000)
+
+abbrev pub poll_nanoseconds : ℕ → ℕ
+poll_nanoseconds timeout = cond (leb (2 ^ 31) timeout) 0 (timeout % 1000 * 1000000)
+
+-- The arguments of the program's call, the bytes that the routine built, and what they must hold.
+abbrev pub Building : Type 0
+Building = List ℕ × List Range × ((ℕ → ℕ) → Bool)
+
+-- `fstat` (form 10) and `newfstatat` (form 11) let Linux write its 128 bytes of `struct stat` on the
+-- stack, which is where `x1` or `x2` points, and turn them into the program's 144 after the call.
+abbrev pub is_stat_row : (number : ℕ) → Bool
+is_stat_row number = eqb number 5 || eqb number 262
+
+abbrev pub stat_bytes : Range → Range
+stat_bytes it = range it.start 128
+
+-- A call that fails writes nothing of its own, whatever a reply claims.
+abbrev pub stat_replied : (received : List (List ℕ)) (result : ℤ) → List (List ℕ)
+stat_replied received (pos zero) = map stat_shown received
+stat_replied received _ = map (λ _. []) received
+
+-- What Linux is asked to do, and what the trace shows of its reply.
+abbrev pub stat_own : Transfer → Transfer
+stat_own it =
+    record it {
+      filled = map stat_bytes it.filled;
+      shown = stat_replied;
+    }
+
+abbrev pub stat_found : (is_stat : Bool) → Option Transfer → Option Transfer
+stat_found true (some it) = some (stat_own it)
+stat_found _ found = found
+
+-- `ppoll` writes the time that is left over the bytes that `poll`'s routine built, and the trace
+-- doesn't show them.
+abbrev pub is_wait_row : (number : ℕ) → Bool
+is_wait_row number = eqb number 7
+
+abbrev pub wait_replied : (received : List (List ℕ)) (result : ℤ) → List (List ℕ)
+wait_replied received _ = take 1 received
+
+abbrev pub wait_own : (built : List Range) → Transfer → Transfer
+wait_own built it =
+    record it {
+      filled = it.filled ++ built;
+      shown = wait_replied;
+    }
+
+abbrev pub wait_found : (is_wait : Bool) (built : List Range) → Option Transfer → Option Transfer
+wait_found true built (some it) = some (wait_own built it)
+wait_found _ _ found = found
+
+-- `pselect6` writes the time that is left over the bytes that `select`'s routine built, and the
+-- routine writes the program's timeval from them: what the trace shows of the timeval is that. The
+-- timeval is the last buffer that the program's call fills.
+abbrev pub is_select_row : (number : ℕ) → Bool
+is_select_row number = eqb number 23
+
+abbrev pub select_replied :
+    (count seconds nanoseconds : ℕ) → (received : List (List ℕ)) → (result : ℤ) → List (List ℕ)
+select_replied count seconds nanoseconds received _ =
+    take count received ++ map (select_shown seconds nanoseconds) (drop count received)
+
+abbrev pub select_own : (built : List Range) → (seconds nanoseconds : ℕ) → Transfer → Transfer
+select_own built seconds nanoseconds it =
+    let count = length it.filled - 1 in
+    record it {
+      filled = take count it.filled ++ built;
+      shown = select_replied count seconds nanoseconds;
+    }
+
+-- A null timeval builds nothing, and the call is the program's.
+abbrev pub select_found :
+    (is_select : Bool) (built : List Range) (seconds nanoseconds : ℕ) → Option Transfer
+    → Option Transfer
+select_found true (room ∷ rest) seconds nanoseconds (some it) =
+    some (select_own (room ∷ rest) seconds nanoseconds it)
+select_found _ _ _ _ found = found
+
+abbrev pub built_arguments : (form number : ℕ) → List ℕ → Option Building
+built_arguments form number words =
+    let x = λ (i : ℕ). get_or words i 0 in
+    let has = λ (count : ℕ). leb count (length words) in
+    -- 4, `openat2`: `x2` is the copy of the program's `open_how`, whose end `x12` still has.
+    cond (eqb form 4)
+      (let size = x 3 in
+        let original = (x 6 + 2 ^ 64 - size) % 2 ^ 64 in
+        only_if (has 7 && eqb number 437 && leb size 256)
+          ([ x 0, x 1, original, size ], [ range (x 2) size ], λ bytes.
+            cond (leb 8 size)
+              (spells 8 0 (swap_open_flags (load 8 (x 2) bytes)) original bytes
+                && agree (size - 8) 8 (x 2) original bytes)
+              (agree size 0 (x 2) original bytes)))
+    -- 30, `poll`: `ppoll` with no mask; `x15` is the program's timeout, an `int` of milliseconds.
+    (cond (eqb form 30)
+      (let timeout = x 7 in
+        only_if (has 8 && eqb number 73 && eqb (x 3) 0 && ltb timeout (2 ^ 32))
+          ([ x 0, x 1, timeout ], [ range (x 2) 16 ], λ bytes.
+            eqb (load 8 (x 2) bytes) (poll_seconds timeout)
+              && eqb (load 8 (x 2 + 8) bytes) (poll_nanoseconds timeout)))
+    -- 31, `select`: `pselect6` with no mask. `x10` is the program's timeval, or 0, and `x4` the 16
+    -- bytes that hold its time, or 0. `x11` and `x13` hold the same words as those bytes.
+    (cond (eqb form 31)
+      (let time = x 8 in
+        let room = x 4 in
+        only_if
+          (has 11 && eqb number 72 && eqb (x 5) 0 && (not (eqb time 0) || eqb room 0))
+          ([ x 0, x 1, x 2, x 3, time, 0, x 9, x 10 ],
+            cond (eqb time 0) [] [ range room 16 ],
+            λ bytes.
+              eqb time 0
+              || spells 8 0 (timeval_seconds (load 8 room bytes) (load 8 (room + 8) bytes)) time bytes
+                && spells 8 8 (timeval_microseconds (load 8 (room + 8) bytes)) time bytes
+                && eqb (x 9) (load 8 room bytes)
+                && eqb (x 10) (load 8 (room + 8) bytes)))
+    -- 10, `fstat`.
+    (cond (eqb form 10)
+      (only_if (has 2 && eqb number 80) ([ x 0, x 1 ], [], λ _. true))
+    -- 11, `newfstatat`.
+    (cond (eqb form 11)
+      (only_if (has 4 && eqb number 79) ([ x 0, x 1, x 2, x 3 ], [], λ _. true))
+      none))))
+
+abbrev pub with_unshown : List Range → Option Transfer → Option Transfer
+with_unshown built (some it) =
+    some (record it { sent = built ++ it.sent; unshown = length built + it.unshown })
+with_unshown _ none = none
+
+-- The service of the program's call, with the bytes that the routine built in front.
+abbrev pub built_service : Row → Building → Option Service
+built_service row (given, built, holds) =
+    let word = λ (i : ℕ). get_or given i 0 in
+    only_if (is_clear row word && may_ask row word)
+      (finds_transfer (λ bytes.
+        cond (holds bytes)
+          (select_found (is_select_row row.number) built (word 6) (word 7)
+            (wait_found (is_wait_row row.number) built
+              (stat_found (is_stat_row row.number)
+                (with_unshown built (find_transfer itself row word bytes)))))
+          none))
+
+-- The label of the `svc` at `pc`, among those that the processor takes.
+abbrev pub named_label : Image → Registers → Option ℕ
+named_label image registers =
+    find (λ (n : ℕ). has_code image (registers.pc) (svc_named_bytes n)) covered_labels
+
+-- A row of this number.
+abbrev pub is_named_by : (label : ℕ) → Row → Bool
+is_named_by label row = eqb row.number label
+
+abbrev pub named_words : Registers → List ℕ
+named_words registers =
+    [ register registers x0, register registers x1, register registers x2,
+      register registers x3, register registers x4, register registers x5,
+      register registers x12, register registers x15, register registers x10,
+      register registers x11, register registers x13 ]
+
+-- What a row asks of the program's arguments, or else of those with bytes that the routine built.
+abbrev pub service_given : Registers → Row → Option (List ℕ) → Option Service
+service_given _ row (some given) = service_for row (λ i. get_or given i 0)
+service_given registers row none =
+    bind
+      (built_arguments (routine_of row.name).2 (register registers x8) (named_words registers))
+      (built_service row)
+
+abbrev pub service_of_row : Registers → Row → Option Service
+service_of_row registers row =
+    service_given registers row
+      (program_arguments (routine_of row.name).2 (register registers x8) (named_words registers))
+
+-- What x86-64's row n asks.
+abbrev pub service_of_label : Registers → (label : ℕ) → Option Service
+service_of_label registers label =
+    bind (find (is_named_by label) rows) (service_of_row registers)
+
+-- At `svc #n`.
+abbrev pub named_service : Image → Registers → Option Service
+named_service image registers = bind (named_label image registers) (service_of_label registers)
+
+-- `svc`, `udf`, `brk` before a `udf`, or the `svc #n` of a covered translated call.
 abbrev pub is_kernel_entry : Image → (address : ℕ) → Bool
 is_kernel_entry image address =
     has_code image address svc_bytes
     || has_code image address udf_bytes
     || has_code image address brk_bytes && has_code image (address + 4) udf_bytes
+    || has_named image address
 
 -- The new action lies among the code, and its handler is SIG_IGN.
 abbrev pub has_settings : Image → Service → Bool
@@ -319,17 +566,136 @@ abbrev pub trap_status : (is_panic : Bool) → Status
 trap_status true = panicked
 trap_status false = overflowed
 
--- The next instruction is `svc`, `udf`, or `brk` before a `udf`.
+-- The next instruction is `svc`, `udf`, `brk` before a `udf`, or `svc #n`.
 abbrev pub service_with : Image → Registers → (call : Option Service) → Option Service
 service_with image registers call =
     cond (has_code image (registers.pc) svc_bytes) call
       (cond (has_code image (registers.pc) udf_bytes) (some (ends_process panicked))
-        (only_if
+        (cond
           (has_code image (registers.pc) brk_bytes && has_code image ((registers.pc) + 4) udf_bytes)
-          (ends_process overflowed)))
+          (some (ends_process overflowed))
+          (named_service image registers)))
 
 unfoldable pub service_at : Image → Registers → Option Service
 service_at image registers = service_with image registers (checked_call image registers)
+
+-- What `find` gives passes its test.
+none_found : (test : ℕ → Bool) (among : List ℕ)
+    → any test among ≡ false
+    → find test among ≡ none
+none_found _ [] _ = refl
+none_found test (first ∷ rest) never =
+    let here : test first ≡ false = grind_qf only (never) in
+    let later = none_found test rest (grind_qf only (never)) in
+    rw (here, later)
+
+pub label_passes : (test : ℕ → Bool) (among : List ℕ) (label : ℕ)
+    → find test among ≡ some label
+    → test label ≡ true
+label_passes _ [] label never = absurd (none-ne-some label never)
+label_passes test (first ∷ rest) label found =
+    by (λ later. label_passes test rest label later) (test first) refl
+  where
+    by : (find test rest ≡ some label → test label ≡ true)
+        → (passed : Bool) → test first ≡ passed → test label ≡ true
+    by _ true is =
+        let same : first ≡ label =
+          some-injective first label
+            (sym (ap (λ it. cond it (some first) (find test rest)) is) ∙ found) in
+        rw (sym same, is)
+    by search false is =
+        search (sym (ap (λ it. cond it (some first) (find test rest)) is) ∙ found)
+
+pub label_among : (test : ℕ → Bool) (among : List ℕ) (label : ℕ)
+    → find test among ≡ some label
+    → any (λ (n : ℕ). eqb label n) among ≡ true
+label_among _ [] label never = absurd (none-ne-some label never)
+label_among test (first ∷ rest) label found =
+    by (λ later. label_among test rest label later) (test first) refl
+  where
+    by : (find test rest ≡ some label → any (λ (n : ℕ). eqb label n) rest ≡ true)
+        → (passed : Bool) → test first ≡ passed
+        → any (λ (n : ℕ). eqb label n) (first ∷ rest) ≡ true
+    by _ true is =
+        let same : first ≡ label =
+          some-injective first label
+            (sym (ap (λ it. cond it (some first) (find test rest)) is) ∙ found) in
+        grind_qf only (same)
+    by search false is =
+        let later = search (sym (ap (λ it. cond it (some first) (find test rest)) is) ∙ found) in
+        grind_qf only (later)
+
+pub found_any : (test : ℕ → Bool) (among : List ℕ) (label : ℕ)
+    → find test among ≡ some label
+    → any test among ≡ true
+found_any _ [] label never = absurd (none-ne-some label never)
+found_any test (first ∷ rest) label found =
+    by (λ later. found_any test rest label later) (test first) refl
+  where
+    by : (find test rest ≡ some label → any test rest ≡ true)
+        → (passed : Bool) → test first ≡ passed
+        → any test (first ∷ rest) ≡ true
+    by _ true is = grind_qf only (is)
+    by search false is =
+        let later = search (sym (ap (λ it. cond it (some first) (find test rest)) is) ∙ found) in
+        grind_qf only (later, is)
+
+no_named : (image : Image) (registers : Registers)
+    → has_named image (registers.pc) ≡ false
+    → named_service image registers ≡ none
+no_named image registers never =
+    let nothing : named_label image registers ≡ none =
+      none_found (λ (n : ℕ). has_code image (registers.pc) (svc_named_bytes n)) covered_labels
+        never in
+    ap (λ (found : Option ℕ). bind found (service_of_label registers)) nothing
+
+-- A named service is found only where a byte can be read.
+named_is_read : (image : Image) (registers : Registers) (service : Service)
+    → named_service image registers ≡ some service
+    → (byte : ℕ) × has_byte image (registers.pc) byte ≡ true
+named_is_read image registers service found = by (named_label image registers) refl
+  where
+    by : (it : Option ℕ)
+        → named_label image registers ≡ it
+        → (byte : ℕ) × has_byte image (registers.pc) byte ≡ true
+    by none is =
+        let nothing : named_service image registers ≡ none =
+          ap (λ (it : Option ℕ). bind it (service_of_label registers)) is in
+        absurd (none-ne-some service (sym nothing ∙ found))
+    by (some label) is =
+        let code =
+          label_passes (λ (n : ℕ). has_code image (registers.pc) (svc_named_bytes n))
+            covered_labels label is in
+        (_, (both_true (has_byte image (registers.pc) ((1 + label * 32) % 256)) _ code).0)
+
+pub service_is_read : (image : Image) (registers : Registers) (call : Option Service)
+    (service : Service)
+    → service_with image registers call ≡ some service
+    → (byte : ℕ) × has_byte image (registers.pc) byte ≡ true
+service_is_read image registers call service found =
+    by (has_code image (registers.pc) svc_bytes) (has_code image (registers.pc) udf_bytes)
+      (has_code image (registers.pc) brk_bytes && has_code image ((registers.pc) + 4) udf_bytes)
+      refl refl refl
+  where
+    head : (first : ℕ) (rest : List ℕ) → has_code image (registers.pc) (first ∷ rest) ≡ true
+        → has_byte image (registers.pc) first ≡ true
+    head first _ has = (both_true (has_byte image (registers.pc) first) _ has).0
+
+    by : (a b c : Bool)
+        → has_code image (registers.pc) svc_bytes ≡ a
+        → has_code image (registers.pc) udf_bytes ≡ b
+        → has_code image (registers.pc) brk_bytes
+            && has_code image ((registers.pc) + 4) udf_bytes ≡ c
+        → (byte : ℕ) × has_byte image (registers.pc) byte ≡ true
+    by true _ _ one _ _ = (0x01, head 0x01 [ 0x00, 0x00, 0xD4 ] one)
+    by false true _ _ two _ = (0x00, head 0x00 [ 0x00, 0x00, 0x00 ] two)
+    by false false true _ _ three =
+        (0x00, head 0x00 [ 0x00, 0x20, 0xD4 ]
+          (both_true (has_code image (registers.pc) brk_bytes) _ three).0)
+    by false false false one two three =
+        let named : service_with image registers call ≡ named_service image registers =
+          rw (one, two, three) in
+        named_is_read image registers service (sym named ∙ found)
 
 pub no_service : (image : Image) (registers : Registers)
     → is_kernel_entry image (registers.pc) ≡ false
@@ -337,18 +703,21 @@ pub no_service : (image : Image) (registers : Registers)
 unfolding service_at
 no_service image registers is_plain = with_any (checked_call image registers)
   where
-    by : (a b c : Bool) (call : Option Service)
-        → a || b || c ≡ false
-        → cond a call (cond b (some (ends_process panicked)) (only_if c (ends_process overflowed)))
+    by : (a b c d : Bool) (call named : Option Service)
+        → a || b || c || d ≡ false
+        → (d ≡ false → named ≡ none)
+        → cond a call
+            (cond b (some (ends_process panicked)) (cond c (some (ends_process overflowed)) named))
           ≡ none
-    by false false false _ _ = refl
-    by true _ _ _ never = absurd (grind_qf only never)
-    by false true _ _ never = absurd (grind_qf only never)
-    by false false true _ never = absurd (grind_qf only never)
+    by false false false false _ _ _ none_named = none_named refl
+    by true _ _ _ _ _ never _ = absurd (grind_qf only never)
+    by false true _ _ _ _ never _ = absurd (grind_qf only never)
+    by false false true _ _ _ never _ = absurd (grind_qf only never)
+    by false false false true _ _ never _ = absurd (grind_qf only never)
 
     -- This keeps the table of calls out of the search.
     with_any : (call : Option Service) → service_with image registers call ≡ none
-    with_any call = by _ _ _ call is_plain
+    with_any call = by _ _ _ _ call _ is_plain (no_named image registers)
 
 mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
   same_byte : (address byte : ℕ) → has_byte new address byte ≡ has_byte old address byte
@@ -356,7 +725,7 @@ mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
       let same_at : code_bytes new address ≡ code_bytes old address = λ i. same i address in
       grind_qf only (same_at)
 
-  same_code : (start : ℕ) (bytes : List ℕ) → has_code new start bytes ≡ has_code old start bytes
+  pub same_code : (start : ℕ) (bytes : List ℕ) → has_code new start bytes ≡ has_code old start bytes
   same_code _ [] = refl
   same_code start (first ∷ rest) =
       rw (same_byte start first, same_code (start + 1) rest)
@@ -370,15 +739,59 @@ mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
   same_service registers =
       let calls : checked_call new registers ≡ checked_call old registers =
         λ i. bind (service_of_call registers) λ it. only_if (same_settings it i) it in
+      let named : named_service new registers ≡ named_service old registers =
+        λ i.
+          bind
+            (find (λ (n : ℕ). same_code (registers.pc) (svc_named_bytes n) i) covered_labels)
+            (service_of_label registers) in
       λ i.
         cond (same_code (registers.pc) svc_bytes i) (calls i)
           (cond (same_code (registers.pc) udf_bytes i) (some (ends_process panicked))
-            (only_if
+            (cond
               (same_code (registers.pc) brk_bytes i && same_code ((registers.pc) + 4) udf_bytes i)
-              (ends_process overflowed)))
+              (some (ends_process overflowed))
+              (named i)))
 
   pub same_services : service_at new ≡ service_at old
   same_services = λ i registers. same_service registers i
+
+-- ## A state at each kind of `svc`
+
+abbrev witness_x : ℕ → ℕ
+witness_x i = cond (eqb i 8) 48 (cond (eqb i 0) 4294967196 (cond (eqb i 1) 4096 0))
+
+witness_small : (a b c : Bool) → cond a 48 (cond b 4294967196 (cond c 4096 0)) < 2 ^ 64
+witness_small true _ _ = omega
+witness_small false true _ = omega
+witness_small false false true = omega
+witness_small false false false = omega
+
+abbrev witness_registers : Registers → Registers
+witness_registers any =
+    record any { x = witness_x; x_small = λ i. witness_small (eqb i 8) (eqb i 0) (eqb i 1); pc = 0 }
+
+abbrev witness_image : Image → (first second : ℕ) → Image
+witness_image any first second =
+    record any {
+      bytes = λ address. some (get_or [ first, second, 0x00, 0xD4 ] address 0);
+      code = range 0 4;
+    }
+
+svc_of_0 : svc_named_bytes 0 ≡ svc_bytes
+svc_of_0 = refl
+
+-- `access` of the path at 4096: `svc #21` asks for something.
+witness_named : (image : Image) (registers : Registers)
+    → is_some (service_at (witness_image image 0xA1 0x02) (witness_registers registers)) ≡ true
+unfolding service_at Gpr-number
+witness_named _ _ = refl
+
+-- At `svc #0` the number in `x8` still says which call it is.
+witness_plain : (image : Image) (registers : Registers)
+    → service_at (witness_image image 0x01 0x00) (witness_registers registers)
+      ≡ checked_call (witness_image image 0x01 0x00) (witness_registers registers)
+unfolding service_at
+witness_plain _ _ = refl
 
 pub record Resumes (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
   pub is_next : after.pc ≡ before.pc + 4
