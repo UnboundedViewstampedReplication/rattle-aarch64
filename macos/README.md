@@ -220,6 +220,10 @@ shows what it notices and what it leaves out.
 
 [app](app/) wraps a program in a signed app bundle with its own identifier, version and icon.
 
+## A program inside a C host
+
+[embed](embed/) makes a static library of an ordinary program, which a C host calls for its status.
+
 ## Further checks
 
 * [Install the Python integration](python/README.md) to load scalar functions
