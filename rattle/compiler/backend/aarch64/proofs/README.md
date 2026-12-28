@@ -30,3 +30,28 @@ The proof libraries in `model/`, `theory/` and the twins are plain `antt` projec
 | `refinement/x86`, `refinement/linux` | the processor library and the last step to Linux, written again for AArch64 |
 
 `addresses.py` makes the copies that differ only in the bound of an address, 2 ^ 48 for 2 ^ 47; `addresses.py --check` fails if one is out of date.
+
+## The buffer of a Mac write
+
+`refinement/macrun/specs/Lemmas/Bytes.antt` proves, of the assumed Mac turns: the image's bytes are
+addresses from 4 KiB up to 2^47, and every turn of a run keeps all mapped bytes there; what a thread
+holds of a buffer that it hands to the kernel is what the machine has there, the turn that shows the
+request shows those bytes, and every state of a run shows only what its source does. A list that
+differs from the buffer, and a buffer that reaches 2^47, are in no run. A thread that has entered a `write` can take both of its
+turns, so these states exist.
+
+| what | theorem |
+|---|---|
+| the range of valid addresses, at the launch and kept by every turn | `image_valid`, then `run_keeps`; `buffer_valid` applies them to a buffer |
+| the turn sees the bytes that the source sends | `held_bytes`, `shows_them`, `run_shown` |
+| a differing byte is in no run | `differing_byte_refused` |
+| a buffer outside the range is in no run | `past_bound_refused` |
+
+    bazel test --define=a64_logic=on --define=a64_assembler=on \
+        //compiler/backend/aarch64/proofs/refinement/macrun:macrun_test
+
+Limits, each a named premise and none assumed in the trusted text: no turn of the run maps a byte at
+or above 2^47 (the thread machine lets the kernel map up to 2^48); every byte that the host calls
+loaded, and every byte mapped at the start, is from 4 KiB up to 2^47; the room for the main stack
+ends by 2^47; the thread theorem's conclusion, `FollowsSource`, is taken for the process. A theorem
+about Mac turns, not about a running Mac image.
