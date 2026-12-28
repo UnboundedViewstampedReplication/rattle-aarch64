@@ -231,6 +231,8 @@ assembly fixtures and checks rejection of a single changed instruction.
   for a longer time.
 * [Render small pictures](raytracer/README.md) with the native ray tracer
   example, and compare them with an independent build's.
+* [Prove, build and run upstream's proved programs](proved/README.md), 384 of
+  them, with a separate outcome for each step.
 * [Try the WebAssembly example](web/README.md) using a small pure integer
   subset of Rust-dialect source.
 * [Check native builds](checks/README.md) against clean, cached and watched
