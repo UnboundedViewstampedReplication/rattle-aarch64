@@ -147,7 +147,8 @@ The test has stand-ins for the two stages and the four inputs outside the checko
 stage the checkout and the home folder. An edit of an excluded file reuses the result; one of the library, the
 logic, the checker, the compiler, a script, the seed or the vendor folder, or another macOS build, runs again.
 A missing library file, script or seed fails, and a changed record is refused. It removes each
-copy after its check. The clone and one copy, both APFS clones, take about 70 MB at the peak.
+copy after its check. One clone and one copy, both APFS clones, took 63 MB when measured alone; the peak
+of the whole control isn't measured.
 
 Limits. The installed tools and the system stay readable, and the key names them by version or digest only,
 not every file of them. `sandbox-exec` is deprecated by Apple. A record carries a checksum, not a signature.
