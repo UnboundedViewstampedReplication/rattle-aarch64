@@ -16,6 +16,7 @@ for command in ("wrapper", "wheel", "check"):
         cmd.add_argument("--prefix", help="native bootstrap prefix")
         cmd.add_argument("--driver", help="path to macos/bootstrap/build.py")
         cmd.add_argument("--executable", help="trusted prelinked program built from wrapper")
+        cmd.add_argument("--checked", action="store_true", help="prove the module before building it")
         cmd.add_argument("--llvm", action="store_true", help="compile pure u32 exports with LLVM O3")
         cmd.add_argument("--timeout", type=float, default=5, help="call timeout in seconds")
 for command, text in (("live", "serve a project's page until Ctrl-C"),

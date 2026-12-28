@@ -163,6 +163,43 @@ docstring shows the exact Rattle types. An incorrect type raises `TypeError`
 and an integer outside its range raises `OverflowError`. A boolean cannot
 stand in for an integer.
 
+### Prove a module before building it
+
+```sh
+python3 -m rattle_py wheel macos/python/clamp.rt --checked --prefix "$KIT" -o dist
+```
+
+`KIT` is an unpacked Mac kit.
+
+With `checked=True` (`--checked`) the module and the generated wrapper go
+through the proof checker. Without a verdict `ProofError` is raised and no module or wheel
+is made. With a kit whose linker takes images, the program is the executable
+that the verdict compiled; with kit 0.3.2 it is compiled again from the same
+private copy of the source and linked by Apple's tools.
+[clamp.rt](clamp.rt) has a precondition and a postcondition.
+
+What a caller must do, and what is proved:
+
+- A `requires` of an exported function is one comparison between integer
+  parameters and literals. The bridge tests it and raises
+  `PreconditionError` before anything runs; the wrapper tests it again, and the
+  proof gets the precondition from that test. Longer conditions are refused.
+- The proof covers the Rattle of the module and its wrapper: the `ensures`,
+  and that they don't fail at run time where the language requires a proof.
+  It doesn't cover the Python side, the process bridge, the compiler's code
+  generation, the linker or the system. Termination is proved only where the
+  source asks for it.
+- Only `requires` and `ensures` written in the module are claims; a function
+  without them promises nothing about its result.
+
+It needs this checkout (set `RATTLE_PY_CHECKOUT` for an installed bridge). The
+first build also proves the standard library, which takes tens of minutes and
+is cached. Handles and buffers aren't supported in this mode.
+
+```sh
+RATTLE_PY_NATIVE="$KIT" python3 -B macos/python/test_checked.py
+```
+
 ### Redundant calls
 
 ```python

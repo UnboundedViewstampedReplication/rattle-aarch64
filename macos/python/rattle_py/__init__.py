@@ -17,12 +17,16 @@ import tempfile
 import types
 import weakref
 
-from .runtime import (TYPES, CallTimeout, Disagreement, HandleError, ProtocolError,
-                      RattleCrash, RattleError, RattlePanic, Redundant, populate)
+from .runtime import (RANGES, TYPES, CallTimeout, Disagreement, HandleError, PreconditionError,
+                      ProtocolError, RattleCrash, RattleError, RattlePanic, Redundant, populate)
 
 
 class SignatureError(ValueError):
     """The module is outside the supported Rattle interface subset."""
+
+
+class ProofError(RattleError):
+    """The proof checker gave no verdict, so nothing was built."""
 
 
 class _Lifetime:
@@ -67,7 +71,7 @@ def _tokens(text):
             i = token.end()
 
 
-TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|->|.")
+TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9][A-Za-z0-9_]*|->|<=|>=|.")
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 
@@ -77,7 +81,9 @@ def _identifier(name):
     return name
 
 
-def _exports(source):
+def _exports(source, requires=None):
+    """`requires` collects the contracts' preconditions. Without it, a module
+    with contracts is refused, as nothing would check them."""
     tokens = list(_tokens(source))
     exports = {}
     i = 0
@@ -150,6 +156,38 @@ def _exports(source):
             end = start - 1
         return False
 
+    def operand(params):
+        word = take()
+        if re.fullmatch(r"0|[1-9][0-9]*", word):
+            return int(word)
+        if word not in params or params[word] not in RANGES:
+            raise SignatureError(f"a precondition compares integer parameters and literals, not {word!r}")
+        return word
+
+    def contracts(function, params):
+        """`ensures` is left to the checker. Each `requires` is one comparison,
+        which the bridge can test before a call."""
+        while tokens[i:i+1] in (["requires"], ["ensures"]):
+            if requires is None:
+                raise SignatureError("contracts need checked=True, which proves them")
+            clause = take()
+            if tokens[i:i+1] != ["{"]:
+                take()
+            take("{")
+            if clause == "requires":
+                left = operand(params)
+                test = take()
+                test = {"<=": "≤", ">=": "≥"}.get(test, test)
+                if test not in ("<", "≤", ">", "≥", "≡", "≢"):
+                    raise SignatureError("a precondition is one comparison")
+                requires.setdefault(function, []).append([left, test, operand(params)])
+                take("}")
+            else:
+                depth = 1
+                while depth:
+                    word = take()
+                    depth += (word == "{") - (word == "}")
+
     def declared(name):
         if name in records or name in handles or name in TYPES:
             raise SignatureError(f"duplicate type {name}")
@@ -217,6 +255,7 @@ def _exports(source):
             if tokens[i:i+1] == ["->"]:
                 take()
                 result = result_type()
+            contracts(name, params)
             take("{")
             nesting.append("}")
             exports[name] = (list(params.items()), result)
@@ -227,7 +266,7 @@ def _exports(source):
     return exports, records, handles
 
 
-def _read(source, *, llvm=False):
+def _read(source, *, llvm=False, checked=False):
     path = Path(source).resolve(strict=True)
     if path.suffix != ".rt":
         raise SignatureError("expected a single .rt module")
@@ -235,19 +274,27 @@ def _read(source, *, llvm=False):
     raw = path.read_bytes()
     if llvm and (len(raw) > 32768 or not raw.isascii()):
         raise SignatureError("LLVM mode accepts at most 32 KiB of ASCII source")
-    functions, records, handles = _exports(raw.decode("utf-8"))
+    requires = {} if checked else None
+    functions, records, handles = _exports(raw.decode("utf-8"), requires)
+    if checked and (handles or any("slice:" in kind for params, _ in functions.values() for _, kind in params)):
+        raise SignatureError("checked mode takes scalars, records and optional references")
     if llvm:
         if records or handles:
             raise SignatureError("LLVM mode supports only public u32 functions")
         digest = hashlib.sha256(b"rattle-py:llvm-u32-v1\0" + raw).hexdigest()
         return path, raw, {"functions": functions, "id": digest, "backend": "llvm-u32"}
-    digest = hashlib.sha256(b"rattle-py:scalar-v1\0" + raw).hexdigest()
+    digest = hashlib.sha256((b"rattle-py:checked-v1\0" if checked else b"rattle-py:scalar-v1\0") + raw).hexdigest()
     api = {"functions": functions, "id": digest}
+    if checked:
+        api["checked"], api["requires"] = True, requires
     if records:
         api["records"] = records
     if handles:
         api["handles"] = handles
     return path, raw, api
+
+
+RUST = {"<": "<", "≤": "<=", ">": ">", "≥": ">=", "≡": "==", "≢": "!="}
 
 
 def _entrypoint(api):
@@ -380,6 +427,7 @@ def _entrypoint(api):
                 lines.extend([f"            let arg{i}: {typed(kind)} = {read(kind, 'at')};",
                               f"            at += {width(kind)};"])
                 args.append(f"arg{i}")
+        start = len(lines)
         kept = "bindings::" + result if result in handles else typed(result)
         lines.append(f"            {'' if result == '()' else f'let value: {kept} = '}bindings::{name}({', '.join(args)});")
         for i, element in held:
@@ -407,6 +455,14 @@ def _entrypoint(api):
                               '            println!("");'])
             else:
                 show(element, f"arg{i}")
+        clauses = api.get("requires", {}).get(name)
+        if clauses:
+            # The checker has to get each precondition from this test.
+            place = {key: f"arg{i}" for i, (key, _) in enumerate(params)}
+            tests = " && ".join(f"{place.get(left, left)} {RUST[test]} {place.get(right, right)}"
+                                for left, test, right in clauses)
+            lines[start:] = [f"            if {tests} {{", *("    " + line for line in lines[start:]),
+                             "            } else {", "                return 65;", "            }"]
         lines.append("        },")
     lines.extend(["        _ => return 64,", "    }"])
     if handles:
@@ -433,7 +489,65 @@ def wrapper(source, directory):
     return _write(raw, api, Path(directory))
 
 
+def _checked(raw, api, work, prefix):
+    """Prove the module with its wrapper, and build what the verdict covers."""
+    prefix = prefix or os.getenv("RATTLE_PY_NATIVE")
+    if not prefix:
+        raise ValueError("supply prefix or set RATTLE_PY_NATIVE to a Mac kit")
+    macos = Path(os.getenv("RATTLE_PY_CHECKOUT") or Path(__file__).resolve().parents[2]).resolve()
+    if macos.name != "macos":
+        macos = macos / "macos"
+    host = macos / "package/dev/host"
+    if not (host / "proof.py").is_file():
+        raise ValueError("checked builds need this checkout; set RATTLE_PY_CHECKOUT")
+    root = _write(raw, api, work / "sources")
+    (work / "proof").mkdir()
+    # The checker's Python is run apart, with the checkout's modules alone.
+    done = subprocess.run([sys.executable, "-I", "-B", "-c", CHECKED_BUILD, str(host), str(macos),
+                           str(Path(prefix).resolve()), str(root.resolve()), str((work / "proof").resolve())],
+                          stdin=subprocess.DEVNULL, timeout=7200)
+    program = work / "proof/program"
+    if done.returncode == NO_VERDICT:
+        raise ProofError("no verdict: the proof checker refused the module; its messages are above")
+    if done.returncode or not program.is_file():
+        raise ValueError("the module was proved, but its program couldn't be built")
+    program.chmod(0o755)
+    return program
+
+
+NO_VERDICT = 3
+CHECKED_BUILD = """
+import pathlib, subprocess, sys
+host, macos, prefix, root, work = map(pathlib.Path, sys.argv[1:])
+sys.path[:0] = [str(host), str(macos)]
+import cross
+from proof import verify
+from proof_cache import directory
+share = prefix / 'share/rattle'
+host_tool, linker = prefix / 'bin/rattle-host', prefix / 'bin/rattle-native'
+crates = [(n, share / 'library' / n / 'src/lib.rt', d) for n, d in cross.LIBRARY.items()]
+crates.append(('app', root, ['core', 'std']))
+# A newer kit's linker takes the executable that the verdict itself compiled.
+native = linker.is_file() and b'--image' in linker.read_bytes()
+try:
+    verify(host_tool, share, crates, work, cache=directory(), executable='image.elf' if native else None)
+except subprocess.CalledProcessError:
+    sys.exit(3)
+if native:
+    subprocess.run([linker, '--image', work / 'image.elf', '-o', work / 'program'], cwd=work, check=True)
+else:
+    args = [host_tool, 'build', '--unproved', '--threads', '4', '--target', 'aarch64-macos',
+            '--library-crates', ','.join(cross.LIBRARY), '--crate-name', 'app', '--output', work / 'image.s']
+    args += [name + '=' + ','.join([str(path), *deps]) for name, path, deps in crates]
+    subprocess.run(args, cwd=work, check=True)
+    cross.check_image(work / 'image.s')
+    subprocess.run(['/bin/sh', cross.LINK, work / 'image.s', work / 'program'], cwd=work, check=True)
+"""
+
+
 def _build(raw, api, work, prefix, driver):
+    if api.get("checked"):
+        return _checked(raw, api, work, prefix)
     if api.get("backend") == "llvm-u32":
         from . import _llvm
         return _llvm.build(raw, api, work)
@@ -456,7 +570,11 @@ def _build(raw, api, work, prefix, driver):
     return program
 
 
-def _mode(llvm, prefix, driver, executable):
+def _mode(llvm, prefix, driver, executable, checked):
+    if not isinstance(checked, bool):
+        raise TypeError("checked must be True or False")
+    if checked and (llvm or driver is not None or executable is not None):
+        raise ValueError("a checked build proves and builds the source itself")
     if not isinstance(llvm, bool):
         raise TypeError("llvm must be True or False")
     if llvm and any(x is not None for x in (prefix, driver, executable)):
@@ -465,9 +583,10 @@ def _mode(llvm, prefix, driver, executable):
         raise ValueError("choose a compiler or a prelinked program")
 
 
-def _populate(module, source, *, prefix=None, driver=None, executable=None, timeout=5, llvm=False):
-    _mode(llvm, prefix, driver, executable)
-    path, raw, api = _read(source, llvm=llvm)
+def _populate(module, source, *, prefix=None, driver=None, executable=None, timeout=5, llvm=False,
+              checked=False):
+    _mode(llvm, prefix, driver, executable, checked)
+    path, raw, api = _read(source, llvm=llvm, checked=checked)
     work = tempfile.TemporaryDirectory(prefix="rattle-py-")
     try:
         if executable is None:
@@ -562,11 +681,12 @@ def _platform(program):
     return f"macosx_{max(11, major)}_0_arm64"
 
 
-def wheel(source, output, *, executable=None, prefix=None, driver=None, timeout=5, llvm=False):
+def wheel(source, output, *, executable=None, prefix=None, driver=None, timeout=5, llvm=False,
+          checked=False):
     """Build an independent arm64 wheel using bootstrap, prelinked or explicit LLVM mode."""
     from ._wheel import write_wheel
-    _mode(llvm, prefix, driver, executable)
-    path, raw, api = _read(source, llvm=llvm)
+    _mode(llvm, prefix, driver, executable, checked)
+    path, raw, api = _read(source, llvm=llvm, checked=checked)
     package = path.stem
     if not re.fullmatch(r"[a-z][a-z0-9_]*", package) or package.endswith("_") or "__" in package:
         raise SignatureError("use a lowercase Python module name with single internal underscores")

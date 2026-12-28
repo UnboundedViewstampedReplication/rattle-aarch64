@@ -4,6 +4,7 @@ import ctypes
 import dataclasses
 import inspect
 import math
+import operator
 import os
 import re
 import selectors
@@ -48,6 +49,14 @@ class ProtocolError(RattleError):
 
 class HandleError(RattleError):
     """A handle that is closed, moved, another library's or whose program ended."""
+
+
+class PreconditionError(RattleError, ValueError):
+    """The arguments don't meet a function's `requires`; nothing was run."""
+
+
+COMPARE = {"<": operator.lt, "≤": operator.le, ">": operator.gt, "≥": operator.ge,
+           "≡": operator.eq, "≢": operator.ne}
 
 
 class CallTimeout(RattleError, TimeoutError):
@@ -417,7 +426,8 @@ class Handle:
     __deepcopy__ = __reduce__ = __copy__
 
 
-def call(program, name, params, result, timeout, records, values, *, library=None, handles={}, vote=None, **options):
+def call(program, name, params, result, timeout, records, values, *, library=None, handles={},
+         requires=(), vote=None, **options):
     """One checked call. Nothing of the caller's is written unless the whole
     reply is well formed."""
     words, data, mutable, slices, written, moved = [name], b"", [], [], [], []
@@ -452,6 +462,10 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
             mutable.append((value, inner))
         else:
             words += words_of(value, kind, records)
+    given = dict(zip([key for key, _ in params], values))
+    for left, test, right in requires:
+        if not COMPARE[test](given.get(left, left), given.get(right, right)):
+            raise PreconditionError(f"{name} requires {left} {test} {right}")
     room = 65536 + 22 * sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
     guard = options.pop("panic", None)
     if library is None:
@@ -490,7 +504,8 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
     return answer
 
 
-def binding(module, program, name, params, result, timeout, records, *, rattle=True, panic=None, library=None, handles={}):
+def binding(module, program, name, params, result, timeout, records, *, rattle=True, panic=None, library=None, handles={},
+            requires=()):
     signature = inspect.Signature(
         [inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation(kind, records, handles))
          for key, kind in params], return_annotation=annotation(result, records, handles))
@@ -499,7 +514,7 @@ def binding(module, program, name, params, result, timeout, records, *, rattle=T
         bound = signature.bind(*args, **kwargs)
         return call(program, name, params, result, timeout, records,
                     [bound.arguments[key] for key, _ in params], rattle=rattle, panic=panic,
-                    library=library, handles=handles, vote=vote)
+                    library=library, handles=handles, requires=requires, vote=vote)
 
     def invoke(*args, **kwargs):
         return run(None, args, kwargs)
@@ -512,6 +527,8 @@ def binding(module, program, name, params, result, timeout, records, *, rattle=T
     invoke.__annotations__ = {**{k: annotation(t, records, handles) for k, t in params},
                               "return": annotation(result, records, handles)}
     invoke.__doc__ = "pub fn " + name + "(" + ", ".join(f"{k}: {spelled(t)}" for k, t in params) + ") -> " + result
+    for left, test, right in requires:
+        invoke.__doc__ += f"\nrequires {left} {test} {right}"
     return invoke
 
 
@@ -606,11 +623,14 @@ def populate(namespace, program, manifest, timeout):
     namespace.update(handles)
     if library is not None:
         namespace["__rattle_library__"] = library
+    if manifest.get("checked"):
+        namespace["__rattle_checked__"] = True
     for name, (params, result) in manifest["functions"].items():
         panic = None
         if not rattle and name in manifest.get("panic_guards", {}):
             panic = panic_record(manifest, name), manifest["panic_guards"][name]
         namespace[name] = binding(namespace["__name__"], program, name, params, result,
                                   timeout, records, rattle=rattle, panic=panic,
-                                  library=library, handles=handles)
+                                  library=library, handles=handles,
+                                  requires=manifest.get("requires", {}).get(name, ()))
     namespace["__all__"] = [*records, *handles, *manifest["functions"]]
