@@ -27,7 +27,7 @@ for src in "$here"/../src/*.antt; do echo "pub mod $(basename "$src" .antt)"; do
 "$antt" --version
 sha256sum "$antt"
 cd "$project"
-for m in MachO MachORead MachOFetch SmallImage Answer AnswerChanges RattleHeader NativeHello NativeLayout NativeCheck NativeWriter; do
+for m in MachO MachORead MachOFetch SmallImage Answer AnswerChanges RattleHeader NativeHello NativeLayout NativeCheck NativeWriter NativeSupported; do
     sha256sum "src/$m.antt"
     "$antt" check -j "${JOBS:-2}" "src/$m.antt"
 done
