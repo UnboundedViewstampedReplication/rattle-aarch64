@@ -15,5 +15,9 @@ bash arm64-evidence/assuming-x86/check.sh SOURCE COMPILER REPORT
 
 They need x86-64 Linux with 16 GB of memory, rustup, gawk, gcc and Bazelisk, and take hours.
 
+[Run 52284587881](https://github.com/parasxos/rattle-arm64/actions/runs/52284587881) of 28 December
+2026 passed at `0b86aec30`: stage 3, compiler digest `13f99abd1479b23a…`, the program's 3 tests, and
+its 36 variants, of which 12 prove and 24 are refused. The run lists each by name.
+
 Limits: this is about the x86-64 build. It doesn't establish anything about a Mac theorem or an
 ARM64 executable. The stage 3 compiler isn't compared with a stage 4 and 5 pair.
