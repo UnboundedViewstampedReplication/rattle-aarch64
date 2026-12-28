@@ -200,3 +200,17 @@ gh workflow run linux-arm64.yml -f jobs=pages
 `record.json` has the files' hashes, each kernel's release and page size, and each run's status and output. Limits: only the
 first run is on a hardware CPU, and that one is in the runner's virtual machine. The QEMU runs emulate the CPU. It runs these
 programs, not the whole test set, and it is a test, not a proof.
+
+## What a clean and a seeded build cost
+
+[ci/cost.sh](ci/cost.sh) runs the clean build (stages 0 to 3 of `bootstrap.sh` and the library, no proofs) and then the build
+from the Mac's saved MIR, on one machine, each under [ci/measure.py](ci/measure.py): wall time, peak memory, peak disk use and
+the machine. The second compares its compiler with the first's.
+
+```sh
+gh workflow run linux-arm64.yml -f jobs=cost
+```
+
+Limits: seeding covers less than the clean build does, so their times don't compare as two ways to the same result. Memory is
+a sum of resident sets sampled twice a second, and disk is the growth of the file system's used space. The clean build runs
+first, on an idle machine; the seeded one runs after it.
