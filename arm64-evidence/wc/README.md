@@ -33,7 +33,7 @@ reuse. A passing implication applies under its stated premises.
 | 3. Memory | [Memory](src/Memory.antt) covers LDR, STR, LDRB, STRB, LDP and STP. It also handles halfword and word scalar transfers and both writeback modes. |
 | 4. Control | [Control](src/Control.antt) covers ADRP, B, B.cond, CBZ, CBNZ, BL, BLR, RET and NOP. |
 | 5. All finite prefixes | [Sequence.run](src/Sequence.antt) fetches at the current PC and uses the production decoder. All states on the path retain the initial X18 and an SP divisible by 16. |
-| 6. Generated sequences | [NativeFrame](src/NativeFrame.antt) and [Frame](src/Frame.antt) check two concrete prologues against [linked Mach-O words](records/frames.txt). |
+| 6. Generated sequences | [NativeFrame](src/NativeFrame.antt) and [Frame](src/Frame.antt) check two concrete prologues against [linked Mach-O words](records/frames.txt). [linked_words.py](../linked_words.py) looks for them, and for the other sequences that proofs write out, in a program built now. |
 
 Each step must complete successfully and meet the operand restrictions.
 The incoming SP is aligned. Explicit destinations and writeback bases
