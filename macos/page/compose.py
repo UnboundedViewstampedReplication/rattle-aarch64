@@ -109,15 +109,18 @@ class Composer:
                         [sys.executable, "-B", str(HERE / "prove.py"), self.app.native,
                          str(Path(work) / self.manifest)],
                         stdout=log, stderr=log, start_new_session=True)
+                late = False
                 try:
                     status = process.wait(self.timeout)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
-                    status = process.wait()
+                    status, late = process.wait(), True
                 with self.ready:
                     if revision != self.revision:
                         raise Cancelled
                     self.proof = None
+                if late:  # No verdict, so nobody's change is at fault.
+                    raise ValueError(f"the proof took more than {self.timeout} seconds")
                 log.seek(0)
                 if status:
                     self.failure = log.read().decode("utf-8", "replace")[-3000:]
