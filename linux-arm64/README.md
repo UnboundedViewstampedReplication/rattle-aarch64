@@ -214,3 +214,19 @@ gh workflow run linux-arm64.yml -f jobs=cost
 Limits: seeding covers less than the clean build does, so their times don't compare as two ways to the same result. Memory is
 a sum of resident sets sampled twice a second, and disk is the growth of the file system's used space. The clean build runs
 first, on an idle machine; the seeded one runs after it.
+
+## A program proved on a Mac, run on Linux
+
+[mac-verdict/check.py](mac-verdict/check.py) proves [macos/clamp](../macos/clamp) on a Mac with the hosted compiler, whose
+verdict writes the program's MIR and its ARM64 Linux executable. A receipt names the hashes of the compiler, the MIR and the
+executable. A Linux container gets the files, [receive.py](mac-verdict/receive.py) checks the two hashes and runs the program.
+Controls: a changed byte in the MIR or the executable is refused there, and a copy that promises too much gets neither an
+executable nor a receipt.
+
+```sh
+python3 -B linux-arm64/mac-verdict/check.py KIT --container NAME [--cache DIR]
+```
+
+`KIT` has `bin/rattle-host` and `share/rattle`. Limits: the proof is about the MIR under the ARM64 Linux model, not about the
+executable. The receipt isn't signed, and the Linux side can't check which compiler made the files: it finds a change on the
+way, not a forgery. The Linux host is a container on the same Mac. A first run proves the standard library, which takes long.
