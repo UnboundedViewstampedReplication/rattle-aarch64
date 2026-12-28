@@ -360,3 +360,6 @@ allows what it shows, under named rules for the system-call gate.
 
 [The adapter](adapter/README.md) that Rattle's link writes for a C function of
 nine arguments passes them as C takes them. The C function is trusted.
+
+What the builder on AArch64 Linux proves of these handoffs, and how a changed byte is noticed, is in
+[HANDOFFS.md](HANDOFFS.md).

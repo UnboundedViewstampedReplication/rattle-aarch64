@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """List the proof steps of one revision: what was checked, in which form, and what was only reused.
 
-  bazel test --profile=run.profile.gz --experimental_profile_include_target_label TARGET...
+  bazel test --profile=run.profile.gz --noslim_profile --experimental_profile_include_target_label TARGET...
   python3 -B arm64-evidence/proof_run.py REVISION --profile run.profile.gz --tests run.log > run.tsv
 
 Several Bazel runs of the revision can be given, in their order. One row for each step and target.
+Without --noslim_profile Bazel leaves out short steps, which most of the reused ones are.
 `ran` is a check that one of these runs made. `reused` is an answer that Bazel took from its cache,
 where an earlier run with the same inputs and tools left it, and `kept` is one that the workspace
 still had. The last rows name the proof targets of the arm64 backend that the runs left out. Prints
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1] / "rattle"
 STEPS = {"RattleContracts": "contracts", "RattleTyping": "typing", "RattleTheorem": "theorem",
          "RattleVerdict": "verdict", "RattleLogic": "logic", "AnttCheck": "library"}
 HOW = ("ran", "reused", "kept")
+LINE = r"^(//\S+)\s+(\(cached\) )?(PASSED|FAILED TO BUILD|FAILED|NO STATUS|TIMEOUT)"
 PROVES = r"(?:theorem_test|verdict_test|antt_library|antt_test|rattle_logic)"
 
 
@@ -35,7 +37,8 @@ def steps(profile):
     # A process belongs to the action that covers its start on the same thread.
     inside = collections.defaultdict(list)
     for event in events:
-        if event.get("name") in ("subprocess.run", "Remote.download") or event.get("cat") == "local process time":
+        if (event.get("name") in ("subprocess.run", "Remote.download")
+                or event.get("cat") == "local process time"):
             inside[event["tid"]].append((event["ts"], event["name"]))
     for each in inside.values():
         each.sort()
@@ -85,7 +88,8 @@ def declared():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("revision")
     parser.add_argument("--profile", type=Path, nargs="+", required=True)
     parser.add_argument("--tests", type=Path, nargs="*", default=[],
@@ -105,12 +109,14 @@ def main():
     for step, target, how in rows:
         print(step, target, how, modules(target), axioms(target), sep="\t")
 
-    results = {}
+    results, fresh = {}, set()
     for log in args.tests:
-        results.update(re.findall(r"^(//\S+)\s+(?:\(cached\) )?(PASSED|FAILED TO BUILD|FAILED|NO STATUS|TIMEOUT)",
-                                  log.read_text(errors="replace"), re.M))
+        for target, cached, result in re.findall(LINE, log.read_text(errors="replace"), re.M):
+            results[target] = result
+            if not cached:
+                fresh.add(target)
     for target, result in sorted(results.items()):
-        print("test", target, result, "", "", sep="\t")
+        print("test", target, f"{result}, {'ran' if target in fresh else 'reused'}", "", "", sep="\t")
     seen = {target for _, target, _ in rows} | set(results)
     left = [target for target in declared() if target not in seen]
     for target in left:
