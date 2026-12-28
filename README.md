@@ -5,6 +5,13 @@
 
 **[Try Bit Loom in your browser](https://parasxos.github.io/rattle-arm64/#demo)** · [Watch the 52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Contribute](CONTRIBUTING.md)
 
+<a href="https://parasxos.github.io/rattle-arm64/#demo">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="macos/web/bit-loom.gif">
+    <img src="macos/web/bit-loom.png" alt="Try Bit Loom. At input 42, switch among Folds, Stairs and Weave to see each result in binary.">
+  </picture>
+</a>
+
 <a id="linux-and-apple-silicon"></a>
 <a id="apple-silicon"></a>
 
