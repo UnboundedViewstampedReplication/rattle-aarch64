@@ -184,6 +184,8 @@ class App:
 
     def snapshot(self):
         """The active version, its state and the view it draws of that state."""
+        if self.current() is None:
+            raise ValueError(self.problem or "no version yet")
         status = live.operate(self.arguments("status", show_state=True))
         code = self.program(status["version"])
         view = json.loads(live.transition(code, live.encode(status["state"]), ["view"], self.timeout,

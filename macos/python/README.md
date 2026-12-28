@@ -26,6 +26,32 @@ export RATTLE_PY_NATIVE="$HOME/rattle-native"
 export RATTLE_PY_DRIVER="$PWD/macos/bootstrap/build.py"
 ```
 
+## Run a project live and ask where an action was made
+
+The installed module carries the server of the [live page](../page/README.md).
+`trace` runs a project, sends it actions, and prints as JSON where each element
+of its page was made, with the line of the source that the running version was
+built from and the calls that led there. `live` prints the page's URL and serves
+it until Ctrl-C.
+
+```sh
+python3 -m rattle_py trace macos/page/demo/app.crates --prefix "$RATTLE_PREFIX" --send add --action add
+python3 -m rattle_py live macos/page/demo/app.crates --prefix "$RATTLE_PREFIX"
+```
+
+```python
+from rattle_py import live
+
+with live.start("macos/page/demo/app.crates", prefix=prefix) as app:
+    app.send("add")
+    print(app.trace("add")[0]["at"]["text"])
+```
+
+An element made without the marking macros has `"at": null`. The build uses the
+installation's own driver and linker, and the system's tools. A project with a
+`proof.crates` manifest needs the checkout for its proof-gated trials.
+`python3 -B macos/python/test_live.py` checks this from an isolated installation.
+
 ## Use LLVM directly for u32 functions
 
 For [bitops.rt](bitops.rt) the explicit LLVM path works with Python 3.9+

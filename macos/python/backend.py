@@ -11,4 +11,10 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     lower = Path(__file__).resolve().parents[1] / "llvm/lower.py"
     if lower.is_file():
         files["rattle_py/_llvm_lower.py"] = (lower.read_bytes(), 0o644)
+    macos = Path(__file__).resolve().parents[1]
+    for part in ("live.py", "compare.py", "trials/trial.py", "trials/restrict.sb", "trace/sources.py",
+                  "page/page.html", "page/*.py"):
+        for path in macos.glob(part):
+            if not path.name.startswith("test_"):
+                files[f"rattle_py/_macos/{path.relative_to(macos)}"] = (path.read_bytes(), 0o644)
     return write_wheel(Path(wheel_directory), "rattle_py", "any", files).name
