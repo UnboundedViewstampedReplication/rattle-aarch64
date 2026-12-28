@@ -75,9 +75,9 @@ bazel test --define=a64_logic=on --test_env=RATTLE_REVISION=$(git rev-parse HEAD
 | `replay_encode` | `quick/encode`: a small one, to try the test itself |
 
 Each is one crate's theorem: its functions meet their contracts in any program where the crates below meet theirs, which are
-theorems of their own. Each takes the checked terms that Bazel built and has `antt-core` check them with `--kernel new` and with `--kernel proved`. It
-passes only if both pass and print the same statement and axioms, the theorem rests on no axiom but those that the target lists,
-and both refuse a claim that the theorem proves an empty type. Its outputs
+theorems of their own. Each takes the checked terms that Bazel built and has `antt-core` check them with `--kernel new` and with
+`--kernel proved`. It passes only if both pass and print the same statement and axioms, the theorem rests on no axiom but those
+that the target lists, and both refuse a claim that the theorem proves an empty type. Its outputs
 (`bazel-testlogs/compiler/backend/aarch64/proofs/cat/replay_NAME/test.outputs/`) are `manifest.json` (statement, target,
 revision, SHA-256 of the terms, axioms, what the theorem does not say, the inputs), `statement.core.antt` with the whole
 statement, `term.sha256` and the checker's output. Which inputs came from a cache can't be told from inside a test. The two
