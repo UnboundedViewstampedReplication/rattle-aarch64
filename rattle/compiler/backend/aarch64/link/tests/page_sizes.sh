@@ -15,6 +15,7 @@
 #
 # Needs qemu-system-aarch64, curl, xz, cpio, gzip and dpkg-deb. It downloads Ubuntu's 4 and 64 KiB
 # kernels, Debian's 16 KiB one and a static busybox into WORKDIR (about 70 MB), once. It needs no KVM.
+# What WORKDIR/k4, k16, k64 and busybox already hold is used as it is, so a caller can put pinned packages there.
 # It exits with 1 if a kernel doesn't print what the 4 KiB one prints, or if any run exits with a status
 # other than 0, so that a program that only printed its usage doesn't pass.
 set -eu
@@ -58,7 +59,9 @@ cat > "$root/init" <<INIT
 /bin/busybox mount -t devtmpfs dev /dev
 exec >/dev/ttyAMA0 2>&1
 echo "PAGE \$(/bin/busybox getconf PAGESIZE 2>/dev/null || /bin/busybox awk '/KernelPageSize/ { print \$2 * 1024; exit }' /proc/self/smaps)"
+echo "KERNEL \$(/bin/busybox uname -r)"
 cd /t
+/bin/busybox sha256sum * | while read -r hash name; do echo "HASH \$hash \$name"; done
 for limit in 8192 1001 512; do
   while read -r name arguments <&3; do
     echo "RUN \$name \$arguments stack=\$limit"
@@ -79,7 +82,7 @@ for k in k4 k16 k64; do
     -kernel "$kernel" -initrd "$work/initramfs" -append 'console=ttyAMA0 quiet panic=-1' \
     </dev/null 2>/dev/null | tr -d '\r' > "$work/$k.log" || true
   grep -q '^DONE' "$work/$k.log" || { echo "$k: the run didn't finish, see $work/$k.log"; status=1; continue; }
-  sed -n '/^RUN/,/^DONE/p' "$work/$k.log" | grep -v '^\[' > "$work/$k.out"
+  sed -n '/^RUN/,/^DONE/p' "$work/$k.log" | grep -v '^\[ *[0-9]*[.][0-9]*]' > "$work/$k.out"
   good=$(grep -c '^END 0$' "$work/$k.out" || true)
   echo "$k: $(grep '^PAGE' "$work/$k.log"), $good of $(($# * 3)) runs exited with 0"
   [ "$good" = $(($# * 3)) ] || status=1

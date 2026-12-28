@@ -183,3 +183,20 @@ A changed body is checked and compiled again alone. A new private field reaches 
 comment does nothing again. A changed inline body of `a::max` compiles `a::max` alone, and the objects still
 equal a fresh build's. A list that leaves out `b::baseline` is flagged. Linux ARM64 with Bazel, in the
 container described above. It is a test of these edits, not a proof.
+
+
+## The same files with 4, 16 and 64 KiB pages
+
+[pages/check.py](pages/check.py) builds `hello`, `mutex`, `deep`, `stacks.rt` and `remap.rt`, runs them on the runner's own
+4 KiB kernel, and then runs those files in QEMU under pinned kernels with 4, 16 and 64 KiB pages, with
+[page_sizes.sh](../rattle/compiler/backend/aarch64/link/tests/page_sizes.sh), each with three stack limits. It passes if every run
+exits with 0 and prints the same on each kernel. A kernel package whose SHA-256 differs is refused. Control: a C program linked
+for 4 KiB pages only has to run with 4 KiB and be refused with the larger sizes.
+
+```sh
+gh workflow run linux-arm64.yml -f jobs=pages
+```
+
+`record.json` has the files' hashes, each kernel's release and page size, and each run's status and output. Limits: only the
+first run is on a hardware CPU, and that one is in the runner's virtual machine. The QEMU runs emulate the CPU. It runs these
+programs, not the whole test set, and it is a test, not a proof.
