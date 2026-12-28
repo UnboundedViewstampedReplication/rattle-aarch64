@@ -26,6 +26,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE), str(HERE.parent / "trace")]
 sys.dont_write_bytecode = True
 import live  # noqa: E402
 from editors import Editors  # noqa: E402
+from compose import Composer  # noqa: E402
 
 LIMIT = 64 * 1024
 IDLE = 30  # seconds after which a silent viewing session is over
@@ -41,6 +42,7 @@ class App:
         self.tick, self.paused, self.lock = tick, False, threading.Lock()
         self.confine = confine
         self.editors = Editors(self)
+        self.trial = Composer(self)
         self.viewers = {}  # session -> [fields disclosed to it, last heard from]
         self.native, self.problem, self.stop = str(native), None, threading.Event()
 
@@ -147,7 +149,7 @@ class App:
         root = self.source.parent
         return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
                 for p in sorted(root.rglob("*"))
-                if p.suffix in (".rt", ".rs", ".crates") and p.is_file()}
+                if p.suffix in (".rt", ".rs", ".crates", ".antt") and p.is_file()}
 
     def database_rows(self, query, values=()):
         with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db, db:
@@ -187,7 +189,8 @@ class App:
         return {"version": status["version"], "source": status["source"],
                 "state": status["state"], "view": view, "problem": self.problem,
                 "timed": self.tick is not None, "paused": self.paused,
-                "editors": sorted(self.editors.tokens), "proposals": self.editors.proposals()}
+                "editors": sorted(self.editors.tokens), "proposals": self.editors.proposals(),
+                "trial": self.trial.report()}
 
     def program(self, version):
         rows = self.database_rows("SELECT program FROM versions WHERE id=?", (version,))
@@ -317,6 +320,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "notices": editors.notices(self.editor)})
         if (self.command, self.path) == ("POST", "/api/editor/build"):
             return self.reply(200, editors.build(self.editor))
+        if (self.command, self.path) == ("POST", "/api/trial"):
+            app.trial.approve(body["revision"])
+            return self.reply(200, app.shown(session))
         if (self.command, self.path) == ("POST", "/api/editors"):
             return self.reply(200, editors.add(body["name"]))
         if self.command == "POST" and self.path in ("/api/swap", "/api/reject", "/api/keep", "/api/undo"):

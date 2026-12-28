@@ -14,7 +14,7 @@ import threading
 import live
 import notices
 
-SUFFIXES = (".rt", ".rs", ".crates")
+SUFFIXES = (".rt", ".rs", ".crates", ".antt")
 
 
 class Editors:
@@ -78,6 +78,8 @@ class Editors:
             result = live.build(args, digest)
             self.app.record(digest, texts)
             self.built[name] = texts
+            if (self.app.source.parent / self.app.trial.manifest).is_file():
+                self.app.trial.submit(name)
             return {"ticket": result["ticket"]}
 
     def notices(self, name):

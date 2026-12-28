@@ -73,6 +73,23 @@ your files can: run an editor that can't read this database or your page. The
 compiler runs unconfined on the editor's source, and `include_str!` there can
 read any file you can.
 
+## A trial of several editors, gated on a proof
+
+A project with a `proof.crates` manifest gets a trial: each editor build is
+merged with the others' onto the active version's source and the manifest is
+checked with the [hosted proof driver](../package/dev/host/README.md). A newer
+build cancels the running proof. An editor whose change does not merge or fails
+the proof is left out. The owner activates exactly one proved revision; nothing
+is activated while it is proving.
+
+`python3 -B macos/page/test_compose.py` runs this on [proved/](proved), where
+the rules carry contracts and one editor breaks one. It needs the hosted
+compiler in `RATTLE_PREFIX` and Python 3.11.
+
+What is proved is the crates that `proof.crates` names, not the page shell
+around them. The verdict is on their MIR; the program that runs is built from
+the same source by the ordinary unproved build.
+
 ## Private values
 
 `Private` in [demo/page/lib.rt](demo/page/lib.rt) wraps text whose field no other
