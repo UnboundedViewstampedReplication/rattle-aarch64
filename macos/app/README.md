@@ -12,7 +12,7 @@ A console program keeps its input and output. Run `Program.app/Contents/MacOS/Pr
 or have macOS start the app with them in files:
 
 ```sh
-open -n --stdin in.txt --stdout out.txt --stderr err.txt Program.app
+open -g -n --stdin in.txt --stdout out.txt --stderr err.txt Program.app
 ```
 
 ## Check it

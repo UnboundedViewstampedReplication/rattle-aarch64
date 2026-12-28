@@ -71,20 +71,20 @@ def main():
         png(work / "icon.png")
         app = work / "Line Numbers.app"
         command = [sys.executable, "-I", "-B", HERE / "pack.py", HERE / "lines.rt", "--kit", kit,
-                   "--id", "org.example.lines", "--version", "1.2.3", "--icon", work / "icon.png", "-o", app]
+                   "--id", "org.rattle.lines", "--version", "1.2.3", "--icon", work / "icon.png", "-o", app]
         subprocess.run(command, check=True, cwd=work)
 
         program = app / "Contents/MacOS/Line Numbers"
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         need((info["CFBundleIdentifier"], info["CFBundleShortVersionString"], info["CFBundleExecutable"])
-             == ("org.example.lines", "1.2.3", "Line Numbers"), "the app's properties differ")
+             == ("org.rattle.lines", "1.2.3", "Line Numbers"), "the app's properties differ")
         need((app / "Contents/Resources/icon.icns").read_bytes()[:4] == b"icns", "the app has no icon")
         head = program.read_bytes()[:8]
         need(head == struct.pack("<II", 0xFEEDFACF, 0x0100000C), "the program isn't an ARM64 Mach-O file")
         need(oldest(program.read_bytes()) == info["LSMinimumSystemVersion"],
              "the app and its program state different oldest versions of macOS")
         signed = subprocess.run(["/usr/bin/codesign", "-dv", app], capture_output=True, text=True).stderr
-        need("Signature=adhoc" in signed and "Identifier=org.example.lines" in signed, "not signed ad hoc")
+        need("Signature=adhoc" in signed and "Identifier=org.rattle.lines" in signed, "not signed ad hoc")
         need(verify(app).returncode == 0, "the signature doesn't verify")
         print("app: identifier, version, icon, ARM64 program and ad hoc signature")
 
@@ -95,7 +95,7 @@ def main():
         print("terminal: three lines in, three numbered lines out, status 3")
 
         (work / "in").write_text(GIVEN)
-        subprocess.run(["/usr/bin/open", "-W", "-n", "--stdin", work / "in", "--stdout", work / "out",
+        subprocess.run(["/usr/bin/open", "-g", "-W", "-n", "--stdin", work / "in", "--stdout", work / "out",
                         "--stderr", work / "err", app], check=True, cwd="/", timeout=60)
         # `open` can't wait for a program that ends at once, so the output is waited for.
         until = time.monotonic() + 30
