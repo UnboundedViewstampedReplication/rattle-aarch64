@@ -117,6 +117,39 @@ whoever can write the installed compiler. The test uses the empty prelude,
 not the standard library. Nothing is evicted: there is one record for each
 crate name and source path.
 
+## A library check from a copy of its inputs
+
+```sh
+python3 -B macos/package/dev/host/isolated.py "$OUT" --seed "$CLI" --bundle "$BUNDLE" \
+  --library "$LIBRARY" --shims "$SHIMS" --vendor "$VENDOR"
+```
+
+This builds the compiler from a trusted seed CLI and the AnTT checker from its source, then checks the seven
+libraries with them, with no cache of crate proofs. The seed, the [source bundle](../../../rebuild/REGENERATE.md),
+the Rust library and its shims are those of a [compiler generation](../../../hosted/GENERATIONS.md), and the
+vendor folder holds the checker's crates.
+
+Both stages work on a copy in `OUT/in`: the files that Git lists under `antt`, `x86-model`, `rattle` and
+`macos`, without documentation, the two licence files and what the command names. The key is made of their
+digests, the macOS build, the SDK, the linker and the versions of Python, Rust and Clang. A sandbox profile
+denies a stage every file but those of the system, the installed tools and `OUT`, and denies the network. A
+missing input stops the run. A result is stored under its key in `~/Library/Caches/rattle/isolated` (`--store`),
+and a later run with an equal key prints which run proved it and proves nothing. The copy takes about 1 GB.
+
+```sh
+python3 -B macos/package/dev/host/isolated_control.py
+```
+
+The test has stand-ins for the two stages and the four inputs outside the checkout. The sandbox refuses a
+stage the checkout and the home folder. An edit of an excluded file reuses the result; one of the library, the
+logic, the checker, the compiler, a script, the seed or the vendor folder, or another macOS build, runs again.
+A missing library file, script or seed fails, and a changed record is refused. It needs about 15 GB for its
+copies, which it removes.
+
+Limits. The installed tools and the system stay readable, and the key names them by version or digest only,
+not every file of them. `sandbox-exec` is deprecated by Apple. A record carries a checksum, not a signature.
+The result is the library check, not a program's verdict.
+
 ## Rebuild the hosted inputs
 
 Start with a trusted [complete generation](../../../hosted/GENERATIONS.md)
