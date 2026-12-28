@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Comparison controls and an independent hosted ARM64 syscall fixture."""
+import json
 import os
 from pathlib import Path
 import platform
@@ -29,17 +30,20 @@ class Controls(unittest.TestCase):
             stage.mkdir()
             (stage / "rattle").write_bytes(b"fixture")
             (stage / g.REPORT).write_text("{}")
-            reports[stage] = dict.fromkeys(("sources", "units", "tools", "host", "compiler_id",
+            reports[stage] = dict.fromkeys(("sources", "tools", "host", "compiler_id",
                                              "generated_from", "manifest_sha256", "libraries",
                                              "writer_source", "verified", "link"))
             reports[stage].update(seed_sha256="earlier", outputs={"rattle": "next"},
+                                  units=[{"name": "rattle"}],
                                   rust={"mode": "supplied", "sha256": "same"},
                                   imports=141 + len(L.LIBC))
         with patch.object(g, "read", side_effect=reports.__getitem__):
             with self.assertRaisesRegex(ValueError, "seed"):
                 g.compare(a, b)
             reports[b]["seed_sha256"] = "next"
-            self.assertEqual(g.compare(a, b)["signed_sha256"], "next")
+            result = g.compare(a, b)
+            self.assertEqual((result["signed_sha256"], result["crates"], result["object_files"]),
+                             ("next", 1, 5))
             reports[b]["sources"] = {"unreviewed": "source"}
             with self.assertRaisesRegex(ValueError, "sources"):
                 g.compare(a, b)
@@ -51,6 +55,36 @@ class Controls(unittest.TestCase):
             (b / "rattle").hardlink_to(a / "rattle")
             with self.assertRaisesRegex(ValueError, "shared output"):
                 g.compare(a, b)
+
+    def test_a_generation_holds_the_crates_of_its_own_graph(self):
+        names = ["core", "antt", "cli", "rattle"]
+        root = self.root / "generation"
+        (root / "objects").mkdir(parents=True)
+        for name in names:
+            for kind in g.native.build.KINDS:
+                (root / "objects" / f"{name}.{kind}").write_text(name + kind)
+        for name in ("objects/antt.shims", "objects/rattle.imports", "rattle", "help", "hello.s", "hello"):
+            (root / name).write_text(name)
+        units = [{"name": name} for name in names]
+        report = {"format": 1, "status": "complete", "proved": False, "crates": len(units),
+                  "units": units, "outputs": g.inventory(root, units),
+                  "libraries": {"cli": [], "hello": []}}
+        self.assertEqual(len(g.tree(root / "objects")), g.artifacts(units))
+
+        def read(**changes):
+            (root / g.REPORT).write_text(json.dumps(report | changes))
+            return g.read(root)
+
+        with patch.object(g, "executable", return_value=[]):
+            self.assertEqual(read(), report)
+            for changes in ({"crates": 5}, {"units": units[1:], "crates": 3},
+                            {"units": [*units, {"name": "std"}], "crates": 5},
+                            {"units": [*units, units[0]], "crates": 5}):
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "generation"):
+                    read(**changes)
+            (root / "objects/core.object").unlink()
+            with self.assertRaisesRegex(ValueError, "incomplete generation"):
+                read()
 
     def test_unrelated_bindings_and_wrong_artifact_digest(self):
         from argparse import Namespace

@@ -58,7 +58,7 @@ run sequentially, with one compiler process at a time.
 
 ## Interpreting a result
 
-The AArch64 graph in this revision resolves to 81 bootstrap crates and 214
+The AArch64 graph in this revision resolves to 81 bootstrap crates and 218
 full CLI crates, with 80 labels shared. The script prints the actual counts
 for each captured revision. The two passes compare 243 bootstrap intermediates
 at those counts. The bootstrap has its own main program. The full command adds

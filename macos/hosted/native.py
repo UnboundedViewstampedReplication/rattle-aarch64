@@ -17,8 +17,9 @@ import layout
 
 HERE = Path(__file__).resolve().parent
 MAC = HERE.parent
-sys.path[:0] = [str(MAC / "inspect"), str(MAC / "bootstrap"), str(MAC)]
+sys.path[:0] = [str(MAC / "inspect"), str(MAC / "bootstrap"), str(MAC), str(MAC / "optimizer")]
 import show
+from capture import GRAPHS
 from show import build, handoff, macho
 
 RUNTIME = macho.RUNTIME
@@ -183,9 +184,9 @@ def verify(prefix, objects):
     run("/usr/bin/codesign", "--verify", "--strict", compiler)
     full = objects / "full"
     names = sorted(full.glob("*.object"))
-    if (full.is_symlink() or len(names) != 214 or not (full / "rattle.object").is_file()
+    if (full.is_symlink() or len(names) not in GRAPHS or not (full / "rattle.object").is_file()
             or not (full / "antt.object").is_file()):
-        raise ValueError("expected the 214-crate full CLI")
+        raise ValueError(f"expected the full CLI, found {len(names)} objects")
     expected = {p.with_suffix("." + kind).name for p in names for kind in build.KINDS}
     expected.update(("antt.shims", "rattle.imports"))
     if (expected != {p.name for p in full.iterdir()} or

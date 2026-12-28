@@ -200,7 +200,7 @@ def build(args):
     bundle = args.bundle.resolve(strict=True)
     revision = seed.verify_bundle(bundle, args.manifest_sha256)
     root.mkdir(parents=True)
-    report = {"format": 1, "status": "incomplete", "proved": False, "crates": 214,
+    report = {"format": 1, "status": "incomplete", "proved": False,
               "generated_from": revision, "manifest_sha256": args.manifest_sha256,
               "compiler_id": args.source_id, "seed_sha256": args.cli_sha256,
               "host": host_sources(), "tools": toolchain()}
@@ -214,26 +214,31 @@ def build(args):
         _, _, identity = seed.materialize(bundle, source, args.refresh_source_id)
         require(identity == args.source_id, f"unexpected compiler ID {identity}")
         units = capture.plan(source)
-        require(len(units) == 214, "expected the complete 214-crate graph")
+        require(len(units) in capture.GRAPHS, f"unknown compiler graph of {len(units)} crates")
         files = tree(source)
         require(capture.compiler_id(units, files) == identity, "inconsistent source ID")
-        report.update(sources=files, units=units)
+        report.update(sources=files, units=units, crates=len(units))
         save(root / REPORT, report)
         objects = root / "objects"
         outputs = compile_all(compiler, source, units, objects, args.jobs)
-        require(len(outputs) == 644 and tree(objects) == outputs, "unexpected artifact set")
+        require(len(outputs) == artifacts(units) and tree(objects) == outputs, "unexpected artifact set")
         report.update(link(args, root, work, compiler, source))
         report["libraries"] = smoke(root, work)
         require(checksum(compiler) == args.cli_sha256 and tree(source) == files
                 and tree(objects) == outputs and seed.verify_bundle(bundle, args.manifest_sha256) == revision
                 and host_sources() == report["host"] and toolchain() == report["tools"],
                 "changed generation inputs")
-    report.update(status="complete", outputs=inventory(root))
+    report.update(status="complete", outputs=inventory(root, units))
     save(root / REPORT, report)
     print("Signed CLI SHA-256", report["outputs"]["rattle"])
 
 
-def inventory(root):
+def artifacts(units):
+    # Three files for each crate, antt.shims and rattle.imports.
+    return len(native.build.KINDS) * len(units) + 2
+
+
+def inventory(root, units):
     require(not root.is_symlink() and (root / "objects").is_dir()
             and not (root / "objects").is_symlink(), "invalid generation directory")
     files = tree(root)
@@ -241,7 +246,8 @@ def inventory(root):
     names = {Path(p).stem for p in files if p.startswith("objects/") and p.endswith(".object")}
     expected = {"objects/" + name + "." + kind for name in names for kind in native.build.KINDS}
     expected.update(("objects/antt.shims", "objects/rattle.imports", "rattle", "help", "hello.s", "hello"))
-    require(len(names) == 214 and {"rattle", "antt", "cli"} <= names and files.keys() == expected,
+    require(names == {unit["name"] for unit in units} and len(names) == len(units)
+            and {"rattle", "antt", "cli"} <= names and files.keys() == expected,
             "incomplete generation")
     return files
 
@@ -249,7 +255,8 @@ def inventory(root):
 def read(root):
     report = json.loads((root / REPORT).read_text())
     require(report["format"] == 1 and report["status"] == "complete" and report["proved"] is False
-            and report["crates"] == 214 and inventory(root) == report["outputs"],
+            and report["crates"] == len(report["units"])
+            and inventory(root, report["units"]) == report["outputs"],
             "incomplete or altered generation")
     for name, libraries in (("rattle", DEPENDENCIES), ("hello", {SYSTEM})):
         key = "cli" if name == "rattle" else "hello"
@@ -285,7 +292,8 @@ def compare(first, second):
                     break
     require(left["outputs"] == right["outputs"] and left["link"] == right["link"],
             "different recorded output or intermediate digests")
-    return {"status": "passed", "proved": False, "crates": 214, "object_files": 644,
+    return {"status": "passed", "proved": False, "crates": len(left["units"]),
+            "object_files": artifacts(left["units"]),
             "files": len(left["outputs"]), "compiler_id": left["compiler_id"],
             "seed_sha256": left["seed_sha256"], "signed_sha256": left["outputs"]["rattle"],
             "first_report": checksum(first / REPORT), "second_report": checksum(second / REPORT)}

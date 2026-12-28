@@ -136,7 +136,7 @@ python3 -IB "$HOST/compile.py" "$STAGE" --generation "$GENERATION" \
     --receipt-sha256 "$RECEIPT_SHA256" --vendor "$VENDOR"
 ```
 
-The script verifies the 214-crate generation inventory and uses its generated
+The script verifies the generation's crate inventory and uses its generated
 AnTT bindings. It builds the standalone checker from the original locked
 source and runs passing and failing controls. For the embedded bridge it
 adds Darwin executable identification to a temporary copy of AnTT. The

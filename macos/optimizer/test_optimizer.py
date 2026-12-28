@@ -32,10 +32,10 @@ class Optimizer(unittest.TestCase):
         self.work = Path(tmp.name)
 
     def test_graph(self):
-        self.assertEqual(len(self.units), 214)
+        self.assertEqual(len(self.units), 218)
         self.assertEqual(len(self.shared), 80)
         chosen = capture.validate(self.units, self.shared, self.labels)
-        self.assertEqual(len(chosen), 195)
+        self.assertEqual(len(chosen), 199)
         labels = {u["label"] for u in chosen}
         self.assertTrue({"compiler/backend/aarch64/quick:flat",
                          "compiler/backend/aarch64/o3/emit:o3_emit",
@@ -44,7 +44,7 @@ class Optimizer(unittest.TestCase):
         self.assertFalse(any(n.startswith(("compiler/antt", "compiler/proving/")) for n in labels))
         self.assertEqual({u["name"] for u in chosen if u["source"].startswith("build/")},
                          {"table_listings", "compiler_source"})
-        self.assertEqual(len(labels - {u["label"] for u in self.shared}), 115)
+        self.assertEqual(len(labels - {u["label"] for u in self.shared}), 119)
 
     def test_changed_plan(self):
         for key, value in (("name", "oops"), ("source", "../outside.rt"), ("deps", ["rattle"])):
@@ -54,6 +54,8 @@ class Optimizer(unittest.TestCase):
                 capture.validate(changed, self.shared, self.labels)
         with self.assertRaises(ValueError):
             capture.validate(self.units, self.shared, self.labels[::-1])
+        with self.assertRaisesRegex(ValueError, "unknown compiler graph of 217 crates"):
+            capture.validate(self.units[:-1], self.shared, self.labels[:-1])
 
     def test_driver_modules(self):
         target = self.work / "driver"
@@ -119,7 +121,7 @@ class Optimizer(unittest.TestCase):
         self.assertFalse(report["hosted_cli"])
         self.assertFalse(report["proved"])
         if full:
-            self.assertEqual(len(list((root / "full").glob("*.object"))), 214)
+            self.assertEqual(len(list((root / "full").glob("*.object"))), 218)
             self.assertIn("antt.shims", report["full_objects"])
             self.assertIn("rattle.imports", report["full_objects"])
         for mode in compiler.MODES:

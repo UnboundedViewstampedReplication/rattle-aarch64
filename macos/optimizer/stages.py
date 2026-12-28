@@ -8,13 +8,14 @@ from pathlib import Path
 import tempfile
 
 import install
+from capture import GRAPHS
 from install import DRIVER, MODES, build, handoff, inventory
 from native import COMPILER, compare
 
 
 def verify_outputs(root, names):
-    if len(set(names)) != 214 or len(names) != 214:
-        raise ValueError("the Mac release has 214 distinct full CLI crates")
+    if len(set(names)) != len(names) or len(names) not in GRAPHS:
+        raise ValueError(f"expected the distinct crates of a known full CLI, found {len(set(names))}")
     expected = {name + "." + kind for name in names for kind in build.KINDS}
     expected.update(("antt.shims", "rattle.imports"))
     stage = root / "full"
@@ -29,7 +30,7 @@ def verify_stage(prefix, root, names):
     compare(actual, report["full_objects"])
     products = inventory(root)
     compare(products, report["artifacts"])
-    if (report["hosted_cli"] or report["proved"] or report["dependencies"] != 195
+    if (report["hosted_cli"] or report["proved"] or report["dependencies"] != GRAPHS[len(names)]
             or set(report["executions"]) != set(MODES)):
         raise ValueError("expected an unproved Mac optimizer with both smoke tests")
     hashes = {"full/" + k: v for k, v in actual.items()}
@@ -74,7 +75,7 @@ def check(prefix, folder, dest, keep_first=False):
         if keep_first:
             one.rename(two / "first")
         two.rename(dest)
-    print("PASS 214 release crates, imports, shims and both signed Mac compiler variants "
+    print(f"PASS {len(names)} release crates, imports, shims and both signed Mac compiler variants "
           "matched across native stages. Hosted CLI not linked.")
 
 
@@ -84,7 +85,7 @@ if __name__ == "__main__":
     cli.add_argument("handoff", type=Path)
     cli.add_argument("destination", type=Path)
     cli.add_argument("--keep-first", action="store_true",
-                     help="retain the independent first optimizer and 214-crate inputs in first/")
+                     help="retain the independent first optimizer and full crate inputs in first/")
     opts = cli.parse_args()
     check(opts.rebuilt.resolve(strict=True), opts.handoff.resolve(strict=True),
           opts.destination.absolute(), opts.keep_first)

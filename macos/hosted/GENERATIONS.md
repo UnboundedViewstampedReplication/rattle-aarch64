@@ -1,7 +1,7 @@
 # Rebuild the full hosted compiler on Apple Silicon
 
 [generations.py](generations.py) uses a native, signed, full Rattle CLI to
-compile the 214-crate graph, generate the AnTT bindings and import table,
+compile the 218-crate graph, generate the AnTT bindings and import table,
 and link a new full CLI. Each generation also compiles a fresh library
 and hello program with that new CLI. The comparison tests whether one
 compiler can produce itself with the same build tools and bridge.
@@ -85,11 +85,11 @@ incomplete directory for inspection.
 
 ## What is checked
 
-A completed directory has `generation.json`, 214 each of `.interface`,
+A completed directory has `generation.json`, 218 each of `.interface`,
 `.codegen-interface` and `.object`, `antt.shims`, `rattle.imports`, the
 signed `rattle`, its help text, `hello.s` and the signed `hello`. The latter
 must print exactly `Hello from ARM64` and a newline, with no error output.
-The comparison rereads the 648 retained outputs and compares every byte,
+The comparison rereads the 660 retained outputs and compares every byte,
 including signatures and UUIDs. Outputs at corresponding paths must be
 independent files. It requires the second seed's digest to equal the first
 signed result. Content identity alone cannot establish wall-clock order.

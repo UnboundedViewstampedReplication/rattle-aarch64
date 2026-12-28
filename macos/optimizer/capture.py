@@ -19,6 +19,10 @@ from inputs import build, handoff
 DIRECT = ("core", "std", "cli", "base", "codegen", "limits", "link_versions", "driver",
           "mir_library", "object", "pool", "backend", "objects", "profile", "o3_worker",
           "fallback")
+# The reviewed source graphs, as the crates of the full command and how many of them the
+# optimizer needs. The first is that of 770aa00d, whose inputs CI still checks. When the
+# compiler gains or loses a crate, add its graph here.
+GRAPHS = {214: 195, 218: 199}
 GENERATED = ("table_listings", "compiler_source", "logic_hashes")
 LABEL = re.compile(r"(?:library|compiler)(?:/[a-zA-Z0-9_-]+)+(?::[a-zA-Z0-9_]+)?")
 
@@ -69,8 +73,10 @@ def closure(units, roots):
 
 
 def validate(units, small, full):
-    if len(full) != 214 or [u["label"] for u in units] != full:
-        raise ValueError("compiler graph differs from the release's 214 captured labels")
+    if [u["label"] for u in units] != full:
+        raise ValueError("compiler graph differs from the release's captured labels")
+    if len(units) not in GRAPHS:
+        raise ValueError(f"unknown compiler graph of {len(units)} crates, review it and add it to GRAPHS")
     shared = {u["name"]: u for u in small if u["name"] != "bootstrap"}
     names = set()
     for u in units:
@@ -86,7 +92,7 @@ def validate(units, small, full):
         names.add(name)
     chosen = closure(units, DIRECT)
     covered = {u["name"] for u in chosen}
-    if (len(shared) != 80 or not set(shared) <= covered or len(covered) != 195
+    if (len(shared) != 80 or not set(shared) <= covered or len(covered) != GRAPHS[len(units)]
             or "antt" in covered or "prover" in covered or "rattle" in covered):
         raise ValueError("unexpected optimizer dependency graph")
     return chosen

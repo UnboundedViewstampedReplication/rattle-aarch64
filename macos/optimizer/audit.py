@@ -14,7 +14,7 @@ def audit(tree):
     shared = inputs.validate(small, labels)
     units = plan(tree)
     selected = validate(units, small, labels)
-    if len(small) != 81 or shared != 80 or len(units) != 214:
+    if len(small) != 81 or shared != 80:
         raise ValueError("unexpected Apple Silicon release graph")
     hashes = {}
     seen = set()

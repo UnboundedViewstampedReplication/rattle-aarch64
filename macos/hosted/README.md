@@ -1,6 +1,6 @@
 # Experimental Darwin link of the full CLI
 
-This experiment targets the 214-crate `compiler/cli/rattle` executable, including
+This experiment targets the 218-crate `compiler/cli/rattle` executable, including
 its generated Rust bindings and AnTT. The native compiler build is **unverified**.
 The local test exercises the arm64 bridge independently. A passing test alone
 establishes neither a working CLI nor native proof checking.
@@ -41,7 +41,7 @@ The same command accepts output from `optimizer/stages.py` instead of
 the compiler and object digests and verifies the compiler's signature.
 Only use trusted manifests, code and executables.
 
-1. The native bootstrap links all 214 objects with `link --unproved --image`.
+1. The native bootstrap links all 218 objects with `link --unproved --image`.
    [layout.py](layout.py) supplies an intermediate ELF layout for the exact
    `rattle.imports` table. No ELF is executed. The linker resolves the hosted
    entry and computes each import's distance below the program's base.
@@ -78,7 +78,7 @@ python3 -B macos/hosted/reproduce.py "$REBUILT_PREFIX" "$OPT_PREFIX" "$HOSTED_PR
 ```
 
 The two `--keep-first` options save each independent first build under
-`first/`. The third command checks the 644 inputs of each full build against
+`first/`. The third command checks the 656 inputs of each full build against
 `stages.json` and rejects file aliases between builds. Each stage uses its
 own signed bootstrap, full objects, Rust workspace, Cargo target directory
 and generated bindings. Cargo applies the release's `trim-paths = "all"`

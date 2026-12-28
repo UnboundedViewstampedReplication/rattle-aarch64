@@ -22,7 +22,8 @@ def inputs(prefix, objects):
         raise ValueError("use optimizer/stages.py --keep-first")
     if (stages["stage1"] != stages["stage2"] or stages["hosted_cli"] or stages["proved"]
             or stages["bootstrap_report_sha256"] != handoff.digest(baseline)
-            or len(stages["names"]) != 214 or len(set(stages["names"])) != 214):
+            or len(stages["names"]) not in native.GRAPHS
+            or len(set(stages["names"])) != len(stages["names"])):
         raise ValueError("different stages or mismatched native bootstrap")
     expected = stages["stage1"]
     for folder in (prefix / "first", objects / "first"):

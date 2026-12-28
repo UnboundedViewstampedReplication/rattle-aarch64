@@ -152,7 +152,7 @@ def build_host(args, chain, repo, generation, report, prefix):
         lib = bridge(chain.native, source, shims, vendor, work)
         inputs = argparse.Namespace(library=lib, library_sha256=chain.checksum(lib),
                                     shims=shims, shims_sha256=chain.checksum(shims))
-        # Relink the original 214 objects, checking imports and guest ranges.
+        # Relink the original objects, checking imports and guest ranges.
         proof = chain.link(inputs, root, run, generation / "rattle", repo / "rattle")
         for key in ("joined", "program.elf", "program.s"):
             required(proof["link"][key] == report["link"][key], f"changed {key}")

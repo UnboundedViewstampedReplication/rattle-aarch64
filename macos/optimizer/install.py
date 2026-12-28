@@ -137,10 +137,10 @@ def install(prefix, folder, destination, full=False, objects_only=False):
         if full:
             report["full_objects"] = full_objects(compiler, src, files, units)
         if objects_only:
-            report["scope"] = "214 baseline crates plus shims and imports only"
+            report["scope"] = f"{len(units)} baseline crates plus shims and imports only"
             files.rename(out / "full")
             publish()
-            print("Built all 214 object sets. Hosted CLI linking remains separate.")
+            print(f"Built all {len(units)} object sets. Hosted CLI linking remains separate.")
             return
         report["scope"] = "native unproved Quick and O3 object driver"
         driver_source(src, work / "driver")
@@ -175,9 +175,9 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--objects-only", action="store_true",
-                      help="save just the 214 baseline object sets, antt.shims and rattle.imports")
+                      help="save just the baseline object sets, antt.shims and rattle.imports")
     mode.add_argument("--full-objects", action="store_true",
-                        help="also save 214 baseline object sets, antt.shims and rattle.imports")
+                        help="also save the baseline object sets, antt.shims and rattle.imports")
     args = parser.parse_args()
     install(args.prefix.resolve(strict=True), args.handoff.resolve(strict=True),
             args.destination.absolute(), args.full_objects, args.objects_only)

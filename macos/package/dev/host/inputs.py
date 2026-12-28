@@ -172,7 +172,7 @@ def logic(root, repo, sources, recorded, tmp):
 def stage(prefix, repo, sources, generation):
     report = json.loads(read(generation.resolve(strict=True)))
     require(report["format"] == 1 and report["status"] == "complete" and
-            report["crates"] == 214, "expected a complete compiler generation")
+            report["crates"] == len(report["units"]), "expected a complete compiler generation")
     require(all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
                 for section in ("sources", "host") for value in report[section].values()),
             "invalid generation digests")

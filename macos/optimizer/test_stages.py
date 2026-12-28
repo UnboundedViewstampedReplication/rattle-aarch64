@@ -27,7 +27,7 @@ class Comparison(unittest.TestCase):
 
     def test_compare_every_file(self):
         values = verify_outputs(self.root, self.names)
-        self.assertEqual(len(values), 644)
+        self.assertEqual(len(values), 656)
         for name in ("rattle.object", "core.interface", "std.codegen-interface",
                      "antt.shims", "rattle.imports"):
             file = self.full / name
@@ -39,8 +39,8 @@ class Comparison(unittest.TestCase):
         compare(values, verify_outputs(self.root, self.names))
 
     def test_missing_or_unexpected_output(self):
-        for names in (self.names[:210], self.names[:-1] + self.names[:1]):
-            with self.assertRaisesRegex(ValueError, "214 distinct"):
+        for names in (self.names[:-5], self.names[:-1] + self.names[:1]):
+            with self.assertRaisesRegex(ValueError, "distinct crates"):
                 verify_outputs(self.root, names)
         path = self.full / "extra"
         path.write_text("extra")

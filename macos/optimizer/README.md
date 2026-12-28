@@ -29,12 +29,12 @@ the entire handoff privately. Check the printed SHA256 of
 release's 16 digit compiler identifier is an additional compatibility
 check. Establish trust in the checkout, compiler and files separately.
 
-The source graph must agree with the 214 labels captured by
+The source graph must agree with the 218 labels captured by
 `bootstrap/steps.sh`. The ID is recomputed over both source sets using the
 release's path normalization and sort order. It includes the generated
 ARM64 listings and the logic hashes and excludes the identifier's own
-source. The optimizer needs 195 release crates. Of these, 80 come from
-the two matching native baseline builds and 115 are newly compiled.
+source. The optimizer needs 199 release crates. Of these, 80 come from
+the two matching native baseline builds and 119 are newly compiled.
 
 ## Build and run on Apple Silicon
 
@@ -71,7 +71,7 @@ To isolate the step before the hosted image, use a separate destination.
 python3 -B macos/optimizer/install.py "$REBUILT_PREFIX" "$HANDOFF" "$OBJECT_PREFIX" --objects-only
 ```
 
-This builds the 134 remaining release crates and saves 214 complete
+This builds the 138 remaining release crates and saves 218 complete
 baseline artifact sets, `antt.shims` and `rattle.imports` under `full/`.
 To also install and test the optimizer in one run use `--full-objects`
 instead. The upstream next step in
@@ -90,14 +90,14 @@ to the original shell script where `sha256sum` is available. Set
 `RATTLE_OPT_TREE` to an alternate matching `rattle/` source directory in
 an overlay checkout. Set both `RATTLE_REBUILT_PREFIX` and
 `RATTLE_OPT_HANDOFF` for the native integration test. Add
-`RATTLE_FULL_OBJECTS=1` to include all 214 object sets. The integration
+`RATTLE_FULL_OBJECTS=1` to include all 218 object sets. The integration
 test skips when its real inputs are unavailable.
 
 ## Compare independent native builds
 
 Keep both Mac builds of the baseline compiler. For each stage the next command
 uses that compiler and its own 80 shared crate outputs to compile the other
-134 crates. It also builds the optimizer and runs the Quick and O3 controls
+138 crates. It also builds the optimizer and runs the Quick and O3 controls
 from each stage. The destination must be new.
 
 ```sh
@@ -106,13 +106,17 @@ python3 -B macos/optimizer/stages.py "$REBUILT_PREFIX" "$HANDOFF" "$OPT_PREFIX"
 python3 -B macos/optimizer/test_stages.py
 ```
 
-The comparison recomputes 644 hashes per stage for the full crate graph
-(214 sets of three files, plus imports and shims). It checks the signed
+The comparison recomputes 656 hashes per stage for the full crate graph
+(218 sets of three files, plus imports and shims). It checks the signed
 baseline and optimizer executables with codesign and compares their hashes,
 the optimized libraries and two compiled hello programs. Any mismatch stops
 publication. The second build and the two inventories in `stages.json` are
 retained. A matching inventory does not imply a theorem or a linked hosted
-CLI with AnTT. The native optimizer executable uses 195 of the 214 crates.
+CLI with AnTT. The native optimizer executable uses 199 of the 218 crates.
+
+`GRAPHS` in [capture.py](capture.py) lists both counts for each source graph
+reviewed so far. The Mac build stops at a graph of another size, so a change
+that adds or removes a compiler crate has to add the new counts there.
 
 ## Backend replay from MIR
 
