@@ -116,7 +116,7 @@ def build(destination, rustc="rustc"):
         work = Path(tmp)
         # The feature is for core::simd. A sum that Rattle proves in range stops the program here if it isn't.
         flags = ["--edition=2024", "-O", "-Coverflow-checks=on", "-Zcrate-attr=feature(portable_simd)",
-                 "--cap-lints=allow", f"-L{work}", f"--out-dir={work}"]
+                 "--cap-lints=allow", f"--remap-path-prefix={work}=.", f"-L{work}", f"--out-dir={work}"]
         env = {**os.environ, "RUSTC_BOOTSTRAP": "1"}
 
         def compile_one(name, kind, source, deps):
