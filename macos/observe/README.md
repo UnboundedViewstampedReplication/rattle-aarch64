@@ -155,3 +155,11 @@ the call returns to the next word.
 Limits: the words of one file, no proof. `mprotect`, `madvise` and `mach_vm_copy` are not looked at.
 Neither are the threads and mappings of [hosted](../hosted) and [mir](../mir), which have runtimes of
 their own.
+
+## schedules
+
+The words that the barrier schedules of
+[apart](../../rattle/compiler/backend/aarch64/proofs/apart) are proved over are kept in
+`RuntimeWords.antt`. This check links [paths.rt](paths.rt), reads the words around each call as
+`barriers` finds them, and refuses if the file differs in anything but where a `bl` goes.
+`RATTLE_WRITE=1` writes the file. Limits: the words of one file.
