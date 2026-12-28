@@ -72,6 +72,11 @@ termination argument and the process theorem show, without running it, that
 no fair run of its ARM64 file goes on forever, and that it exits with 255,
 or stops for lack of room for its stack.
 
+The [refusal check](arm64-evidence/dr/bundle/README.md) joins a source, its
+ARM64 file and the proof in a bundle that is checked again before it runs. It
+shows that false claims, stale versions, bad rights and damaged files are
+refused, and proves 14 cases of what instructions may do.
+
 The [nested calls](arm64-evidence/calls/README.md) are four functions that
 the compiler wrote. For all arguments and load addresses, the A64 model
 returns the right result from their real `bl` instructions within 544 bytes
