@@ -38,6 +38,9 @@ int rat_mprotect(char *at, size_t length, int rights) {
 
 __attribute__((constructor)) static void start_library(void) {
     if (pthread_key_create(&key, drop_frame) != 0) abort();
+#ifdef RAT_CONTAIN
+    start_containing();
+#endif
     rat_key_offset = 8 * (uint64_t)key;
     ((void (*)(void))rat_entry)();
 }

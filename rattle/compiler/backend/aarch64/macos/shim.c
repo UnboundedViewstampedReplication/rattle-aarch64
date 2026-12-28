@@ -285,9 +285,16 @@ static int64_t discard(uint64_t at, uint64_t length) {
     return status ? status : copy_zeros(high, end);
 }
 
+#ifdef RAT_CONTAIN
+#include "contain.h"
+#endif
+
 void rat_linux_call(struct frame *f) {
     uint64_t *x = f->x;
     int64_t r;
+#ifdef RAT_CONTAIN
+    keep_message(x);
+#endif
     switch (x[8]) {
     case RAT_MAC_SPAWN: r = rat_mac_spawn((const char *)x[0], (char *const *)x[1]); break;
     case RAT_MAC_WAIT: r = rat_mac_wait(x[0]); break;

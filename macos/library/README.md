@@ -32,6 +32,20 @@ python3 -c 'import array, shapes; shapes.doubled(array.array("d", [1.5]), report
 
 A buffer has to be contiguous, aligned, of one dimension and of exactly this element, and writable for `&mut`. Memory that is lent as mutable may not overlap another argument. A `bool` or `char` in a lent record or buffer has to hold a value of its type. Python's lock is held while memory is lent, so no other Python thread changes it. An export that is `unsafe`, takes a raw pointer or states a `requires` is left out, and `package.py` says so. A Rattle panic still ends Python.
 
+## A panic that the host survives
+
+With `--contain` the host gets `bool try_NAME(..., result *)` in place of each function `NAME`, and `const char *LIBRARY_panic(void)`. A panic in such a call makes it false. The library is then retired: `LIBRARY_panic` has the message, which also went to standard error, every later call is false without entering the library, and as threads end their locals there aren't dropped. Other libraries in the process, and other copies of this one, go on. A copy has to be a file of its own.
+
+What this costs and doesn't do:
+
+- Nothing is unwound or freed. The library's heap, its threads, the open files and the stack that the call borrowed stay until the process ends. So does each retired copy, and a host that loads a new copy after each panic grows. A thread's first call takes about 9 MiB of addresses and, for a small function, 0.1 MiB of memory.
+- A call in progress on another thread runs on and then is false. It waits forever if it needs a lock that the panicking call held.
+- Memory that was lent to the call as mutable may be half written. A result is not written.
+- A panic on a thread that the library started ends the host, and so do `process::exit` and a bad memory access.
+- The library takes the signals SIGILL and SIGTRAP as it loads, and passes on what isn't its own to the handlers that it found. A host that sets its own later has to do the same.
+- A plain Rattle `panic!` has no message, unlike one in the Rust dialect. A full stack has none either.
+- There are no Rust bindings and no Python package for such a library.
+
 **No theorem covers a library**, nor the adapters and the runtime in it.
 
 Any thread may call, also at the same time and on a small stack: the library's code runs on a borrowed stack of the default size of a Rattle thread. A thread's locals are dropped as it ends. What the library allocates comes from its own heap, so the host hands it back through an export. [`threads/`](threads) is a Rust host that does all of this, and `test_threads.py` runs it.
@@ -39,10 +53,10 @@ Any thread may call, also at the same time and on a small stack: the library's c
 Limits:
 
 - A host has room for one such library: its parts are at fixed distances, which `link-flags` states.
-- A Rattle panic ends the host.
+- A Rattle panic ends the host, unless the library was built with `--contain`.
 - The exports can't call foreign functions.
 - The declarations take scalars, pointers, references, C-layout structs and slices. They are read off the sources' text, so a type behind an alias or a macro is not found.
 - `--compile-with "CMD"` runs any command that takes `MANIFEST -o FILE` as the compiler.
 - A static constructor of the host's may run before the library starts, so it must not call it.
 
-Test: `python3 macos/library/test_python.py --image MY_IMAGE` calls [`shapes.rt`](python/shapes.rt) from Python in place, and checks that what doesn't fit is refused before the library is called. `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.
+Test: `python3 macos/library/test_panics.py --image MY_IMAGE` panics in one of two copies of [`fragile.rt`](panics/fragile.rt) and goes on with the other. `python3 macos/library/test_python.py --image MY_IMAGE` calls [`shapes.rt`](python/shapes.rt) from Python in place, and checks that what doesn't fit is refused before the library is called. `python3 macos/library/test_library.py --image MY_IMAGE` calls a dependency's and an application's exports from C and from Rust in a sandbox that refuses a second process. `test_cargo.py --image=MY_IMAGE` builds the Cargo application offline, then edits its Rust and its Rattle. Measured on macOS 27.3.
