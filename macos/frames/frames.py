@@ -34,8 +34,9 @@ def build(work, runtime=RUNTIME):
     """Link the guest as the image of a compiled program is."""
     image = work / "guest.s"
     command(["xcrun", "clang", "-arch", "arm64", *CFLAGS, "-S", HERE / "guest.c", "-o", image], work, timeout=120)
-    # link.sh keeps local labels as symbols, and Clang then refuses short branches in split sections.
-    code = image.read_text().replace("\n.subsections_via_symbols\n", "\n")
+    # A compiled program's image names no macOS version, and link.sh chooses it. link.sh also keeps local
+    # labels as symbols, and Clang then refuses short branches in split sections.
+    code = re.sub(r"(?m)^[ \t]*\.(build_version .*|subsections_via_symbols)\n", "", image.read_text())
     image.write_text(code + (HERE / "probe.s").read_text())
     command(["/bin/sh", runtime / "link.sh", image, work / "guest"], work, timeout=120)
 

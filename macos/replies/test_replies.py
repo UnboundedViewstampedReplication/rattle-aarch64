@@ -9,6 +9,7 @@ Linux it builds the same guest for the kernel. No Rattle compiler is needed.
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -84,9 +85,10 @@ class Replies(unittest.TestCase):
     def mac(self, runtime=RUNTIME, *flags):
         """The guest behind the gate, linked as the image of a compiled program is."""
         self.build(["xcrun", "clang", "-arch", "arm64", *CFLAGS, *flags, "-S", HERE / "guest.c", "-o", "guest.s"])
-        # link.sh keeps local labels as symbols, and Clang then refuses short branches in split sections.
+        # A compiled program's image names no macOS version, and link.sh chooses it. link.sh also keeps local
+        # labels as symbols, and Clang then refuses short branches in split sections.
         image = self.work / "guest.s"
-        image.write_text(image.read_text().replace("\n.subsections_via_symbols\n", "\n"))
+        image.write_text(re.sub(r"(?m)^[ \t]*\.(build_version .*|subsections_via_symbols)\n", "", image.read_text()))
         self.build(["/bin/sh", runtime / "link.sh", "guest.s", "guest"])
         return self.answers()
 
