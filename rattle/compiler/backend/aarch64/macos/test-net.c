@@ -148,6 +148,32 @@ static void dns(int client, int server, uint8_t *peer, unsigned size) {
     puts(peer ? "PASS local UDP DNS query and answer" : "PASS Unix datagram DNS wire fixture");
 }
 
+/* An empty receive waits for a datagram and uses it up, whole. Otherwise the next receive would get it. */
+static void empty_receives(int from, int to) {
+    char buf[4];
+    struct iovec none[] = {{buf, 0}, {buf, 0}};
+    uint64_t header[7] = {0, 0, PTR(none), 2}, bare[7] = {0};
+    int64_t timeout[2] = {0, 50000}, forever[2] = {0};
+    CHECK(CALL(208, to, 1, 20, PTR(timeout), 16) == 0);
+    CHECK(CALL(207, to, PTR(buf), 0, 0, 0, 0) == -11);
+    CHECK(CALL(212, to, PTR(header), 0) == -11);
+    CHECK(CALL(212, to, PTR(bare), 0) == -11);
+    CHECK(CALL(207, to, 0, 0, 0x40, 0, 0) == -11);
+    CHECK(CALL(208, to, 1, 20, PTR(forever), 16) == 0);
+    for (int i = 0; i < 200; ++i) {
+        CHECK(CALL(206, from, PTR("abc"), 3, 0x4000, 0, 0) == 3);
+        CHECK(CALL(206, from, PTR("d"), 1, 0x4000, 0, 0) == 1);
+        CHECK(CALL(206, from, 0, 0, 0x4000, 0, 0) == 0);
+        CHECK(CALL(206, from, PTR("e"), 1, 0x4000, 0, 0) == 1);
+        CHECK(CALL(207, to, PTR(buf), 0, 2, 0, 0) == 0);
+        CHECK(CALL(207, to, 0, 0, 0, 0, 0) == 0);
+        CHECK(CALL(212, to, PTR(header), 0) == 0 && header[6] == 32);
+        CHECK(CALL(212, to, PTR(header), 0) == 0 && header[6] == 0);
+        CHECK(CALL(207, to, PTR(buf), 4, 0, 0, 0) == 1 && *buf == 'e');
+    }
+    CHECK(CALL(207, to, PTR(buf), 4, 0x40, 0, 0) == -11);
+}
+
 static void udp(int family) {
     int server = open_socket(family, 2), client = open_socket(family, 2);
     uint8_t name[28] = {0}, from[28] = {0};
@@ -197,9 +223,11 @@ static void udp(int family) {
     header[0] = PTR(from);
     CHECK(CALL(212, server, PTR(header), 0) == 3);
     CHECK(!memcmp(data, "def", 3) && header[1] == size && from[0] == family && (header[6] & 32));
+    CHECK(CALL(203, client, PTR(name), size) == 0);
+    empty_receives(client, server);
     close(server);
     close(client);
-    printf("PASS UDP IPv%d loopback, timeouts, peek, bounded names, vectored I/O and truncation\n",
+    printf("PASS UDP IPv%d loopback, timeouts, peek, bounded names, vectored I/O, truncation and empty receives\n",
            family == 2 ? 4 : 6);
 }
 
@@ -212,7 +240,10 @@ static void local_pair(int type) {
     CHECK(CALL(207, pair[0], PTR(buf), 5, 0x40, 0, 0) == -11);
     CHECK(CALL(206, pair[1], PTR("local"), 5, 0x4000, 0, 0) == 5);
     CHECK(CALL(207, pair[0], PTR(buf), 5, 0, 0, 0) == 5 && !memcmp(buf, "local", 5));
-    if (type == 2) dns(pair[0], pair[1], NULL, 0);
+    if (type == 2) {
+        dns(pair[0], pair[1], NULL, 0);
+        empty_receives(pair[1], pair[0]);
+    }
     struct iovec vec[] = {{"xy", 2}, {"z!", 2}};
     uint64_t header[7] = {0, 0, PTR(vec), 2};
     CHECK(CALL(211, pair[1], PTR(header), 0x4000) == 4);
@@ -283,7 +314,7 @@ static void message_header(void) {
     CHECK(CALL(211, pair[1], PTR(header), 0) == -95 && CALL(212, pair[0], PTR(header), 0) == -95);
     header[5] = 0;
     header[2] = 0;
-    CHECK(CALL(211, pair[1], PTR(header), 0) == -14);
+    CHECK(CALL(211, pair[1], PTR(header), 0) == -14 && CALL(212, pair[0], PTR(header), 0) == -14);
     close(pair[0]);
     close(pair[1]);
     CHECK(munmap(pages, 2 * page) == 0);

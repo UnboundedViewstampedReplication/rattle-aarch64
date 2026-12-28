@@ -213,6 +213,15 @@ static int rat_net_flags(unsigned flags) {
            ((flags & 0x4000) ? MSG_NOSIGNAL : 0);
 }
 
+/* Linux waits for a datagram and uses it up even if the buffer has no room at all.
+   Darwin returns 0 at once if none has arrived, which on loopback can be just after
+   it was sent. A receive into a spare byte waits and takes it. */
+static int rat_net_datagram(int fd) {
+    int type = 0;
+    socklen_t n = sizeof type;
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) == 0 && type == SOCK_DGRAM;
+}
+
 /* std/src/io/messages.rt uses seven u64 words and no ancillary data.
    Darwin msghdr has different field widths. Its iovec has the same layout. */
 static int64_t rat_net_message(const uint64_t *x) {
@@ -240,8 +249,22 @@ static int64_t rat_net_message(const uint64_t *x) {
         ssize_t r = sendmsg((int)x[0], &msg, flags);
         return r < 0 ? fail() : r;
     }
+    /* A missing list is left to the kernel, which refuses it. */
+    size_t room = h[3] && !h[2];
+    for (uint64_t i = 0; h[2] && i < h[3]; ++i) room += msg.msg_iov[i].iov_len;
+    char byte;
+    struct iovec spare = {&byte, 1};
+    int empty = !room && rat_net_datagram((int)x[0]);
+    if (empty) {
+        msg.msg_iov = &spare;
+        msg.msg_iovlen = 1;
+    }
     ssize_t r = recvmsg((int)x[0], &msg, flags);
     if (r < 0) return fail();
+    if (empty && r) {
+        msg.msg_flags |= MSG_TRUNC;
+        r = 0;
+    }
     if (h[0]) rat_net_name((void *)h[0], &h[1], &addr, msg.msg_namelen);
     int f = msg.msg_flags;
     h[6] = ((f & MSG_OOB) ? 1 : 0) | ((f & MSG_CTRUNC) ? 8 : 0) |
@@ -295,7 +318,11 @@ static int64_t rat_net_call(uint64_t *x) {
             r = sendto(fd, (void *)x[1], x[2], flags, x[4] ? sa : NULL, addr.ss_len);
         } else {
             if (x[4] && !x[5]) return -14;
-            r = recvfrom(fd, (void *)x[1], x[2], flags, x[4] ? sa : NULL, x[4] ? &n : NULL);
+            char byte;
+            int empty = !x[2] && rat_net_datagram(fd);
+            r = recvfrom(fd, empty ? &byte : (void *)x[1], empty ? 1 : x[2], flags,
+                         x[4] ? sa : NULL, x[4] ? &n : NULL);
+            if (empty && r > 0) r = 0;
             if (r >= 0 && x[4]) rat_net_name((void *)x[4], (void *)x[5], &addr, n);
         }
         break;

@@ -233,6 +233,8 @@ shows what it notices and what it leaves out.
   on the Mac and on ARM64 Linux.
 * [Use files, threads and memory](workload/README.md) in one process, once or
   for a longer time.
+* [Repeat the library's concurrent programs](repeat/README.md) 100 times each, a
+  few at once, and any failure again alone.
 * [Print numbers with and without buffers](printing/README.md) and compare the
   bytes, the time of each write and the number of system calls with Rust's.
 * [Render small pictures](raytracer/README.md) with the native ray tracer

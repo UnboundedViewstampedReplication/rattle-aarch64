@@ -88,7 +88,10 @@ to Linux EIO. Directory enumeration supports rewinding but no arbitrary seeks.
 Duplicated directory descriptors share the cursor. An active stream uses one
 private descriptor that dup3 cannot replace. A signal subscription
 uses a kqueue and reports the signal number. It does not reproduce Linux pending
-signal or thread-directed delivery semantics. Abstract socket names and arbitrary
+signal or thread-directed delivery semantics. A receive without room from a Unix
+stream returns 0 at once, where Linux waits for data. On macOS 27.3 a read from a
+Unix stream can sleep on after the other end's `shutdown`, [without this layer
+too](../../../../../macos/repeat/README.md#what-it-found). Abstract socket names and arbitrary
 ioctls are unsupported. Some descriptor flags require multiple calls on older Macs.
 A 16 KiB page is unmapped with the last guest page of 4 KiB in it. For shared
 and file mappings only complete pages are. Discard requires one tracked,
