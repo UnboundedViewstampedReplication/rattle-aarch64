@@ -51,9 +51,14 @@ const clearRowLink = linkControl("row", rowLink, "Example");
 function draw() {
   clearRowLink();
   byId("row-link").hidden = !rowLink();
+  const row = Number(slider.value);
+  byId("prev").disabled = !active || row === 0;
+  byId("next").disabled = !active || row === 63;
+  if (!ctx) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!active) return;
-  const row = Number(slider.value);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 10*row, 640, 10);
   for (let y = 0; y < 64; y++) {
     const value = active.run(y);
     for (let x = 0; x < 32; x++) {
@@ -62,12 +67,18 @@ function draw() {
       ctx.fillRect(20*x+1, 10*y+1, 18, 8);
     }
   }
+  const value = active.run(row);
   byId("number").textContent = row;
-  byId("result").textContent = "pattern(x) = " + active.run(row);
+  byId("result").textContent = "pattern(x) = " + value;
+  byId("digits").textContent = value.toString(2).padStart(32, "0").match(/.{8}/g).join(" ");
+  byId("binary").hidden = false;
+  slider.setAttribute("aria-valuetext", row + ", result " + value);
 }
 function report(text, error = false) {
+  source.setAttribute("aria-invalid", String(error));
+  source.setAttribute("aria-describedby", error ? "status hint" : "hint");
   byId("status").classList.toggle("error", error);
-  byId("status").textContent = text;
+  if (byId("status").textContent !== text) byId("status").textContent = text;
 }
 function reset() {
   document.querySelectorAll("#examples button").forEach((button, i) => {
@@ -78,6 +89,9 @@ function reset() {
   url = null;
   byId("download").removeAttribute("href");
   byId("result").textContent = "";
+  byId("digits").textContent = "";
+  byId("binary").hidden = true;
+  slider.removeAttribute("aria-valuetext");
   byId("trace").disabled = true;
   byId("location").textContent = "";
   slider.disabled = true;
@@ -93,6 +107,7 @@ function run() {
     slider.disabled = false;
     draw();
     report("WebAssembly ran 64 inputs. Module size " + active.bytes.length + " bytes.");
+    announceRow();
   } catch (e) {
     reset();
     report(e.message, true);
@@ -106,10 +121,20 @@ source.addEventListener("keydown", event => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") run();
 });
 byId("compile").onclick = run;
-slider.oninput = () => {
+function announceRow() {
+  byId("row-status").textContent = "Input " + slider.value + " gives " + active.run(Number(slider.value)) + ".";
+}
+function selectRow(row) {
+  if (!active) return;
+  slider.value = row;
   byId("location").textContent = "";
   draw();
-};
+  if (document.activeElement !== slider) announceRow();
+}
+slider.oninput = () => selectRow(slider.value);
+byId("prev").onclick = () => selectRow(Number(slider.value) - 1);
+byId("next").onclick = () => selectRow(Number(slider.value) + 1);
+document.querySelector(".back").addEventListener("click", () => slider.focus({preventScroll:true}));
 function showSource() {
   if (!active) return;
   const {start, end, line, lastLine} = active.span;
@@ -119,12 +144,7 @@ function showSource() {
     (line === lastLine ? "" : " to " + lastLine) + " for x = " + slider.value;
 }
 byId("trace").onclick = showSource;
-canvas.onclick = event => {
-  if (!active) return;
-  slider.value = Math.floor(event.offsetY * 64 / canvas.clientHeight);
-  draw();
-  showSource();
-};
+canvas.onclick = event => selectRow(Math.floor(event.offsetY * 64 / canvas.clientHeight));
 document.querySelectorAll("#examples button").forEach((button, i) => {
   button.onclick = () => { source.value = presets[i]; run(); };
 });
@@ -135,6 +155,10 @@ if (preset >= 0 && /^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(input)) {
   slider.value = input;
 }
 run();
+if (active && ctx) {
+  byId("playground").hidden = false;
+  byId("still").hidden = true;
+}
 
 // Keep the command readable even when the clipboard is unavailable.
 const copy = byId("copy");
@@ -192,7 +216,7 @@ function showPair() {
     cells[3].textContent = picks[i];
   });
   const path = lower === lowerOrSame ? "Both pick the " + picks[0].toLowerCase() + " input."
-    : "The two branches pick different inputs.";
+    : "Less than keeps the first. Less than or equal keeps the second.";
   byId("answer").textContent = "Both return " + result + ". " + path;
 }
 pair.addEventListener("change", showPair);

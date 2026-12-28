@@ -36,7 +36,9 @@ including the three examples, and checks ten unsupported inputs. The
 [Watch the captioned introduction](https://parasxos.github.io/rattle-arm64/bit-loom.mp4)
 or [rebuild the walkthrough](../walkthrough/README.md).
 
-Click a row or choose **Show source** to select the expression that produced
+Click a row or use the slider. Press **−** or **+** to move one row at a time.
+The digits under the slider show the result in four groups of eight bits.
+Choose **Show source** to select the expression that produced
 the output. The compiler records the first and last tokens of the expression,
 including line numbers. Editing clears the selection report and invalidates the
 compiled module until the next successful build. This language subset has one

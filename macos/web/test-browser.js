@@ -8,6 +8,12 @@
     clientX:rect.left + 4, clientY:rect.top + rect.height * 42.5 / 64
   }));
   const editor = pick("source");
+  if (document.activeElement === editor) throw Error("the grid opened the keyboard");
+  pick("prev").click();
+  if (pick("input").value !== "41") throw Error("wrong previous row");
+  pick("next").click();
+  if (pick("digits").textContent !== "00000000 00111111 00000000 00111111") throw Error("wrong bits");
+  pick("trace").click();
   const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
   if (selected !== "(x ^ (x >> 1))\n        .wrapping_mul(65537)" ||
       pick("location").textContent !== "pattern.rt line 4 to 5 for x = 42" ||
