@@ -218,7 +218,8 @@ shows what it notices and what it leaves out.
   native seed, generated inputs and a Rust host library. The comparison
   covers every crate of the full CLI, the signed CLI and a program built by each CLI.
   [See the measured results](hosted/generation-results.json), from 27 December 2026
-  when the CLI had 214 crates.
+  when the CLI had 214 crates. A stopped build can
+  [resume](hosted/GENERATIONS.md#resume-a-stopped-build) from the crates that it finished.
 
 * [Registers and stack of each call](frames/README.md) for 86 calls of the Mac
   runtime, with the depth of the host stack.

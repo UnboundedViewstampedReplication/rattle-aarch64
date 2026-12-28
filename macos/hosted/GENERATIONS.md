@@ -83,6 +83,78 @@ seed already has the current code generator, first and second may match.
 Use only completed builds and fresh destination names. Failure leaves an
 incomplete directory for inspection.
 
+## Resume a stopped build
+
+Compiling the crates of a generation took 13 to 19 minutes with two jobs on
+a busy M2 Max. Add `--checkpoints DIR` to `build` to keep each finished crate
+in a private folder. If the build is stopped, run it again with the same
+folder and a new generation name. It copies the kept crates and compiles the
+rest. The link, the Rust bridge and the smoke test always run again.
+
+```bash
+python3 -B "$runner" build "$CLI" "$BUNDLE" "$WORK/retry" --cli-sha256 "$CLI_SHA256" \
+  "${flags[@]}" --checkpoints "$HOME/Library/Caches/rattle-generation"
+```
+
+A checkpoint is one file with a crate's interface, codegen interface and
+object. Its name is a hash of the seed compiler, the Python scripts of the
+build, every file in the crate's source folder and the same for each
+dependency, so a changed input leaves the old file unused. The file appears
+by a rename once the crate is complete, and its SHA-256 is checked before
+use. A damaged one is compiled again. `generation.json` lists the crates
+that came from checkpoints under `reused`.
+
+Keep the folder outside the checkout, on the volume of the generation. It is
+never cleaned, so delete it when the build is done. Trust it as you trust the
+compiler, because someone who can write there can also forge a checksum.
+
+[resume.py](resume.py) tests this with the full compiler. It takes the
+arguments of `build` and a new work folder.
+
+```bash
+python3 -B macos/hosted/resume.py "$CLI" "$BUNDLE" "$WORK/resume" --cli-sha256 "$CLI_SHA256" \
+  --manifest-sha256 "$MANIFEST_SHA256" --source-id "$SOURCE_ID" -o result.json
+```
+
+1. It makes a clean generation without checkpoints.
+2. It interrupts a second build after 60 crates. The crates under way finish,
+   so this build stops between crates. It kills a third build after 130
+   crates together with its compilers, in the middle of a crate.
+3. It changes one byte of one checkpoint and builds again. Every kept crate
+   but that one must be reused, and all files must equal the clean
+   generation's (`compare --same-seed`).
+4. In a copy of the checkout it changes an error message of the `resolve`
+   crate. Exactly the crates with a changed source and those that depend on
+   them must be compiled again, and the result must equal a clean generation
+   of the edited sources. Both compilers then report an unknown name, each
+   with its own message.
+
+This passed on an M2 Max with macOS 27.3 on 2026-12-27, for the compiler
+sources of main at `e8befd42a` with a supplied Rust library. The compiler had
+214 crates and a generation 648 files then. [The report](resume-results.json)
+has the digests and tools.
+
+| Build | From checkpoints | Seconds |
+|---|---|---|
+| Clean | 0 of 214 | 786 |
+| Interrupted at 60 crates, 62 kept | 0 | 324 |
+| Killed at 130 crates, 130 kept, one crate half written | 62 | 144 |
+| Resumed with one damaged checkpoint | 129 of 214 | 373 |
+| Clean, edited source | 0 of 214 | 886 |
+| Resumed, edited source | 205 of 214 | 296 |
+
+The edit gave other object files for `resolve`, `cli` and `compiler_source`,
+so a stale copy of one of these would have failed the comparison. The other
+six of the nine crates came out as before. These are single runs beside other
+work, with a load average of about 90, so the times are no benchmark.
+
+Only the crates are kept. A Rust library that Cargo builds starts over after
+a stop, and the test has not covered that mode. It has not covered a real
+power failure either. All builds are unproved.
+
+`python3 -B macos/hosted/test_resume.py` runs the same stops in seconds with
+a stand-in for the compiler.
+
 ## What is checked
 
 A completed directory has `generation.json`, 218 each of `.interface`,

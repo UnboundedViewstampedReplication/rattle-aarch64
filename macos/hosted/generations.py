@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 import archive
+import cache
 import writer
 from archive import MAC, handoff, layout, macho, mir_replay, native, run
 import install
@@ -77,10 +78,44 @@ def toolchain():
             "lld_sha256": checksum(linker), "writer_rustc": text("rustc", "-vV")}
 
 
-def compile_all(compiler, source, units, objects, workers):
+class Checkpoints(cache.Cache):
+    """The crates that earlier builds finished, each in one file named after all that it was made from.
+
+    That is the seed compiler, these scripts, the files in the crate's folder and the same for each
+    dependency. A file appears only when its crate is complete. Trust the folder as the compiler.
+    """
+
+    def __init__(self, directory, root, units, files, compiler, scripts):
+        self.directory = cache.location(directory, MAC, root)
+        folders = {Path(unit["source"]).parent: [] for unit in units}
+        for name, digest in sorted(files.items()):
+            for folder in Path(name).parents:
+                if folder in folders:
+                    folders[folder].append((name, digest))
+        self.keys = {}
+        for unit in units:
+            name, source, deps = unit["name"], unit["source"], unit["deps"]
+            require(set(deps) <= self.keys.keys(), "unordered compiler graph")
+            self.keys[name] = cache.identity(["generation-v1", compiler, sorted(scripts.items()), name, source,
+                                              folders[Path(source).parent], [(d, self.keys[d]) for d in deps]])
+
+
+def compile_crate(compiler, source, unit, objects, kept):
+    """Compile one crate, or take it from the checkpoints. Return whether it was there."""
+    name = unit["name"]
+    outputs = [objects / f"{name}.{kind}" for kind in native.build.KINDS]
+    if kept and kept.restore(kept.keys[name], outputs):
+        return True
+    install.baseline(compiler, objects, source, name, unit["source"], unit["deps"])
+    if kept:
+        kept.publish(kept.keys[name], outputs)
+    return False
+
+
+def compile_all(compiler, source, units, objects, workers, kept=None):
     objects.mkdir()
     pending = {unit["name"]: unit for unit in units}
-    jobs, done = {}, set()
+    jobs, done, reused = {}, set(), set()
     with futures.ThreadPoolExecutor(workers) as pool:
         while pending or jobs:
             for name, unit in list(pending.items()):
@@ -88,15 +123,15 @@ def compile_all(compiler, source, units, objects, workers):
                     break
                 if set(unit["deps"]) <= done:
                     del pending[name]
-                    job = pool.submit(install.baseline, compiler, objects, source, name,
-                                      unit["source"], unit["deps"])
-                    jobs[job] = name
+                    jobs[pool.submit(compile_crate, compiler, source, unit, objects, kept)] = name
             require(jobs, "cyclic compiler graph")
             for job in futures.wait(jobs, return_when=futures.FIRST_COMPLETED).done:
-                job.result()
-                done.add(jobs.pop(job))
-            print(f"{len(done)}/{len(units)} crates", flush=True)
-    return install.full_objects(compiler, source, objects, units)
+                name = jobs.pop(job)
+                if job.result():
+                    reused.add(name)
+                done.add(name)
+            print(f"{len(done)}/{len(units)} crates, {len(reused)} from checkpoints", flush=True)
+    return install.full_objects(compiler, source, objects, units), sorted(reused)
 
 
 def rust_library(args, work, shims, functions):
@@ -220,7 +255,13 @@ def build(args):
         report.update(sources=files, units=units, crates=len(units))
         save(root / REPORT, report)
         objects = root / "objects"
-        outputs = compile_all(compiler, source, units, objects, args.jobs)
+        kept = None
+        if args.checkpoints:
+            scripts = {name: digest for name, digest in report["host"].items() if name.endswith(".py")}
+            kept = Checkpoints(args.checkpoints, root, units, files, args.cli_sha256, scripts)
+            require(kept.directory.stat().st_dev == root.stat().st_dev,
+                    "keep the checkpoints on the generation's volume")
+        outputs, report["reused"] = compile_all(compiler, source, units, objects, args.jobs, kept)
         require(len(outputs) == artifacts(units) and tree(objects) == outputs, "unexpected artifact set")
         report.update(link(args, root, work, compiler, source))
         report["libraries"] = smoke(root, work)
@@ -265,10 +306,13 @@ def read(root):
     return report
 
 
-def compare(first, second):
+def compare(first, second, same_seed=False):
     left, right = read(first), read(second)
-    require(right["seed_sha256"] == left["outputs"]["rattle"],
-            "the first compiler must be the second generation's seed")
+    if same_seed:
+        require(right["seed_sha256"] == left["seed_sha256"], "the generations have different seeds")
+    else:
+        require(right["seed_sha256"] == left["outputs"]["rattle"],
+                "the first compiler must be the second generation's seed")
     for key in ("compiler_id", "generated_from", "manifest_sha256", "sources", "units", "tools",
                 "host", "writer_source", "imports", "libraries", "verified"):
         require(left[key] == right[key], f"generation mismatch in {key}")
@@ -311,6 +355,8 @@ def main():
     make.add_argument("--source-id", required=True, help="reviewed 16-hex compiler source ID")
     make.add_argument("--refresh-source-id", action="store_true")
     make.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
+    make.add_argument("--checkpoints", type=Path,
+                      help="trusted private folder that keeps each finished crate for the next attempt")
     make.add_argument("--library", type=Path, help="use a prebuilt Darwin AnTT static archive")
     make.add_argument("--library-sha256")
     make.add_argument("--shims", type=Path, help="exact source used to compile --library")
@@ -318,6 +364,8 @@ def main():
     check = sub.add_parser("compare", help="verify two successive builds and compare every output byte")
     check.add_argument("first", type=Path)
     check.add_argument("second", type=Path)
+    check.add_argument("--same-seed", action="store_true",
+                       help="compare two builds by one seed, not a compiler with its successor")
     args = parser.parse_args()
     if args.action == "build":
         supplied = (args.library, args.library_sha256, args.shims, args.shims_sha256)
@@ -325,7 +373,7 @@ def main():
             parser.error("supply --library, --shims and both SHA-256 pins together")
         build(args)
     else:
-        print(json.dumps(compare(args.first, args.second), sort_keys=True, indent=2))
+        print(json.dumps(compare(args.first, args.second, args.same_seed), sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":
