@@ -55,3 +55,4 @@ plant overlap NativeWriter overlap_refused
 plant short NativeCheck short_file_refused
 plant name NativeCheck open_name_refused
 plant library NativeCheck second_library_refused
+plant signature NativeCheck signature_past_end_refused

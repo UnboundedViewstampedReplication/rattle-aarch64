@@ -69,6 +69,20 @@ not looked at, and that macOS loads what the header says is trusted.
 that the four in this header are those. An overlapping segment and a section offset that does not
 fit its four bytes are refused. The C code itself is in no theorem.
 
+### Fields
+
+| Command | Compared | Read, not compared | Excluded |
+| --- | --- | --- | --- |
+| Header | all eight words | | |
+| `LC_SEGMENT_64` | addresses, sizes, rights, flags: alignment and order of all, and the values of the program's four | number of sections | names |
+| Its sections | address, size, offset: inside the segment, no overlap; type "zeros"; place of each imported pointer | names, alignment, other flags | relocations, the three reserved words |
+| `LC_MAIN` | entry | | stack size |
+| `LC_DYLD_INFO_ONLY` | offsets and sizes inside `__LINKEDIT`, one after another; the two binding tables' contents | | contents of the rebase, weak and export tables |
+| `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, `LC_CODE_SIGNATURE` | offset and size, the same way | | contents, so the signature |
+| `LC_LOAD_DYLIB` | their number | | name, versions, time |
+| `LC_UUID` | | | the identifier |
+| `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER`, `LC_BUILD_VERSION`, `LC_SOURCE_VERSION` | | | the whole command and what it points at |
+
 **Checked** on a Mac (Apple Silicon) with the elaborator of the installed kit 0.3.2, by
 [check-kit.sh](check-kit.sh) through [check_antt.py](check_antt.py): the five files as published,
 on the three libraries that `MachO.antt` imports, and every false claim of that script refused. The full run,
