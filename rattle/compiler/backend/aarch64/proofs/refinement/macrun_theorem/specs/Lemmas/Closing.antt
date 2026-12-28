@@ -1,0 +1,406 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `close` to its end, twice, on closed terms: a thread traps at an `svc`, the call is answered with 0
+-- or with `EBADF`, the thread goes on, and `neg x1, x0` takes its error from the result. The registers
+-- and the two words are written out here, and macOS's answer is the one that `MacAnswers` assumes.
+-- No program's file, no launch and no run on a Mac.
+
+use A64.State as M
+use A64.Step as Model
+from A64.Base use update
+from A64.Insn.Atomic use first
+from A64Native.Chip64 use Allows
+from A64Processor.Instruction use MayRun, seen_access
+from A64Processor.Registers use Registers, state_of
+from A64Processor.Fetch use Fetches
+from Prim use absurd, ⊥, tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use Instruction
+from Rattle.a64_assembler.types use Alu, Sub, X0, X1, Zr
+from Rattle.linux.specs.Lemmas.Clock use Clock, is_at_clock, is_kept_dup
+from Rattle.linux.specs.Lemmas.Services use Resumes, register, service_at
+from Rattle.linux.specs.Lemmas.Follows.Scene use linux_host
+from Rattle.linux.specs.Lemmas.Follows.Space use Loading
+from Rattle.linux.specs.Lemmas.Executable use first_process
+from Rattle.macrun.specs.Lemmas.Calls use MacAnswers, answer_of, answered_call, joined
+from Rattle.macrun.specs.Lemmas.Steps use ends, starts, trap_is_taken
+from Rattle.macrun.specs.Trusted use MacIoStep, MacIoSteps, MacStep
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use SystemCall, replied, requested
+from RattleFunction.Processor use Access, Image, Rights, atomic, plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleLanguage.Value use from_bits
+from RattleLanguage.Bytes use range
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use exit_group, linux_calls
+from RattleThreads.Buffers use CanAct, Permits, assigned, loads, no_patch, seen_by
+from RattleThreads.Kernel use Service, Transfer, found_in, finds_transfer, plainly, request_for, transfers
+from RattleThreads.Machine use
+    MayBeAlone, MayRetire, Process, UserStep, advancing, answered, entered, executing, in_kernel,
+    other_step, ready, with_action, with_task
+from X86.State.Regs use Gpr, Gpr-number
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, get_or, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `svc #0` at 4096 and `neg x1, x0` at 4100.
+abbrev pub byte_at : (address : ℕ) → ℕ
+byte_at address =
+    cond (eqb address 4096) 0x01
+      (cond (eqb address 4099) 0xD4
+        (cond (eqb address 4100) 0xE1
+          (cond (eqb address 4101) 0x03 (cond (eqb address 4103) 0xCB 0))))
+
+abbrev pub image : Image
+image = record {
+  bytes = λ address. some (byte_at address);
+  code = range 4096 8;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev pub loading : Loading
+loading = record {
+  image = image;
+  is_loaded = λ _. false;
+  is_writable = λ _. false;
+  stack_limit = 0;
+  stack_room = range 0 0;
+  clock = record { is_entry = λ _. false; };
+}
+
+-- `x8` has the number of `close`.
+abbrev pub values : (first_value second_value number : ℕ) → ℕ
+values first_value second_value number =
+    cond (eqb number 8) 57
+      (cond (eqb number 0) first_value (cond (eqb number 1) second_value 0))
+
+-- What a read of the error leaves in `x1`, from the result in `x0`.
+abbrev pub with_x : (pc : ℕ) → (x : ℕ → ℕ) → ((n : ℕ) → x n < 2 ^ 64) → pc < 2 ^ 64 → Registers
+with_x pc x small inside = record {
+  x = x;
+  sp = 0;
+  pc = pc;
+  nzcv = record { negative = false; zero = false; carry = false; overflow = false };
+  vec = λ _. 0;
+  tpidr = 0;
+  fpcr = 0;
+  fpsr = 0;
+  x_small = small;
+  sp_small = omega;
+  vec_small = λ _. omega;
+  tpidr_small = omega;
+  fpcr_small = omega;
+  fpsr_small = omega;
+  fpcr_default = refl;
+}
+
+-- The descriptor is 3, and `x1` holds 100, left from before.
+abbrev pub before : Registers
+before = with_x 4096 (values 3 100) (λ n. grind) omega
+
+-- `close`, as the gate reads it.
+abbrev pub closing : Transfer
+closing = record {
+  name = "close";
+  arguments = [ 3 ];
+  sent = [];
+  unshown = 0;
+  filled = [];
+  lent = none;
+  shown = plainly;
+}
+
+abbrev byte_or : Option ℕ → (other : ℕ) → ℕ
+byte_or (some byte) _ = byte
+byte_or none other = other
+
+abbrev is_byte : Option ℕ → Bool
+is_byte (some _) = true
+is_byte none = false
+
+abbrev or_nop : Option Instruction → Instruction
+or_nop (some instruction) = instruction
+or_nop none = Instruction.Nop
+
+abbrev pub negation : Instruction
+negation = Instruction.Alu Sub X1 Zr X0
+
+abbrev pub fetched : Fetches image 4100 0xCB0003E1
+fetched = record {
+  is_aligned = refl;
+  first_is_code = refl;
+  last_is_code = refl;
+  byte0 = 0xE1;
+  byte1 = 0x03;
+  byte2 = 0x00;
+  byte3 = 0xCB;
+  has0 = refl;
+  has1 = refl;
+  has2 = refl;
+  has3 = refl;
+  is_word = refl;
+}
+
+negation_decodes : Model.decode 0xCB0003E1 ≡ some negation
+unfolding first
+negation_decodes = refl
+
+-- Rights to one atomic access don't let the `neg` run.
+not_atomic : (registers : Registers) → registers.pc ≡ 4100
+    → (access : Access) (bytes : ℕ → ℕ)
+    → MayRun image (atomic access) (record { registers = registers; bytes = bytes })
+    → ⊥
+not_atomic registers at access bytes may =
+    let here : Fetches image 4100 may.word = subst (λ pc. Fetches image pc may.word) at may.fetches in
+    let same0 : here.byte0 ≡ 0xE1 = ap (λ it. byte_or it 0) (sym here.has0) in
+    let same1 : here.byte1 ≡ 0x03 = ap (λ it. byte_or it 0) (sym here.has1) in
+    let same2 : here.byte2 ≡ 0x00 = ap (λ it. byte_or it 0) (sym here.has2) in
+    let same3 : here.byte3 ≡ 0xCB = ap (λ it. byte_or it 0) (sym here.has3) in
+    let is_neg : may.word ≡ 0xCB0003E1 = grind only (here.is_word, same0, same1, same2, same3) in
+    let decoded : Model.decode 0xCB0003E1 ≡ some may.instruction =
+      sym (ap Model.decode is_neg) ∙ may.decodes in
+    let one : negation ≡ may.instruction =
+      ap (λ it. or_nop it) (sym negation_decodes ∙ decoded) in
+    subst
+      (λ instruction. Allows (atomic access) (seen_access (Model.access_of instruction
+        (state_of (record { registers = registers; bytes = bytes })))))
+      (sym one) may.allowed
+
+mod _ {chip : Host} {abi : Abi} where
+  call_at_svc : (linux_host chip abi loading).kernel.service_at before
+      ≡ some (finds_transfer λ _. some closing)
+  unfolding service_at Gpr-number
+  call_at_svc = refl
+
+  no_call_at_neg : (x : ℕ → ℕ) (small : (n : ℕ) → x n < 2 ^ 64)
+      → (linux_host chip abi loading).kernel.service_at (with_x 4100 x small omega) ≡ none
+  unfolding service_at
+  no_call_at_neg x small = refl
+
+  abbrev pub process : Process (x86 chip abi)
+  process = first_process (x86 chip abi) before byte_at (λ _. false)
+
+  -- One answer, from the descriptor to the error in `x1`. `word` is the result as `x0` has it.
+  mod _ (result : ℤ) (word error : ℕ)
+      (word_small : word < 2 ^ 64) (error_small : error < 2 ^ 64)
+      (allowed : (get_or (linux_calls "close") exit_group).allows
+          [ requested 0 (request_for closing []) ] (answer_of closing result)
+          ≡ true)
+      (fits_result : fits i64 result ≡ true)
+      (shows : from_bits i64 word ≡ result)
+      (negates : (bytes : ℕ → ℕ)
+          → Model.exec negation
+              (state_of (record {
+                registers = with_x 4100 (values word 100) (λ n. grind) omega;
+                bytes = bytes;
+              }))
+            ≡ M.stepped
+                (state_of (record {
+                  registers = with_x 4104 (update (values word 100) 1 error) (λ n. grind) omega;
+                  bytes = bytes;
+                }))) where
+    abbrev pub returned : Registers
+    returned = with_x 4100 (values word 100) (λ n. grind) omega
+
+    abbrev pub read : Registers
+    read = with_x 4104 (update (values word 100) 1 error) (λ n. grind) omega
+
+    -- Every register but `x0` is as it was before the call.
+    kept : (name : Gpr) → (name ≡ Gpr.x0 → ⊥) → register returned name ≡ register before name
+    unfolding Gpr-number
+    kept Gpr.x0 elsewhere = absurd (elsewhere refl)
+    kept Gpr.x1 _ = refl
+    kept Gpr.x2 _ = refl
+    kept Gpr.x3 _ = refl
+    kept Gpr.x4 _ = refl
+    kept Gpr.x5 _ = refl
+    kept Gpr.x6 _ = refl
+    kept Gpr.x7 _ = refl
+    kept Gpr.x8 _ = refl
+    kept Gpr.x9 _ = refl
+    kept Gpr.x10 _ = refl
+    kept Gpr.x11 _ = refl
+    kept Gpr.x12 _ = refl
+    kept Gpr.x13 _ = refl
+    kept Gpr.x14 _ = refl
+    kept Gpr.x15 _ = refl
+    kept Gpr.x16 _ = refl
+    kept Gpr.x17 _ = refl
+    kept Gpr.x18 _ = refl
+    kept Gpr.x19 _ = refl
+    kept Gpr.x20 _ = refl
+    kept Gpr.x21 _ = refl
+    kept Gpr.x22 _ = refl
+    kept Gpr.x23 _ = refl
+    kept Gpr.x24 _ = refl
+    kept Gpr.x25 _ = refl
+    kept Gpr.x26 _ = refl
+    kept Gpr.x27 _ = refl
+    kept Gpr.x28 _ = refl
+    kept Gpr.x29 _ = refl
+    kept Gpr.x30 _ = refl
+
+    resumes : (linux_host chip abi loading).kernel.Resumes before result returned
+    unfolding is_at_clock is_kept_dup Gpr-number
+    resumes = record {
+      is_next = refl;
+      has_result = shows;
+      keeps_others = λ name elsewhere _ _ _. kept name elsewhere;
+      keeps_stack = refl;
+      keeps_vectors = refl;
+    }
+
+    row_of_close : linux_calls "close" ≡ some (get_or (linux_calls "close") exit_group)
+    unfolding call_table
+    row_of_close = refl
+
+    given : MacAnswers (linux_host chip abi loading)
+        (with_task process 0 (in_kernel before (transfers closing) entered)) 0 closing result
+        process.memory
+    given = record {
+      row = get_or (linux_calls "close") exit_group;
+      is_row = row_of_close;
+      allowed = allowed;
+      fits_result = fits_result;
+      no_other_effect = refl;
+    }
+
+    -- The trap, the four turns of the call, the way back, and the `neg`.
+    pub runs : (last : Process (x86 chip abi))
+        × MacIoSteps (linux_host chip abi loading) process
+            [ advancing 0, other_step, other_step, other_step, other_step, other_step, other_step,
+              advancing 0 ]
+            last
+        × (last.tasks 0 ≡ ready read)
+        × (last.trace
+            ≡ [ requested 0 (request_for closing []), replied 0 (answer_of closing result) ])
+    runs =
+        let (answered_at, four, events, task, kept_memory, _, running) =
+          answered_call (linux_host chip abi loading)
+            {now = with_task process 0 (in_kernel before (transfers closing) entered)}
+            {id = 0} refl refl refl given in
+        let resumed = with_task answered_at 0 (ready returned) in
+        let begun : Process (x86 chip abi) =
+          record (with_task resumed 0 (executing returned [])) {
+            stable = assigned resumed.stable 0 resumed.mapped;
+          } in
+        let done = with_task (with_action begun 0 (loads no_patch)) 0 (ready read) in
+        let trap : MacIoStep (linux_host chip abi loading) process 0 (advancing 0)
+              (with_task process 0 (in_kernel before (transfers closing) entered)) =
+          trap_is_taken refl call_at_svc in
+        let back : MacIoStep (linux_host chip abi loading) answered_at 0 other_step resumed =
+          MacIoStep.plain (MacStep.runs task (UserStep.resumes resumes)) in
+        let begin : MacIoStep (linux_host chip abi loading) resumed 0 other_step begun =
+          starts refl (no_call_at_neg (values word 100) (λ n. grind)) in
+        let can : CanAct begun.memory 0 (loads no_patch) = record {
+          finds = λ _ _ found. absurd (false≢true (ap is_byte found));
+          writes_bytes = λ _ _ found. absurd (false≢true (ap is_byte found));
+          is_drained = λ locked. absurd locked;
+        } in
+        let finish : MacIoStep (linux_host chip abi loading) begun 0 (advancing 0) done =
+          (ends (loads no_patch) refl can (may (begun.stable 0))).0 in
+        (
+          done,
+          MacIoSteps.then_steps 0 refl trap
+            (joined (linux_host chip abi loading) four
+              (MacIoSteps.then_steps 0 running back
+                (MacIoSteps.then_steps 0 running begin
+                  (MacIoSteps.then_steps 0 running finish MacIoSteps.stays)))),
+          refl,
+          events)
+      where
+        may : (stable : _)
+            → MayRetire (linux_host chip abi loading) stable returned [] (loads no_patch) read
+        may stable rights bytes alone = (permits rights alone, λ _. record {
+          word = 0xCB0003E1;
+          fetches = fetched;
+          instruction = negation;
+          decodes = negation_decodes;
+          in_subset = tt;
+          steps = negates bytes;
+        })
+          where
+            permits : (allowed_rights : Rights)
+                → MayBeAlone (linux_host chip abi loading) stable returned [] allowed_rights bytes
+                → Permits allowed_rights (loads no_patch)
+            permits (plain _ _) _ =
+                (λ _ found. absurd (false≢true found), λ _ found. absurd (false≢true found))
+            permits (atomic access) it =
+                absurd (not_atomic returned refl access bytes it.may_run)
+
+-- ## The two answers
+
+negated_zero : (bytes : ℕ → ℕ)
+    → Model.exec negation
+        (state_of (record {
+          registers = with_x 4100 (values 0 100) (λ n. grind) omega;
+          bytes = bytes;
+        }))
+      ≡ M.stepped
+          (state_of (record {
+            registers = with_x 4104 (update (values 0 100) 1 0) (λ n. grind) omega;
+            bytes = bytes;
+          }))
+negated_zero _ = refl
+
+negated_error : (bytes : ℕ → ℕ)
+    → Model.exec negation
+        (state_of (record {
+          registers = with_x 4100 (values 0xFFFF_FFFF_FFFF_FFF7 100) (λ n. grind) omega;
+          bytes = bytes;
+        }))
+      ≡ M.stepped
+          (state_of (record {
+            registers =
+                with_x 4104 (update (values 0xFFFF_FFFF_FFFF_FFF7 100) 1 9) (λ n. grind) omega;
+            bytes = bytes;
+          }))
+negated_error _ = refl
+
+allows_zero : (get_or (linux_calls "close") exit_group).allows
+    [ requested 0 (request_for closing []) ] (answer_of closing (pos 0))
+    ≡ true
+unfolding call_table
+allows_zero = refl
+
+allows_bad_descriptor : (get_or (linux_calls "close") exit_group).allows
+    [ requested 0 (request_for closing []) ] (answer_of closing (negsuc 8))
+    ≡ true
+unfolding call_table
+allows_bad_descriptor = refl
+
+mod _ {chip : Host} {abi : Abi} where
+  -- `close` gives 0: `x0` is 0, and so is `x1`.
+  pub succeeds : (last : Process (x86 chip abi))
+      × MacIoSteps (linux_host chip abi loading) (process {chip = chip} {abi = abi})
+          [ advancing 0, other_step, other_step, other_step, other_step, other_step, other_step,
+            advancing 0 ]
+          last
+      × (last.tasks 0 ≡ ready (with_x 4104 (update (values 0 100) 1 0) (λ n. grind) omega))
+      × (last.trace
+          ≡ [ requested 0 (request_for closing []), replied 0 (answer_of closing (pos 0)) ])
+  succeeds = runs {chip = chip} {abi = abi} (pos 0) 0 0 omega omega allows_zero refl refl negated_zero
+
+  -- `close` gives `EBADF`: `x0` is -9 as a word, and `x1` is 9.
+  pub fails : (last : Process (x86 chip abi))
+      × MacIoSteps (linux_host chip abi loading) (process {chip = chip} {abi = abi})
+          [ advancing 0, other_step, other_step, other_step, other_step, other_step, other_step,
+            advancing 0 ]
+          last
+      × (last.tasks 0
+          ≡ ready (with_x 4104 (update (values 0xFFFF_FFFF_FFFF_FFF7 100) 1 9) (λ n. grind) omega))
+      × (last.trace
+          ≡ [ requested 0 (request_for closing []), replied 0 (answer_of closing (negsuc 8)) ])
+  fails = runs {chip = chip} {abi = abi} (negsuc 8) 0xFFFF_FFFF_FFFF_FFF7 9 omega omega allows_bad_descriptor refl refl
+      negated_error

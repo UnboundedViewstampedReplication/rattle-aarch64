@@ -200,6 +200,13 @@ The premise is `MacAnswers`: what macOS answers, translated by the gate and the 
 the model's row allows, and nothing else happens to the program's memory (`no_other_effect`). It is
 assumed, not proved.
 
+`macrun_theorem/specs/Lemmas/Closing.antt` follows one `close` on closed terms, through both
+answers: the trap, the four turns, the way back and the `neg x1, x0` that reads the error. With 0,
+`x0` and `x1` are 0. With `EBADF`, `x0` is -9 as a word and `x1` is 9, over the 100 that it held
+before. The error is the result in the thread's `x0`: macOS's `errno`, which the shim reads and
+turns into that number, is inside `MacAnswers`. The words are written out, no program's file, and
+nothing here ran on a Mac.
+
 ## Not claimed
 
 In the Mac theorem, any input or output but `write`, `read` and the calls with no
