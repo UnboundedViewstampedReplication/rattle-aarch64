@@ -179,3 +179,19 @@ The stack's top is the 4 KiB boundary next above the argument strings' end, 12 K
 Any input or output but `write` and `read`, the exit status, termination, any call off the list, a real sleep
 in a wait, and anything after a thread gets past a call off the list. A trap ends the process by a
 signal. Whether the runtime's unmaps in a threaded program have the listed shape is not checked.
+
+## Instructions and traps
+
+`specs/Lemmas/Steps.antt` relates a thread's ordinary instructions and its traps to the turns of the
+process. An instruction starts (`starts`) and ends in one turn that is the processor's step
+(`ends`, and `advancing_is_an_instruction` the other way), and neither turn adds an event. At a call,
+with none of its own stores left to land, the thread's only turn is into the one call that its
+registers decode to (`trap_is_taken`, `trap_is_the_only_turn`). The premises are those of the
+statements: what the thread is at, what `service_at` reads there, and that the instruction may retire
+(`CanAct`, `MayRetire`). `macrun_theorem/specs/Lemmas/Ordinary.antt` has one of each on closed
+terms, a `nop` and an `svc` that ends the process.
+
+The `svc` here is the `svc #0` of the linked words, with Linux's number in `x8`. The gate that stands
+there in a Mach-O, and the `svc #0x80` in it and in the shim, are not modelled: `MacLaunch` takes
+them together as that one step. What a call does after the trap is not said here either. Its turns
+are those of `KernelStep`, which `Events`, `Reports` and `mac_io_follows` speak of.
