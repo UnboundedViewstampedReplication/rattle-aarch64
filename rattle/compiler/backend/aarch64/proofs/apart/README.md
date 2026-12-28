@@ -17,7 +17,7 @@ order as part of its processor. No theorem about a file uses what is here, so ea
 | `OnlyThreadRuns` | `OneThreadProof.antt` | a program that gives no other thread an instruction has one-thread executions |
 | `strong_runs` | `Strong.antt` | any number of threads, each load an acquire and each store a release (or a swap or barrier): each execution that Arm allows is a run of the machine with the same loads and final memory. Example: `handed_runs`, two threads |
 | `not_older` | `Published.antt` | a flag stored with a release and loaded with an acquire that reads it: the loader's later load of the data is not older than the writer's earlier write, plain accesses included. `unordered_is_false`: without the acquire it fails, on `Counter.antt`'s execution |
-| `reads_the_word` | `Published.antt` | after the same flag, a load of a byte that only the earlier write stored gets its value: a block handed over by an allocator, a table filled before it was published. `unordered_is_false` is what fails without the publication order |
+| `reads_the_word` | `Published.antt` | after the same flag, a load of a byte that only the earlier write stored gets its value: a block handed over by an allocator, a table filled before it was published. `unordered_is_false` is what fails without the publication order. Example with every premise met: `passed_reads`, four events |
 | `OneThreadServed` | [`../served/specs/Served.antt`](../served/specs/Served.antt) | for one thread, the memory that the model of Linux runs on has a run with the same loads and final bytes as each execution that Arm allows. It does not speak of accesses wider than a byte, of the instructions of a file, or of the steps of the model of Linux |
 
 ## What `strong_runs` assumes
