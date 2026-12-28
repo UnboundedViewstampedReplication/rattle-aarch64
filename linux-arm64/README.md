@@ -18,7 +18,12 @@ builds the compiler of a pinned revision on an ARM64 Linux machine, without proo
 so that one failure doesn't hide another, with the hour of mixed work as a job by itself. It also runs
 the proof checks listed in [ci/proofs.txt](ci/proofs.txt) with the pinned revision's AnTT, each as a job
 of its own over an AArch64 view of the checkout ([ci/view.sh](ci/view.sh)); a new check is one line
-there. Its reports list each outcome. Not yet run on Linux.
+there. Its reports list each outcome.
+
+Two more jobs run only when they are chosen. `intel` builds the x86-64 compiler of the checkout and of a
+base commit, has both write [three programs](ci/intel-programs.sh) and compares the bytes, then runs the
+[command line's tests that need no proof](ci/intel-tests.txt). `checker` runs
+[AnTT's unit tests](checker-tests/README.md) on ARM64 Linux. Not yet run on Linux.
 
 ## Processes
 
