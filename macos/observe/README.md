@@ -184,3 +184,20 @@ Limits: this is a reading of one build of macOS, not a proof, and an `SVC` is th
 looks for, so a fault that the system serves, as on a new page, is not one. A path ends at a `brk`
 and at the report of an overrun, which ends the process. The calls that print the runtime's own
 diagnostics ask the system, as they must.
+
+## methods
+
+A `&File`, an `Arc<File>` and a `Box<File>` reach a file's services through implementations of their
+own. This check builds one program that calls 15 cases of `Read`, `Write` and `Seek` on each of the
+four kinds of file, records the program's own calls on files, and requires each case's calls to be
+within its allowance, written beside the case in [methods.py](methods.py). It uses the compiler's
+library and the Mac runtime of this checkout.
+
+All 60 cases are within their allowances. Two things differ from a plain transfer: a read with no
+room also calls `getsockopt`, and a vectored read or write of no buffers calls `fcntl` alone. 10 of
+the 13 methods of the three traits are traced. `rewind`, `stream_position` and `seek_relative` are
+unresolved on each kind. A library with an `fstat` planted in the vectored read of `&File` is
+refused, in those cases only.
+
+Limits: the services in the check's list, on an ordinary file of 8 bytes, without failures. It shows
+what ran, not what else could. Kit 0.3.2's own runtime predates the `getsockopt` call.

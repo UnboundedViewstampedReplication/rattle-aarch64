@@ -12,7 +12,7 @@ sys.path.insert(0, str(HERE))
 import common  # noqa: E402
 
 CHECKS = ("symbols", "syscalls", "overflow", "errors", "empty", "widths", "explain", "paths",
-          "barriers", "schedules", "silent")
+          "barriers", "schedules", "silent", "methods")
 
 
 def main():
