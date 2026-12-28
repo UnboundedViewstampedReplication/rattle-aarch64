@@ -409,3 +409,21 @@ Limits: arrays of one size whose addresses are passed to other functions, in one
 locals may be kept in registers or shared by other rules. The sizes are those of kit 0.3.2. x86
 was not measured.
 
+## File and socket calls against stand-ins
+
+```sh
+python3 -B macos/observe/doubles.py
+```
+
+A small program makes `openat`, `read`, `write`, `lseek`, `fstat`, `close`, `socket`, `bind`, `listen`, `accept`,
+`connect`, `sendto`, `recvfrom` and `shutdown` through the gate with the stub that the compiler writes. It is
+linked with `shim.c` and `gate.s` as `link.sh` builds them, and with a stand-in for each libSystem function.
+A stand-in records its arguments and whether the stack is aligned to 16 bytes, then overwrites x1 to x17, the
+vector registers that C may change and the flags. Each call succeeds once and fails once. The check compares
+the arguments, the result or the Linux error number, the memory written and every register that Linux keeps.
+It has to refuse a runtime that drops a call, one that goes around libSystem, one that calls another function
+and a gate that leaves a register unrestored. It passed on macOS 27.3, M2 Max, with Apple clang 21.
+
+Not covered: what the real functions do, other calls and other arguments of these, x18, threads, signals, and
+the runtime that `rattle-native` carries, which is built from the same two files with a startup of its own. It
+is a test of one build, not a proof.
