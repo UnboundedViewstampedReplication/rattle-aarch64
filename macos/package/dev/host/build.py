@@ -108,13 +108,14 @@ def emit_quick(work, image, crates):
     subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
 
 
-def build(source, output, prove, record=None, level="baseline", strict=False):
-    compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict)
+def build(source, output, prove, record=None, level="baseline", strict=False, keep_image=None):
+    compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict,
+                  keep_image=keep_image)
 
 
 def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
-                  level="baseline", strict=False):
-    for path in (output, record):
+                  level="baseline", strict=False, keep_image=None):
+    for path in (output, record, keep_image):
         if path and (path.exists() or path.is_symlink()):
             raise ValueError("choose a new output file")
     native = prove and NATIVE.is_file()
@@ -122,6 +123,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
         raise ValueError("a checked Quick or O3 build needs a kit with bin/rattle-native")
     if record and not native:
         raise ValueError("--record needs --prove and a kit with bin/rattle-native")
+    if keep_image and not native:
+        raise ValueError("--keep-image needs --prove and a kit with bin/rattle-native")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp).resolve()
         image, program = work / "image.s", work / "program"
@@ -157,6 +160,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
         if prove and projects != project_files(crates):
             raise ValueError("project proof file list changed during compilation")
         os.link(program, output)
+        if keep_image:
+            os.link(work / "image.elf", keep_image)
         if record:
             with record.open("x") as out:
                 json.dump(entry, out, indent=2, sort_keys=True)
@@ -175,6 +180,8 @@ def main(argv):
                         help="with a checked Quick or O3 build, fail if anything got less")
     parser.add_argument("--record", type=Path,
                         help="with --prove, write the linker's inputs to a new JSON file")
+    parser.add_argument("--keep-image", type=Path,
+                        help="with --prove, keep the image that the linker read in a new file")
     parser.add_argument("--run", action="store_true", help="run the result with arguments after --")
     at = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:at])
@@ -188,7 +195,8 @@ def main(argv):
     try:
         output = args.output.absolute()
         build(args.source.resolve(strict=True), output, args.prove,
-              args.record and args.record.absolute(), level, args.no_fallback)
+              args.record and args.record.absolute(), level, args.no_fallback,
+              args.keep_image and args.keep_image.absolute())
         if args.run:
             os.execv(output, [str(output), *argv[at + 1:]])
     except subprocess.CalledProcessError as error:

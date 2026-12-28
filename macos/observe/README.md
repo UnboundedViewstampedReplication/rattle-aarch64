@@ -156,6 +156,35 @@ Limits: the words of one file, no proof. `mprotect`, `madvise` and `mach_vm_copy
 Neither are the threads and mappings of [hosted](../hosted) and [mir](../mir), which have runtimes of
 their own.
 
+## writer
+
+The Mac writer makes no claim about these calls, so this check takes a linked program together with what
+the writer read for it:
+
+```sh
+python3 -B macos/observe/run.py writer --program PATH --from image.elf   # a verified build
+python3 -B macos/observe/run.py writer --program PATH --from image.s     # an ordinary or fallback build
+python3 -B macos/observe/run.py writer --kit KIT                         # hello.rt, and controls
+```
+
+It prints which of the two it read. It requires the image segment to be that file's code, relocations
+and, for an ELF image, the writer's stubs for `svc` aside; no direct branch from the segment to a stub of
+`mmap`, `munmap` or `pthread_create`; no mention of the three in the assembly; and the rule of `image`
+below for the whole program. With `--kit` a barrier left out of the runtime, with the assembly unchanged
+and accepted by the writer, a name in the assembly, a call from the image, a static pointer and another
+assembly are each refused.
+
+A verified build keeps its ELF image with `build.py ... --prove -o PATH --keep-image image.elf` of
+[the hosted driver](../package/dev/host/build.py). Measured on macOS 27.3 on a verified program that
+starts a thread: 65404 words of code compared, 7 calls (3 of `mmap`, 3 of `munmap`, 1 of
+`pthread_create`), each with its barriers; the same image linked with a runtime that lacks the barrier
+before `mmap` is refused.
+
+This is a check of each build, not a theorem about all builds. A library's text does branch to
+`_pthread_create`, so the rule is about programs. It doesn't see what `image` below doesn't see: a branch
+through a register to a computed or stored address, calls inside `libSystem` and the kernel, and code
+loaded or written after the start.
+
 ## image
 
 `barriers` looks at the calls it expects. This check reads a whole linked program and refuses every
