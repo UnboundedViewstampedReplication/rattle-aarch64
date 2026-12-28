@@ -13,5 +13,12 @@ copy that promises `result < high`, and a copy whose body returns the value wher
 the bound, are refused without leaving a program. A first run proves the whole standard library,
 which takes long and several GB.
 
+On ARM64 Linux, [linux-arm64/clamp/check.py](../../linux-arm64/clamp/check.py) does the same with
+the Linux compiler, whose verdict writes the executable:
+
+```sh
+python3 -B linux-arm64/clamp/check.py --rattle COMPILER --share SHARE [--cache DIR]
+```
+
 Limits: the proof is about the program's MIR under the ARM64 Linux model. It says nothing about
-the Mac executable. `main` prints, so its effects are not limited.
+the Mac or Linux executable. `main` prints, so its effects are not limited.
