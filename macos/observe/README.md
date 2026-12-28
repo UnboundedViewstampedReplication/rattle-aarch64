@@ -163,3 +163,24 @@ The words that the barrier schedules of
 `RuntimeWords.antt`. This check links [paths.rt](paths.rt), reads the words around each call as
 `barriers` finds them, and refuses if the file differs in anything but where a `bl` goes.
 `RATTLE_WRITE=1` writes the file. Limits: the words of one file.
+
+## silent
+
+The runtime calls some of `libSystem` as if it asked the system for nothing: `__error` when a call
+has failed, to read the error's number, `memcpy` where a contained panic's message is kept, and
+string and memory helpers where the runtime starts a program. This check compiles the
+[runtime](../../rattle/compiler/backend/aarch64/macos/shim.c) in its three forms and requires every
+name it takes from `libSystem` to be listed, as silent or not. It resolves each silent one in its
+own process and reads every instruction reachable from there, through branches, calls and the stubs
+between libraries. It refuses an `SVC`, a branch whose destination is not in the code, and two
+silent names at one address.
+
+All 9 passed: `__error` is 7 instructions with no branch out. `getpagesize` is not among them,
+because a path of it calls `sysctl`; the runtime uses it only next to calls that ask the system
+anyway. The check refuses it, and planted functions with a request, a request behind a call, a
+branch through a register and a second name.
+
+Limits: this is a reading of one build of macOS, not a proof, and an `SVC` is the only request it
+looks for, so a fault that the system serves, as on a new page, is not one. A path ends at a `brk`
+and at the report of an overrun, which ends the process. The calls that print the runtime's own
+diagnostics ask the system, as they must.
