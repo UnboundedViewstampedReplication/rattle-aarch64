@@ -11,12 +11,12 @@ import contextlib
 import io
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated
+import isolated_control
 import pinned
 
 
@@ -44,7 +44,7 @@ def check():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         repo, store, kit = work / "clone", work / "store", work / "kit"
-        subprocess.run(["git", "clone", "-q", "--shared", isolated.REPO, repo], check=True)
+        isolated_control.cloned(repo)
         store.mkdir()
         for folder in ("bin", "share/rattle/logic", "share/rattle/host"):
             (kit / folder).mkdir(parents=True)

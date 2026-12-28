@@ -91,11 +91,20 @@ class Runs:
             aside.rename(path)
 
 
+def cloned(repo):
+    """The committed checkout, its files as APFS clones of this one's, which has to be clean."""
+    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", isolated.REPO, repo], check=True)
+    for tree in isolated.TREES:
+        isolated.clone(isolated.REPO / tree, repo / tree)
+    subprocess.run(["git", "-C", repo, "reset", "-q"], check=True)
+    (repo / "arm64-evidence").mkdir()
+
+
 def check():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         repo = work / "clone"
-        subprocess.run(["git", "clone", "-q", "--shared", isolated.REPO, repo], check=True)
+        cloned(repo)
         unreadable(repo, work)
         runs = Runs(repo, work)
         runs_stages = isolated.stages

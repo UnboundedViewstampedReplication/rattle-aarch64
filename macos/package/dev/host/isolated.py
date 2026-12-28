@@ -11,6 +11,7 @@ those of the system, the installed tools, OUT and the linker. A result is kept u
 and a later run with an equal key names the run that proved it instead of proving again.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -71,6 +72,12 @@ def tracked(repo):
     return sorted(names)
 
 
+def clone(source, target):
+    """Make an APFS clone, which takes no space until it is written to. Copy where there is none."""
+    if ctypes.CDLL(None).clonefile(os.fsencode(source), os.fsencode(target), 0) != 0:
+        shutil.copy2(source, target)
+
+
 def copy(source, target):
     """Copy one input and return its digest. A link stays a link, inside the copy."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +86,7 @@ def copy(source, target):
         require(not os.path.isabs(link), f"absolute link in the inputs at {source}")
         os.symlink(link, target)
         return "link " + link
-    shutil.copy2(source, target)
+    clone(source, target)
     return sha(target)
 
 
