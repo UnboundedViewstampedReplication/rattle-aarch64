@@ -352,3 +352,33 @@ is named by its offset in its part. The running processes show the addresses tha
 prints, five pointers, not all of memory. The relocations are applied by the program's own start,
 which this check doesn't read.
 
+## futures
+
+This check compiles [the program](../../rattle/tests/language/futures/sent) of futures, closures
+and threads, in the crates `app` and `jobs`, with the baseline generator and with `-O3`, and links
+both with `rattle-native` of this checkout. In each Mac file, every code pointer that the file
+relocates in data, where the futures' and closures' tables are, has to be the start of a function.
+No direct branch or `adr`/`adrp`+`add` of a reached function may go inside another function. Every
+application function has to have the image's words. The functions of the image are counted apart:
+application, library, and the runtime, which is trusted.
+
+```sh
+python3 -B macos/observe/run.py futures --kit PREFIX
+```
+
+| | baseline | -O3 |
+|---|---|---|
+| Code pointers in data (application) | 371 (62) | 124 (63) |
+| Application functions compared, reachable | 100, 75 | 76, 76 |
+| Library functions | 468 | 128 |
+| Trusted runtime functions, 122 of them table entries | 137 | 137 |
+
+It refuses a copy whose first pointer to an application future's `poll` goes 4 bytes into it.
+
+This is a test of one program and no proof: the program has no proofs, and no theorem covers these
+files. Reachable is from `main` and from every function that data points to, which is more than
+what runs. Addresses that are computed in another way, such as from a table of offsets, aren't
+read. The runtime in the image and the Mac runtime beside it, which calls `libSystem`, are
+trusted: threads, their waits and wakes, memory and start-up. The program polls its futures in its
+own loop with a waker that does nothing, so there is no executor or event queue to trust.
+

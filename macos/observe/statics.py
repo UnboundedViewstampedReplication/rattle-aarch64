@@ -145,17 +145,22 @@ def altered(program, copy, at, value):
     return copy
 
 
+def native(prefix, folder):
+    """rattle-native of this checkout, which links an image; kit 0.3.2's takes only source."""
+    for part in ("bin/rattle-bootstrap", "lib"):
+        (folder / "writer" / part).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "writer" / part).symlink_to(prefix / part)
+    common.run("/bin/sh", common.ROOT / "macos/native/build.sh", folder / "writer")
+    return folder / "writer/bin/rattle-native"
+
+
 def check(arguments):
     prefix = common.kit(arguments.kit)
     with common.scratch() as folder:
-        # rattle-native of this checkout, which links an image; kit 0.3.2's takes only source.
-        for part in ("bin/rattle-bootstrap", "lib"):
-            (folder / "writer" / part).parent.mkdir(parents=True, exist_ok=True)
-            (folder / "writer" / part).symlink_to(prefix / part)
-        common.run("/bin/sh", common.ROOT / "macos/native/build.sh", folder / "writer")
+        linker = native(prefix, folder)
         elf, program = folder / "image.elf", folder / "statics"
         build.compile_project(prefix / "bin/rattle-bootstrap", prefix / "lib", SOURCE, folder, elf, linux=True)
-        common.run(folder / "writer/bin/rattle-native", "--image", elf, "-o", program)
+        common.run(linker, "--image", elf, "-o", program)
         image = Image(elf.read_bytes())
         want = file_check(image, program)
         slides, expected = process_check(image, program, want)
