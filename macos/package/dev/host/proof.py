@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native checks following the release's bazel/proofs.bzl dependency graph."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -100,12 +102,48 @@ def policy(folder):
     return limit, ["--sliced", *pairs("--unproved-module", omitted)]
 
 
+def worker_limit(text):
+    if not re.fullmatch(r"[1-9][0-9]?", text):
+        raise ValueError(f"RATTLE_PROOF_JOBS must be a number from 1 to 99, not {text!r}")
+    return int(text)
+
+
+def schedule(units, jobs, check):
+    """Check each crate once all crates below it have passed, at most `jobs` at a time.
+
+    With one job the order is that of the list. After a failure no other crate starts: those that
+    run are waited for, and the first failure is raised."""
+    waiting, passed, running, failure = list(units), set(), {}, None
+    with ThreadPoolExecutor(jobs) as pool:
+        while True:
+            for unit in list(waiting):
+                name, deps = unit[0], unit[2]
+                if failure is None and len(running) < jobs and passed.issuperset(deps):
+                    waiting.remove(unit)
+                    running[pool.submit(check, *unit)] = name
+            if not running:
+                break
+            for done in wait(running, return_when=FIRST_COMPLETED).done:
+                name = running.pop(done)
+                if done.exception() is None:
+                    passed.add(name)
+                else:
+                    failure = failure or done.exception()
+    if failure is not None:
+        raise failure
+    if waiting:
+        raise ValueError(f"{waiting[0][0]}: a crate below it is not in the list")
+
+
 def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None,
-           executable=None, library=False):
+           executable=None, library=False, jobs=None):
     # A library has no program: each of its crates is checked, and no verdict makes a MIR.
     # Without a cache directory every step runs. The verdict is never cached.
     # With `executable`, a second run of the same verdict writes the compiler's
     # own AArch64 program there, with its baseline generator.
+    # `jobs` crates that need nothing of each other are checked at once,
+    # RATTLE_PROOF_JOBS of them if it is not given, and one by default.
+    jobs = jobs or worker_limit(os.environ.get("RATTLE_PROOF_JOBS", "1"))
     def command(action, name, output, *args):
         cmd = [compiler, action, "--crate-name", name, "--threads", "5",
                "--output", output, "--library-crates", ",".join(n for n, _, _ in crates if n in cross.LIBRARY)]
@@ -138,6 +176,7 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
     options.extend(["--checked-logic", "checked"])
     trees = {}
     linked = []
+    units = []
     for name, source, deps in crates:
         standard = name in cross.LIBRARY and not fixture
         shared = library or name != main
@@ -179,11 +218,16 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
             steps.append(command("typing", name, name + ".typing", name + ".theorem", *options,
                                  *pairs("--contracts", contracts),
                                  *(["--sliced"] if standard else [])))
+        units.append((name, source, deps, shared, steps, record))
+        linked.append(name + (".typing" if shared and not standard else ".theorem"))
+
+    def check(name, source, deps, shared, steps, record):
         if shared and cache is not None:
             cache.dependency(name, source, deps, steps, record, run)
         else:
             run(steps)
-        linked.append(name + (".typing" if shared and not standard else ".theorem"))
+
+    schedule(units, jobs, check)
     if library:
         if cache is not None:
             cache.publish()

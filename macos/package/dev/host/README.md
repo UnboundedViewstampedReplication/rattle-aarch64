@@ -74,6 +74,34 @@ Darwin runtime, linker or executable.
 
 Library proofs can take many minutes and several GB. No verdict is downloaded.
 
+## Crates proved side by side
+
+The driver proves one crate at a time. `RATTLE_PROOF_JOBS=3` lets it prove
+up to three at once, each only after every crate below it has passed. The
+checker gets 5 threads for each. A crate's steps run in their usual order,
+and the program's theorem and verdict come last. After a failure no other
+crate starts, there is no verdict, no program is written and no record is
+kept.
+
+Memory adds up. The largest command seen for one crate took 9.2 GiB (`core`)
+and 5.1 GiB (`std`), so allow that much for each job. Every other crate is
+above `core`, which is therefore proved alone.
+
+With the whole standard library, 3 jobs gave the same MIR as 1, in 998 s
+against 1,840 s. The load of the machine differed between the two runs, so
+this is no measure of the speed gained.
+
+```sh
+python3 -B macos/package/dev/host/jobs_control.py "$PREFIX"
+```
+
+The test proves a library, its caller and an unrelated sibling with 1 job and
+with 4. Both have to run the same commands and give the same MIR, and with 4
+two crates have to run at once. It then gives the library a false
+postcondition and requires, with 1 job and with 4, that its caller never
+starts and that no verdict runs and no record is kept. It is a test, not a
+proof.
+
 ## Reuse of crate proofs
 
 The driver keeps the checked interfaces, contracts and theorems of each
