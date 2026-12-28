@@ -97,3 +97,23 @@ are each refused by the loader.
 
 Limits: the paths are given to the C compiler, since the program is linked by it. A set-user-ID
 program ignores `$ORIGIN` in some cases, which isn't tested.
+
+## A static Linux program built on a Mac
+
+```sh
+python3 -B linux-arm64/static-cross/build.py --kit KIT app.rt -o app
+python3 -B linux-arm64/static-cross/check.py --kit KIT --container NAME
+```
+
+`KIT` is the installed Mac package's folder. [build.py](static-cross/build.py) has its
+`rattle-host` compile the library it ships and `app.rt` to a static ARM64 Linux executable, with no
+Linux toolchain and no container. [check.py](static-cross/check.py) builds a hello and a program
+with eight threads and a lock at the baseline, dev and `-O3 --no-fallback` levels. Each file is a
+position-independent AArch64 executable with no interpreter, one segment each of R, R+X and R+W, and
+a stack that isn't executable, and each runs in a running ARM64 Linux container with the expected
+output. A copy whose code segment is also writable is refused. Measured on macOS 27.3 with the
+compiler of kit 0.3.2 and Linux 7.0.14 with 4,096-byte pages. It leaves a folder in the container's
+`/tmp` and names it.
+
+Limits: programs without C or Rust functions. No proof is checked, and no theorem covers the
+executable.
