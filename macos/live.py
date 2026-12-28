@@ -25,7 +25,7 @@ Use --editor NAME to stage a proposal instead of activating a build.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -92,6 +92,13 @@ def confined(database):
         return db.execute("SELECT 1 FROM policy WHERE name='confine'").fetchone() is not None
 
 
+@contextmanager
+def closing_transaction(database):
+    with closing(sqlite3.connect(str(database), timeout=30)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
 def identifier(name):
     if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
         raise ValueError("use a short alphanumeric session or editor name")
@@ -153,6 +160,12 @@ def operate(args, code=None, digest=None):
                                 (session, stamp, encode(item)))
             return dict(item, sequence=cursor.lastrowid, timestamp_ns=stamp)
 
+        def journal(version, action, after):
+            """Let an embedding host record what ran, inside the same transaction."""
+            hook = getattr(args, "journal", None)
+            if hook:
+                hook(db, version, action, state, after)
+
         def program(version):
             return db.execute("SELECT program FROM versions WHERE session=? AND id=?",
                               (session, version)).fetchone()[0]
@@ -189,6 +202,8 @@ def operate(args, code=None, digest=None):
                            (session, editor, ticket, current, state, code, migrated, digest))
                 return record("staged", ticket=ticket, editor=editor, candidate=digest)
             version = activate(db, session, code, migrated, digest)
+            if current:
+                journal(version, "migrate", migrated)
             return record("activated", previous=current, version=version, source=digest)
         if args.mode in ("trial", "approve", "reject"):
             row = db.execute("SELECT editor,base,old,program,state,digest FROM proposals "
@@ -204,6 +219,7 @@ def operate(args, code=None, digest=None):
                 raise ValueError("the active version or state changed, stage again")
             if args.mode == "approve":
                 version = activate(db, session, candidate, migrated, digest)
+                journal(version, "migrate", migrated)
                 db.execute("DELETE FROM proposals WHERE ticket=?", (args.ticket,))
                 return record("approved", previous=current, version=version, source=digest, **detail)
             if not current:
@@ -236,11 +252,13 @@ def operate(args, code=None, digest=None):
             # An unsuccessful reverse migration also rolls back the deletion.
             migrated = transition(program(previous), state, ["migrate"], args.timeout, confine)
             db.execute("UPDATE versions SET state=? WHERE id=?", (migrated, previous))
+            journal(previous, "migrate", migrated)
             return record("undone", previous=current, version=previous, source=digest)
         if args.mode != "send" or args.action == "migrate":
             raise ValueError("expected an application action")
-        state = transition(program(current), state, [args.action, *args.words], args.timeout, confine)
-        db.execute("UPDATE versions SET state=? WHERE id=?", (state, current))
+        after = transition(program(current), state, [args.action, *args.words], args.timeout, confine)
+        db.execute("UPDATE versions SET state=? WHERE id=?", (after, current))
+        journal(current, args.action, after)
         return record("applied")
 
 

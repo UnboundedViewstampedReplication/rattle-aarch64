@@ -56,6 +56,7 @@ class Keyed:
     def __init__(self, database, timeout=5, effects=False, confine=False):
         self.database, self.timeout, self.effects = Path(database), timeout, effects
         self.keys, self.guard, self.sending = {}, threading.Lock(), threading.Lock()
+        self.fault = lambda stage: None  # for tests that interrupt or slow it
         self.database.touch(mode=0o600, exist_ok=True)
         self.confine = live.confined(self.database) or confine
         if confine:
@@ -98,6 +99,8 @@ class Keyed:
         with self.transaction() as db:
             version = db.execute("INSERT INTO versions(program) VALUES (?)", (code,)).lastrowid
             db.execute("INSERT INTO active(version) VALUES (?)", (version,))
+            self.fault("switching")
+        self.fault("switched")
         return version
 
     def rollback(self):
@@ -106,6 +109,8 @@ class Keyed:
             if len(rows) < 2:
                 raise ValueError("no older version")
             db.execute("DELETE FROM active WHERE position=?", (rows[0][0],))
+            self.fault("switching")
+        self.fault("switched")
         return rows[1][1]
 
     def stored(self, key):
@@ -125,6 +130,7 @@ class Keyed:
                 state = live.transition(program, state, ["migrate"], self.timeout, self.confine)
             state = live.transition(program, state, [action, *words], self.timeout, self.confine)
             state, effects = self.split(state)
+            self.fault("ran")
             with self.transaction() as db:
                 # Another process that wrote this key meanwhile must not be overwritten.
                 found = db.execute("SELECT sequence FROM keys WHERE key=?", (key,)).fetchone()
@@ -134,6 +140,8 @@ class Keyed:
                            (key, version, state, sequence + 1))
                 db.executemany("INSERT INTO effects(key,version,payload,status) VALUES (?,?,?,'pending')",
                                [(key, version, payload) for payload in effects])
+                self.fault("committing")
+            self.fault("committed")
             return version, state
 
     def split(self, output):

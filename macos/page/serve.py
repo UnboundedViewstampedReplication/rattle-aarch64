@@ -41,6 +41,7 @@ class App:
         self.source, self.database, self.timeout = Path(source).resolve(), Path(database), timeout
         self.tick, self.paused, self.lock = tick, False, threading.Lock()
         self.confine = confine
+        self.database_rows("SELECT 1")
         self.editors = Editors(self)
         self.trial = Composer(self)
         self.viewers = {}  # session -> [fields disclosed to it, last heard from]
@@ -50,7 +51,7 @@ class App:
         values = dict(db=self.database, session="main", editor=None, mode=mode,
                       timeout=self.timeout, show_state=False, source=self.source, llvm=False,
                       native=self.native, image=None, compiler=None, library=None, cache=None,
-                      build_timeout=600, confine=self.confine)
+                      build_timeout=600, confine=self.confine, journal=self.journal)
         values.update(extra)
         return argparse.Namespace(**values)
 
@@ -73,11 +74,7 @@ class App:
     def commit(self, args, binary, digest):
         """Activate a build between two actions, never in the middle of one."""
         with self.lock:
-            before = self.current()
-            result = live.install(args, binary, digest)
-            if before is not None:
-                self.journal("migrate", before)
-        return result
+            return live.install(args, binary, digest)
 
     def viewer(self, session):
         """The fields disclosed to a live session. Ends the sessions that fell silent."""
@@ -114,13 +111,12 @@ class App:
             return None
         return rows[0] if rows else None
 
-    def journal(self, action, before):
+    def journal(self, db, version, action, before, after):
         """What ran, on which state, giving which state. Enough to run it again."""
-        version, after, program = self.current()
-        self.database_rows("INSERT OR IGNORE INTO programs VALUES (?,?)", (version, program))
-        self.database_rows("INSERT INTO journal(version,action,before,after) VALUES (?,?,?,?)",
-                           (version, action, before[1], after))
-        self.database_rows("DELETE FROM journal WHERE id <= (SELECT max(id) FROM journal) - ?", (JOURNAL,))
+        db.execute("INSERT OR IGNORE INTO programs SELECT id,program FROM versions WHERE id=?", (version,))
+        db.execute("INSERT INTO journal(version,action,before,after) VALUES (?,?,?,?)",
+                   (version, action, before, after))
+        db.execute("DELETE FROM journal WHERE id <= (SELECT max(id) FROM journal) - ?", (JOURNAL,))
 
     def replay(self, programs=None):
         """Run the journal again. Return the number of steps, or raise at the first difference."""
@@ -151,13 +147,19 @@ class App:
                 for p in sorted(root.rglob("*"))
                 if p.suffix in (".rt", ".rs", ".crates", ".antt") and p.is_file()}
 
+    def writing(self):
+        """A transaction on the page's own tables."""
+        return live.closing_transaction(self.database)
+
     def database_rows(self, query, values=()):
+        self.database.touch(mode=0o600, exist_ok=True)
         with live.closing(live.sqlite3.connect(str(self.database), timeout=30)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS sources "
                        "(digest TEXT, path TEXT, text TEXT, PRIMARY KEY(digest,path))")
             db.execute("CREATE TABLE IF NOT EXISTS programs (version INTEGER PRIMARY KEY, program BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "version INTEGER, action TEXT, before TEXT, after TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS keeping (path TEXT, before TEXT, text TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS bases "
                        "(editor TEXT, path TEXT, text TEXT, PRIMARY KEY(editor,path))")
             return db.execute(query, values).fetchall()
@@ -202,9 +204,7 @@ class App:
         if not isinstance(name, str) or not name.isidentifier() or name in ("view", "migrate"):
             raise ValueError("not an application action")
         with self.lock:
-            before = self.current()
             live.operate(self.arguments("send", action=name, words=[]))
-            self.journal(name, before)
 
 
 class Server(ThreadingHTTPServer):

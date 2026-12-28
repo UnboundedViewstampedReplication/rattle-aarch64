@@ -26,6 +26,8 @@ class Editors:
             raise ValueError("editors' copies have to lie outside the project")
         self.tokens, self.building = {}, {}
         self.built = {}  # the sources of each editor's last successful build
+        self.fault = lambda stage: None  # for tests that interrupt
+        self.finish_keep()
 
     def base(self, name):
         """What the owner's files held when the editor last got or gave them. Kept from the editor."""
@@ -115,9 +117,7 @@ class Editors:
             with self.app.lock:
                 if base != self.app.current_version():
                     raise ValueError("another version came in since this was built, build again")
-                before = self.app.current()
                 live.install(self.app.arguments("load"), binary, digest)
-                self.app.journal("migrate", before)
         self.reject(ticket)
 
     def reject(self, ticket):
@@ -125,9 +125,7 @@ class Editors:
 
     def undo(self):
         with self.app.lock:
-            before = self.app.current()
             live.operate(self.app.arguments("undo"))
-            self.app.journal("migrate", before)
 
     def keep(self, name):
         """Merge an editor's changes into the owner's files, all of them or none."""
@@ -152,11 +150,32 @@ class Editors:
             target = root / path
             if (target.read_text(encoding="utf-8") if target.is_file() else None) != mine:
                 raise ValueError(f"{path} was saved while merging, nothing written")
-        for path, (_, text) in changes.items():
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            (root / path).write_text(text, encoding="utf-8")
+        # Written down first, so that an interrupted write is finished at the next start.
+        with self.app.writing() as db:
+            db.executemany("INSERT INTO keeping VALUES (?,?,?)",
+                           [(path, mine, text) for path, (mine, text) in changes.items()])
+        self.finish_keep()
         self.rebase(name, theirs)
         return sorted(changes)
+
+    def finish_keep(self):
+        """Write the files of a keep that was decided. A file saved since is left alone."""
+        root, saved = self.app.source.parent, []
+        for path, mine, text in self.app.database_rows("SELECT path,before,text FROM keeping"):
+            target = root / path
+            now = target.read_text(encoding="utf-8") if target.is_file() else None
+            if now == mine:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                part = target.with_name(f".{target.name}.keeping")
+                part.write_text(text, encoding="utf-8")
+                self.fault("keep-written")
+                part.replace(target)
+                self.fault("keep-renamed")
+            elif now != text:
+                saved.append(path)
+            self.app.database_rows("DELETE FROM keeping WHERE path=?", (path,))
+        if saved:
+            self.app.problem = f"not written, you saved since: {', '.join(saved)}"
 
 
 def merge(mine, base, theirs, path):
