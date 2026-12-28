@@ -165,3 +165,21 @@ compiler of kit 0.3.2 and Linux 7.0.14 with 4,096-byte pages. It leaves a folder
 
 Limits: programs without C or Rust functions. No proof is checked, and no theorem covers the
 executable.
+
+## What a driver session does again after an edit
+
+```sh
+python3 -B linux-arm64/session.py
+```
+
+The session is that of the compiler's driver, one per crate, which the Mac kit has no program to hold.
+Upstream's `compiler/driver/tests/reruns` moves three crates from one version to an edited one in the same
+sessions and prints the functions that it checked and compiled again. The script runs it on the ten edits of
+`tests/programs/separate/edits.sh`, holds the lists against [session-expected.json](session-expected.json) and
+requires the session's objects to equal those of a fresh process on the edited sources.
+
+A changed body is checked and compiled again alone. A new private field reaches the crates above: after one in
+`Tally` it compiles `b::baseline` again, and after one in `Pair` three functions of `c`. A changed proof or
+comment does nothing again. A changed inline body of `a::max` compiles `a::max` alone, and the objects still
+equal a fresh build's. A list that leaves out `b::baseline` is flagged. Linux ARM64 with Bazel, in the
+container described above. It is a test of these edits, not a proof.
