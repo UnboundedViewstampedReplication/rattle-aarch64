@@ -382,3 +382,30 @@ read. The runtime in the image and the Mac runtime beside it, which calls `libSy
 trusted: threads, their waits and wakes, memory and start-up. The program polls its futures in its
 own loop with a waker that does nothing, so there is no executor or event queue to trust.
 
+## frames
+
+Whether two locals get the same place in a frame. [frames.rt](frames.rt) has three arrays of 512
+bytes in one function. The compiler has no switch for reuse, so the program with all three alive
+to the end is the frame without it. The check reads each frame's size from the function's own
+words in the Mac file and runs the program, which compares the sums through every array.
+
+```sh
+python3 -B macos/observe/run.py frames --kit PREFIX
+```
+
+| Bytes of frame, the three arrays being 1536 | baseline | Quick | O3 |
+|---|---|---|---|
+| One after another, each in a block | 768 | 528 | 544 |
+| All alive to the end | 1792 | 1536 | 1552 |
+| One after another, without blocks | 1792 | 1552 | 1568 |
+| The first kept by its address, the others in blocks | 1280 | 1040 | 1056 |
+
+All three generators share a place between arrays whose blocks don't overlap, and keep apart
+those that do, an array whose address is still held among them. None shares on the last use
+alone: without blocks the frame is as large as with all three alive. The check flags an expected
+size that is off by 16.
+
+Limits: arrays of one size whose addresses are passed to other functions, in one program. Smaller
+locals may be kept in registers or shared by other rules. The sizes are those of kit 0.3.2. x86
+was not measured.
+
