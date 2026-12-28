@@ -18,6 +18,7 @@ from pathlib import Path
 import platform
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -26,6 +27,10 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "bootstrap"), str(HERE.parent)]
 import cross
+
+sys.path.append(str(HERE.parent / "package/dev/host"))
+import proof
+from proof_cache import directory
 
 RUNTIME = HERE.parents[1] / "rattle/compiler/backend/aarch64/macos"
 SCALARS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
@@ -200,8 +205,22 @@ def shared(archive, flags, names, output):
                     *(f"-Wl,-exported_symbol,_{name}" for name in names), "-o", output], check=True)
 
 
+def check(manifest, prefix, work):
+    """Check the contracts, theorems and typing of the manifest's crates with an installed kit."""
+    share = prefix / "share/rattle"
+    units = cross.project(manifest)
+    need = {d for _, _, deps in units for d in deps}
+    for one in reversed(cross.LIBRARY):
+        if one in need:
+            need.update(cross.LIBRARY[one])
+    crates = [(n, share / "library" / n / "src/lib.rt", deps)
+              for n, deps in cross.LIBRARY.items() if n in need]
+    crates += [(n, manifest.parent / root, deps) for n, root, deps in units]
+    proof.verify(prefix / "bin/rattle-host", share, crates, work, cache=directory(), library=True)
+
+
 def library(manifest, compile_command, assembly, name, output, dylib=False, contain=False,
-            explicit_start=False):
+            explicit_start=False, checker=None):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("the library's name takes lower case letters, digits and _")
     if output.exists():
@@ -212,6 +231,12 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
+        if checker is not None:
+            # What is checked is what is compiled, whatever is edited meanwhile.
+            shutil.copytree(manifest.parent, work / "sources")
+            manifest = work / "sources" / manifest.name
+            (work / "check").mkdir()
+            check(manifest, checker, work / "check")
         if assembly is None:
             assembly = work / "image.s"
             subprocess.run([*compile_command, manifest, "-o", assembly], check=True)
@@ -304,9 +329,12 @@ def main():
                         help="let a panic fail the call and retire the library, and not end the host")
     parser.add_argument("--explicit-start", action="store_true",
                         help="start the library when the host asks, and not as it loads")
+    parser.add_argument("--check-with", type=Path, metavar="PREFIX",
+                        help="an installed kit, which checks the crates' proofs before they are compiled")
     args = parser.parse_args()
+    checker = args.check_with and args.check_with.resolve()
     run(parser, args, lambda *made: library(*made, dylib=args.dylib, contain=args.contain,
-                                            explicit_start=args.explicit_start))
+                                            explicit_start=args.explicit_start, checker=checker))
 
 
 if __name__ == "__main__":

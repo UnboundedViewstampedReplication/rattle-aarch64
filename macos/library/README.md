@@ -54,6 +54,8 @@ What this costs and doesn't do:
 
 Any thread may call, also at the same time and on a small stack: the library's code runs on a borrowed stack of the default size of a Rattle thread. A thread's locals are dropped as it ends. What the library allocates comes from its own heap, so the host hands it back through an export. [`threads/`](threads) is a Rust host that does all of this, and `test_threads.py` runs it.
 
+`--check-with PREFIX` has an installed kit check the contracts, theorems and typing of the crates first, on the same copy of the sources that is compiled. A proof that fails fails the build and prints its goal. It says nothing about the code that the compiler then makes of them. `cargo/` does this when `RATTLE_CHECK` names the kit, and `test_proofs.py KIT --image=MY_IMAGE` checks a false contract's way through Cargo.
+
 Limits:
 
 - A host has room for one static library: its parts are at fixed distances, which `link-flags` states. The parts of a dynamic one are at such distances within it.

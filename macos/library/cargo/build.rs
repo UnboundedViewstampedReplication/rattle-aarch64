@@ -3,6 +3,8 @@
 //!
 //! `RATTLE_LIBRARY` is the folder `macos/library` of Rattle. `RATTLE_COMPILE` says which compiler to
 //! run, as one of `build.py`'s options: `--image=MY_IMAGE`, `--compiler=PATH` or `--compile-with=CMD`.
+//! With `RATTLE_CHECK`, the installed kit of that folder checks the proofs first. A proof that fails
+//! fails the build, with its goal in what Cargo prints.
 
 use std::{env, fs, path::PathBuf, process::Command};
 
@@ -11,6 +13,7 @@ fn main() {
     let compile = env::var("RATTLE_COMPILE").expect("set RATTLE_COMPILE");
     println!("cargo::rerun-if-env-changed=RATTLE_LIBRARY");
     println!("cargo::rerun-if-env-changed=RATTLE_COMPILE");
+    println!("cargo::rerun-if-env-changed=RATTLE_CHECK");
     println!("cargo::rerun-if-changed=rattle");
     println!("cargo::rerun-if-changed={}", library.join("build.py").display());
 
@@ -19,10 +22,12 @@ fn main() {
     if output.exists() {
         fs::remove_dir_all(&output).unwrap();
     }
+    let check = env::var("RATTLE_CHECK").ok().map(|kit| format!("--check-with={kit}"));
     let status = Command::new("python3")
         .arg("-B")
         .arg(library.join("build.py"))
         .arg(compile)
+        .args(check)
         .args(["rattle/app.crates", "--name", "host_rattle", "-o"])
         .arg(&output)
         .status()
