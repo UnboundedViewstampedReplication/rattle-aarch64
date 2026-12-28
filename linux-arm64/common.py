@@ -35,7 +35,8 @@ class Kit:
         parser = argparse.ArgumentParser(description=description)
         parser.add_argument("--rattle", required=True, help="the compiler, which writes ARM64 Linux code")
         parser.add_argument("--library", help="folder of the built library crates "
-                            "(default: built/ or ../bazel-bin/library beside the compiler)")
+                            "(default: built/ or ../bazel-bin/library beside the compiler; "
+                            "`source` builds what a check needs of them)")
         parser.add_argument("--cc", default="gcc")
         parser.add_argument("--keep", help="keep the built files in this new folder")
         if cross:
@@ -66,6 +67,8 @@ class Kit:
             self.remote = str(self.work)
             self.remote = self.inside("mktemp", "-d").strip()
             atexit.register(lambda: print(f"left in the container: {self.remote}"))
+            self.built = self.library_from_source()
+        elif args.library == "source":
             self.built = self.library_from_source()
         else:
             found = [Path(args.library)] if args.library else [here / "built", here.parent / "bazel-bin/library"]
