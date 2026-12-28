@@ -75,7 +75,7 @@ for being different.
 - **Small programs only.** The checker runs the program for at most 4,096
   steps, and refuses statics, generic code, vectors, atomics and system
   calls. The example needs no memory. [DR07](../cases/README.md) has
-  certificates for arithmetic, comparisons and variables. `IsBound` itself
+  certificates for arithmetic, comparisons, variables and loops. `IsBound` itself
   doesn't have this limit.
 - **The contract of the entry function only.** The certificate says nothing
   of the contracts of other functions. A clause compares numbers made of `result`,

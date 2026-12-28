@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# check.sh OUT: checks the six certificates of the committed checkout, makes their images again, and shows that false
+# check.sh OUT: checks the ten certificates of the committed checkout, makes their images again, and shows that false
 # postconditions and other images are refused. It starts no ARM64 program. OUT is a fresh folder, or the one that
 # ../contract/check.sh filled for the same commit, whose tree and cache save most of the time.
 set -euo pipefail

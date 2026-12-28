@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# run.sh OUT [COUNT]: on ARM64 Linux, writes the six images from the words in the proofs, runs each COUNT times, and compares
+# run.sh OUT [COUNT]: on ARM64 Linux, writes the ten images from the words in the proofs, runs each COUNT times, and compares
 # the exit bytes with those in cases.txt, which the certificates prove. OUT is a fresh folder. It needs no antt.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

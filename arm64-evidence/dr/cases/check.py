@@ -99,6 +99,15 @@ def controls():
            None, of("comparison"))
     yield ("local, a product that overflows, all made again", {"returns_byte", "is_byte", "meets_contract"},
            [("x * 4u8", "x * 40u8")], "main", IMAGE, {}, None, of("local"))
+    stops = {"returns_byte", "is_byte", "meets_contract"}
+    yield ("gcd_252_105, a loop that divides by zero, all made again", stops, [("while b != 0", "while a != 0")], "main", IMAGE,
+           {}, None, of("gcd_252_105"))
+    yield ("sum_to_10, one round more, all made again", {"meets_contract"}, [("i < n", "i <= n")], "main", IMAGE, {}, None,
+           of("sum_to_10"))
+    yield ("sum_to_10, a sum that overflows in the loop, all made again", stops, [("triangle(10)", "triangle(23)")], "main",
+           IMAGE, {}, None, of("sum_to_10"))
+    yield ("sum_to_7, a loop that never ends, all made again", stops, [("i = i + 1", "i = i + 0")], "main", IMAGE, {}, None,
+           of("sum_to_7"))
 
 
 if __name__ == "__main__":

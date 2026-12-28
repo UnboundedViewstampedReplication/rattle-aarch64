@@ -29,7 +29,7 @@ done
 echo '== The data'
 # What the certificate is about is this source and this image, and both come out the same when they are made again.
 python3 -I "$evidence/loop/literal.py" write contract/src/Pieces.antt "$tree/answer"
-echo "3aaaf6380b199e7ac61176825de2882015b864904d50bd942bfa48dd4867f85f  $tree/answer" | sha256sum --check --strict --quiet
+echo "dc6d5ae63f5515097ea8588265fd7def4b9af74b7c66830096c259b06ad805f2  $tree/answer" | sha256sum --check --strict --quiet
 cp -r contract again
 bash "$evidence/dr/contract/make.sh" "$tree" again "$evidence/dr/contract/answer/answer.rt" main "$out/again" >"$out/again.log" 2>&1 ||
     { cat "$out/again.log"; exit 1; }
