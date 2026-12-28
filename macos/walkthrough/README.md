@@ -42,6 +42,12 @@ three functions switching at input 42.
 
 ## Reproduce the media
 
+Run `python3 -B cards.py` here with Playwright and its Chromium browser to
+render 1200 by 630 link previews from the meetup, scorekeeper and proof pages.
+The images go in `../web`. To regenerate the smaller homepage WebPs, use
+`cwebp -q 90 -m 6 -resize 480 480 rattle.webp -o rattle-480.webp` in
+`../web`, then repeat with 800 in place of 480.
+
 For the [foldable A4 question](https://parasxos.github.io/rattle-arm64/which-seven.pdf),
 use Python 3 with Playwright, its Chromium browser and ReportLab.
 Run `python3 -B handout.py` from this folder to render [the print layout](handout.html)

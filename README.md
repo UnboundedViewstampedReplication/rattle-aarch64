@@ -3,7 +3,9 @@
 
 **Rattle ARM64** is an independent port of [Rattle](UPSTREAM.md), a Rust-like systems language with contracts and proofs.
 
-**[Try Bit Loom in your browser](https://parasxos.github.io/rattle-arm64/#demo)** · [Watch the 52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Meetup kit](https://parasxos.github.io/rattle-arm64/meetup.html) · [Contribute](CONTRIBUTING.md)
+**[Try Bit Loom in your browser](https://parasxos.github.io/rattle-arm64/#demo)**
+
+[52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Meetup kit](https://parasxos.github.io/rattle-arm64/meetup.html) · [Contribute](CONTRIBUTING.md)
 
 <a href="https://parasxos.github.io/rattle-arm64/#demo">
   <picture>
