@@ -22,6 +22,10 @@ from cache import Cache, location
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import cross
+try:
+    from host import table as host_table
+except ImportError:  # a package of the build script alone has no table of the Mac's calls
+    host_table = None
 
 LIBS = "core,os,access,heap,global,alloc,std"
 KINDS = ("interface", "codegen-interface", "object")
@@ -171,7 +175,7 @@ def describe(writer, files):
 
 
 def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None,
-          jobs=1):
+          jobs=1, any_call=False):
     linux = on_linux()
     if not linux:
         require_mac()
@@ -181,6 +185,11 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         raise ValueError(f"choose a new output file, found {output}")
     if source.suffix not in (".rt", ".crates"):
         raise ValueError("expected a .rt or .crates source")
+    if host_table and not (linux or any_call):
+        refused = host_table.refused(source)
+        if refused:
+            raise ValueError("no Mac file, by macos/host/table.tsv:\n" + "\n".join(refused)
+                             + "\n--any-call builds it as it is; such a call ends the program")
     directory = location(cache_dir, source, prefix) if cache_dir else None
     with tempfile.TemporaryDirectory(dir=directory or output.parent) as tmp:
         work = Path(tmp).resolve()
@@ -250,6 +259,8 @@ def main():
     parser.add_argument("--record", type=Path, help="write the writer and its inputs to a new JSON file")
     parser.add_argument("--jobs", type=int, default=1,
                         help="compile this many independent crates at once (default 1)")
+    parser.add_argument("--any-call", action="store_true",
+                        help="build a program that names a call outside macos/host/table.tsv")
     parser.add_argument("--run", action="store_true", help="execute a trusted program after linking")
     args = parser.parse_args()
     if args.run and args.emit_asm:
@@ -261,7 +272,8 @@ def main():
         if args.cache and args.source.is_symlink():
             raise ValueError("expected a regular project file")
         build(args.prefix.resolve(strict=True), args.source.resolve(strict=True),
-              output, args.emit_asm, args.cache, args.apple_link, args.record and args.record.absolute(), args.jobs)
+              output, args.emit_asm, args.cache, args.apple_link, args.record and args.record.absolute(), args.jobs,
+              args.any_call)
         if args.run:
             return subprocess.run([output]).returncode
     except subprocess.CalledProcessError as error:
