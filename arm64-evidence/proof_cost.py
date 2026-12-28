@@ -8,7 +8,8 @@
 
 `run` gives the commands of the Mac package's proof driver (macos/package/dev/host/proof.py), one
 at a time, on macOS or Linux. SHARE is the installed `share/rattle` folder, with `library`, `logic`
-and `host`. NEW_DIR gets `report.json`, the compiler's output and everything the commands write.
+and `host`. NEW_DIR gets `report.json` and the compiler's output. Everything the commands write is
+in its `work` folder, which is removed when the run ends, unless `--keep-work` is given.
 `compare` prints two reports side by side, and refuses if their inputs differ.
 """
 import argparse
@@ -17,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import threading
@@ -175,9 +177,12 @@ def run(args):
             report.update(passed=False, failed=f"{error.cmd[1]} {error.cmd[3]}")
         finally:
             meter.stop()
+            unchanged = files == input_files(share, source)
+            if not args.keep_work:
+                shutil.rmtree(work)
     report.update(seconds=round(time.monotonic() - started, 1),
                   load_after=round(os.getloadavg()[0], 1),
-                  inputs_unchanged=files == input_files(share, source),
+                  inputs_unchanged=unchanged,
                   stages=by_stage(meter.commands), commands=meter.commands)
     (out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
     return 0 if report["passed"] and report["inputs_unchanged"] else 1
@@ -230,6 +235,7 @@ def main():
     measure.add_argument("--out", type=Path, required=True)
     measure.add_argument("--cache", type=Path, help="keep and reuse crate proofs here")
     measure.add_argument("--source", default="unstated", help="the compiler's revision, to record")
+    measure.add_argument("--keep-work", action="store_true", help="keep what the commands wrote")
     measure.add_argument("program", type=Path)
     measure.set_defaults(action=run)
     both = commands.add_parser("compare")
