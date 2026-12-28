@@ -162,6 +162,27 @@ Limits: the words of one file, no proof. `mprotect`, `madvise` and `mach_vm_copy
 Neither are the threads and mappings of [hosted](../hosted) and [mir](../mir), which have runtimes of
 their own.
 
+## ordering
+
+```sh
+python3 -B macos/observe/run.py ordering --kit KIT
+```
+
+`KIT` is a hosted compiler (`bin/rattle-host` and its library). The check builds [ordering.rt](ordering.rt)
+with the baseline generator, Quick and O3, each as a Linux file and as a Mac file, and reads in each the
+instructions of the functions that do one atomic operation: an acquiring load, a `SeqCst` load, a release
+store, a `fetch_add`, a `fetch_and` and a `compare_exchange`. It asks for the ordered instruction of the
+right width that each generator's rule gives for the operation, the baseline's `dmb ish` before a
+`SeqCst` load, and a path back to the compare-exchange of `fetch_and`. It refuses each file with that
+barrier turned into `nop`, an `ldar` into a plain `ldr`, and the branch of the retry into `nop`.
+
+The program starts a second thread: without one, O3 may make the updates plain, as
+[its pass](../../rattle/compiler/backend/passes/atomics/README.md) proves it may.
+
+Limits: a check of words, not a proof. These operations in one program; no misaligned access, no
+atomics of the runtime's C. What each needs is written in [ordering.py](ordering.py) from the source and
+the lowering rules, not read from the MIR.
+
 ## writer
 
 The Mac writer makes no claim about these calls, so this check takes a linked program together with what
