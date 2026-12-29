@@ -22,9 +22,9 @@ DIRECT = ("core", "std", "cli", "base", "codegen", "limits", "link_versions", "d
 # The reviewed source graphs, as the crates of the full command and how many of them the
 # optimizer needs. The first is that of 770aa00d, whose inputs CI still checks. When the
 # compiler gains or loses a crate, add its graph here.
-GRAPHS = {214: 195, 218: 199, 219: 200, 220: 201, 221: 202}
+GRAPHS = {214: 195, 218: 199, 219: 200, 220: 201, 221: 202, 222: 203}
 # How many of them the bootstrap command has too, where it isn't 80.
-SHARED = {219: 81, 220: 82, 221: 83}
+SHARED = {219: 81, 220: 82, 221: 83, 222: 84}
 GENERATED = ("table_listings", "compiler_source", "logic_hashes")
 LABEL = re.compile(r"(?:library|compiler)(?:/[a-zA-Z0-9_-]+)+(?::[a-zA-Z0-9_]+)?")
 

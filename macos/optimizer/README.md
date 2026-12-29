@@ -117,6 +117,7 @@ CLI with AnTT. The native optimizer executable uses 199 of the 218 crates.
 `GRAPHS` in [capture.py](capture.py) lists both counts for each source graph
 reviewed so far. The Mac build stops at a graph of another size, so a change
 that adds or removes a compiler crate has to add the new counts there.
+`check-arm64.py` fails until it does.
 
 ## Backend replay from MIR
 

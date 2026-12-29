@@ -58,6 +58,10 @@ def main():
     if not count:
         sys.exit("No system calls found")
     print(f"{count} system call entries match the generated specification")
+
+    # The Mac build stops at a compiler graph that macos/optimizer/capture.py doesn't list.
+    subprocess.run([sys.executable, "-B", "macos/optimizer/test_optimizer.py", "-q",
+                    "Optimizer.test_graph"], cwd=ROOT, check=True)
     print(run(ROOT / "arm64-evidence/syscalls", "check.py").decode().strip())
 
     # The linter can report differences with a zero exit status.
