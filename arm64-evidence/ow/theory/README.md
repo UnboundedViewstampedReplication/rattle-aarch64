@@ -132,18 +132,17 @@ missing summary and a size or hash that changes during checking. The
 baseline Bazel target produces MIR and the verdict. The output must
 come from the small generator. No Quick or baseline image is substituted.
 
-[The new execution](../program/README.md) recovered the same bytes from
+[An earlier replay](../program/README.md) recovered the same bytes from
 the committed linked MIR. The [publication tests](test_program.py)
 accept the archived cat and ended reports and refuse a changed digest,
 a missing negative control, an extra axiom or a duplicate report. Run
 `python3 -B arm64-evidence/ow/theory/test_program.py`. The real rebuilt
 file and summary also passed `image_digest`.
 
-A fresh source verdict remains open. The cat path calls
-[mini/check.sh](../../../rattle/bootstrap/aarch64/mini/check.sh) to
-compare new `verdict --mir` bytes to `CatBytes.antt`. That step needs
-the seven library theorems. Neither the staged compiler nor the archived
-receipts supply them. Use the complete Bazel bootstrap for this step.
+[The whole command ran from today's source](../program/README.md) on
+`ended` and on cat, with the complete Bazel bootstrap. The memory limits
+(`MEMORY`, `ANTT_MEMORY`) bound each task of a checker, not the process:
+it uses several times the figure.
 
 ## OW17, OW18 and OW35. From typed samples to snapshots
 

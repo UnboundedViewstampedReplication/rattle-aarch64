@@ -69,7 +69,7 @@ def run(args):
         if result.returncode:
             reason = "failed or exhausted resources"
             if result.returncode in (3, 137, -9) or re.search(
-                    r"(?i)out of memory|step.limit reached|no space left|memory.limit exceeded",
+                    r"(?i)out of memory|step.limit reached|no space left|memory.limit exceeded|ResourceLimit",
                     log.read_text(errors="replace")):
                 reason = "resource limit or killed"
             raise ValueError(f"{step} {reason} (exit {result.returncode}), inspect {log}")

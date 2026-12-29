@@ -1,6 +1,6 @@
 # AArch64 Linux verification and experiments
 
-**35 of 37 criteria have evidence at their stated scope.** Two have
+**36 of 37 criteria have evidence at their stated scope.** One has
 partial evidence.
 The [ledger](coverage.tsv) gives each original acceptance criterion,
 its dependencies, the reviewed classification and a link into the work.
@@ -32,10 +32,6 @@ termination or covers every weak execution of an ELF.
 
 ## What remains open
 
-* **OW19.** The [proof command](theory/program.py) checks for overflow
-  stubs and refuses a missing or changed result. The [fresh build](program/README.md)
-  matched the archived cat ELF starting at the committed linked MIR.
-  A new source verdict needs seven library theorems from a full bootstrap.
 * **OW26.** [15,000 matched launches per page size](cases/README.md)
   covered 114,387,410 input bytes per kernel. The machines were an
   Apple M2 Max hosting LinuxKit and QEMU TCG running a 64 KiB Linux kernel.
@@ -100,7 +96,7 @@ its evidence. A `test` records observations. Both `fragment` and
 | OW16 | antt | [Prove the ARM atomic instruction cases](ordering/atomic/check.txt) | Single-instruction semantics including both CAS outcomes and alignment faults. |
 | OW17 | antt | [Prove absence of conflicting ordinary accesses](ordering/separation/README.md) | Verified process prefixes, ordinary actions and waits. ARM transfer order for observed release/acquire chains. |
 | OW18 | antt | [Prove finite execution safety under ARM ordering](theory/Execution.md) | Finite typed and ordered byte replays with matching Linux requests, local memory facts and a compiler certificate. No termination claim. |
-| OW19 | partial | [Connect proof replay to source programs](program/README.md) | Fresh ELF from committed linked MIR. Seven missing library theorems prevent a fresh source verdict. |
+| OW19 | test | [Connect proof replay to source programs](program/README.md) | One command, run whole from source on ended and cat: checked file, or a named failure and no file. Programs of `rattle/tests/programs` that the small backend covers. |
 | OW20 | test | [Check environment and startup edge cases](cases/README.md) | Raw argv, env, initial registers, auxiliary vector and SP at both page sizes. |
 | OW21 | test | [Run the instruction model against a processor](cases/results/public.txt) | Public 6458-case generator at recorded seed. 82 observations use isolated model extensions. |
 | OW22 | test | [Compare file, socket and descriptor programs](services/README.md) | Generated Rattle service routines compared with native C on both page sizes. |
