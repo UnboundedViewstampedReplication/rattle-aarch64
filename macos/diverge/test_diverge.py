@@ -18,6 +18,8 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import diverge  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 PREFIX = os.environ.get("RATTLE_PREFIX")
 INPUT = ["5", "12", "21", "9"]
@@ -35,7 +37,8 @@ class Diverge(unittest.TestCase):
         for name, text in (("first", source), ("second", changed)):
             (cls.work / f"{name}.rt").write_text(text)
             subprocess.run([Path(PREFIX) / "bin/rattle-mac", cls.work / f"{name}.rt",
-                            "-o", cls.work / name], check=True, timeout=600)
+                            "-o", cls.work / name,
+                            *unproved.words(PREFIX)], check=True, timeout=600)
         for record, program, numbers in (("a", "first", INPUT), ("again", "first", INPUT),
                                          ("b", "second", INPUT), ("other", "first", ["5"]),
                                          ("failed", "first", ["x"])):

@@ -10,7 +10,7 @@ argument too many of the last launch, which has to be reported.
 
 ```sh
 # On an Apple Silicon Mac
-rattle-mac probe.rt -o probe
+rattle-mac probe.rt -o probe --unproved
 python3 -B check.py ./probe
 # On ARM64 Linux, with a probe that `rattle build --unproved` wrote
 python3 -B check.py ./probe

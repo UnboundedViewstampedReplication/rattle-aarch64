@@ -20,7 +20,7 @@ required. Homebrew links `rattle-mac` and `rattle-bootstrap`. To compile
 a trusted example and then remove the compiler, use
 
 ```sh
-rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --run
+rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --unproved --run
 brew uninstall rattle-arm64
 ```
 

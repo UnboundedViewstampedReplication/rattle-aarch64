@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1] / 'rattle/tests/random'
@@ -162,7 +164,8 @@ def as_linux(result):
 def program(tools, folder):
     """random_program, built with the kit."""
     output = Path(folder, 'random_program')
-    subprocess.run([str(tools.kit / 'bin/rattle-mac'), str(SOURCE / 'src/main.rt'), '--quick', '-o', str(output)],
+    subprocess.run([str(tools.kit / 'bin/rattle-mac'), str(SOURCE / 'src/main.rt'), '--quick', '-o', str(output),
+                    *unproved.words(tools.kit)],
                    check=True, capture_output=True, stdin=subprocess.DEVNULL)
     return output
 

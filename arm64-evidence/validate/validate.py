@@ -24,6 +24,8 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(ROOT / "macos"), str(HERE.parent / "wc" / "relax")]
 import cross  # noqa: E402
 import holds  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "macos"))
+import unproved  # noqa: E402
 
 
 class Refused(Exception):
@@ -809,7 +811,8 @@ def printer(prefix, work):
     shutil.copytree(HERE / "dump", work / "dump")
     lines.append(f"mir_text dump/main.rt {' '.join(c[0] for c in crates)} std")
     (work / "mir-text.crates").write_text("\n".join(lines) + "\n")
-    quiet([prefix / "bin/rattle-mac", work / "mir-text.crates", "-o", work / "mir-text"], work)
+    quiet([prefix / "bin/rattle-mac", work / "mir-text.crates", "-o", work / "mir-text",
+           *unproved.words(prefix)], work)
     return work / "mir-text"
 
 

@@ -132,9 +132,19 @@ def unpack(source, target):
         raise ValueError(f"damaged compressed file: {source}")
 
 
+# The crates of the release's own library, which a program doesn't prove.
+LIBRARIES = ("core", "os", "access", "global", "alloc", "heap", "std")
+
+
+class NotProved(Exception):
+    """A library's proof record is missing or isn't this kit's, and the command may not make it."""
+
+
 class Cache:
-    def __init__(self, root, compiler, share, work, run=None):
+    def __init__(self, root, compiler, share, work, run=None, reuse_only=False):
         self.root, self.work = root, work
+        # Stop at the first library that has no record, instead of proving it.
+        self.reuse_only = reuse_only
         # A kit may carry records, filled when it was packed. Nothing writes there.
         self.shipped = share / "proofs/v1"
         # The run that proves a record is named in it, and keeps the credit when others reuse it.
@@ -160,6 +170,8 @@ class Cache:
         if found is not None:
             note("hit", "logic", f"checked by {found}")
             return
+        if self.reuse_only:
+            raise NotProved("logic")
         note("miss", "logic")
         run([command])
         self.checked = (entry, folder, {"recipe": recipe, "outputs": tree(folder)})
@@ -263,6 +275,8 @@ class Cache:
             self.reused[name] = origin
             note("hit", name, f"proved by {origin}")
             return
+        if self.reuse_only and name in LIBRARIES:
+            raise NotProved(name)
         note("miss", name)
         self.proved.append(name)
         run(commands)

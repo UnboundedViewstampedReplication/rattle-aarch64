@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 
 def run(*command):
@@ -56,7 +58,7 @@ def pack(source, kit, identifier, version, icon, app):
         contents = work / app.name / "Contents"
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Resources").mkdir()
-        run(kit / "bin/rattle-mac", source, "-o", contents / "MacOS" / name)
+        run(kit / "bin/rattle-mac", source, *unproved.words(kit), "-o", contents / "MacOS" / name)
         icns(icon, contents / "Resources/icon.icns", work)
         with (contents / "Info.plist").open("wb") as out:
             plistlib.dump({"CFBundleExecutable": name, "CFBundleIdentifier": identifier,

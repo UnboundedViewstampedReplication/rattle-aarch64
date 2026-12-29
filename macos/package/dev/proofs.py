@@ -6,7 +6,7 @@
 
 The program that is checked with PREFIX/bin/rattle-mac is an empty main, so that nothing of its own
 can fail the proof. It uses std and so every library crate, or those that --library names. It is
-built without --prove first, which finds a kit that cannot build it in seconds. The records are
+built with --unproved first, which finds a kit that cannot build it in seconds. The records are
 filled into FOLDER, by default OUTPUT.tar.xz.records, which stays if a later step fails, and the
 same command then goes on from it. A FOLDER that --records names is never removed. The archive
 holds the records as they are, for `rattle-mac --install-proofs`. It is written only after a copy of
@@ -81,7 +81,7 @@ def pack(prefix, output, libraries=(), records=None):
         if libraries:
             source = work / "app.crates"
             source.write_text(f"app app.rt {' '.join(libraries)}\n")
-        plain = build(prefix, source, work, "plain")
+        plain = build(prefix, source, work, "plain", "--unproved")
         sys.stderr.write(plain.stderr)
         plain.check_returncode()
         try:

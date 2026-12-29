@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import cross
-from proof_cache import Cache
+from proof_cache import Cache, NotProved
 
 # The upstream library rules limit proof selection, never a project crate.
 # In particular, a verdict rejects a use that the sliced theorem left out.
@@ -151,7 +151,7 @@ def schedule(units, jobs, check):
 
 def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache=None,
            executable=None, library=False, level="baseline", strict=False, notes=None, jobs=None,
-           assuming=None, settings=None):
+           assuming=None, settings=None, reuse_only=False):
     # A library has no program: each of its crates is checked, and no verdict makes a MIR.
     # Without a cache directory every step runs. The verdict is never cached.
     # With `executable`, a second run of the same verdict writes the compiler's
@@ -185,7 +185,7 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
         run([command(*args)])
 
     if cache is not None:
-        cache = Cache(cache, Path(compiler), share, work)
+        cache = Cache(cache, Path(compiler), share, work, reuse_only=reuse_only)
 
     if projects is None:
         projects = project_files(crates)
@@ -197,6 +197,8 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
         options.extend(["--logic", f"{name}={logic / name}"])
     main = crates[-1][0]
     if cache is None:
+        if reuse_only:
+            raise NotProved("logic")
         step("logic", main, "checked", *options)
     else:
         cache.logic(command("logic", main, "checked", *options), work / "checked", run)

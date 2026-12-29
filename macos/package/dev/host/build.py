@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ SHARE = HERE.parent
 PREFIX = SHARE.parents[1]
 sys.path[:0] = [str(HERE), str(SHARE / "macos")]
 import cross
+from proof_cache import NotProved
 
 COMPILER = PREFIX / "bin/rattle-host"
 LIBRARY = SHARE / "library"
@@ -75,12 +77,14 @@ def emit_mir(work, image, mir, checked):
         subprocess.run([EMITTER], input=mir, stdout=assembly, cwd=work, check=True)
 
 
-def link_verdict(work, program, crates, checked, fixture, projects, cache, level, strict):
+def link_verdict(work, program, crates, checked, fixture, projects, cache, level, strict,
+                 reuse_only=False):
     """Link the executable that the verdict compiled, with no assembly, C or Apple tool."""
     from proof import verify
     notes, settings = [], []
     mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects,
-                 cache=cache, executable="image.elf", level=level, strict=strict, notes=notes, settings=settings)
+                 cache=cache, executable="image.elf", level=level, strict=strict, notes=notes, settings=settings,
+                 reuse_only=reuse_only)
     if strict and notes:
         raise ValueError("--no-fallback: " + notes[0])
     checked[work / "program.mir"] = hashlib.sha256(mir).digest()
@@ -134,13 +138,13 @@ def require_apple_tools(what):
 
 
 def build(source, output, prove, record=None, level="baseline", strict=False, keep_image=None,
-          keep_mir=None):
+          keep_mir=None, reuse_only=False):
     compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict,
-                  keep_image=keep_image, keep_mir=keep_mir)
+                  keep_image=keep_image, keep_mir=keep_mir, reuse_only=reuse_only)
 
 
 def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
-                  level="baseline", strict=False, keep_image=None, keep_mir=None):
+                  level="baseline", strict=False, keep_image=None, keep_mir=None, reuse_only=False):
     for path in (output, record, keep_image, keep_mir):
         if path and (path.exists() or path.is_symlink()):
             raise ValueError("choose a new output file")
@@ -169,14 +173,14 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
             emit_quick(work, image, crates)
         if native:
             entry = link_verdict(work, program, crates, checked, fixture, projects, directory(),
-                                 level, strict)
+                                 level, strict, reuse_only)
         else:
             if prove:
                 print("note: no kit linker here, so the checked MIR becomes assembly and "
                       "Apple's tools link it", file=sys.stderr, flush=True)
                 checked[EMITTER] = digest(EMITTER)
                 mir = verify(COMPILER, SHARE, crates, work, fixture=fixture, projects=projects,
-                             cache=directory())
+                             cache=directory(), reuse_only=reuse_only)
                 emit_mir(work, image, mir, checked)
                 checked[image] = digest(image)
             cross.check_image(image)
@@ -215,13 +219,24 @@ def check_library(source, crates, *, fixture=False):
         raise ValueError("project proof file list changed during the check")
 
 
+def unproved_libraries(prefix):
+    """What a plain build says in a kit whose libraries have no proof records."""
+    return ("rattle-mac: nothing was built: this kit has no usable proof records for its libraries. Choose one:\n"
+            "  install the release's records, then build again:\n"
+            f"    {shlex.quote(str(prefix / 'bin/rattle-mac'))} --install-proofs rattle-proofs-V.tar.xz\n"
+            "  add --prove to prove the libraries here, once: 30 minutes and 6.3 GB of memory on an\n"
+            "    Apple M2 Max (12 cores, 64 GB) at load 7 to 25\n"
+            "  add --unproved: no theorem covers the program\n")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="rattle-mac", description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--library", action="store_true",
                         help="with --prove, check a .crates project that has no main")
-    parser.add_argument("--quick", action="store_true", help="use hosted Quick code generation")
+    parser.add_argument("--quick", action="store_true",
+                        help="use hosted Quick code generation; checks no proof")
     parser.add_argument("--prove", action="store_true", help="require a Rattle MIR verdict first")
     parser.add_argument("--o3", action="store_true",
                         help="with --prove, compile the checked program at O3")
@@ -233,6 +248,8 @@ def main(argv):
                         help="with --prove, keep the image that the linker read in a new file")
     parser.add_argument("--keep-mir", type=Path,
                         help="with --prove, keep the MIR that the verdict accepted in a new file")
+    # The launcher says so when nobody typed --prove: then no library is proved on the way.
+    parser.add_argument("--default", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--run", action="store_true", help="run the result with arguments after --")
     at = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:at])
@@ -264,9 +281,11 @@ def main(argv):
         build(args.source.resolve(strict=True), output, args.prove,
               args.record and args.record.absolute(), level, args.no_fallback,
               args.keep_image and args.keep_image.absolute(),
-              args.keep_mir and args.keep_mir.absolute())
+              args.keep_mir and args.keep_mir.absolute(), args.default)
         if args.run:
             os.execv(output, [str(output), *argv[at + 1:]])
+    except NotProved:
+        parser.exit(2, unproved_libraries(PREFIX))
     except subprocess.CalledProcessError as error:
         step = error.cmd[1] if len(error.cmd) > 1 else error.cmd[0]
         parser.exit(1, f"rattle-mac: {step} failed with status {error.returncode}\n")

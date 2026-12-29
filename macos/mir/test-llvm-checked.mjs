@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { LLVM } from './native.mjs';
-import { check, here, scratch } from './testing.mjs';
+import { check, here, scratch, unproved } from './testing.mjs';
 
 const kit = process.env.RATTLE_KIT ?? join(process.env.HOME, '.local/share/rattle/current');
 const dir = scratch();
@@ -22,7 +22,7 @@ try {
   const build = (output, more = []) => spawnSync('python3', [join(here, 'checked.py'), manifest, '-o', join(dir, output), ...more], { env, maxBuffer: 1 << 28 });
 
   const baseline = join(dir, 'baseline');
-  execFileSync(join(kit, 'bin/rattle-mac'), [manifest, '-o', baseline], { stdio: 'pipe' });
+  execFileSync(join(kit, 'bin/rattle-mac'), [manifest, '-o', baseline, ...unproved(kit)], { stdio: 'pipe' });
   const expected = spawnSync(baseline);
   const good = build('optimized', ['--ir', join(dir, 'optimized.ll')]);
   check('two crates are proved and built by LLVM at -O3', good.status === 0 && existsSync(called), String(good.stderr).slice(-2000));

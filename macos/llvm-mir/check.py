@@ -15,6 +15,8 @@ sys.path.insert(0, str(ROOT / "arm64-evidence/validate"))
 sys.path.insert(0, str(HERE))
 import translate
 import validate
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 EXPECTED = "result: 400030072\n"
 
@@ -69,7 +71,7 @@ def main():
 
     for level in ((), ("--quick",)):
         label = "native" + "".join(level)
-        run([prefix / "bin/rattle-mac", source, "-o", work / label, *level], work, notes=True)
+        run([prefix / "bin/rattle-mac", source, "-o", work / label, *level, *unproved.words(prefix)], work, notes=True)
         said = run([work / label], work)
         if said != EXPECTED:
             sys.exit(f"FAIL: {label} said {said!r}")

@@ -17,13 +17,18 @@ export function check(name, condition, detail = '') {
   console.log(`ok   ${name}`);
 }
 
+// A build checks proofs unless --unproved says not to; a kit from before that knows no such word.
+export function unproved(prefix = kit()) {
+  return execFileSync(join(prefix, 'bin/rattle-mac'), ['--help'], { encoding: 'utf8' }).includes('--unproved') ? ['--unproved'] : [];
+}
+
 // Builds with the installed Mac command and runs the executable, in a folder
 // that holds `files`. Returns the files named in `keep` too.
 export function native(source, { input, args = [], files = {}, keep = [] } = {}) {
   const dir = scratch();
   try {
     const app = join(dir, 'app');
-    execFileSync(join(kit(), 'bin/rattle-mac'), [resolve(source), '-o', app], { cwd: dir, stdio: 'pipe' });
+    execFileSync(join(kit(), 'bin/rattle-mac'), [resolve(source), '-o', app, ...unproved()], { cwd: dir, stdio: 'pipe' });
     for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
     const ran = spawnSync(app, args, { input: input ?? '', cwd: dir, maxBuffer: 1 << 28 });
     // A program that a signal stops has the shell's status for it.

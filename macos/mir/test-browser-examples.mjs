@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { kit } from './build.mjs';
 import { assetPages, build } from './front/testing.mjs';
-import { check, here, inBrowser, native, scratch } from './testing.mjs';
+import { check, here, inBrowser, native, scratch, unproved } from './testing.mjs';
 
 const folder = process.argv[2] ? resolve(process.argv[2]) : scratch();
 mkdirSync(folder, { recursive: true });
@@ -26,7 +26,7 @@ check(`${cases.length} examples`, cases.length === 14);
 // What the native compiler says: the message of a refusal, or how a run ends.
 for (const one of cases) {
   const out = join(scratch(), one.name);
-  const compiled = spawnSync(join(kit(), 'bin/rattle-mac'), [one.path, '-o', out], { encoding: 'utf8' });
+  const compiled = spawnSync(join(kit(), 'bin/rattle-mac'), [one.path, '-o', out, ...unproved()], { encoding: 'utf8' });
   if (compiled.status !== 0) one.refusal = /^error: .*$/m.exec(compiled.stderr)?.[0] ?? compiled.stderr;
   else one.run = native(one.path, { input: one.input });
 }

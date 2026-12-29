@@ -13,6 +13,9 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = 0x4000
@@ -77,7 +80,8 @@ def tools(prefix, work, source):
     (work / "macos.rt").write_text(text)
     (work / "tool.rt").write_text((RUNTIME / "tool.rt").read_text())
     (work / "writer.crates").write_text("macwriter tool.rt std\n")
-    must(prefix / "bin/rattle-mac", work / "writer.crates", "-o", work / "macwriter", cwd=work)
+    must(prefix / "bin/rattle-mac", work / "writer.crates", "-o", work / "macwriter",
+         *unproved.words(prefix), cwd=work)
     (work / "prefix/bin").mkdir(parents=True)
     (work / "prefix/bin/rattle-bootstrap").symlink_to(prefix / "bin/rattle-bootstrap")
     (work / "prefix/lib").symlink_to(prefix / "lib")

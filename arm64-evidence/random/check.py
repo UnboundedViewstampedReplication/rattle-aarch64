@@ -21,6 +21,8 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "common"), str(ROOT / "linux-arm64/
 import build as static_cross  # noqa: E402
 import corpus  # noqa: E402
 import gen  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "macos"))
+import unproved  # noqa: E402
 
 PROTOCOL = {"arguments": [], "ulimits": ["-s 8192"]}
 
@@ -85,7 +87,7 @@ def main():
     def make(label):
         source = out / "source" / f"{label}.rt"
         source.write_text(programs[label][0])
-        done = subprocess.run([kit / "bin/rattle-mac", "-o", out / "mac" / label, source], capture_output=True,
+        done = subprocess.run([kit / "bin/rattle-mac", "-o", out / "mac" / label, source, *unproved.words(kit)], capture_output=True,
                               text=True, timeout=900)
         refused = {"mac": reason(done.stderr)} if done.returncode else {}
         try:

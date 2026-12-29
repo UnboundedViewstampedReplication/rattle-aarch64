@@ -11,6 +11,8 @@ import tempfile
 import threading
 from contextlib import contextmanager, suppress
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,6 +47,8 @@ def kit(given=None):
 
 
 def build(prefix, source, output, *flags):
+    if "--prove" not in flags:
+        flags = (*flags, *unproved.words(prefix))
     run(prefix / "bin/rattle-mac", source, *flags, "-o", output)
     return Path(output)
 

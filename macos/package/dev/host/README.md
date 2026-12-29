@@ -1,7 +1,8 @@
 # Hosted compiler and proof tools
 
 Use the installed `rattle --help` to see the full compiler's commands.
-`rattle-mac hello.rt --quick -o hello --run` selects its Quick generator.
+`rattle-mac hello.rt --quick --unproved -o hello --run` selects its Quick generator, and no theorem
+covers that build.
 The compiler reads the library sources in the same installation. Apple
 Command Line Tools or Xcode supplies the SDK, assembler and program linker.
 
@@ -279,7 +280,7 @@ following against the resulting complete prefix.
 
 ```sh
 python3 -IB "$HOST/control.py" "$PREFIX"
-"$PREFIX/bin/rattle-mac" macos/hello.rt --quick -o quick --run
+"$PREFIX/bin/rattle-mac" macos/hello.rt --quick --unproved -o quick --run
 "$PREFIX/bin/rattle-mac" macos/hello.crates --prove -o checked --run
 ```
 

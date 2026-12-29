@@ -17,6 +17,9 @@ import platform
 import socket
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 # `bin/rattle-host` of the published 0.3.2 kit, which names no version of its own.
@@ -107,7 +110,8 @@ def cases():
 def observe(kit, source, builder, expected, work):
     """Build and run one program. A line of stderr counts only where one is expected."""
     program = work / "program"
-    built = subprocess.run([kit / "bin" / builder[0], *builder[1:], source, "-o", program],
+    built = subprocess.run([kit / "bin" / builder[0], *builder[1:], source, "-o", program,
+                            *(unproved.words(kit) if builder[0] == "rattle-mac" else ())],
                            capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     if built.returncode:
         for result in expected:

@@ -18,12 +18,13 @@ library crates. `OUT` is a new, empty folder.
 
 ## Commands on a Mac
 
-Check the installation first. Then build with the baseline compiler, or with `--quick`:
+Check the installation first. A build checks the proofs of the program and its libraries, so say
+`--unproved` for a build with the baseline compiler or with `--quick` that no theorem covers:
 
 ```sh mac
 rattle-mac --doctor
-rattle-mac macos/hello.rt -o "$OUT/hello" --run
-rattle-mac macos/hello.rt --quick -o "$OUT/quick" --run
+rattle-mac macos/hello.rt -o "$OUT/hello" --unproved --run
+rattle-mac macos/hello.rt --unproved --quick -o "$OUT/quick" --run
 ```
 
 `--prove` asks for a verdict on the program's MIR first. It checks the libraries too, which took about
@@ -50,7 +51,7 @@ Each folder of `linux-arm64/` has such a `check.py`, listed on its page.
 
 | What was built | What is proved of the executable |
 | --- | --- |
-| `rattle-mac`, baseline or `--quick` | Nothing |
+| `rattle-mac --unproved`, baseline or `--quick` | Nothing |
 | `rattle-mac --prove` | The verdict is about the program's MIR. The Mac executable is outside the theorem |
 | `rattle build --unproved` | Nothing |
 | A proved build on ARM64 Linux | Contracts and proofs are checked, about the MIR. Apart from that check, the backend is proved to write bytes that are built from the program: a partial claim, for plain system calls and no foreign code, and not for several threads on real processors |

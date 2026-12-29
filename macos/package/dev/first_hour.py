@@ -26,7 +26,7 @@ rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 '''
 QUICK = f'''rattle --help
 project="{SAMPLE}/examples/hello.crates"
-rattle-mac "$project" --quick -o ./quick --run
+rattle-mac "$project" --quick --unproved -o ./quick --run
 '''
 PROVE = f'''project="{SAMPLE}/examples/hello.crates"
 rattle-mac "$project" --prove -o "$(mktemp -d)/checked" --run

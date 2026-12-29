@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, str(ROOT.parent / 'macos'))
+import unproved  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 A64 = HERE.parents[1]
@@ -139,7 +141,7 @@ def build(kit, work):
     with tempfile.NamedTemporaryFile('w', dir=ROOT, suffix='.crates') as manifest:
         manifest.write('\n'.join(order) + '\n')
         manifest.flush()
-        done = subprocess.run([kit / 'bin/rattle-mac', manifest.name, '-o', out], capture_output=True, text=True)
+        done = subprocess.run([kit / 'bin/rattle-mac', manifest.name, '-o', out, *unproved.words(kit)], capture_output=True, text=True)
     if done.returncode != 0:
         raise SystemExit('lowering_words did not build:\n' + (done.stdout + done.stderr)[-3000:])
     return out

@@ -11,6 +11,9 @@ import socket
 import subprocess
 import tempfile
 import threading
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 WORKERS = 200  # as in server.rt
@@ -86,7 +89,7 @@ def load(server):
 def run(kit, source):
     with tempfile.TemporaryDirectory(prefix="rattle-load-") as folder:
         program = Path(folder) / "server"
-        subprocess.run([kit / "bin/rattle-mac", source, "-o", program], check=True, timeout=600,
+        subprocess.run([kit / "bin/rattle-mac", source, "-o", program, *unproved.words(kit)], check=True, timeout=600,
                        stdin=subprocess.DEVNULL)
         server = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         # A server that stops answering must not leave the check waiting for a line.

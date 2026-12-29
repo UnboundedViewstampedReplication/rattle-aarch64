@@ -92,11 +92,11 @@ class RattleArm64 < Formula
     assert_match "usage: rattle", shell_output("#{bin}/rattle --help")
     assert_predicate libexec/"share/rattle/library/std/src/lib.rt", :file?
     assert_predicate libexec/"share/rattle/host/rattle-emit", :executable?
-    system bin/"rattle-mac", libexec/"examples/hello.rt", "--quick", "-o", testpath/"quick"
+    system bin/"rattle-mac", libexec/"examples/hello.rt", "--quick"@UNPROVED@, "-o", testpath/"quick"
     assert_equal "Hello from ARM64\\n", shell_output(testpath/"quick")
     %w[rt crates].each do |extension|
       program = testpath/"hello-#{extension}"
-      system bin/"rattle-mac", libexec/"examples/hello.#{extension}", "-o", program
+      system bin/"rattle-mac", libexec/"examples/hello.#{extension}"@UNPROVED@, "-o", program
       assert_equal "Hello from ARM64\\n", shell_output(program)
     end
     system bin/"rattle-live", "new", "counter"
@@ -173,7 +173,10 @@ def formula(repo, version, base, host, driver):
         names.append(f"host-{part[-1]}")
         resources.append(fill(RESOURCE, {"NAME": names[-1], "COMMIT": host_commit, "FILE": part,
                                          "VERSION": number(host_name), "SHA": sha(data)}))
+    # Up to 0.3.2 no build checked proofs unless asked, and the launcher took no --unproved.
+    unproved = "" if tuple(map(int, version.split("-")[0].split("."))) <= (0, 3, 2) else ', "--unproved"'
     return fill(TEMPLATE, {
+        "UNPROVED": unproved,
         "VERSION": version, "BASE_COMMIT": base_commit, "BASE_NAME": base_name,
         "BASE_SHA": sha(read(base_commit, base_name)), "HOST_RESOURCES": "".join(resources),
         "SIGNED": " ".join(SIGNED), "HOSTED": " ".join(HOSTED),

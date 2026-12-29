@@ -37,6 +37,8 @@ kit, source = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(kit / part) for part in ('share/rattle/host', 'share/rattle/macos', 'libexec/macos')]
 import build, cross
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 crates = build.roots(source)
 command = [str(build.COMPILER), 'build', '--unproved', '-O3', '--threads', '4', '--target', 'aarch64-macos',
            '--library-crates', ','.join(n for n, _, _ in crates if n in cross.LIBRARY),
@@ -58,7 +60,7 @@ class Toolchain:
             mac = str(self.kit / 'bin/rattle-mac')
             # rattle-mac's own linker has a size limit; rattle-baseline links with the Apple linker.
             command = {'baseline': [str(self.kit / 'bin/rattle-baseline'), 'case.rt', '-o', 'program'],
-                       'quick': [mac, 'case.rt', '--quick', '-o', 'program'],
+                       'quick': [mac, 'case.rt', '--quick', '-o', 'program', *unproved.words(self.kit)],
                        'O3': [sys.executable, '-c', O3, str(self.kit), 'case.rt'],
                        'rustc': [self.rustc, '--edition', '2024', '-C', 'overflow-checks=on', '-O',
                                  'case.rt', '-o', 'program']}[level]
@@ -97,7 +99,8 @@ class Toolchain:
                                      '--crate-name', name, f'{name}.rt', *externs, *kind])
             else:
                 commands = [{'baseline': [str(self.kit / 'bin/rattle-baseline'), 'case.crates', '-o', 'program'],
-                             'quick': [mac, 'case.crates', '--quick', '-o', 'program'],
+                             'quick': [mac, 'case.crates', '--quick', '-o', 'program',
+                                       *unproved.words(self.kit)],
                              'O3': [sys.executable, '-c', O3, str(self.kit), 'case.crates']}[level]]
             for command in commands:
                 built = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=600,

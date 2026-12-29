@@ -18,6 +18,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "linux-arm64/pages"))
 import check  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import unproved  # noqa: E402
 
 
 def both(text):
@@ -65,8 +67,8 @@ def printed(compiler, sources, name, work):
     if platform.system() == "Linux":
         check.build(compiler, sources, name, HERE / f"{name}.rt", program)
     else:
-        built = subprocess.run([compiler / "bin/rattle-mac", HERE / f"{name}.rt", "-o", program],
-                               capture_output=True, text=True, timeout=900)
+        built = subprocess.run([compiler / "bin/rattle-mac", HERE / f"{name}.rt", "-o", program,
+                                *unproved.words(compiler)], capture_output=True, text=True, timeout=900)
         if built.returncode:
             fail(f"{name} does not build\n{(built.stdout + built.stderr)[:2000]}")
     folder = work / f"{name}.files"

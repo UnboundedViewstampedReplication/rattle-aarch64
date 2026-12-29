@@ -61,7 +61,8 @@ bash ../arm64-evidence/wc/check.sh Base Arithmetic Memory Control Sequence Frame
 ```
 
 On Apple Silicon, from the repository root, use `rattle-mac macos/hello.rt
--o hello` and `python3 arm64-evidence/wc/frames.py native hello`.
+-o hello
+--unproved` and `python3 arm64-evidence/wc/frames.py native hello`.
 The native case was built on macOS 27.3 using the local kit at source
 `7114c55084afe0d55b4663c2658c347ab14217e5`. The hosted case uses the
 saved PU04 hello image. Use `frames.py hosted PATH` on that image or

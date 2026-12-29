@@ -57,7 +57,7 @@ The Homebrew download cache from the upgrade was available.
 ```sh
 brew install parasxos/tap/rattle-arm64
 rattle --help
-rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --run
+rattle-mac "$(brew --prefix rattle-arm64)/libexec/examples/hello.rt" -o ./hello --unproved --run
 brew uninstall parasxos/tap/rattle-arm64
 ```
 

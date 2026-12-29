@@ -22,8 +22,8 @@ The deployment target is 26.0. This release has not been tested on macOS 26.
 The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2cd668ee17446b78d2d7be0aca1e7ccfa)
 contains a bootstrap compiler, its 21 library files and a
 [native single-file linker](../../native/README.md). A normal
-`rattle-mac file.rt -o app` build needs neither Python nor external linking
-tools. Use a .crates manifest for projects. Project builds use Python and
+`rattle-mac file.rt -o app --unproved` build needs neither Python nor external linking
+tools, and no theorem covers it. Without `--unproved` a build checks proofs, as below. Use a .crates manifest for projects. Project builds use Python and
 the same linker. `--quick` uses the Apple toolchain, and `--prove` uses the
 same linker when the kit has it. All native code is experimental and unproved.
 Use trusted code only. The binaries are ad hoc signed, without notarization.
@@ -31,6 +31,17 @@ Use trusted code only. The binaries are ad hoc signed, without notarization.
 [Start a live app and click through to source](live/README.md) with
 `rattle-live` and `rattle-trace`. Saving a file may execute it.
 For interactive operation you need a logged-in desktop session.
+
+## A build checks proofs
+
+`rattle-mac program.rt -o out` asks for a verdict on the program's MIR before it writes `out`, as
+`--prove` does. `--unproved` is the way out: a plain build and `--quick` need it, and each such build
+says that no theorem covers it. A checked build has no `--emit-asm`, `--apple-link`, `--cache` or
+assembly input, and says so. In a kit that has no proof records for its libraries, and where none were proved before, the
+plain command writes nothing, ends with status 2 and names three ways on: install the records,
+`--prove` to prove the libraries here, or `--unproved`. Records of another compiler count as none.
+The one command that shows which compiler each form starts and when it stops, with stand-ins, is
+`python3 -B test_default.py`.
 
 ## Hosted compiler
 
@@ -43,7 +54,7 @@ with the installed project, use a fresh output name.
 ```sh
 rattle --help
 project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
-rattle-mac "$project" --quick -o ./quick --run
+rattle-mac "$project" --quick --unproved -o ./quick --run
 ```
 
 The [proof driver](host/README.md) runs only on request with `--prove`. To check
