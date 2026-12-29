@@ -128,18 +128,22 @@ def objects(kit, out):
             targets[name] = {"files": [name], "status": 0, "stdout": SAID[program]}
             print(f"built {name}")
 
-    proved = out / "proved"
-    (out / "cache").mkdir(mode=0o700)
-    done = subprocess.run([sys.executable, "-B", str(LINUX / "mac-verdict/check.py"), str(kit), "--cache",
-                           str(out / "cache"), "--build", str(ROOT / "macos/clamp"), str(proved)],
-                          capture_output=True, text=True)
-    shutil.rmtree(out / "cache")
-    if done.returncode:
-        sys.exit(f"FAIL: the proved build: {done.stderr[-3000:]}")
-    receipt = json.loads((proved / "receipt.json").read_text())
-    targets["proved-static"] = {"files": [f"proved/{n}" for n in ("program", "program.mir", "receipt.json")],
-                                "status": receipt["status"], "stdout": receipt["stdout"]}
-    print("built proved-static")
+    if (kit / "share/rattle/host").is_dir():
+        proved = out / "proved"
+        (out / "cache").mkdir(mode=0o700)
+        done = subprocess.run([sys.executable, "-B", str(LINUX / "mac-verdict/check.py"), str(kit), "--cache",
+                               str(out / "cache"), "--build", str(ROOT / "macos/clamp"), str(proved)],
+                              capture_output=True, text=True)
+        shutil.rmtree(out / "cache")
+        if done.returncode:
+            sys.exit(f"FAIL: the proved build: {done.stderr[-3000:]}")
+        receipt = json.loads((proved / "receipt.json").read_text())
+        targets["proved-static"] = {"files": [f"proved/{n}" for n in ("program", "program.mir", "receipt.json")],
+                                    "status": receipt["status"], "stdout": receipt["stdout"]}
+        print("built proved-static")
+    else:
+        targets["proved-static"] = {"skipped": "this compiler's package is too old to prove (no share/rattle/host)"}
+        print("skipped proved-static")
 
     library = out / "library"
     library.mkdir()
