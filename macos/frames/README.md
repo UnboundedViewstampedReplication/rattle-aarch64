@@ -17,7 +17,7 @@ compiler.
 
 ## What is measured
 
-[guest.c](guest.c) has 169 cases for 89 of the 91 call numbers that the layer
+[guest.c](guest.c) has 171 cases for 91 of the 93 call numbers that the layer
 answers, with errors among them. It enters the gate through the stub that
 compiled programs have ([probe.s](probe.s)). Each case runs eight times on the
 main thread and eight times on a thread that the layer starts. A round and the
@@ -41,7 +41,7 @@ flag and a count.
 [results.tsv](results.tsv) has every case, from an M2 Max with macOS 27.3 on
 2026-12-28.
 
-* **Registers and stack arguments:** all kept in all 169 cases, and nothing
+* **Registers and stack arguments:** all kept in all 171 cases, and nothing
   written below the program's `sp`. The C functions kept what the calling
   convention asks of them.
 * **One difference:** a new thread starts with its parent's integer and vector
@@ -53,7 +53,7 @@ flag and a count.
 | Most bytes seen | Calls |
 | --- | --- |
 | 0 | The six identity calls |
-| Up to 128 | 19 calls, such as `pread`, `fsync`, `getrlimit` and `getrandom` |
+| Up to 128 | 21 calls, such as `pread`, `fsync`, `getrlimit` and `getrandom` |
 | Up to 2,752 | 43 calls, such as `openat`, `read`, `write`, `futex` and most socket calls |
 | Up to 3,312 | 20 calls: `getcwd`, `close`, `utimensat`, `dup`, `dup3`, `fcntl`, `pselect6`, `ppoll`, `signalfd4`, the three `epoll` calls, `clock_gettime`, `rt_sigprocmask`, `munmap`, `mremap`, `mmap`, `madvise`, `clone` and the Mac's own spawn |
 | 5,632 | `getdents64` |
@@ -65,7 +65,7 @@ bytes less.
 A failure often goes deeper than a success: `write` used 120 bytes for a file
 and 2,640 for a pipe that nobody reads.
 
-The two ways to measure the depth agree in 155 cases. In the other 14 they
+The two ways to measure the depth agree in 157 cases. In the other 14 they
 differ by 48 to 592 bytes, in both directions. All 14 allocate or free memory
 on the way, so the allocator's state is the likely reason. A second run gave
 other depths in six cases, of `close`, `epoll_ctl`, `munmap`, `mremap` and

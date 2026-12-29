@@ -471,6 +471,9 @@ static void files(void) {
     RUN("fchdir", 50, "this folder", 0, 0, X(0, folder););
     RUN("fchmod", 52, "a file", 0, 0, X(0, file); X(1, 0644););
     RUN("fchmodat", 53, "a file", 0, 0, X(0, AT); X(1, "file"); X(2, 0644););
+    RUN("fchownat", 54, "a file, owner and group kept", 0, 0,
+        X(0, AT); X(1, "file"); X(2, -1); X(3, -1););
+    RUN("fchown", 55, "a file, owner and group kept", 0, 0, X(0, file); X(1, -1); X(2, -1););
     RUN("openat", 56, "a file", FD, X(0, AT); X(1, "file"); X(2, CLOEXEC););
     /* openat, fcntl and ioctl take their last argument on the host stack. */
     CHECK("openat", 56, "a new file and its mode", FD,

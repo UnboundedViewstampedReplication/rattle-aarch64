@@ -19,10 +19,10 @@ This needs a Mac with the Xcode command line tools and no Rattle compiler.
 
 | Rows | Kind | What the compiler checks |
 | --- | --- | --- |
-| 93 | `call` | The functions behind each of the 91 call numbers. `start` and `library` have those outside calls |
-| 121 | `function` | The type: result, every argument and whether more may follow |
+| 95 | `call` | The functions behind each of the 93 call numbers. `start` and `library` have those outside calls |
+| 123 | `function` | The type: result, every argument and whether more may follow |
 | 3 | `value` | The type of `errno`, `stderr` and `mach_task_self()` |
-| 49 | `type` | The C type behind a name, or a structure's size and alignment |
+| 51 | `type` | The C type behind a name, or a structure's size and alignment |
 | 71 | `field` | Offset and type, and so the size and the sign |
 | 269 | `constant` | The number, as 128 bits, so that -1 is not the largest unsigned number |
 | 17 | `macro` | What it computes for a few numbers, such as `WEXITSTATUS` |
