@@ -15,19 +15,23 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 LIMITS = ["--step-limit", "400000000000", "--memory-limit", "9GiB", "-j", "4"]
 MOST = 100 << 20  # bytes of one log
+SECONDS = 5400  # for one checker: a kernel has taken 852 s on a loaded machine
 RUNS = 100
 
 
 def measured(name, command, log, cwd, env):
-    """Runs COMMAND into LOG, which it may not fill beyond MOST, and gives its status and what it wrote."""
+    """Runs COMMAND into LOG, for at most SECONDS and without filling it beyond MOST, and gives its status and what it wrote."""
     start = time.time()
     with open(log, "wb") as kept:
         running = subprocess.Popen(list(map(str, command)), cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        late = threading.Timer(SECONDS, running.kill)
+        late.start()
         size = 0
         while chunk := os.read(running.stdout.fileno(), 1 << 16):
             size += len(chunk)
@@ -36,6 +40,8 @@ def measured(name, command, log, cwd, env):
                 raise SystemExit(f"FAIL {name}: its log passed {MOST} bytes")
             kept.write(chunk)
         _, status, used = os.wait4(running.pid, 0)
+        late.cancel()
+    if time.time() - start >= SECONDS: raise SystemExit(f"FAIL {name}: more than {SECONDS} seconds")
     running.returncode = os.waitstatus_to_exitcode(status)
     print(f"{name}: exit {running.returncode}, {time.time() - start:.0f} s, peak {used.ru_maxrss / 1048576:.1f} GiB", flush=True)
     return running.returncode, log.read_text(errors="replace")
