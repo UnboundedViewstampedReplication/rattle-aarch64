@@ -9,6 +9,6 @@
 - `proofs/Answers/Steps.antt`, `proofs/Invariants.antt` and `proofs/Invariants/Loop.antt`: a successful build with
   the baseline or the optimizing generator, after retries too, ensures `HasForm` (`aarch64/build/specs/Internal.antt`):
   the program that the generator was given, that code for it is code for the program, and, if the build made no
-  copies, its compiled form. `aarch64/build/src/config.rt` and `generate.rt` are AArch64's own files for it.
+  copies, its compiled form. A build with no optimizer, as `--baseline`'s, also ensures that it made none. `aarch64/build/src/config.rt`, `optimize.rt` and `generate.rt` are AArch64's own files for it.
 
 The crate is proved from the contracts of those below it. One of them, `quick`, has a proof open.
