@@ -58,3 +58,16 @@ diff "${11}" "${12}" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/listed" - || 
   echo "aarch64/codegen/src/compare.rt differs from codegen/src/compare.rt in other lines than compare.diff lists" >&2
   exit 1
 }
+
+# The same for linked.rt: args 14 and 15 are arm64's file and its diff, and x86-64's files follow.
+linked="${14}"
+listed="${15}"
+shift 15
+for file in "$@"; do
+  case "$file" in */codegen/src/linked.rt) shared=$file ;; esac
+done
+sort "$listed" > "$TEST_TMPDIR/linked"
+diff "${shared:?}" "$linked" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/linked" - || {
+  echo "aarch64/codegen/src/linked.rt differs from codegen/src/linked.rt in other lines than linked.diff lists" >&2
+  exit 1
+}

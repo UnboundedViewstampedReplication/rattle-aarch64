@@ -17,10 +17,14 @@ The AArch64 text of `codegen/{specs,lemmas}`. A file here replaces the x86-64 fi
 - `specs/Lemmas.antt`, `lemmas/Linking.antt`: name the modules that only AArch64 has.
 - `specs/Internal/Pieces.antt`: `IsLinked` also gives `HasCompiledForm`: the objects, what the compiler holds of
   them, and that the file has their layout (`IsLinkedBody`), for a theorem of a loader that isn't Linux's.
-  `src/compare.rt` has the clause `compiled` on `executable_for` for it, and is the only file of `src/` that is
-  not a link to x86-64's. `src/compare.diff` lists the lines in which the two differ, and
+  `src/compare.rt` has the clause `compiled` on `executable_for` for it, and `src/compare.rt` and
+  `src/linked.rt` are the files of `src/` that are not links to x86-64's. `src/compare.diff` lists the lines in which the two differ, and
   `//compiler/backend/aarch64:twins_test` fails on any other difference. `proofs/Answers/` has the answers that
   change.
+- `src/linked.rt`: `executable_beside` has a second clause, `form`: with no copies, what it links also has
+  `HasCompiledForm`, for a theorem of a loader that isn't Linux's. `lemmas/Theorem.antt` has `compiled_with` for
+  it, and `proofs/Answers/Linked.antt` answers it. `src/linked.diff` lists the lines in which the file differs
+  from x86-64's, and `//compiler/backend/aarch64:twins_test` fails on any other difference.
 - `lemmas/Theorem.antt`: hands `IsPlain` on, takes the native routines (`still_has_native`), and links with
   `objects_run_with_copies` of `lemmas/Linking/Linked.antt`.
 - `lemmas/Linking/*`: only here. What `codegen/common/linking/lemmas` has for x86-64, over AArch64's records and
