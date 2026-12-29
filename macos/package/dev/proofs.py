@@ -2,32 +2,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the installed kit's libraries once and pack the proof records for a release.
 
-  python3 proofs.py PREFIX OUTPUT.tar.xz [--source PROGRAM]
+  python3 proofs.py PREFIX OUTPUT.tar.xz [--library NAME]... [--records FOLDER]
 
-PROGRAM is checked with PREFIX/bin/rattle-mac, by default one that uses std and so every library
-crate. The archive holds share/rattle/proofs, to unpack over an install prefix. It is written only
-after a copy of PREFIX that carries it, with no records of the user's own, has proved no library
-crate and not run the logic step.
+The program that is checked with PREFIX/bin/rattle-mac is an empty main, so that nothing of its own
+can fail the proof. It uses std and so every library crate, or those that --library names. It is
+built without --prove first, which finds a kit that cannot build it in seconds. The records are
+filled into FOLDER, by default OUTPUT.tar.xz.records, which stays if a later step fails, and the
+same command then goes on from it. A FOLDER that --records names is never removed. The archive
+holds share/rattle/proofs, to unpack over an install prefix. It is written only after a copy of
+PREFIX that carries it, with no records of the user's own, has proved no library crate and not run
+the logic step.
 """
 import argparse
 import os
 from pathlib import Path
 import re
 import resource
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 
-HELLO = 'fn main() { println!("Hello from ARM64"); }\n'
+PROGRAM = "fn main() {}\n"
+
+
+def build(prefix, source, work, output, *options, env=None):
+    return subprocess.run([prefix / "bin/rattle-mac", source, *options, "-o", work / output], cwd=work, env=env,
+                          stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
 
 
 def check(prefix, source, cache, work, output):
     """Run a checked build. Returns what it printed about its records."""
     env = dict(os.environ, RATTLE_PROOF_CACHE=str(cache), RATTLE_PROOF_RUN="packing")
-    done = subprocess.run([prefix / "bin/rattle-mac", source, "--prove", "-o", work / output], cwd=work, env=env,
-                          stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    done = build(prefix, source, work, output, "--prove", env=env)
     sys.stderr.write(done.stderr)
     done.check_returncode()
     return [line for line in done.stderr.splitlines() if line.startswith("Proof cache ")]
@@ -43,37 +52,51 @@ def owned_by_nobody(entry):
     return entry
 
 
-def pack(prefix, output, source=None):
+def pack(prefix, output, libraries=(), records=None):
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file: {output}")
     if (prefix / "share/rattle/proofs").exists():
         raise ValueError("the kit has proof records already, so they would not be proved again")
+    named = records is not None
+    records = records or output.with_name(output.name + ".records")
     start = time.monotonic()
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp).resolve()
-        if source is None:
-            source = work / "hello.rt"
-            source.write_text(HELLO)
-        filled = work / "filled"
-        check(prefix, source, filled, work, "first")
-        records = filled / "v1"
-        archive = work / "proofs.tar.xz"
-        with tarfile.open(archive, "x:xz", preset=2) as tar:
-            for path in sorted(records.iterdir()):
-                if path.is_dir():
-                    tar.add(path, f"share/rattle/proofs/v1/{path.name}", filter=owned_by_nobody)
-        moved = work / "moved"
-        subprocess.run(["/bin/cp", "-cR", prefix, moved], check=True)
-        with tarfile.open(archive) as tar:
-            tar.extractall(moved, filter="data")
-        lines = check(moved, source, work / "empty", work, "second")
-        counts = [m for line in lines if (m := re.match(r"Proof cache reused (\d+) of (\d+) crates", line))]
-        if (len(counts) != 1 or counts[0][1] != counts[0][2] or counts[0][1] == "0"
-                or not any(line.startswith("Proof cache hit logic ") for line in lines)):
-            raise ValueError("a moved kit did not take every library record; no archive written")
-        os.link(archive, output)
+        source = work / "app.rt"
+        source.write_text(PROGRAM)
+        if libraries:
+            source = work / "app.crates"
+            source.write_text(f"app app.rt {' '.join(libraries)}\n")
+        plain = build(prefix, source, work, "plain")
+        sys.stderr.write(plain.stderr)
+        plain.check_returncode()
+        try:
+            check(prefix, source, records, work, "first")
+            proved = records / "v1"
+            archive = work / "proofs.tar.xz"
+            with tarfile.open(archive, "x:xz", preset=2) as tar:
+                for path in sorted(proved.iterdir()):
+                    if path.is_dir():
+                        tar.add(path, f"share/rattle/proofs/v1/{path.name}", filter=owned_by_nobody)
+            moved = work / "moved"
+            subprocess.run(["/bin/cp", "-cR", prefix, moved], check=True)
+            with tarfile.open(archive) as tar:
+                tar.extractall(moved, filter="data")
+            lines = check(moved, source, work / "empty", work, "second")
+            counts = [m for line in lines if (m := re.match(r"Proof cache reused (\d+) of (\d+) crates", line))]
+            if (len(counts) != 1 or counts[0][1] != counts[0][2] or counts[0][1] == "0"
+                    or not any(line.startswith("Proof cache hit logic ") for line in lines)):
+                raise ValueError("a moved kit did not take every library record; no archive written")
+            os.link(archive, output)
+        except BaseException:
+            if records.is_dir():
+                print(f"the records stay in {records}; the same command goes on from them", file=sys.stderr)
+            raise
+        unpacked = size(proved)
+        if not named:
+            shutil.rmtree(records)
         cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
-        print(f"{output.name}: {output.stat().st_size} bytes, {size(records)} unpacked; "
+        print(f"{output.name}: {output.stat().st_size} bytes, {unpacked} unpacked; "
               f"{counts[0][1]} crates and the logic libraries; "
               f"{time.monotonic() - start:.0f} s, {cpu.ru_utime + cpu.ru_stime:.0f} s CPU")
 
@@ -82,7 +105,8 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("prefix", type=Path)
     cli.add_argument("output", type=Path)
-    cli.add_argument("--source", type=Path, help="a .rt or .crates program to check")
+    cli.add_argument("--library", action="append", default=[], help="a library crate to check, in place of std")
+    cli.add_argument("--records", type=Path, help="where the records are filled, and go on from")
     args = cli.parse_args()
-    pack(args.prefix.resolve(strict=True), args.output.absolute(),
-         args.source and args.source.resolve(strict=True))
+    pack(args.prefix.resolve(strict=True), args.output.absolute(), args.library,
+         args.records and args.records.absolute())

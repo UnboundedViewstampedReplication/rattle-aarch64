@@ -69,7 +69,8 @@ executable is outside the MIR theorem.
 `python3 proofs.py PREFIX rattle-proofs-V.tar.xz`, on an installed kit, checks the libraries once
 and packs the records, which `--prove` then reads from `share/rattle/proofs` instead of proving the
 libraries again. It writes the archive only after a copy of the kit at another place has taken every
-library record. The formula does not install this archive yet. The records are reused only by the
+library record. The records stay in `rattle-proofs-V.tar.xz.records` if a later step fails, and the
+same command goes on from them. The formula does not install this archive yet. The records are reused only by the
 very compiler, checker, driver and libraries that made them, so make them last.
 
 ## Build the base archive
