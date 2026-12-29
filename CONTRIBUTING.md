@@ -6,6 +6,10 @@ code in your own repository if you prefer.
 
 ## Choose a first contribution
 
+Have GCC on ARM64 Linux? [Try issue #82](https://github.com/parasxos/rattle-arm64/issues/82).
+One command runs all seven cases. You can contribute the output without
+building Rattle or writing code.
+
 | If you have | Try | What to share |
 | --- | --- | --- |
 | A compiler | [Run seven maximum cases](community/maximum/README.md#try-another-compiler) | The instructions that pick the result, including when both inputs are equal |

@@ -49,7 +49,9 @@ a temporary directory. It prints the first difference, if any, and tries
 to show the linked function with `otool` or `objdump`. To switch compilers,
 add `--cc clang` or `--cc gcc`.
 
-Nothing is uploaded. Review the output and [share your comparison](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml&title=%5BResult%5D%20Unsigned%20maximum).
+Nothing is uploaded. Review the output first. For GCC on ARM64 Linux,
+[paste it in #82](https://github.com/parasxos/rattle-arm64/issues/82).
+For other setups, [share your comparison](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml&title=%5BResult%5D%20Unsigned%20maximum).
 Include your CPU model, any virtualization or translation, and local changes.
 An exact match is useful too. A result alone cannot distinguish the two sevens.
 
