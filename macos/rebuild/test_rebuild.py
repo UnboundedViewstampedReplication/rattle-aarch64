@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -122,6 +123,7 @@ dependencies() {
         dirty = is_second and output.name == self.changed
         contents = IMAGE if args[1] == "link" else output.name
         output.write_text(contents + ("x" if dirty else ""))
+        return subprocess.CompletedProcess(args, 0, stderr=b"")
 
     def exercise(self, keep=False):
         with patch.object(build, "require_mac"), patch.object(build, "run", self.step), \
