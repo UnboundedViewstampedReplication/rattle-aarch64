@@ -92,24 +92,31 @@ publishes the same two pictures, and they have the same pixels too, all 129,600 
 example's sources are the same there.
 
 **The compiler's version matters more than the Mac.** The published compiler (0.3.2) renders at O3 with
-1.4 and 1.5 times the cycles of rustc's build, which is `-O` with overflow checks. The compiler of main at e3ab09d58e28 needs 44 and 68
-times as many cycles as the published one. Its O3 leaves 11 of 435 functions to the baseline
-generator, ten of them in `fast`, such as the loops that test boxes and balls. The published O3 leaves
-none. Since 0e862899b, O3 declines a vector operation that has no proof yet (`is_declined` in
-[walk.rt](../../rattle/compiler/backend/aarch64/o3/assemble/src/walk.rt)). The compiler's note gives
-only a general reason, so that this is the cause here is our inference.
+1.4 and 1.5 times the cycles of rustc's build, which is `-O` with overflow checks.
+
+The compiler of main at bd01147de ("Lower the vector multiply-add lane by lane") was measured at the
+smaller size of 64×36. These are millions of cycles on the M2 Max, the best of three, on a Mac in use:
+
+| Picture | Main at bd01147de | Main before it | 0.3.2 | rustc |
+| --- | ---: | ---: | ---: | ---: |
+| town | 839 | 26,644 | 753 | 535 |
+| stairs | 343 | 13,537 | 279 | 182 |
+
+That is 1.11 and 1.23 times the published compiler's cycles, and 1.57 and 1.88 times rustc's. All four
+programs gave the same picture of each scene. Before that commit, main's O3 left 11 of 435 functions
+to the baseline generator, because it had no proof for the vector multiply-add. It now leaves none.
+
+The larger size, 480×270 and 640×360:
 
 | Picture | Level | Seconds, M1 | Processor s, M1 | Seconds, M2 Max | Processor s, M2 Max | Billion cycles, M2 Max | Memory, MB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | town | baseline | 567 | 1,606 | 307 | 1,370 | 4,085 | 326 |
 | town | Quick | 319 | 902 | 172 | 759 | 2,252 | 325 |
 | town | **O3** | **3.0** | **8.6** | 1.8 | 8.2 | 24.4 | 164 |
-| town | O3, main | | | 66 | 361 | 1,079 | 174 |
 | town | rustc | 2.5 | 7.2 | 1.1 | 5.8 | 17.6 | 64 |
 | stairs | baseline | 544 | 1,542 | 287 | 1,298 | 3,855 | 328 |
 | stairs | Quick | 297 | 846 | 154 | 698 | 2,091 | 327 |
 | stairs | **O3** | **2.5** | **7.2** | 1.4 | 6.2 | 18.6 | 164 |
-| stairs | O3, main | | | 78 | 427 | 1,269 | 176 |
 | stairs | rustc | 1.9 | 5.4 | 0.9 | 4.2 | 12.5 | 56 |
 
 And the builds, with four compiler threads:
@@ -119,15 +126,14 @@ And the builds, with four compiler threads:
 | baseline | 28.9 | 63 | 51.6 | 51 | 290 | 1.8 |
 | Quick | 26.3 | 59 | 29.1 | 49 | 261 | 1.5 |
 | **O3** | 52.2 | 115 | 45.2 | 90 | 366 | 1.0 |
-| O3, main | | | 83.7 | 217 | 453 | 1.2 |
 
 Linking takes one to three seconds more. Each number is the median of three. The memory is the M2 Max's.
 
 - **M1:** [speed-m1.json](speed-m1.json), one of GitHub's virtual Macs with 3 cores and macOS 26.7.3. It ran
   nothing else, so its seconds count. It counts no cycles.
   [This workflow](../../.github/workflows/mac-raytracer.yml) repeats it.
-- **M2 Max:** [speed-m2.json](speed-m2.json) and, for main, [speed-m2-main.json](speed-m2-main.json), 12
-  cores and macOS 27.3. Other work kept that Mac very busy, so its seconds are only a rough guide.
+- **M2 Max:** [speed-m2.json](speed-m2.json), 12 cores and macOS 27.3.
+  [speed-m2-main.json](speed-m2-main.json) records main before the repair. Other work kept that Mac very busy, so its seconds are only a rough guide.
   Processor time and cycles depend less on that. Cycles moved by at most 5 % between rounds.
 - **Load:** the records have it before each run, and it includes the demo's own 256 threads.
 
