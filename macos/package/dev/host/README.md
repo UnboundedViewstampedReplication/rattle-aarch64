@@ -117,6 +117,12 @@ The output of the logic step, which checks the logic libraries, is kept in the
 same place and under the same conditions, one record for all programs. A
 change to it, to a logic library or to the compiler makes the step run again.
 
+A kit may carry records of its own in `share/rattle/proofs`, filled when it is
+packed with `RATTLE_PROOF_CACHE` naming that folder. They are read after the
+user's records, under the same conditions, and nothing writes there. They name
+no place of installation. Their digests find damage, not a change by someone
+who can write to the kit, who could change its compiler as well.
+
 Each record names the run that proved it, `RATTLE_PROOF_RUN` if it is set.
 A later run that reuses it keeps that name, and prints at its end how many
 crates and steps it reused and from which runs. A record is found by its

@@ -161,9 +161,17 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
     # RATTLE_PROOF_JOBS of them if it is not given, and one by default.
     jobs = jobs or worker_limit(os.environ.get("RATTLE_PROOF_JOBS", "1"))
     def command(action, name, output, *args):
-        cmd = [compiler, action, "--crate-name", name, "--threads", "5",
+        cmd = [action, "--crate-name", name, "--threads", "5",
                "--output", output, "--library-crates", ",".join(n for n, _, _ in crates if n in cross.LIBRARY)]
-        return [*cmd, *args]
+        return [compiler, *map(local, [*cmd, *args])]
+
+    # The compiler writes the paths it read into its outputs. It gets the kit's files by a
+    # name within the work folder, so that a record holds wherever the kit is installed.
+    kit = work / "kit"
+    kit.symlink_to(share.resolve(), target_is_directory=True)
+
+    def local(word):
+        return str(word).replace(f"{share}{os.sep}", "kit/")
 
     def run(commands):
         for cmd in commands:
@@ -242,7 +250,7 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
 
     def check(name, source, deps, shared, steps, record):
         if shared and cache is not None:
-            cache.dependency(name, source, deps, steps, record, run)
+            cache.dependency(name, local(source), deps, steps, record, run)
         else:
             run(steps)
 

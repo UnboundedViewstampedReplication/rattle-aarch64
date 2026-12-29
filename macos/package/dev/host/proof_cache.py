@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Private per-crate proof records. Only the compiler may issue a verdict."""
+"""Per-crate proof records, the user's own and a kit's. Only the compiler may issue a verdict."""
 import fcntl
 import hashlib
 import json
@@ -30,15 +30,17 @@ def digest(path):
 
 
 def environment(compiler, share):
+    """The same for every place that a kit is installed in: names within it, and digests."""
     logic = share / "logic"
-    files = [compiler, compiler.with_name("antt-core"), share / "host/Lib.antt",
-             *sorted((share / "host").glob("*.py"))]
+    files = [share / "host/Lib.antt", *sorted((share / "host").glob("*.py"))]
     for path in sorted(logic.rglob("*")):
         if path.is_symlink():
             raise ValueError("unexpected symlink in logic inputs")
         if not path.is_dir():
             files.append(path)
-    return identity([(str(path), digest(path)) for path in files])
+    binaries = [compiler, compiler.with_name("antt-core")]
+    return identity([(path.name, digest(path)) for path in binaries]
+                    + [(path.relative_to(share).as_posix(), digest(path)) for path in files])
 
 
 def closure(folder, work, name, pins):
@@ -72,11 +74,16 @@ def directory():
     return root / "v1"
 
 
+def portable(command):
+    """A command's words, with the compiler by its name: its digest is in the context."""
+    return [Path(command[0]).name, *map(str, command[1:])]
+
+
 def within(command, crates):
     """A command as it enters the key: of the library names, only those of this crate and below it.
 
     A job names every library crate that it holds. The others change nothing for this one."""
-    words = list(map(str, command))
+    words = portable(command)
     at = words.index("--library-crates") + 1
     words[at] = ",".join(n for n in words[at].split(",") if n in crates)
     return words
@@ -107,6 +114,8 @@ def raised(error):
 class Cache:
     def __init__(self, root, compiler, share, work, run=None):
         self.root, self.work = root, work
+        # A kit may carry records, filled when it was packed. Nothing writes there.
+        self.shipped = share / "proofs/v1"
         # The run that proves a record is named in it, and keeps the credit when others reuse it.
         self.run = run or os.environ.get("RATTLE_PROOF_RUN") or f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
         self.reused, self.proved, self.under, self.steps = {}, [], {}, {}
@@ -121,25 +130,36 @@ class Cache:
 
         The step reads the logic libraries alone, which are part of the context with the compiler,
         antt-core and these scripts. The crate that the job names changes nothing for it."""
-        words = list(map(str, command))
+        words = portable(command)
         for option in ("--crate-name", "--library-crates"):
             words[words.index(option) + 1] = ""
         recipe = identity(["logic", self.context, words])
         entry = self.root / identity(["logic"])
-        if os.path.lexists(entry):
-            try:
-                origin = self.restore_logic(entry, folder, recipe)
-            except (OSError, ValueError, RecursionError) as error:
-                note("rejected", "logic", str(error))
-            else:
-                note("hit", "logic", f"checked by {origin}")
-                return
+        found = self.find("logic", entry.name, lambda kept: self.restore_logic(kept, folder, recipe))
+        if found is not None:
+            note("hit", "logic", f"checked by {found}")
+            return
         note("miss", "logic")
         run([command])
         self.checked = (entry, folder, {"recipe": recipe, "outputs": tree(folder)})
 
+    def find(self, name, key, restore):
+        """The first record under `key` that `restore` takes: the user's own, then the kit's."""
+        for root in (self.root, self.shipped):
+            entry = root / key
+            if not os.path.lexists(entry):
+                continue
+            try:
+                if root == self.root:
+                    private(entry)
+                elif not stat.S_ISDIR(entry.lstat().st_mode):
+                    raise ValueError(f"expected a directory: {entry}")
+                return restore(entry)
+            except (OSError, ValueError, RecursionError) as error:
+                note("rejected", name, str(error))
+        return None
+
     def restore_logic(self, entry, folder, recipe):
-        private(entry)
         manifest, kept = entry / "record.json", entry / "tree"
         if set(entry.iterdir()) != {manifest, kept} or not stat.S_ISREG(manifest.lstat().st_mode):
             raise ValueError("damaged record layout")
@@ -183,7 +203,6 @@ class Cache:
         return {"recipe": recipe, "inputs": inputs, "outputs": files}
 
     def restore(self, entry, name, recipe):
-        private(entry)
         paths = [entry / f"{name}.{ext}" for ext in SUFFIXES]
         manifest = entry / "record.json"
         if set(entry.iterdir()) != {*paths, manifest} or any(
@@ -215,16 +234,13 @@ class Cache:
         self.under[name] = {name}.union(*(self.under[dep] for dep in deps))
         self.steps[name] = len(commands)
         recipe = self.recipe(name, deps, commands, policy)
-        if os.path.lexists(entry):
-            try:
-                record, origin = self.restore(entry, name, recipe)
-            except (OSError, ValueError, RecursionError) as error:
-                note("rejected", name, str(error))
-            else:
-                self.keys[name] = identity(record)
-                self.reused[name] = origin
-                note("hit", name, f"proved by {origin}")
-                return
+        found = self.find(name, entry.name, lambda kept: self.restore(kept, name, recipe))
+        if found is not None:
+            record, origin = found
+            self.keys[name] = identity(record)
+            self.reused[name] = origin
+            note("hit", name, f"proved by {origin}")
+            return
         note("miss", name)
         self.proved.append(name)
         run(commands)
