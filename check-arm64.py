@@ -64,6 +64,13 @@ def main():
                     "Optimizer.test_graph"], cwd=ROOT, check=True)
     print(run(ROOT / "arm64-evidence/syscalls", "check.py").decode().strip())
 
+    # The packages of the small backend's proofs are generated; a change of their sources has to be taken over.
+    packages = subprocess.run([sys.executable, "-IB", "rattle/bootstrap/aarch64/mini/packages.py", "--check"],
+                              cwd=ROOT, capture_output=True, text=True)
+    if packages.returncode:
+        sys.exit(f"rattle/bootstrap/aarch64/mini/packages.py --check:\n{(packages.stdout or packages.stderr).strip()}")
+    print("The generated packages of the mini proofs match their sources")
+
     # Each recorded run names the hashes of what it checked. A later change of a source has to be run again.
     for record in ("wc/status.py", "wc/cases/cases.py", "ow/status.py", "ow/receipts.py"):
         done = subprocess.run([sys.executable, "-B", record], cwd=ROOT / "arm64-evidence",
