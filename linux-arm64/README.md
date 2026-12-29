@@ -229,7 +229,18 @@ the machine. The second compares its compiler with the first's.
 gh workflow run linux-arm64.yml -f jobs=cost
 ```
 
-Limits: seeding covers less than the clean build does, so their times don't compare as two ways to the same result. Memory is
+One run on an Apple M2 Max (macOS 27.3), in a Linux 7.0.14 ARM64 container with 12 CPUs and 31 GiB, both builds held to 8
+of them, source 7114c5508:
+
+| Build | Wall time | Peak memory | Peak disk | Result |
+|---|---|---|---|---|
+| Clean: stages 0 to 3 and the library | 17,801 s | 11,816 MiB | 40,574 MiB | compiler 628bfa60ef69 |
+| From the Mac's saved MIR | 204.2 s | 818 MiB | 3,654 MiB | 214 of 214 objects equal, same compiler |
+
+Other builds shared the machine: the load average had a median of 11 and a peak of 51 during the clean build, and was 15 to 22
+during the seeded one. The two ran some hours apart.
+
+Limits: one run of each, so the times are not a benchmark. Seeding covers less than the clean build does, so their times don't compare as two ways to the same result. Memory is
 a sum of resident sets sampled twice a second, and disk is the growth of the file system's used space. The clean build runs
 first, on an idle machine; the seeded one runs after it.
 

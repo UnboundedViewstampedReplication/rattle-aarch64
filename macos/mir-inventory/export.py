@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -30,7 +31,27 @@ def digest(path):
 def sources(tree, unit):
     """The files of a crate's source folder, by their path in the tree."""
     folder = (tree / unit["source"]).parent
-    return {str(p.relative_to(tree)): digest(p) for p in sorted(folder.rglob("*")) if p.is_file()}
+    # A twin's folder links to folders of the crate it stands in for, and `rglob` doesn't go into those.
+    found = (Path(at) / name for at, _, names in os.walk(folder, followlinks=True) for name in names)
+    return {str(p.relative_to(tree)): digest(p) for p in sorted(found) if p.is_file()}
+
+
+def hash_compiler(tree, units):
+    """The compiler's ID as hash_compiler in bootstrap/steps.sh takes it: by `find -L` and bazel/hash_sources.sh."""
+    folders = sorted({str(Path(u["source"]).parent) for u in units if u["name"] != "compiler_source"})
+    found = subprocess.check_output(["find", "-L", *folders, "-name", "*.rt"], cwd=tree, text=True).splitlines()
+    return subprocess.check_output(["bash", "bazel/hash_sources.sh", *found], cwd=tree, text=True)
+
+
+def compiler_id(tree, units):
+    """The ID to stamp, which has to be the one that the bootstrap takes of the same tree."""
+    files = {}
+    for unit in units:
+        files.update(sources(tree, unit))
+    identity, expected = capture.compiler_id(units, files), hash_compiler(tree, units)
+    if identity != expected:
+        raise SystemExit(f"refused: the compiler's ID {identity} isn't the bootstrap's {expected}")
+    return identity
 
 
 def listed(path):
@@ -70,10 +91,7 @@ def prepare(commit, generated, work):
     (tree / HASH).parent.mkdir(parents=True, exist_ok=True)
     (tree / HASH).write_text("")
     units = plan(tree)
-    files = {}
-    for unit in units:
-        files.update(sources(tree, unit))
-    identity = capture.compiler_id(units, files)
+    identity = compiler_id(tree, units)
     (tree / HASH).write_text(f'#![dialect(Rust)]\npub const HASH: &[u8] = b"{identity}";\n')
 
     return commit, tree

@@ -3,6 +3,7 @@
 """The controls of compare.py, each on a fresh copy of a real inventory. See README.md."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import tempfile
 
 from compare import listed
-from export import digest
+from export import compiler_id, digest
 
 HERE = Path(__file__).resolve().parent
 
@@ -31,6 +32,22 @@ def flip(path, at):
     data = bytearray(path.read_bytes())
     data[at] ^= 1
     path.write_bytes(data)
+
+
+def linked(tree, work):
+    """A crate with a linked folder, as a twin has: the ID that is stamped counts the files behind the link."""
+    small = Path(work) / "linked"
+    for folder in ("own/src", "other/src/part", "bazel"):
+        (small / folder).mkdir(parents=True)
+    shutil.copy(tree / "bazel/hash_sources.sh", small / "bazel")
+    (small / "own/src/lib.rt").write_text("a\n")
+    (small / "other/src/part/b.rt").write_text("b\n")
+    os.symlink("../../other/src/part", small / "own/src/part")
+    try:
+        result = 0, "same ID " + compiler_id(small, [dict(name="own", source="own/src/lib.rt")])
+    except SystemExit as refused:
+        result = 1, str(refused)
+    return expect("a linked folder's files are in the compiler's ID", result, 0, "same ID")
 
 
 def main():
@@ -88,6 +105,8 @@ def main():
         flip(tree / source, 0)
         good &= expect("one source file changed", compare("verify", original, "--pin", pin, "--tree", tree), 1,
                        f"changed input of crate {crate['name']}: {source}")
+    with tempfile.TemporaryDirectory(prefix="mir-linked-") as work:
+        good &= linked(args.tree.resolve(), work)
     print("PASS" if good else "FAIL")
     sys.exit(0 if good else 1)
 

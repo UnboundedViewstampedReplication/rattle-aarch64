@@ -59,5 +59,14 @@ Homebrew installs, so none of it is in the repository.
 [seed.json](seed.json) is its pinned manifest, and `export --expect` names the first generated file or
 crate that differs from it.
 
-Limits: not yet run on Linux. The generated listings and hashes are taken as given. No
+On Linux 7.0.14 ARM64 (a container on the same Mac, 29 December 2026), the seed of 7114c5508 gives the same MIR for 214 of 214
+crates as that host writes itself, the same 214 objects and the same compiler, byte for byte. A copy with one byte changed is
+refused. The pin is the SHA-256 of seed.json.
+
+The first seed of that commit was wrong: the walk of the Mac export didn't follow the linked folders of a twin crate, so it
+stamped another compiler ID than the bootstrap's. The Linux build's comparison with its own MIR refused it, with 212 of 214
+crates equal; only the 16-byte ID and the build ID of the compiler differed. Every export now takes the ID a second time, as
+the bootstrap does, and stops if the two differ.
+
+Limits: run on that one Linux host. The generated listings and hashes are taken as given. No
 theorem says that equal MIR means equal programs.
