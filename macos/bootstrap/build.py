@@ -250,7 +250,11 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    # The installed command sets PROG: its user types no prefix and never names this file.
+    prog = globals().get("PROG")
+    usage = prog and (f"{prog} SOURCE -o OUTPUT [--run | --emit-asm] [--cache DIR] "
+                      "[--apple-link] [--record FILE]")
+    parser = argparse.ArgumentParser(prog=prog, usage=usage, description=__doc__)
     parser.add_argument("prefix", type=Path, help="directory created by mac.py")
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
