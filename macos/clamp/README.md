@@ -20,5 +20,10 @@ the Linux compiler, whose verdict writes the executable:
 python3 -B linux-arm64/clamp/check.py --rattle COMPILER --share SHARE [--cache DIR]
 ```
 
+`SHARE` holds `logic/` and `library/`. [share.py](../../linux-arm64/clamp/share.py) `SOURCE GENERATED SHARE`
+makes it from a tree of the compiler's revision and that compiler's generated files, and refuses a logic
+library whose hash differs from theirs. The job `clamp` of
+[the workflow](../../.github/workflows/linux-arm64.yml) does both on an ARM64 Linux machine of GitHub.
+
 Limits: the proof is about the program's MIR under the ARM64 Linux model. It says nothing about
 the Mac or Linux executable. `main` prints, so its effects are not limited.
