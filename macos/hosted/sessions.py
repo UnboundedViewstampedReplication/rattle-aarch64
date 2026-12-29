@@ -258,7 +258,7 @@ def in_order(data):
         name, info, _, _, address, _ = struct.unpack("<IBBHQQ", entry)
         if info & 15 != 2:
             entries.append(entry)
-        elif data[sections[strings][4] + name:].startswith(b"_spare\0"):
+        elif data.startswith(b"_spare\0", sections[strings][4] + name):
             entries.append(entry[:4] + bytes([info & ~15]) + entry[5:])
         else:
             functions_.append((address, entry))

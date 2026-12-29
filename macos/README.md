@@ -42,6 +42,8 @@ The [mode check](hosted/MODES.md) runs every approved combination of steps
 and optimization options and refuses all others.
 The [edit session check](hosted/SESSIONS.md) compares every build of a watched
 project with a clean one, on a Mac and on ARM64 Linux.
+The [edit latency measurement](latency/README.md) times one-line edits of a command-line
+and an SQLite program until the new program has run, on both.
 The [fault check](faults/README.md) shows whether the compiler, the proof or a
 check at run time catches 14 toy faults, in Rattle and in Rust.
 The [smoke probes](smoke/README.md) are another port's 35 test sources, compiled

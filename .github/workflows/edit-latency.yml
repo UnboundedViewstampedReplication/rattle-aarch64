@@ -1,0 +1,142 @@
+name: Measure edit latency on ARM64 Linux
+on:
+  workflow_dispatch:
+    inputs:
+      small_run:
+        description: ID of a run whose small compiler to use (without one, building it takes four hours)
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # The revision of the published Mac kit's compiler, but for its Mac writer.
+  SOURCE: 770aa00d271383e63fdb1323cd566a56c395f8bb
+  SMALL_RUN: ${{ inputs.small_run || github.run_id }}
+
+jobs:
+  small:
+    # AnTT alone compiles the first compiler, which lacks some functions. That one compiles the small one.
+    if: ${{ !inputs.small_run }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+      - run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+          cd rattle
+          source bootstrap/steps.sh
+          bootstrap/check-lse.sh
+          export ANTT_CACHE_DIR=$RUNNER_TEMP/antt-cache
+          build_antt
+          generate_sources
+          bootstrap/mounts/generate.sh
+          mkdir -p build/first build/small
+          time compile_with_antt build/first/bootstrap
+          time compile build/first/bootstrap build/small compiler/cli/bootstrap
+          link build/first/bootstrap build/small bootstrap
+          mv build/small/bootstrap "$RUNNER_TEMP/small"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: small-linux-compiler
+          path: ${{ runner.temp }}/small
+          if-no-files-found: error
+          retention-days: 7
+
+  measure:
+    needs: small
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: '4'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+          path: tree
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: kit
+          sparse-checkout: |
+            macos
+            rattle/compiler/backend/aarch64/macos
+            rattle/compiler/cli/src
+      # The stages of rattle/bootstrap.sh. The baseline generator compiled the compiler of stage 2, and O3 that of stage 4.
+      - name: Build stage 2
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq libsqlite3-dev > /dev/null
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+          cd tree/rattle
+          source bootstrap/steps.sh
+          bootstrap/check-lse.sh
+          export ANTT_CACHE_DIR=$RUNNER_TEMP/antt-cache
+          time build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
+          time generate_sources
+          bootstrap/mounts/generate.sh
+          mkdir -p build/stage{2,3,4}
+          gh run download "$SMALL_RUN" --repo "$GITHUB_REPOSITORY" -n small-linux-compiler -D "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/small"
+          sha256sum "$RUNNER_TEMP/small"
+          time compile_with_prover "$RUNNER_TEMP/small" build/stage2
+          time build_image
+          link "$RUNNER_TEMP/small" build/stage2 rattle --image $image
+          ls -l build/stage2/rattle; sha256sum build/stage2/rattle
+      - name: Measure with stage 2
+        run: &measure |
+          stage=${STAGE:-2}
+          report=$RUNNER_TEMP/stage$stage.json
+          python3 -B kit/macos/latency/latency.py tree/rattle/build/stage$stage/rattle --library tree/rattle/library -o "$report"
+          status=$?
+          # An artifact can't be read from everywhere, and a log can.
+          echo 'The report, as the base64 of an xz file:'
+          xz -9 < "$report" | base64
+          exit $status
+        shell: bash {0}
+      - name: Build stage 3
+        if: '!cancelled()'
+        run: |
+          set -euo pipefail
+          cd tree/rattle
+          source bootstrap/steps.sh
+          time optimize build/stage2/rattle build/stage3
+          link build/stage2/rattle build/stage3 rattle --image $image
+          ls -l build/stage3/rattle; sha256sum build/stage3/rattle
+      - name: Build stage 4
+        run: |
+          set -euo pipefail
+          cd tree/rattle
+          source bootstrap/steps.sh
+          time optimize build/stage3/rattle build/stage4 -O3 --profile compiler/cli/rattle/profile.txt
+          link build/stage3/rattle build/stage4 rattle --image $image
+          ls -l build/stage4/rattle; sha256sum build/stage4/rattle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
+        with:
+          name: full-linux-compilers
+          path: tree/rattle/build/stage?/rattle
+          if-no-files-found: error
+          retention-days: 7
+      - name: Measure with stage 4
+        env:
+          STAGE: '4'
+        run: *measure
+        shell: bash {0}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
+        with:
+          name: edit-latency
+          path: ${{ runner.temp }}/stage?.json
+          if-no-files-found: error
+          retention-days: 7

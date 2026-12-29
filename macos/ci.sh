@@ -59,6 +59,7 @@ for script in \
     macos/manifest/test_foreign.py \
     macos/hosted/test_modes.py \
     macos/hosted/test_sessions.py \
+    macos/latency/test_latency.py \
     macos/faults/test_faults.py \
     macos/smoke/test_smoke.py \
     macos/features/test_features.py \

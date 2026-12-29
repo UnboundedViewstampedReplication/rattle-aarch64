@@ -108,8 +108,8 @@ Both runs passed every state in all four of the compiler's sessions and in
   room, so the file no longer lists its functions in order. The check then sorts
   that list, which changes no loaded byte, and the report names each program that
   needed it: from the layout edit on, all of them.
-* Every new program is a new process. No check here changes one that runs, and none
-  measures how much of the compiler's work a session saves.
+* Every new program is a new process. No check here changes one that runs. The
+  [latency measurement](../latency/README.md) shows how much time a session saves.
 * The code comparison only marks addresses of data. Wrong data shows in a program's
   answers, or not at all.
 * One small project, one kind of error, 15 inputs. Damaged files, two quick edits
