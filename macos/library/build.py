@@ -37,8 +37,7 @@ RUNTIME = HERE.parents[1] / "rattle/compiler/backend/aarch64/macos"
 SCALARS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
            "usize": "size_t", "i8": "int8_t", "i16": "int16_t", "i32": "int32_t",
            "i64": "int64_t", "isize": "ptrdiff_t", "bool": "bool", "f32": "float", "f64": "double",
-           "char": "uint32_t",
-           "u128": "unsigned __int128", "i128": "__int128"}
+           "char": "uint32_t"}
 FUNCTION = re.compile(
     r'#\[(?:unsafe\()?no_mangle\)?\]\s*pub\s+(unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)'
     r'\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*(?:\{|\b(?:requires|ensures|panics_only_if|total_if)\b)')
@@ -97,15 +96,13 @@ def value(spelled, records):
         floats = [f for _, _, found in fields for f in found or [None]]
         same = len(floats) <= 4 and floats[:1] in (["f32"], ["f64"]) and len(set(floats)) == 1
         return -(-size // align) * align, align, floats if same else []
-    size = {"u8": 1, "i8": 1, "bool": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "char": 4, "f32": 4,
-            "u128": 16, "i128": 16}.get(spelled, 8)
+    size = {"u8": 1, "i8": 1, "bool": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "char": 4, "f32": 4}.get(spelled, 8)
     return size, size, [spelled] if spelled in ("f32", "f64") else []
 
 
 def check_stack(name, parameters, records):
-    """Refuse an export that would read its stack arguments from the wrong places, as one does whose code
-    reads them as Linux lays them out, in multiples of 8 bytes, while a Mac caller packs each by its own
-    size."""
+    """Refuse an export that would read its stack arguments from the wrong places. Its code reads them
+    as Linux lays them out, in multiples of 8 bytes, while a Mac caller packs each by its own size."""
     words, floats, mac, linux = 8, 8, 0, 0
     for label, spelled in parameters:
         if re.fullmatch(r"&\s*(mut\s+)?\[(\w+)\]", spelled):
@@ -120,9 +117,6 @@ def check_stack(name, parameters, records):
                 if size > 16:
                     size, align = 8, 8
                 count = -(-size // 8)
-                if align == 16 and words % 2 and count <= words:
-                    raise ValueError(f"the export {name} would misread `{label}`: a Mac caller starts it "
-                                     "in an odd register")
                 fits, words = count <= words, words - count if count <= words else 0
             if fits:
                 continue
@@ -171,6 +165,7 @@ def declarations(sources):
                     raw_parameters.append(f"{label}: {spelled}")
                     parameters.append(f"{label}: {spelled}")
                     arguments.append(label)
+            check_stack(name, listed, dict(records))
             names.append(name)
             returned = returned.strip()
             result = c_type(returned, structs) if returned else "void"
@@ -185,15 +180,6 @@ def declarations(sources):
              "    #[allow(improper_ctypes)]", '    extern "C" {',
              *raw, "    }", "}", *wrappers]
     return header, "\n".join(rust) + "\n", names
-
-
-def check_stacks(sources):
-    """`check_stack` on every export, for a compiler that doesn't write Mac libraries' adapters."""
-    texts = read(sources)
-    records = dict(found for text in texts for found in STRUCT.findall(text))
-    for text in texts:
-        for _, name, listed, _ in exports(text):
-            check_stack(name, listed, records)
 
 
 def contained(header, names, name):
@@ -295,8 +281,8 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         raise ValueError(f"choose a new output directory, found {output}")
     units = cross.project(manifest)
     roots = [manifest.parent / root for _, root, _ in units]
-    sources = sorted({path for root in roots for path in root.parent.rglob("*.rt")})
-    header, bindings, names = declarations(sources)
+    header, bindings, names = declarations(
+        sorted({path for root in roots for path in root.parent.rglob("*.rt")}))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         if checker is not None:
@@ -313,8 +299,6 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
                      if line.startswith("// link:")), None)
         if link is None:
             raise ValueError("this compiler doesn't write libraries")
-        if "\n// stacks: darwin\n" not in assembly.read_text():
-            check_stacks(sources)
         # Else clang takes this Mac's version, and an earlier macOS refuses the library.
         if int(platform.mac_ver()[0].split(".")[0]) >= 26:
             os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")

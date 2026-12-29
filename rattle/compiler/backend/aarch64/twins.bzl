@@ -22,7 +22,6 @@ TWINS = {
     "tables": struct(folder = "compiler/backend/abi/tables", label = "//compiler/backend/aarch64/tables:tables", default = True),
     "adapters": struct(folder = "compiler/backend/abi/ffi/adapters", label = "//compiler/backend/aarch64/adapters:adapters", default = True),
     "hosted": struct(folder = "compiler/backend/abi/ffi/hosted", label = "//compiler/backend/aarch64/hosted:hosted", default = True),
-    "mac_adapters": struct(folder = "compiler/backend/abi/mac_adapters", label = "//compiler/backend/aarch64/mac_adapters:mac_adapters", default = True, setting = "adapters"),
     "relocatable": struct(folder = "compiler/backend/abi/relocatable", label = "//compiler/backend/aarch64/relocatable:relocatable_object", default = True, setting = "hosted"),
     "link": struct(folder = "compiler/backend/link", label = "//compiler/backend/aarch64/link:link", default = True, proof = "//compiler/backend/aarch64/proofs/link:link"),
     # The linker's tests with AArch64's references and layout. Only Bazel builds them.
