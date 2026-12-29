@@ -24,7 +24,18 @@
 use crate::classes::{Kind, Value};
 use foreign::{Crossing, Role};
 use layout::{Concrete, Environment, Types};
-use mir::{Generics, Ty};
+use mir::{Generics, IntTy, Ty};
+
+ghost { from Rattle.adapters.specs.Signatures use signatureOf, value_of_type, values_of };
+ghost { from Rattle.adapters.specs.Signatures use Scalar, valueOf };
+ghost { from Rattle.adapters.specs.Calls use our_slot, our_slots, pieces_of, results_of, slots_after };
+ghost { from Rattle.adapters.specs.Calls use Planned, their_slots, value_back, word_piece };
+ghost { from Rattle.adapters.types use plan-Slot as Place };
+ghost { from std.List use List, map, [], ◌++◌ };
+ghost { from Rattle.adapters.types use plan-Part as Piecewise };
+ghost { from std.Option use Option };
+ghost { from native.List use drop, length };
+ghost { from Prim.Native.Nat use ℕ };
 
 /// How many words Rattle passes in registers.
 pub const WORD_REGISTERS: u8 = 6;
@@ -92,32 +103,42 @@ impl Plan {
     #[partial]
     pub fn new(types: &mut Types<'_>, crossing: &Crossing, darwin: bool) -> Option<Plan> {
         let (parameters, returned) = values(types, crossing)?;
+        let through_pointer = matches!(crossing.role(), Role::CallOfPointer);
+        // Only what C passes to us: an adapter that calls C writes whole words.
+        let darwin = darwin && matches!(crossing.role(), Role::Entry | Role::ThreadEnd);
+        Some(Plan::of(&parameters, returned, through_pointer, darwin))
+    }
+
+    /// The plan for values of these types. A call through a pointer has the pointer first, which C
+    /// doesn't get.
+    fn of(parameters: &[Value], returned: Value, through_pointer: bool, darwin: bool) -> Plan
+        ensures scalar {
+            (kinds : List Scalar) → (back : Option Scalar) → through_pointer ≡ false
+              → parameters.now ≡ map valueOf kinds → length kinds ≤ 8 → returned ≡ value_back back
+              → Planned kinds back result
+        }
+    {
         let in_memory = returned.size > 0 && matches!(returned.kind, Kind::Large);
 
         let (mut arguments, mut results) = (Pieces::new(), Pieces::new());
-        // Only what C passes to us: an adapter that calls C writes whole words.
-        arguments.theirs.darwin = darwin && matches!(crossing.role(), Role::Entry | Role::ThreadEnd);
+        arguments.theirs.darwin = darwin;
         if !in_memory {
             results.add_result(returned);
         }
 
-        for index in 0..parameters.len() {
-            if index == 0 && matches!(crossing.role(), Role::CallOfPointer) {
-                arguments.ours.next_word();
-                continue;
-            }
-            arguments.add(parameters[index]);
-            if parameters[index].starts_slice {
-                arguments.add(Value::word());
-            }
+        let mut rest = parameters;
+        if through_pointer && let [_, after @ ..] = parameters {
+            arguments.ours.next_word();
+            rest = after;
         }
-        Some(Plan {
+        arguments.add_all(rest);
+        Plan {
             arguments,
             results,
             returned,
             in_memory,
             in_our_memory: returned.size > MAX_RETURNED,
-        })
+        }
     }
 }
 
@@ -128,6 +149,18 @@ fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Val
     let header = crossing.header().get();
     let generic_args = vec![Concrete::scalar(Ty::Unit); header.generics.parameter_count as usize];
     let environment = instantiate(types, &header.generics, &generic_args)?;
+
+    let (mut declared, mut sliced) = (Vec::new(), false);
+    for ty in header.parameters.clone() {
+        sliced = sliced || crossing.is_slice(declared.len());
+        declared.push(ty);
+    }
+    // Scalars need no layout.
+    if !sliced {
+        if let Some(found) = signature(&declared, header.result) {
+            return Some(found);
+        }
+    }
 
     let mut parameters = Vec::new();
     for ty in header.parameters.clone() {
@@ -145,6 +178,76 @@ fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Val
         parameters,
         Value::of(types, environment.resolve(header.result).ok()?)?,
     ))
+}
+
+/// A type that C takes as one integer word, a Boolean or an integer of up to 64 bits, as
+/// `specs/Signatures.antt` says.
+fn scalar(ty: Ty) -> Option<Value>
+    ensures { result ≡ value_of_type ty }
+{
+    let (size, is_signed, is_bool) = match ty {
+        Ty::Bool => (1, false, true),
+        Ty::Usize | Ty::Isize => (8, false, false),
+        Ty::Int(int) => match int {
+            IntTy::U8 => (1, false, false),
+            IntTy::U16 => (2, false, false),
+            IntTy::U32 => (4, false, false),
+            IntTy::U64 => (8, false, false),
+            IntTy::I8 => (1, true, false),
+            IntTy::I16 => (2, true, false),
+            IntTy::I32 => (4, true, false),
+            IntTy::I64 => (8, true, false),
+            IntTy::U128 | IntTy::I128 => return None,
+        },
+        _ => return None,
+    };
+    Some(Value {
+        size,
+        align: size,
+        kind: Kind::Words,
+        is_float: false,
+        is_signed,
+        is_bool,
+        is_composite: false,
+        starts_slice: false,
+    })
+}
+
+/// The values of types that are all scalars.
+fn scalars(types: &[Ty]) -> Option<Vec<Value>>
+    ensures { result ≡ values_of types.now }
+{
+    let mut all = Vec::new();
+    let mut rest = types;
+    while let [first, after @ ..] = rest {
+        all.push(scalar(*first)?);
+        rest = after;
+    }
+    Some(all)
+}
+
+/// The parameters and the result of up to eight scalars, with one scalar or nothing back.
+fn signature(parameters: &[Ty], back: Ty) -> Option<(Vec<Value>, Value)>
+    ensures { result ≡ signatureOf parameters.now back }
+{
+    if parameters.len() > 8 {
+        return None;
+    }
+    let values = scalars(parameters)?;
+    let returned = match back {
+        Ty::Unit => Value {
+            size: 0,
+            align: 1,
+            kind: Kind::Words,
+            is_float: false,
+            is_signed: false,
+            is_bool: false,
+            is_composite: false,
+            starts_slice: false,
+        },
+        _ => scalar(back)?,
+    };
+    Some((values, returned))
 }
 
 #[partial]
@@ -171,7 +274,12 @@ pub struct Pieces {
 }
 
 impl Pieces {
-    fn new() -> Pieces {
+    fn new() -> Pieces
+        ensures empty {
+            result.all ≡ [] × result.ours ≡ slots_after 6 0 false × result.theirs ≡ slots_after 8 0 false
+              × result.copies ≡ 0
+        }
+    {
         Pieces {
             all: Vec::new(),
             ours: Slots::new(WORD_REGISTERS),
@@ -181,21 +289,57 @@ impl Pieces {
         }
     }
 
-    pub fn as_slice(&self) -> &[Piece] {
+    pub fn as_slice(&self) -> &[Piece]
+        ensures all { result.now ≡ self.now.all }
+    {
         &self.all
     }
 
     /// In our convention, and in C's. They saturate.
-    pub fn stack_bytes(&self) -> (u64, u64) {
+    pub fn stack_bytes(&self) -> (u64, u64)
+        ensures both { result ≡ (self.now.ours.stack, self.now.theirs.stack) }
+    {
         (self.ours.stack, self.theirs.stack)
     }
 
     /// What a call to C needs for copies, and what a call from C needs for values to point to.
-    pub fn room_bytes(&self) -> (u64, u64) {
+    pub fn room_bytes(&self) -> (u64, u64)
+        ensures both { result ≡ (self.now.copies, self.now.buffers) }
+    {
         (self.copies, self.buffers)
     }
 
-    fn push(&mut self, value: Value, ours: Slot, theirs: Slot, part: Part, copy: u64) {
+    fn add_all(&mut self, parameters: &[Value])
+        ensures scalar {
+            (kinds : List Scalar) → (taken : ℕ) → parameters.now ≡ map valueOf kinds
+              → self.old.ours ≡ slots_after 6 taken false
+              → (darwin : Bool) → self.old.theirs ≡ slots_after 8 taken darwin
+              → taken + length kinds ≤ 8
+              → self.new.all ≡ self.old.all
+                  ++ pieces_of kinds (drop taken our_slots) (drop taken their_slots)
+                × self.new.theirs.stack ≡ 0 × self.new.copies ≡ self.old.copies
+        }
+    {
+        let mut rest = parameters;
+        while let [first, after @ ..] = rest {
+            self.add(*first);
+            if first.starts_slice {
+                self.add(Value::word());
+            }
+            rest = after;
+        }
+    }
+
+    fn push(&mut self, value: Value, ours: Slot, theirs: Slot, part: Part, copy: u64)
+        ensures added {
+            self.new.all ≡ self.old.all
+                ++ [ record { value = value; ours = ours; theirs = theirs; part = part; copy = copy; } ]
+        }
+        ensures kept {
+            self.new.ours ≡ self.old.ours × self.new.theirs ≡ self.old.theirs
+              × self.new.copies ≡ self.old.copies
+        }
+    {
         self.all.push(Piece {
             value,
             ours,
@@ -205,7 +349,15 @@ impl Pieces {
         });
     }
 
-    fn add(&mut self, value: Value) {
+    fn add(&mut self, value: Value)
+        ensures scalar {
+            (kind : Scalar) → (taken : ℕ) → value ≡ valueOf kind
+              → self.old.ours ≡ slots_after 6 taken false → (darwin : Bool) → self.old.theirs ≡ slots_after 8 taken darwin → taken < 8
+              → self.new.all ≡ self.old.all ++ [ word_piece kind (our_slot taken) (Place.Word taken) ]
+                × self.new.ours ≡ slots_after 6 (taken + 1) false × self.new.theirs ≡ slots_after 8 (taken + 1) darwin
+                × self.new.copies ≡ self.old.copies
+        }
+    {
         if value.size == 0 {
             return;
         }
@@ -225,7 +377,15 @@ impl Pieces {
         self.push(value, ours, theirs, Part::Copy, copy);
     }
 
-    fn add_words(&mut self, value: Value) {
+    fn add_words(&mut self, value: Value)
+        ensures scalar {
+            (kind : Scalar) → (taken : ℕ) → value ≡ valueOf kind
+              → self.old.ours ≡ slots_after 6 taken false → (darwin : Bool) → self.old.theirs ≡ slots_after 8 taken darwin → taken < 8
+              → self.new.all ≡ self.old.all ++ [ word_piece kind (our_slot taken) (Place.Word taken) ]
+                × self.new.ours ≡ slots_after 6 (taken + 1) false × self.new.theirs ≡ slots_after 8 (taken + 1) darwin
+                × self.new.copies ≡ self.old.copies
+        }
+    {
         let words = words_of(value);
         if value.align == 16 && !self.theirs.darwin && self.theirs.words % 2 == 1 {
             self.theirs.words = self.theirs.words.saturating_add(1);
@@ -234,9 +394,28 @@ impl Pieces {
             self.theirs.words = C_WORD_REGISTERS;
             return self.add_on_stack(value);
         }
-        for _word in 0..words {
+        self.add_whole(value, words);
+    }
+
+    /// Words that go in the next registers of each convention.
+    fn add_whole(&mut self, value: Value, words: u64)
+        ensures one {
+            (taken : ℕ) → words ≡ 1 → self.old.ours ≡ slots_after 6 taken false
+              → (darwin : Bool) → self.old.theirs ≡ slots_after 8 taken darwin → taken < 8
+              → self.new.all ≡ self.old.all ++ [ record {
+                    value = value; ours = our_slot taken; theirs = Place.Word taken;
+                    part = Piecewise.Whole; copy = 0;
+                } ]
+                × self.new.ours ≡ slots_after 6 (taken + 1) false × self.new.theirs ≡ slots_after 8 (taken + 1) darwin
+                × self.new.copies ≡ self.old.copies
+        }
+        ensures none { words ≡ 0 → self.new ≡ self.old }
+    {
+        let mut left = words;
+        while left > 0 {
             let (ours, theirs) = (self.ours.next_word(), self.theirs.next_word());
             self.push(value, ours, theirs, Part::Whole, 0);
+            left -= 1;
         }
     }
 
@@ -315,20 +494,39 @@ impl Pieces {
         }
     }
 
+    fn add_result_words(&mut self, value: Value, index: u64, words: u64)
+        requires fits { words ≤ 2 }
+        ensures one {
+            index ≡ 0 → words ≡ 1
+              → self.new.all ≡ self.old.all ++ [ record {
+                    value = value; ours = Place.Word 0; theirs = Place.Word 0; part = Piecewise.Whole;
+                    copy = 0;
+                } ]
+        }
+        ensures none { words ≤ index → self.new ≡ self.old }
+    {
+        let mut at = index;
+        while at < words {
+            let slot = Slot::Word(at as u8);
+            self.push(value, slot, slot, Part::Whole, 0);
+            at += 1;
+        }
+    }
+
     /// What C returns in registers, and where Rattle has it. A large value that isn't floats isn't
     /// among them, and nor is a result in memory.
-    fn add_result(&mut self, value: Value) {
+    fn add_result(&mut self, value: Value)
+        ensures scalar {
+            (back : Option Scalar) → value ≡ value_back back
+              → self.new.all ≡ self.old.all ++ results_of back
+        }
+    {
         if value.size == 0 {
             return;
         }
         match value.kind {
             Kind::Large => {}
-            Kind::Words => {
-                for index in 0..words_of(value) {
-                    let slot = Slot::Word(index as u8);
-                    self.push(value, slot, slot, Part::Whole, 0);
-                }
-            }
+            Kind::Words => self.add_result_words(value, 0, words_of(value)),
             Kind::Floats(count, bytes) => {
                 if value.is_float {
                     return self.push(value, Slot::Float(0), Slot::Float(0), Part::Whole, 0);
@@ -363,7 +561,12 @@ struct Slots {
 }
 
 impl Slots {
-    fn new(registers: u8) -> Slots {
+    fn new(registers: u8) -> Slots
+        ensures none {
+            result
+              ≡ record { words = 0; floats = 0; stack = 0; registers = registers; darwin = false; }
+        }
+    {
         Slots {
             words: 0,
             floats: 0,
@@ -382,7 +585,18 @@ impl Slots {
         Slot::Float(index)
     }
 
-    fn next_word(&mut self) -> Slot {
+    fn next_word(&mut self) -> Slot
+        ensures in_register {
+            self.old.words < self.old.registers
+              → result ≡ Place.Word self.old.words
+                × self.new ≡ record self.old { words = self.old.words + 1; }
+        }
+        ensures on_stack {
+            self.old.darwin ≡ false → self.old.registers ≤ self.old.words → self.old.stack < 4096
+              → result ≡ Place.Stack self.old.stack
+                × self.new ≡ record self.old { stack = self.old.stack + 8; }
+        }
+    {
         let index = self.words;
         if index >= self.registers {
             return self.next_stack(8);
@@ -399,7 +613,13 @@ impl Slots {
         offset
     }
 
-    fn next_stack(&mut self, size: u64) -> Slot {
+    fn next_stack(&mut self, size: u64) -> Slot
+        ensures word {
+            self.old.darwin ≡ false → size ≡ 8 → self.old.stack < 4096
+              → result ≡ Place.Stack self.old.stack
+                × self.new ≡ record self.old { stack = self.old.stack + 8; }
+        }
+    {
         // All that is asked for here is a word, an address or three or four doubles.
         if self.darwin {
             return Slot::Stack(self.place(size, 8));
@@ -411,13 +631,16 @@ impl Slots {
 }
 
 /// Rounds up to the stack's alignment.
-pub fn aligned(bytes: u64) -> u64 {
+pub fn aligned(bytes: u64) -> u64
+    ensures none { bytes ≡ 0 → result ≡ 0 }
+{
     bytes.saturating_add(15) & !15
 }
 
 /// The words of a value that goes word by word, which has at most `MAX_IN_REGISTERS` bytes.
 fn words_of(value: Value) -> u64
     ensures { result ≤ 2 }
+    ensures one { 0 < value.size → value.size ≤ 8 → result ≡ 1 }
 {
     (value.size.min(16) + 7) / 8
 }

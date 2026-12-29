@@ -56,6 +56,18 @@ A frame is a multiple of 16 bytes, and it checks `sp` against `x27` as Rattle's 
 - The plan was compared by hand with what GCC does on AArch64 for: two and three singles, three doubles by value and as a result, a struct of a double and an int, a pair after five integers, 21 bytes by address and as a result, an `__int128` after seven integers, a pair that doesn't fit and the integer after it, and three doubles after eight.
 - `bazel test //tests/ffi/...` passes natively: 73 tests, with `values` and `called` for what C passes otherwise than we do, in both directions, and `callbacks` for the registers that a callee keeps. The two tests that run only when named, `large` and `large_values`, pass too.
 
+## What is proved
+
+For a call to a C function with at most eight parameters and at most one result, each a Boolean or an integer of up to 64 bits, two contracts hold:
+
+- `Plan::of`, on the values of such a signature, makes the plan that the two conventions give: each parameter is one word, the result is one word, and nothing goes on C's stack, to a copy or through memory (`Planned` in `specs/Calls.antt`).
+- `code::call`, on such a plan, writes words that are the steps of `specs/Calls.antt`: the frame, the saved registers, each argument loaded and extended into C's register, a `bl` that reaches the named function, and the result extended into `x9`. It says so of any place where the code is loaded, over all its bytes.
+
+`specs/Signatures.antt` says which types these are, and `proofs` shows that the plan reads them as such.
+
+- That `Plan::new` hands `Plan::of` the types of the header it reads is not proved.
+- Floats, pointers, structs, calls through a pointer and calls from C are outside.
+
 ## Open
 
 - A struct of three or four doubles, in float registers or on the stack after `v7`, is written and read against GCC's output, but no test runs it. `tests/ffi/values` has none.
