@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+//! TCP and local sockets and pipes through libSystem's own functions, with no Linux call between. The bindings
+//! are this program's declarations; the layouts and numbers are Apple's, and check.py compares them with the
+//! SDK's headers.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::mem::{offset_of, size_of};
+
+unsafe extern "C" {
+    pub safe fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    pub safe fn bind(descriptor: i32, address: usize, length: u32) -> i32;
+    pub safe fn listen(descriptor: i32, backlog: i32) -> i32;
+    pub safe fn accept(descriptor: i32, address: usize, length: usize) -> i32;
+    pub safe fn connect(descriptor: i32, address: usize, length: u32) -> i32;
+    pub safe fn getsockname(descriptor: i32, address: usize, length: usize) -> i32;
+    pub safe fn socketpair(domain: i32, kind: i32, protocol: i32, descriptors: usize) -> i32;
+    pub safe fn pipe(descriptors: usize) -> i32;
+    pub safe fn send(descriptor: i32, bytes: usize, count: usize, flags: i32) -> isize;
+    pub safe fn recv(descriptor: i32, bytes: usize, count: usize, flags: i32) -> isize;
+    pub safe fn write(descriptor: i32, bytes: usize, count: usize) -> isize;
+    pub safe fn read(descriptor: i32, bytes: usize, count: usize) -> isize;
+    pub safe fn close(descriptor: i32) -> i32;
+    pub safe fn unlink(path: usize) -> i32;
+    pub safe fn __error() -> usize;
+}
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const ENOENT: i32 = 2;
+const EBADF: i32 = 9;
+const EPIPE: i32 = 32;
+const ENOTSOCK: i32 = 38;
+const EADDRINUSE: i32 = 48;
+const ECONNREFUSED: i32 = 61;
+
+#[repr(C)]
+#[derive(Default)]
+struct Inet {
+    sin_len: u8,
+    sin_family: u8,
+    sin_port: u16,
+    sin_addr: [u8; 4],
+    sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+struct Local {
+    sun_len: u8,
+    sun_family: u8,
+    sun_path: [u8; 104],
+}
+
+fn errno() -> i32 {
+    unsafe { *(__error() as *const i32) }
+}
+
+/// The result of a call, or the error number it left.
+fn done(result: i32) -> Result<i32, i32> {
+    if result == -1 { Err(errno()) } else { Ok(result) }
+}
+
+fn moved(result: isize) -> Result<isize, i32> {
+    if result == -1 { Err(errno()) } else { Ok(result) }
+}
+
+/// Send `text` from one end and print what the other end gets.
+fn pass(what: &str, from: i32, to: i32, text: &[u8]) {
+    let sent = moved(send(from, text.as_ptr() as usize, text.len(), 0)).unwrap();
+    let mut bytes = [0u8; 32];
+    let got = moved(recv(to, bytes.as_mut_ptr() as usize, bytes.len(), 0)).unwrap();
+    println!("{what}: sent {sent} got {got} same {}", &bytes[..got as usize] == text);
+}
+
+fn end(descriptor: i32) {
+    done(close(descriptor)).unwrap();
+}
+
+/// The bytes left in a connection whose other end is closed: none.
+fn after(what: &str, descriptor: i32) {
+    let mut bytes = [0u8; 8];
+    println!("{what}: {:?}", moved(read(descriptor, bytes.as_mut_ptr() as usize, bytes.len())));
+}
+
+fn tcp() {
+    let server = done(socket(AF_INET, SOCK_STREAM, 0)).unwrap();
+    let mut address = Inet {
+        sin_len: size_of::<Inet>() as u8,
+        sin_family: AF_INET as u8,
+        sin_addr: [127, 0, 0, 1],
+        ..Inet::default()
+    };
+    let mut length = size_of::<Inet>() as u32;
+    done(bind(server, &address as *const Inet as usize, length)).unwrap();
+    done(listen(server, 1)).unwrap();
+    done(getsockname(server, &mut address as *mut Inet as usize, &mut length as *mut u32 as usize)).unwrap();
+    println!("name: length {length} family {} port chosen {}", address.sin_family, address.sin_port != 0);
+    let second = done(socket(AF_INET, SOCK_STREAM, 0)).unwrap();
+    println!("bind the same port {:?}", done(bind(second, &address as *const Inet as usize, length)));
+    end(second);
+    let client = done(socket(AF_INET, SOCK_STREAM, 0)).unwrap();
+    println!("connect {:?}", done(connect(client, &address as *const Inet as usize, length)));
+    let mut peer = Inet::default();
+    let accepted = done(accept(server, &mut peer as *mut Inet as usize, &mut length as *mut u32 as usize)).unwrap();
+    println!("peer: from 127.0.0.1 {}", peer.sin_addr == [127, 0, 0, 1]);
+    pass("tcp out", client, accepted, b"ping");
+    pass("tcp back", accepted, client, b"pong!");
+    end(client);
+    after("tcp after close", accepted);
+    end(accepted);
+    end(server);
+    let late = done(socket(AF_INET, SOCK_STREAM, 0)).unwrap();
+    println!("connect to none {:?}", done(connect(late, &address as *const Inet as usize, length)));
+    end(late);
+}
+
+fn local() {
+    let mut path = [0u8; 104];
+    for (at, byte) in b"socket".iter().enumerate() {
+        path[at] = *byte;
+    }
+    let address = Local { sun_len: size_of::<Local>() as u8, sun_family: AF_UNIX as u8, sun_path: path };
+    let at = &address as *const Local as usize;
+    let length = size_of::<Local>() as u32;
+    let server = done(socket(AF_UNIX, SOCK_STREAM, 0)).unwrap();
+    let client = done(socket(AF_UNIX, SOCK_STREAM, 0)).unwrap();
+    println!("connect before bind {:?}", done(connect(client, at, length)));
+    done(bind(server, at, length)).unwrap();
+    done(listen(server, 1)).unwrap();
+    println!("connect {:?}", done(connect(client, at, length)));
+    let accepted = done(accept(server, 0, 0)).unwrap();
+    pass("local", client, accepted, b"by name");
+    end(client);
+    after("local after close", accepted);
+    end(accepted);
+    end(server);
+    println!("unlink {:?}", done(unlink(path.as_ptr() as usize)));
+
+    let mut pair = [0i32; 2];
+    done(socketpair(AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr() as usize)).unwrap();
+    pass("pair", pair[0], pair[1], b"both ends");
+    end(pair[0]);
+    end(pair[1]);
+}
+
+fn pipes() {
+    let mut ends = [0i32; 2];
+    done(pipe(ends.as_mut_ptr() as usize)).unwrap();
+    let (reader, writer) = (ends[0], ends[1]);
+    println!("pipe wrote {:?}", moved(write(writer, b"through".as_ptr() as usize, 7)));
+    println!("send on a pipe {:?}", moved(send(writer, b"x".as_ptr() as usize, 1, 0)));
+    end(writer);
+    let mut bytes = [0u8; 16];
+    let got = moved(read(reader, bytes.as_mut_ptr() as usize, bytes.len())).unwrap();
+    println!("pipe read {got} same {}", &bytes[..got as usize] == b"through");
+    after("pipe after its writer", reader);
+    end(reader);
+    println!("read closed {:?}", moved(read(reader, bytes.as_mut_ptr() as usize, 1)));
+    println!("close closed {:?}", done(close(reader)));
+
+    done(pipe(ends.as_mut_ptr() as usize)).unwrap();
+    println!("the numbers are free again {}", ends[0] == reader && ends[1] == writer);
+    end(ends[0]);
+    // The program starts with SIGPIPE ignored, as Rust's programs do, so the error comes back.
+    println!("write without a reader {:?}", moved(write(ends[1], b"x".as_ptr() as usize, 1)));
+    end(ends[1]);
+}
+
+fn layout() {
+    println!("sizeof(struct sockaddr_in) {}", size_of::<Inet>());
+    println!("offsetof(struct sockaddr_in,sin_len) {}", offset_of!(Inet, sin_len));
+    println!("offsetof(struct sockaddr_in,sin_family) {}", offset_of!(Inet, sin_family));
+    println!("offsetof(struct sockaddr_in,sin_port) {}", offset_of!(Inet, sin_port));
+    println!("offsetof(struct sockaddr_in,sin_addr) {}", offset_of!(Inet, sin_addr));
+    println!("sizeof(struct sockaddr_un) {}", size_of::<Local>());
+    println!("offsetof(struct sockaddr_un,sun_len) {}", offset_of!(Local, sun_len));
+    println!("offsetof(struct sockaddr_un,sun_family) {}", offset_of!(Local, sun_family));
+    println!("offsetof(struct sockaddr_un,sun_path) {}", offset_of!(Local, sun_path));
+    println!("AF_UNIX {}", AF_UNIX);
+    println!("AF_INET {}", AF_INET);
+    println!("SOCK_STREAM {}", SOCK_STREAM);
+    println!("ENOENT {}", ENOENT);
+    println!("EBADF {}", EBADF);
+    println!("EPIPE {}", EPIPE);
+    println!("ENOTSOCK {}", ENOTSOCK);
+    println!("EADDRINUSE {}", EADDRINUSE);
+    println!("ECONNREFUSED {}", ECONNREFUSED);
+}
+
+fn main() {
+    env::set_current_dir(env::args().nth(1).unwrap()).unwrap();
+    if env::args().nth(2).unwrap() == "layout" {
+        layout();
+    } else {
+        tcp();
+        local();
+        pipes();
+    }
+}

@@ -12,7 +12,7 @@ python3 -B macos/darwin-files/check.py PREFIX
 
 `PREFIX` is a Mac compiler built from this checkout. The check compares the sizes, offsets and numbers that the
 program prints with the SDK's headers, follows each declared name from its adapter to libSystem's function,
-and compares what the run prints with [expected.txt](expected.txt). A changed offset and an adapter without its
+and compares what the run prints with [expected.txt](expected.txt). A changed number and an adapter without its
 call are refused. Run on macOS 27.3, Apple M2 Max.
 
 Limits: the bindings are a program's own, not the standard library's, which can't declare C functions. They
