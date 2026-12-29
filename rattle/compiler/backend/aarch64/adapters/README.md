@@ -65,6 +65,14 @@ For a call to a C function with at most eight parameters and at most one result,
 
 `specs/Signatures.antt` says which types these are, and `proofs` shows that the plan reads them as such.
 
+`run/` says what those steps do on the model of the processor (`a64_model`), for a signature of up to eight parameters, from any state where the stack is aligned, has 176 bytes above the limit in `x27` and lies below 2^63 (`Ready`; the check of the stack then falls through). `specs/Run.antt` is the statement and `specs/Theorem.antt` proves it:
+
+- At the branch, register `i` holds parameter `i` extended as its type says, the stack pointer is 176 bytes lower and aligned, and memory outside those bytes is unchanged.
+- Given a function that keeps the stack pointer, `x19` to `x29` and those 176 bytes, the adapter returns to the caller with `sp` and `x19` to `x30` as they were, the reply extended into `x9`, and memory as the function left it. The function may write anywhere else (`Callee`, a premise).
+- `specs/Values.antt` says it in the values of MIR: a word that holds a value of the type, byte by byte as the calling convention has it, still holds it on the other side. For a Boolean, the word that comes in has 0 or 1 in its low byte (a premise).
+
+No premise says anything of the bits above a value's own, in an argument or a reply, so one statement serves Linux and Apple. It joins the claim on `code::call` by the step lists, which are the same; that the `bl` reaches the function with `x30` set stays outside. `a64_call_run_test` checks it (`--define=a64_logic=on`).
+
 - That `Plan::new` hands `Plan::of` the types of the header it reads is not proved.
 - Floats, pointers, structs, calls through a pointer and calls from C are outside.
 
