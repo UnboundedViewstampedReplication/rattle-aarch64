@@ -30,4 +30,14 @@
   });
   render();
   document.getElementById("instrument").hidden = false;
+
+  // Build the link locally. Only the two public functions go to Compiler Explorer.
+  const source = document.getElementById("cpp").textContent;
+  const compilers = [{id: "arm64g1520", options: "-std=c++17 -O2"}];
+  const sessions = [{id: 1, language: "c++", compilers, source}];
+  const encoded = encodeURIComponent(btoa(JSON.stringify({sessions})));
+  for (const link of document.querySelectorAll("[data-explorer]")) {
+    link.href = "https://godbolt.org/clientstate/" + encoded;
+    link.hidden = false;
+  }
 })();

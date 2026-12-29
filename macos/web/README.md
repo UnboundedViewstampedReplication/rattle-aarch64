@@ -81,8 +81,11 @@ The browser displays the encodings without executing ARM64 code.
 
 [Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html)
 models reference binding in JavaScript. Compare the output with
-[the C++ source](../../community/maximum/which-seven.cpp). The preview
-image is a 1200 by 630 capture of the initial page.
+[the C++ source](../../community/maximum/which-seven.cpp). The source
+and recorded instructions work offline. The [Compiler Explorer link](https://github.com/compiler-explorer/compiler-explorer/blob/main/docs/API.md#get-clientstatebase64---opens-the-website-in-a-given-state)
+opens just the two reference functions with ARM64 GCC 15.2 and
+`-std=c++17 -O2`. Change `>` to `>=` in `via_gt` to see `gt` become
+`ge`. The link needs an internet connection and includes no visitor input.
 
 The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
 links to the standalone demonstrations. To add an entry, give it the
