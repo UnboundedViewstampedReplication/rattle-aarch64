@@ -19,4 +19,6 @@ narrowing cast and reinterprets with `cast_signed` and `cast_unsigned` where a v
 Limits: slices, enums, pointers into data, variadic functions and more than one level of callbacks
 aren't generated. The build is `--unproved`, and no theorem covers a program with C code.
 
-The present generator has not yet run on Linux.
+On an ARM Linux machine of GitHub, seeds 1 to 3 at the baseline and `-O3` gave 240,000 calls in each
+direction each, none wrong, and both controls were refused
+([run 52349776217](https://github.com/parasxos/rattle-arm64/actions/runs/52349776217)).

@@ -18,7 +18,9 @@ Measured on kernel 7.0.14 with 4 KiB pages, glibc 2.39 and GCC 13.3, in a virtua
 with a compiler of 26 December 2026: 172 of 173 lines equal. The one difference is an `open_how`
 over 256 bytes, which the runtime refuses (`E2BIG`) and Linux takes.
 
-Since that run the program masks a byte that it narrows, and it has not run again.
+The present program, which masks a byte that it narrows, gave the same 172 of 173 on GitHub's ARM Linux
+machine (kernel 7.0, glibc 2.39), and both controls were refused
+([run 52349776217](https://github.com/parasxos/rattle-arm64/actions/runs/52349776217)).
 
 Limits: the reference is AArch64's Linux, not an x86-64 machine, so it says that a call means the
 same, not that x86-64 would answer the same. The x86-64 numbers and offsets in `calls.rt` are written

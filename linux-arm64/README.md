@@ -126,9 +126,11 @@ both writable and executable and no text relocation. A C program linked against 
 from five threads, and another loads it with `dlopen` and `dlsym`. The shared object without the
 Rattle link must not work.
 
-Limits: not yet run on Linux, only the library's compile step has been tried, on a Mac. The library
-can't be unloaded, the file holds one Rattle library, and there is no static archive. No proof is
-checked.
+It passed on an ARM Linux machine of GitHub at the baseline, dev and O3 levels
+([run 52349776217](https://github.com/parasxos/rattle-arm64/actions/runs/52349776217)).
+
+Limits: the library can't be unloaded, the file holds one Rattle library, and there is no static
+archive. No proof is checked.
 
 ## The C calling convention
 
@@ -142,9 +144,11 @@ floating-point structs, large and odd structs, `u128`, `bool`, slices and the pr
 The reference is the same C program with every function written in C, and the output must be equal
 at the baseline, dev and `-O3 --no-fallback` levels. A copy that swaps two struct fields must differ.
 
-Limits: not yet run on Linux, only the compile and link steps have been tried, on a Mac. No
-callbacks through function pointers, variadic functions or unwinding, and one thread. No proof is
-checked.
+It passed on an ARM Linux machine of GitHub, 18 lines equal at each level
+([run 52349776217](https://github.com/parasxos/rattle-arm64/actions/runs/52349776217)).
+
+Limits: Linux only so far. No callbacks through function pointers, variadic functions or unwinding, and
+one thread. No proof is checked.
 
 ## A static Linux program built on a Mac
 
