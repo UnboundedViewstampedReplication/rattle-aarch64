@@ -89,7 +89,9 @@ make them last.
 file that the kit's list doesn't name, records of another compiler or kit, an incomplete set and a
 set older than the installed one, and then changes nothing. Each file of a record is kept as a zlib
 stream, named `.z`: nothing is left out, a build inflates what it takes, and the digests are those
-of the inflated files. The formula does not install the records yet.
+of the inflated files. `tap_formula.py --proofs FILE --proofs-url URL` writes a formula that
+fetches and installs them, so that a brew user's plain command is checked from the first build. No
+such formula has been run by Homebrew.
 
 Measured on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, busy with other work, all seven
 libraries:

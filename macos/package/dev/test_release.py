@@ -122,6 +122,26 @@ class Formula(unittest.TestCase):
         self.assertIn("%w[host-a host-b].each", text)
         self.assertNotRegex(text, "@[A-Z_]+@")
 
+    def test_the_proofs_are_fetched_and_installed(self):
+        records = self.repo / "outside"
+        records.write_bytes(b"records")
+        url = "https://example.invalid/releases/rattle-proofs-1.2.0.tar.xz"
+        words = ("1.2.0", f"{self.commit}:rattle-tahoe-1.0.0.tar.gz", f"{self.commit}:{NAME}",
+                 f"{self.commit}:rattle-driver-1.2.0.tar.gz")
+        sha = hashlib.sha256(b"records").hexdigest()
+        with_them = tap_formula.formula(self.repo, *words, proofs=(records, url))
+        for part in (f'url "{url}"', f'sha256 "{sha}"', f'write "{sha}  rattle-proofs-1.2.0.tar.xz\\n"',
+                     "share/rattle/host/install_proofs.py", 'libexec/"examples/hello.#{extension}", "-o"'):
+            self.assertIn(part, with_them)
+        without = tap_formula.formula(self.repo, *words)
+        self.assertNotIn("proofs", without)
+        self.assertIn('libexec/"examples/hello.#{extension}", "--unproved", "-o"', without)
+        for text in (with_them, without):
+            self.assertNotRegex(text, "@[A-Z_]+@")
+        self.assertEqual(tap_formula.listed(with_them), tap_formula.listed(without))
+        with self.assertRaisesRegex(ValueError, "https"):
+            tap_formula.formula(self.repo, *words, proofs=(records, "http://example.invalid/a"))
+
     def test_gap_in_the_parts(self):
         (self.repo / f"{NAME}.b").rename(self.repo / f"{NAME}.c")
         with self.assertRaisesRegex(ValueError, "without a gap"):
