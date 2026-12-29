@@ -60,6 +60,7 @@ TWINS = {
     "recurred": struct(folder = "compiler/backend/passes/recursion/executable", label = "//compiler/backend/aarch64/proofs/recurred:recurred", default = True, overlay = False, setting = "a64_logic"),
     "one_thread": struct(folder = "compiler/backend/passes/atomics/executable", label = "//compiler/backend/aarch64/proofs/one_thread:one_thread", default = True, overlay = False, setting = "a64_logic"),
     "rewrite_theory": struct(folder = "compiler/backend/build/theory", label = "//compiler/backend/aarch64/proofs/rewrite_theory:rewrite_theory", default = True, overlay = False, setting = "a64_logic"),
+    "rewrite_tests": struct(folder = "compiler/backend/build/theory/tests", label = "//compiler/backend/aarch64/proofs/rewrite_tests:rewrite_tests", default = True, overlay = False, setting = "a64_logic"),
     "specialized": struct(folder = "compiler/backend/passes/quick-specialize/executable", label = "//compiler/backend/aarch64/proofs/specialized:specialized", default = True, overlay = False, setting = "a64_logic"),
     "linux": struct(folder = "compiler/backend/refinement/linux", label = "//compiler/backend/aarch64/proofs/a64_linux_claim:linux", default = True, overlay = False, setting = "a64_logic"),
     "linking": struct(folder = "compiler/backend/codegen/common/linking", label = "//compiler/backend/aarch64/proofs/x64_linking:x64_linking", default = True, overlay = False, setting = "a64_logic"),
