@@ -21,7 +21,9 @@ HOST = ROOT / "macos/package/dev/host"
 sys.path[:0] = [str(HOST), str(ROOT / "macos"), str(EXAMPLE)]
 import cross  # noqa: E402
 import proof  # noqa: E402
-from check import REFUSED, SAID  # noqa: E402
+from check import PROGRAMS  # noqa: E402
+
+_, SAID, REFUSED = PROGRAMS["clamp"]
 
 
 def crates(share, manifest):
