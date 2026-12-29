@@ -19,6 +19,9 @@ their hashes. The sections below explain how to rerun the actual checks.
 | [WC12](#wc12-four-way-instruction-comparison) | 34 hardware steps, 442 matching fields per model |
 | [WC14](#wc14-kernel-checks) | 535 successful checks and one expected rejection |
 
+[52 encoding cases](cases/README.md) (WC13) add a second set of operands, five kinds of instruction and
+15 mutations to the comparison of WC12.
+
 These checks use this tree's A64 decoder, instruction semantics and
 assembler. The AnTT checks use the ordinary cache and native extensions.
 Each record identifies the checker and module hashes and reports cache

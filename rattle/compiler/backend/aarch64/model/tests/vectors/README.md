@@ -15,7 +15,7 @@ On AArch64 Linux:
 
 The vectors go in `OUT`, by default a new directory, which the run prints. They are not in git, because the same seed
 makes the same ones. What is in git is the recorder, the generator, the checks and `sample/`, the first vector of each
-form and file (282 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
+form and file (390 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
 the whole set (`--only`, `--count`, `--seed`) leaves it alone.
 
 For each class there are two files. `CLASS.tsv` has the vectors that ran on (`end` is `ok`) and the system
@@ -31,7 +31,7 @@ a fetch at a bad branch target, `udf`, `brk`), so the checker can have one rule 
 | `verify.py` | Writes the vector files from the recording (`finish`), and checks the run: every case has its vector and did what it was meant to, every constructor of `Instruction` has vectors, 86 cases worked out by hand, and the architecture's tables. Also writes the counts and the sample. |
 | `encoding.sh` | Checks with `antt` that `encode inst = word` for every vector (the check of `assembler/tests/encoding/check.sh`, on these instructions). |
 | `run.sh` | Does all of it. |
-| `encodes.py`, `BUILD.bazel` | The Bazel test `encoding_sample_test`, which needs no hardware: every constructor of `Instruction` has a form, and each `inst` of `sample/` encodes as its `word`. |
+| `encodes.py`, `BUILD.bazel` | The Bazel test `encoding_sample_test`, which needs no hardware: every constructor of `Instruction` has a form, each `inst` of `sample/` encodes as its `word`, and this file says how many vectors `sample/` has. |
 | `check.sh`, `b2.py`, `gen_lemmas.py` | Check the model against the vectors. |
 
 ## What a vector is

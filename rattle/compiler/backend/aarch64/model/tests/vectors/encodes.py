@@ -3,9 +3,10 @@
 
 """encodes.py: what Bazel can check of the vectors, with no processor and no recording.
 
-    encodes.py RT INSTRUCTIONS OUT SAMPLE...
+    encodes.py RT INSTRUCTIONS README OUT SAMPLE...
 
-It stops if a constructor of `Instruction` (RT is instruction.rt) has no form in classes.py. Then it
+It stops if a constructor of `Instruction` (RT is instruction.rt) has no form in classes.py, or if
+README does not say how many lines the SAMPLE files have. Then it
 writes to OUT one AnTT lemma for each line of the SAMPLE files: `encode` of `inst` is the four bytes of
 `word`. INSTRUCTIONS is Instructions.antt, whose names `inst` is written with.
 """
@@ -24,7 +25,7 @@ import classes
 import verify
 
 
-def main(rt, instructions, out, samples):
+def main(rt, instructions, readme, out, samples):
     made = set()
     for cls in classes.CLASSES:
         forms = classes.generate(cls, classes.FORMS[cls](), classes.COUNT, classes.SEED, classes.FIXED.get(cls, 0))
@@ -56,9 +57,13 @@ def main(rt, instructions, out, samples):
             count += 1
     if not count:
         sys.exit('the sample has no vectors')
+    with open(readme) as f:
+        said = re.findall(r'form and file \((\d+) vectors\)', f.read())
+    if said != [str(count)]:
+        sys.exit('README.md says %s vectors, and sample/ has %d' % (', '.join(said) or 'no number of', count))
     with open(out, 'w') as f:
         f.write('\n'.join(lines) + '\n')
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
+    main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
