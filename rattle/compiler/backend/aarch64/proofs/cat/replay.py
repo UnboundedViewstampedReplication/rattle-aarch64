@@ -5,7 +5,7 @@
 (replay.bzl) declares runs this, with the folders of terms in an order where each follows those that it uses.
 
 It passes only if both kernels pass and print the same statement and axioms, the theorem rests on no axiom but those that
-the target lists, and both kernels refuse a false claim, that the theorem proves an empty type. It writes manifest.json, statement.core.antt and term.sha256 among the test's
+the target lists, and both kernels refuse a false claim, that the theorem proves an empty type. It writes manifest.json, statement.core.antt, hashes.out and term.sha256 among the test's
 outputs, and prints the manifest without its list of inputs."""
 import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time
 
@@ -86,6 +86,9 @@ def main():
     listing, line, axioms, _ = modes['new']
     (out / 'statement.core.antt').write_text(listing)
     assert set(axioms) <= set(args.axiom), f'axioms {axioms}, the target names only {args.axiom}'
+
+    got, _ = check(args, caches, out / 'hashes.out', 'new', ['--hashes'])  # for ../fingerprints/fingerprint.py
+    assert got.returncode == 0, f'--hashes refused: {got.stderr[-600:]}'
 
     false = tmp / 'false.core.antt'
     level = ' {0}' if re.search(rf'"{re.escape(args.item)}" \{{', line) else ''
