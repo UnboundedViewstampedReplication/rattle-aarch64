@@ -113,6 +113,14 @@ PLANTS = [
      "→ ((snapshot now).status ≡ running) × ∥", "→ ((snapshot now).status ≡ exited 42) × ∥"),
     ("Relation", "one run of MIR without fairness", "one_run",
      "(is_fair : Run-Fair run)", "(is_fair : IsNeverKilled run.state)"),
+    ("Compared", "ARM64's obligations presented as x86-64's", "original",
+     "original : Arm.RunsAs (meant is_bound launch) host.config may_hang first (Arm.linux_with allocator)",
+     "original : X64.RunsAs (meant is_bound launch) x_host may_hang x_first x_linux"),
+    ("Compared", "ARM64's shared form turned into x86-64's theorem", "carried",
+     "carried : Arm.RunsAs (meant is_bound launch) host.config may_hang first (Arm.linux_with allocator)\n"
+     "  carried = to_arm (meant is_bound launch) host.config may_hang first (Arm.linux_with allocator) as_shared",
+     "carried : X64.RunsAs (meant is_bound launch) x_host may_hang x_first x_linux\n"
+     "  carried = to_x86 (meant is_bound launch) x_host may_hang x_first x_linux as_shared"),
 ]
 
 

@@ -2,7 +2,7 @@
 """project.py: run in the rattle folder of the tree that ../../loop/view.sh made, after the modules of theory are in contract/src
 and DR03's in closed/src. Writes the projects ClosedImage and BoundImage, and contract/src/Reads.antt, one name that lets the
 checker unfold everything that Rattle's reference front end computes with."""
-import json, os, re
+import json, os, pathlib, re, shutil
 
 loop = json.load(open('loop/antt-project.json'))
 reference = json.load(open('reference/antt-project.json'))['mounts']
@@ -18,8 +18,39 @@ def write(folder, name, more={}):
 own = {'RattleReference': '../reference', 'RattleLoop': '../loop', 'ClosedImage': '../closed'}
 for name in ['Rattle.syntax.specs', 'Rattle.syntax.types', 'Rattle.body.specs', 'RattleTypeCheck']:
     own[name] = os.path.relpath(os.path.join('reference', reference[name]), 'contract')
+
+
+def under_second_name(folder, sources, renames):
+    """A library of the compiler's own x86-64 files, made now, with only the names that they are imported by changed. Every
+    one of them must still be there."""
+    shutil.copytree(sources, folder + '/src/specs')
+    os.rename(folder + '/src/specs/Lib.antt', folder + '/src/specs.antt')
+    open(folder + '/src/Lib.antt', 'w').write('pub mod specs\n')
+    found = dict.fromkeys(renames, 0)
+    for path in pathlib.Path(folder, 'src').rglob('*.antt'):
+        text = path.read_text()
+        for old, new in renames.items():
+            text, count = re.subn(rf'\b{re.escape(old)}\.', new + '.', text)
+            found[old] += count
+        path.write_text(text)
+    if not all(found.values()): raise SystemExit(f'{sources}: a name to change is gone: {found}')
+
+
+second = {'Rattle.x86_linux': '../x86linux', 'Rattle.x86_chip': '../x86chip'}
+renames = {'Rattle.linux': 'Rattle.x86_linux', 'Rattle.x86_processor': 'Rattle.x86_chip'}
+under_second_name('x86linux', 'compiler/backend/refinement/linux/specs', renames)
+under_second_name('x86chip', 'compiler/backend/refinement/x86/specs', {'Rattle.x86_processor': 'Rattle.x86_chip'})
+linux = json.load(open('build/mounts/linux/antt-project.json'))['mounts']
+for folder, name, mine, under in [('x86linux', 'X86Linux', 'Rattle.x86_linux', ['Rattle.x86_chip']),
+                                  ('x86chip', 'X86Chip', 'Rattle.x86_chip', [])]:
+    theirs = {k: os.path.relpath(os.path.join('build/mounts/linux', v), folder) for k, v in linux.items() if k != 'Rattle.linux'}
+    seen = {k: os.path.relpath(os.path.join('contract', v), folder)
+            for k, v in {**loop['mounts'], **{k: second[k] for k in under}}.items()}
+    json.dump(dict(loop, name=name, mounts=dict(sorted({**theirs, **seen, mine: '.'}.items()))),
+              open(folder + '/antt-project.json', 'w'), indent=2)
+
 write('closed', 'ClosedImage')
-write('contract', 'BoundImage', own)
+write('contract', 'BoundImage', {**own, **second, 'RattleLinuxDescriptors': '../logic/linux/descriptors'})
 
 mounts = {**loop['mounts'], **own}
 

@@ -153,6 +153,29 @@ A [workflow](../../../.github/workflows/elf-launch.yml) writes the file from
 the words in the proof and runs it 100 times on a GitHub machine. Each run
 must end with status 42. On Linux 7.0.0-1020-azure all 100 did.
 
+## The x86-64 relation and ours
+
+`RunsAs` of x86-64 is not copied into this folder. [project.py](project.py)
+makes it when the tree is made, from the compiler's own files
+`refinement/linux/specs` and `refinement/x86/specs`. It changes only the two
+names that they are imported by, to `Rattle.x86_linux` and `Rattle.x86_chip`,
+and stops if either name is no longer there. So a change to the x86-64
+statement is what the next check reads.
+
+[Shared](theory/Shared.antt) writes the seven fields once, with no instruction
+set in them: a `Machine` says what a process and a run are and what the five
+facts about the machine say. [Original](theory/Original.antt) converts it to
+x86-64's `RunsAs` and to ARM64's and back, and proves both round trips of
+each. They hold field by field, so they show that the shared form loses
+nothing. They don't show that the two machines behave alike, and nothing
+carries a proof about one of them to the other.
+
+[Compared](answer/Compared.antt) takes the obligations of `answer.rt` through
+the shared form and back. `altered.py` then presents them as x86-64's, with
+the same source and the same calls that may hang: once as they are, once
+through `to_x86`. The checker refuses both. The host settings and the process
+differ too, as they must, since their types are the machine's own.
+
 ## Run it
 
 This needs Linux, a built `antt` and Python 3. It takes about seven
