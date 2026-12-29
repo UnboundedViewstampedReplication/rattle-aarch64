@@ -39,8 +39,8 @@ static byte *read_file(const char *path, size_t *len) {
     if (fd < 0) err(1, "%s", path);
     struct stat s;
     if (fstat(fd, &s)) err(1, "%s", path);
-    if (!S_ISREG(s.st_mode) || s.st_size <= 0 || s.st_size > MAX_FILE)
-        errx(1, "expected a nonempty regular file of at most 64 MiB at %s", path);
+    if (!S_ISREG(s.st_mode) || s.st_size <= 0 || (size_t)s.st_size > max_file)
+        errx(1, "expected a nonempty regular file of at most %zu MiB at %s", max_file >> 20, path);
     *len = (size_t)s.st_size;
     byte *data = malloc(*len);
     if (!data) err(1, "allocate file");
@@ -107,11 +107,20 @@ static void begin(const char *out) {
     }
 }
 
-static void finish(const char *image_path, const char *out) {
+static void finish(const char *image_path, const char *out, bool hosted) {
     size_t size;
     byte *elf = read_file(image_path, &size);
-    Guest guest = parse(elf, size);
-    byte *image = link_image(guest, &size);
+    const byte *fixed = NULL, *guest_elf = elf;
+    size_t fixed_size = 0;
+    if (hosted) {
+        if (size <= HOSTED) errx(1, "expected a hosted compiler's image");
+        fixed = elf + TABLE_AT;
+        fixed_size = HOSTED / 2 - TABLE_AT; // the table is within the first page
+        guest_elf = elf + HOSTED;
+        size -= HOSTED;
+    }
+    Guest guest = parse(guest_elf, size);
+    byte *image = link_image(guest, &size, fixed, fixed_size);
     free(elf);
     char *program = join(work, names[3]);
     write_file(program, image, size, 0755);
@@ -153,12 +162,15 @@ static void build(const char *src, const char *out) {
         join(lib, "std.object"), "app.object", NULL
     });
 
-    finish(join(work, names[2]), out);
+    finish(join(work, names[2]), out, false);
 }
 
 int main(int argc, char **argv) {
     const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]\n"
-        "       rattle-native --image IMAGE.elf -o OUTPUT";
+        "       rattle-native --image IMAGE.elf -o OUTPUT\n"
+        "       rattle-native --hosted IMAGE.elf --runtime RUNTIME -o OUTPUT";
+    template_at = runtime_start;
+    template_size = (uintptr_t)runtime_end - (uintptr_t)runtime_start;
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts(usage);
         return 0;
@@ -167,7 +179,17 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--image") && !strcmp(argv[3], "-o")) {
         fresh(argv[4]);
         begin(argv[4]);
-        finish(argv[2], argv[4]);
+        finish(argv[2], argv[4], false);
+        return 0;
+    }
+    // The same for a hosted compiler's image, around its runtime, which binds the bridge.
+    if (argc == 7 && !strcmp(argv[1], "--hosted") && !strcmp(argv[3], "--runtime") &&
+        !strcmp(argv[5], "-o")) {
+        max_file = 4 * (size_t)MAX_FILE;
+        template_at = read_file(argv[4], &template_size);
+        fresh(argv[6]);
+        begin(argv[6]);
+        finish(argv[2], argv[6], true);
         return 0;
     }
     if (argc < 4 || strcmp(argv[2], "-o") ||

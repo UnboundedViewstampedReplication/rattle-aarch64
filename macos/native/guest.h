@@ -42,6 +42,9 @@ typedef struct {
     size_t count;
 } Guest;
 
+// A hosted compiler is larger than any program that a user builds.
+static size_t max_file = MAX_FILE;
+
 static uint64_t up(uint64_t n, uint64_t alignment) {
     return (n + alignment - 1) & ~(alignment - 1);
 }
@@ -71,7 +74,7 @@ static Guest parse(const byte *image, size_t size) {
     if (n != 3 || ro.flags != 4 || rx.flags != 5 || rw.flags != 6 ||
         ro.addr || !ro.file || rx.addr % PAGE_BYTES || rw.addr % PAGE_BYTES ||
         ro.mem > rx.addr || rx.addr >= rw.addr || rx.mem > rw.addr - rx.addr ||
-        rw.addr > MAX_FILE || rw.file > MAX_FILE - rw.addr || rw.file % 4096 ||
+        rw.addr > max_file || rw.file > max_file - rw.addr || rw.file % 4096 ||
         rw.mem > MAX_IMAGE - rw.addr || rw.addr + up(rw.mem, PAGE_BYTES) >= MAX_IMAGE)
         errx(1, "unsupported guest layout (64 MiB disk, under 1 GiB virtual)");
     const Section *sh = range(image, size, e->sections, e->scount * sizeof(Section));

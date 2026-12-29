@@ -11,6 +11,9 @@
 
 extern const byte runtime_start[] __asm("section$start$__TEXT$__rtemplate");
 extern const byte runtime_end[] __asm("section$end$__TEXT$__rtemplate");
+// The template: the driver's own, or a hosted compiler's runtime read from a file.
+static const byte *template_at;
+static size_t template_size;
 typedef struct segment_command_64 Segment;
 typedef struct section_64 MachSection;
 typedef struct linkedit_data_command DataCommand;
@@ -101,8 +104,43 @@ static void map_segment(Segment *s, uint64_t vm, uint64_t off,
     }
 }
 
-static byte *link_image(Guest g, size_t *length) {
-    size_t template_size = (uintptr_t)runtime_end - (uintptr_t)runtime_start;
+// A hosted compiler's image is a table of jumps to its Rust bridge, then the program
+// two 64 KiB pages on (compiler/backend/aarch64/hosted/src/{table,image}.rt). The
+// prelinked runtime has the empty table in __RIMPORT, the names of the functions that
+// it binds in __TEXT,__rnames, and their addresses in __DATA,__rbinds, in one order.
+enum { TABLE_AT = 4096, TABLE_MAIN = 32, HOSTED = 2 * 65536 };
+static const byte jump[] = {0x10,0,0,0x90, 0x10,0x02,0x40,0xf9, 0x00,0x02,0x1f,0xd6};
+
+static void fill_table(byte *out, const byte *fixed, size_t size, uint64_t front,
+                       const MachSection *table, const MachSection *names,
+                       const MachSection *binds) {
+    byte *at = out + table->offset + TABLE_AT;
+    memcpy(at, fixed, TABLE_MAIN);
+    uint64_t delta;
+    memcpy(&delta, at + 24, 8);
+    delta += front;
+    memcpy(at + 24, &delta, 8);
+    // Each entry is 0xf4, its name and a jump. The first byte that is not ends the table.
+    for (size_t pos = TABLE_MAIN; pos < size && fixed[pos] == 0xf4;) {
+        const byte *nul = memchr(fixed + pos, 0, size - pos);
+        if (!nul) errx(1, "unexpected import table");
+        const char *name = (const char *)fixed + pos + 1;
+        size_t stub = up(nul - fixed + 1, 8), slot = 0;
+        if (stub + sizeof(jump) > size || memcmp(fixed + stub, jump, sizeof(jump)))
+            errx(1, "unexpected import table");
+        const char *have = (const char *)out + names->offset, *last = have + names->size;
+        while (have < last && strcmp(have, name)) have += strlen(have) + 1, slot++;
+        if (have >= last || 8 * slot >= binds->size) errx(1, "the runtime does not bind %s", name);
+        uint64_t pc = table->addr + TABLE_AT + stub, dest = binds->addr + 8 * slot;
+        // adrp x16; ldr x16, [x16, #]; br x16
+        uint32_t code[3] = {(adrp(pc, dest) & ~31u) | 16,
+                            0xf9400210u | (uint32_t)((dest & 4095) >> 3) << 10, 0xd61f0200u};
+        memcpy(at + stub, code, sizeof(code));
+        pos = stub + sizeof(jump);
+    }
+}
+
+static byte *link_image(Guest g, size_t *length, const byte *fixed, size_t fixed_size) {
     size_t data_file = up(g.rw.file ? g.rw.file : 1, PAGE_BYTES);
     size_t data_mem = up(g.rw.mem ? g.rw.mem : 1, PAGE_BYTES);
     // All stubs follow the code, or all of them go to a segment before the guest.
@@ -115,10 +153,10 @@ static byte *link_image(Guest g, size_t *length) {
     size_t cap = template_size + payload;
     byte *out = calloc(1, cap + signature_size(cap));
     if (!out) err(1, "allocate image");
-    memcpy(out, runtime_start, template_size);
+    memcpy(out, template_at, template_size);
     struct mach_header_64 *h = (void *)out;
     Segment *ro = NULL, *rx = NULL, *rw = NULL, *edit = NULL, *text = NULL;
-    MachSection *meta = NULL;
+    MachSection *meta = NULL, *table = NULL, *names_of = NULL, *binds = NULL;
     byte *uuid = NULL;
     size_t first = template_size;
     struct load_command *lc = (void *)(h + 1);
@@ -136,6 +174,9 @@ static byte *link_image(Guest g, size_t *length) {
         for (unsigned j = 0; j < s->nsects; j++) {
             if (sec[j].offset && sec[j].offset < first) first = sec[j].offset;
             if (s == text && !strcmp(sec[j].sectname, "__rmeta")) meta = sec + j;
+            if (s == text && !strcmp(sec[j].sectname, "__rnames")) names_of = sec + j;
+            if (!strcmp(s->segname, "__RIMPORT")) table = sec + j;
+            if (!strcmp(sec[j].sectname, "__rbinds")) binds = sec + j;
         }
     }
     if (!meta || meta->size != sizeof(Metadata) || !ro || !rx || !rw || !edit ||
@@ -147,10 +188,14 @@ static byte *link_image(Guest g, size_t *length) {
         sizeof(*h) + h->sizeofcmds + sizeof(DataCommand) + extra > first)
         errx(1, "incompatible embedded runtime");
     uint64_t base = ro->vmaddr, start = ro->fileoff;
+    if (fixed ? !table || !names_of || !binds || table->size != HOSTED || table->addr + HOSTED != base
+              : !!table)
+        errx(1, "the runtime does not fit this kind of image");
     size_t new_edit = start + payload;
     relocate(h, (int64_t)new_edit - (int64_t)edit->fileoff);
     memset(out + start, 0, cap - start);
-    memcpy(out + new_edit, runtime_start + edit->fileoff, edit->filesize);
+    memcpy(out + new_edit, template_at + edit->fileoff, edit->filesize);
+    if (fixed) fill_table(out, fixed, fixed_size, front, table, names_of, binds);
     Metadata *m = (void *)(out + meta->offset);
     m->entry = front + g.entry;
     // `region` is where the runtime looks for the image, `moved` where the guest starts.

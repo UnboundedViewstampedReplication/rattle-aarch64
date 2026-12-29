@@ -99,6 +99,44 @@ compilers on that host. It cannot establish that the full CLI builds
 itself, that its proof checker works or that different hosts agree. Rust
 archive digests are recorded for diagnosis only.
 
+## A hosted CLI linked without Apple's tools
+
+```sh
+python3 -B macos/hosted/relink.py check "$GENERATION" "$LIBRARY" "$KIT/share/rattle" "$NEW"
+```
+
+`rattle-native --hosted` makes a signed hosted compiler from the image that
+`link --image` wrote and a prelinked runtime. The Rust bridge is not linked
+into it: it is a dylib next to it, whose functions the runtime binds.
+`relink.py pin` makes both once from `librattle_host.a`, with clang, so the
+bridge's own link is Apple's, and so is the runtime's. It records their
+SHA-256, and `relink.py link` refuses any other file. A link runs only the
+generation's compiler and the pinned `rattle-native`, with an empty `PATH`.
+
+`check` links twice and wants equal bytes, verifies the signature, has the
+result build and run hello, refuse a program with a type error and check the
+whole logic, which AnTT does behind the bridge, and wants a refusal without
+the dylib, and from `codesign` and the link step with one byte of it changed.
+It doesn't compile the compiler's crates again.
+
+```sh
+python3 -B macos/hosted/relink.py generations "$NEW/one/rattle" "$BUNDLE" \
+  "$VENDOR" "$KIT/share/rattle" "$OUT"
+```
+
+`generations` does. The given compiler, which `link` wrote, compiles the
+checkout's compiler crates, and the internal writer links their objects
+against a bridge built from the same checkout: generation 2. Generation 2 does
+the same and gives generation 3. Both get the controls of `check`, and their
+signed files have to be equal byte for byte. `BUNDLE` has the three generated
+crates ([rebuild](../rebuild/REGENERATE.md)), `VENDOR` AnTT's crates.
+
+The bridge for those crates' shims is linked by Apple's linker, as is the
+prelinked runtime. The CLI doesn't check the dylib's hash when it starts. No
+theorem covers the compiler, the writer or the files. The two equal generations
+were made on macOS 27.3, M2 Max, of the 221 crates of commit f7bb1aebf, and not
+again since.
+
 ## Independent tests
 
 `python3 -B macos/hosted/test_hosted.py -v` checks malformed inputs and
