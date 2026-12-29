@@ -1,52 +1,131 @@
-# One recorded run of the arm64 proofs
+# One complete fresh run of the arm64 proofs
 
-[run.tsv](run.tsv) is one row for each proof step and each test of commit `d38e10c537917154eb92dbdff0ef4d6e04c4456f`.
-**115 of 115 tests pass.** 0 ran in these runs and 115 are answers that Bazel reused from earlier runs with
-the same inputs and tools. The runs were on arm64 Linux machines, with the options
-`--define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on`.
+Commit `78d511692e98cb11fa89a620b7aca5ad63889bd5`, 29 December 2026. **All 111 planned targets pass, all 661 proof
+steps ran and nothing was reused.** 103 targets are tests; the other 8 are libraries without a planned test of their
+own, which pass if they are built. Both builders' verdicts pass. No proof target of the AArch64 backend is excluded.
+[run.tsv](run.tsv) has every step and every target.
+
+| | |
+|---|---|
+| time | 2,710 s, one Bazel command, no retry |
+| peak memory | 13.3 GB for its processes together, 10.4 GB for the largest one |
+| disk | 55 GB |
+| machine | a Linux arm64 container given 3 cores, on a Mac that ran other work |
+| jobs and threads | Bazel's default jobs, up to 38 threads in a checker |
+| builders | `baseline_driver/verified:verified_verdict_test` passed, `o3_driver/verified:verified_verdict_test` passed |
+
+This record is the backend's own inventory. The shared targets of the compiler that an AArch64 build also proves
+are not part of it.
+
+## To repeat it
+
+From `rattle/`, on arm64 Linux, in a git checkout of that commit:
+
+```sh
+P=../arm64-evidence/proof_runner.py REV=78d511692e98cb11fa89a620b7aca5ad63889bd5
+python3 -B $P plan --jobs 1 --out /tmp/plan.json
+python3 -B $P run --revision $REV --out /tmp/run --fresh --plan /tmp/plan.json --job 0
+python3 -B $P verdict --revision $REV --plan /tmp/plan.json /tmp/run/record.json
+```
+
+**Judge the record with a later `proof_runner.py`.** The one in that commit counts a built library as not passed,
+so it ends the run with `FAIL` and refuses the verdict although every test passes. The recorded run did that. The
+same record, judged again by the corrected [proof_runner.py](../proof_runner.py) beside this file, is a
+`full fresh pass`. Run the last command from a checkout that has the correction, on the same `record.json`.
+
+## Why nothing was reused
+
+`--fresh` starts Bazel with a new output base and these flags:
+
+    --disk_cache= --remote_cache= --noremote_accept_cached --nocache_test_results --run_validations
+
+with `--define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on`. The verdict says `full fresh pass` only if
+the profile shows a process for every proof step and no test result was cached. Its lists of reused steps and reused
+tests are empty, and every row of `run.tsv` says `ran`. The sources were the commit's before and after the run.
 
 ## By obligation
 
-The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements and
-what each takes as given. A job count would say little, because one obligation can be many jobs, and many jobs
-only support another.
+The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements
+and what each takes as given. A job count would say little, because one obligation can be many jobs, and many jobs only
+support another.
 
 | Part | Its tests | Result from |
 |---|---|---|
-| `assembler`, `virtual` (every x86-shaped instruction's lowering, the labels and the veneers) | 3 of 3 pass | 3 reused |
-| `object`, `tables`, the table runtime, `adapters`, `hosted` | 4 of 4 pass | 4 reused |
-| the linker, and the linking of the generator's output | 2 of 2 pass | 2 reused |
-| the code generator: its contracts, and that it implements MIR | 2 of 2 pass | 2 reused |
-| the processor, under the generator | 2 of 2 pass | 2 reused |
-| the model of an AArch64 Linux process, and the last step to Linux | 1 of 1 pass | 1 reused |
-| `runtime` | 1 of 1 pass | 1 reused |
-| `runtime/theory`: the loading of a program (with or without veneers), the start code, the threads and the system calls | 1 of 1 pass | 1 reused |
-| the joining theorem of the generator (`theory/final`) | 1 of 1 pass (from its hypotheses) | 1 reused |
-| the compiler's own statement: what `codegen`'s `executable_for` returns for linked objects (`IsLinked`) is built from the program (`IsBuiltFrom`), and those bytes meet each claim that is proved of the program | 2 of 2 pass (for plain programs) | 2 reused |
-| what the compiler builds beside others: the program that it checks, and the one whose files it writes | 2 of 2 pass (for plain programs) | 2 reused |
-| the O3 generator's instruction list (`o3/asm`), and parts of its rules | 2 of 2 pass | 2 reused |
-| the baseline builder: a program that reads a file of MIR and writes its executable | 1 of 1 pass | 1 reused |
-| the O3 builder, the same with the O3 generator | 1 of 1 pass | 1 reused |
-| the code that the dev (`quick`) generator writes | 5 of 5 pass | 5 reused |
-| `build`, which the CLI calls: the bytes that it returns are built from the crates that it was given | 1 of 1 pass | 1 reused |
+| `assembler`, `virtual` (every x86-shaped instruction's lowering, the labels and the veneers) | 3 of 3 pass | 3 ran |
+| `object`, `tables`, the table runtime, `adapters`, `hosted` | 4 of 4 pass | 4 ran |
+| the linker, and the linking of the generator's output | 2 of 2 pass | 2 ran |
+| the code generator: its contracts, and that it implements MIR | 2 of 2 pass | 2 ran |
+| the processor, under the generator | 2 of 2 pass | 2 ran |
+| the model of an AArch64 Linux process, and the last step to Linux | 1 of 1 pass | 1 ran |
+| `runtime` | 1 of 1 pass | 1 ran |
+| `runtime/theory`: the loading of a program (with or without veneers), the start code, the threads and the system calls | 1 of 1 pass | 1 ran |
+| the joining theorem of the generator (`theory/final`) | 1 of 1 pass (from its hypotheses) | 1 ran |
+| the compiler's own statement: what `codegen`'s `executable_for` returns for linked objects (`IsLinked`) is built from the program (`IsBuiltFrom`), and those bytes meet each claim that is proved of the program | 2 of 2 pass (for plain programs) | 2 ran |
+| what the compiler builds beside others: the program that it checks, and the one whose files it writes | 2 of 2 pass (for plain programs) | 2 ran |
+| the O3 generator's instruction list (`o3/asm`), and parts of its rules | 2 of 2 pass | 2 ran |
+| the baseline builder: a program that reads a file of MIR and writes its executable | 1 of 1 pass | 1 ran |
+| the O3 builder, the same with the O3 generator | 1 of 1 pass | 1 ran |
+| the code that the dev (`quick`) generator writes | 5 of 5 pass | 5 ran |
+| `build`, which the CLI calls: the bytes that it returns are built from the crates that it was given | 1 of 1 pass | 1 ran |
 
 ## By proof step
 
-| Step | Ran | Reused |
-|---|---|---|
-| proof libraries | 0 | 25 |
-| contract checks | 0 | 206 |
-| typing checks | 0 | 188 |
-| theorems of crates | 0 | 198 |
-| whole programs (the two builders) | 0 | 2 |
-| folders of the logic's own modules | 0 | 6 |
+| Step | Ran | Reused | Seconds, summed |
+|---|---|---|---|
+| proof libraries | 32 | 0 | 312 |
+| contract checks | 216 | 0 | 6,124 |
+| typing checks | 198 | 0 | 3,520 |
+| theorems of crates | 207 | 0 | 9,623 |
+| whole programs (the two builders) | 2 | 0 | 253 |
+| folders of the logic's own modules | 6 | 0 | 248 |
 
-## Left out of the runs
+Steps run side by side, so their sum, 20,079 s, is far above the run's 2,710 s. 315 of the steps are those of a
+planned target; the other 346 are dependencies that no planned target names.
 
-None: every proof target of the AArch64 backend is in the record.
+## Against the earlier inventory
 
-What no theorem covers is in PORT.md, "What is open" and "System calls outside the theorem". The compiler as a whole and the two
-builders' own machine code are among it.
+The record before this one, of `d38e10c537917154eb92dbdff0ef4d6e04c4456f`, listed 115 tests, all reused. This one has
+111 targets. By target:
+
+- **8 are programs that run unit tests**, not proofs, and are not planned: `coverage_tests_run`, `x64_assemble_run`,
+  `o3_emit_run`, `plain_tests_run`, `flag_tests_run`, `shift_tests_run`, `a64_encode_run`, `assembler_tests_run`.
+- **1 compares lists of files**: `aarch64:twins_test`.
+- **8 are shared targets outside the backend's folder**, which this record does not cover:
+  `abi/tables/linking:table_linking_test`, `abi/tables/recipes:recipes_test`, `codegen:codegen_test`,
+  `codegen/tests:codegen_tests_test`, `codegen/optimizing/pipeline:o3_pipeline_test`,
+  `codegen/optimizing/worker:o3_worker_test`, `codegen/optimizing/theory/back/alloc/tests:merged_tests_test`,
+  `object:object_test`.
+- **6 are now named by their library**, not by the library's `_test`, which passes if the build does:
+  `abi/tables/cache`, `abi/tables/model`, `abi/tables/runtime`, `refinement/function`, `refinement/threads`,
+  `tables/assembly`.
+- **2 libraries are new to the list**: `refinement/function/tests`, `refinement/macrun/profile`.
+- **11 tests are new**, in folders that the earlier commit did not have: `adapters/run:a64_call_run_test`,
+  `admission:admission_test`, `mac_adapters:mac_adapters_test`, `macos/writer:macho_writer_test`,
+  `relocatable:relocatable_object_test`, and under `proofs/refinement` `declared`, `macfair`, `macho_witness`,
+  `macquick`, `macrun` and `macrun_theorem`.
+
+## Planning parallel jobs
+
+**The run above, predicted and observed.** It had one job. Its plan was weighed by the timing of an earlier run that
+covered little of the list (35 targets timed, 1 from a reused step, 75 with no timing): 2,669 s predicted, 2,710 s
+observed. The closeness is chance, as the next figures show.
+
+**Plans from this record** (`plan --jobs N --timing /tmp/run/record.json`):
+
+| Jobs | 1 | 2 | 3 | 4 | 6 |
+|---|---|---|---|---|---|
+| longest job, predicted | 9,349 s | 4,675 s | 3,130 s | 2,359 s | 1,585 s |
+
+**These are predictions that no run has observed.** No parallel plan was run, and no GitHub workflow runs these
+proofs. Read them with two limits. A prediction sums step times that run side by side, so it is far above the wall
+time (9,349 s against 2,710 s for one job). And it counts only each target's own steps: each job also has to build
+the dependencies that it needs, on each machine again. 109 targets have a timing; the two verdict tests have none,
+because their step is their program's, and count as the median, 44 s, where the two steps took 131 s and 122 s.
+The last column of `run.tsv` is the 2-job plan (55 and 56 targets).
+
+The plan deals each target to exactly one job, the slowest first; reused steps are weighed apart, by their own short
+time. [proof_runner_test.py](../proof_runner_test.py) checks that every target is dealt once, also with timings that are
+absent or wrong.
 
 ## The same terms, checked twice more
 
@@ -65,22 +144,26 @@ independent: one was ported from the other.
 
 ## Which source each proof read
 
-`manifest.py` compared the files that the compiler is compiled from with those that 112 of these tests read, by SHA-256
+This was measured on the earlier commit `d38e10c537917154eb92dbdff0ef4d6e04c4456f` and not repeated for the run above.
+There `manifest.py` compared the files that the compiler is compiled from with those that 112 tests read, by SHA-256
 (PORT.md, "The compiler's source manifest"). Of the 227 crates, 186 are compiled from bytes that a proof
 read, among them all 532 files that AArch64 replaces.
 The other 41 are in the front end, the prover, the command line and three crates of the backend. AArch64 replaces no file of
-theirs, and no test of this record covers them:
+theirs, and none of those tests covers them:
 
 `antt/accepted:accepted`, `antt:antt`, `antt:antt.shims`, `backend/build/objects:objects`, `backend/link/prune:link_prune`, `backend/link/versions:link_versions`, `body:body`, `borrowck:borrowck`, `cli/header:file_header`, `cli/rattle:rattle.crate`, `cli/rattle:rattle.shims`, `cli/source-hash:compiler_source`, `cli/sparse:sparse_file`, `cli:cli`, `driver/files:files`, `driver:driver`, `elaborate:elaborate`, `engine:engine`, `interpreter:interpreter`, `known:known`, `lower/order:field_order`, `lower:lower`, `proving/derivation:derivation`, `proving/descriptions:descriptions`, `proving/drafts:drafts`, `proving/goals:goals`, `proving/known-logic:known_logic`, `proving/levels:levels`, `proving/logic-hashes:logic_hashes`, `proving/proof-terms:proof_terms`, `proving/prover:prover`, `proving/quote:quote`, `proving/statements:statements`, `proving/validation:validation`, `resolve:resolve`, `syntax/expand:expansion`, `syntax:syntax`, `traits/held:held`, `traits:traits`, `typeck:typeck`, `types/lang_items:lang_items`.
 
 ## Columns of run.tsv
 
-- `how`: `ran` is a check that one of these runs made. `reused` is an answer from Bazel's cache, and `kept` one that the
-  machine still had from an earlier step of the same runs.
-- `modules in the folder`: the `.antt` files next to the target.
-- `axioms allowed`: the axioms that the target's rule lets the checker accept. An empty cell means none.
+The file has two blocks.
 
-To make such a record: [proof_run.py](../proof_run.py).
+- **Steps.** `how` is `ran` for a check that the run made (`reused` would be an answer from Bazel's cache, and `kept` one
+  that the machine still had). `modules in the folder`: the `.antt` files next to the target. `axioms allowed`: what the
+  target's rule lets the checker accept; an empty cell means none. `seconds`: the duration of the step.
+- **Targets**, after `# targets`. `result` is `PASSED` for a test and `built` for a library. `own steps` and
+  `own step seconds` are those of the target and of the crate that it tests, not of its dependencies.
+
+The log of the run is left out: `run.tsv` has its results.
 
 ## Running, planning and judging a run
 
@@ -109,7 +192,6 @@ python3 -B $P verdict --revision $REV --plan /tmp/plan.json /tmp/run/record.json
   (`kept`) has no key.
 - **The plan** deals each target to exactly one job, the slowest first by the timing records given with `--timing`. Reused
   steps count by their own short time, after those that ran, and a target with no usable time counts as the median. The
-  predicted time of a job is the sum of its steps, so an upper bound: in one trial of four small crates in two jobs, the
+  predicted time of a job is the sum of the steps of its targets, without their dependencies. For the same steps it is an
+  upper bound, as steps run side by side: in one trial of four small crates in two jobs, the
   longest was predicted at 27 s and took 8 s.
-
-The record above (`run.tsv`) was made before this tool: all of its results are reused, and it is not a fresh run.
