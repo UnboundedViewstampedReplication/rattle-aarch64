@@ -86,6 +86,48 @@ def exports(text):
         yield bool(unsafe) or bool(re.search(r"\brequires\b", rest)), name, list(split(listed)), returned or ""
 
 
+def value(spelled, records):
+    """A C value of this type: its size, its alignment and the floats that it is made of, if only floats."""
+    if spelled in records:
+        fields = [value(t, records) for _, t in split(records[spelled])]
+        size, align = 0, max((a for _, a, _ in fields), default=1)
+        for one, a, _ in fields:
+            size = -(-size // a) * a + one
+        floats = [f for _, _, found in fields for f in found or [None]]
+        same = len(floats) <= 4 and floats[:1] in (["f32"], ["f64"]) and len(set(floats)) == 1
+        return -(-size // align) * align, align, floats if same else []
+    size = {"u8": 1, "i8": 1, "bool": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "char": 4, "f32": 4}.get(spelled, 8)
+    return size, size, [spelled] if spelled in ("f32", "f64") else []
+
+
+def check_stack(name, parameters, records):
+    """Refuse an export that would read its stack arguments from the wrong places. Its code reads them
+    as Linux lays them out, in multiples of 8 bytes, while a Mac caller packs each by its own size."""
+    words, floats, mac, linux = 8, 8, 0, 0
+    for label, spelled in parameters:
+        if re.fullmatch(r"&\s*(mut\s+)?\[(\w+)\]", spelled):
+            passed = [(8, 8, [])] * 2
+        else:
+            passed = [value(spelled, records)]
+        for size, align, made in passed:
+            if made:
+                fits = len(made) <= floats
+                floats = floats - len(made) if fits else 0
+            else:
+                if size > 16:
+                    size, align = 8, 8
+                count = -(-size // 8)
+                fits, words = count <= words, words - count if count <= words else 0
+            if fits:
+                continue
+            mac = -(-mac // align) * align
+            linux = -(-linux // max(align, 8)) * max(align, 8)
+            if mac != linux:
+                raise ValueError(f"the export {name} would misread `{label}`: it is on the stack behind an "
+                                 "argument that a Mac caller packs into less than 8 bytes")
+            mac, linux = mac + size, linux + -(-size // 8) * 8
+
+
 def declarations(sources):
     """The C header's lines and the Rust bindings of the public constants, `#[repr(C)]` structs and
     exported functions of the sources, and the names of those functions."""
@@ -123,6 +165,7 @@ def declarations(sources):
                     raw_parameters.append(f"{label}: {spelled}")
                     parameters.append(f"{label}: {spelled}")
                     arguments.append(label)
+            check_stack(name, listed, dict(records))
             names.append(name)
             returned = returned.strip()
             result = c_type(returned, structs) if returned else "void"
