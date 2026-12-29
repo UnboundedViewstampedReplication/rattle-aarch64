@@ -21,6 +21,9 @@ The AArch64 text of `codegen/{specs,lemmas}`. A file here replaces the x86-64 fi
   `src/linked.rt` are the files of `src/` that are not links to x86-64's. `src/compare.diff` lists the lines in which the two differ, and
   `//compiler/backend/aarch64:twins_test` fails on any other difference. `proofs/Answers/` has the answers that
   change.
+- `specs/Internal/Pieces.antt` also has `HasCompiledFormBeside`, the same record for a build with copies: its
+  descriptions lead only to copies that the build made. `lemmas/Theorem.antt` gives it by `compiled_beside`, the
+  counterpart of `compiled_with` for any copies.
 - `src/linked.rt`: `executable_beside` has a second clause, `form`: with no copies, what it links also has
   `HasCompiledForm`, for a theorem of a loader that isn't Linux's. `lemmas/Theorem.antt` has `compiled_with` for
   it, and `proofs/Answers/Linked.antt` answers it. `src/linked.diff` lists the lines in which the file differs
