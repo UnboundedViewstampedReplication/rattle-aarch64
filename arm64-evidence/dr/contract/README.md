@@ -87,9 +87,65 @@ for being different.
   meaning of the source, and the reader of clauses. `Readings` compares that
   reader with AnTT's own parser on 14 clauses, and has it refuse 14 others.
 
-DR05 has no work of its own here. DR06 needed one part of it, that the model's
-steps explain each run, and the process theorem for the small generator's
-files already gives that (`RunsWell`).
+## How each process relates to the source
+
+[Relation](theory/Relation.antt) states it for any bound file, and
+[Runs](answer/Runs.antt) for the file of `answer.rt`. What is assumed is a host
+that the claim covers, the launch that it makes of the file, and an allocator.
+MIR is the language's semantics of the program.
+
+`Runs.obligations` is the relation, field by field. It is the compiler's
+[`RunsAs`](../../../rattle/compiler/backend/refinement/linux/specs/Executable.antt),
+all seven fields, none left out or merged. Each is answered by a field of
+`RunsWell`, which the checker proves for the file:
+
+| Obligation in `RunsAs` | It says | Field of `RunsWell` |
+| --- | --- | --- |
+| `is_defined` | No run does anything that the model doesn't describe. | `is_defined` |
+| `keeps_to_subset` | Each instruction is one that the model covers. | `keeps_to_subset` |
+| `has_rights` | No instruction needs a page that isn't promised to its thread. | `has_rights` |
+| `waits_for_return` | No thread uses a page that the kernel is still opening. | `waits_for_return` |
+| `follows_table` | The system calls follow the descriptor table. | `follows_table` |
+| `is_explained` | Each state that can be reached looks like MIR at some time. | `is_explained` |
+| `is_allowed` | A fair run that nothing kills is one run of MIR. | `has_cause` |
+
+`RunsWell` also has `keeps`, that no reachable state breaks the contract, and
+`ends`.
+
+**Every prefix, under any schedule, with or without a kill.** `Shown` names
+what MIR shows at one time of one run: the status and the system calls, what
+was asked of the kernel (mapped bytes, unmappings, new threads) and how often
+it may have refused. `safe` says that the state has not crashed and keeps the
+contract, whatever the scheduler did and even after a kill.
+
+| The process | Theorem in `Runs` | Status in MIR's terms |
+| --- | --- | --- |
+| Killed by the world | `when_killed` | `running`: MIR has no kills |
+| Ended by itself | `when_exited` | `exited 42`, or `overflowed` for want of stack |
+| Not ended | `while_running` | `running` or `deadlocked` |
+
+The first row isn't empty: `killed_before_its_exit` gives a process of this
+file on the model's plain host that `SIGKILL` ends before it has run
+([Killed](answer/Killed.antt)).
+
+**A fair run that nothing kills.** `witness` is one run of MIR with one clock
+that explains every time of the run. `never_goes_back` and `never_stops` say
+that the clock is monotone and unbounded.
+
+**Limits.**
+
+- This is existence. The theorems hold under `∥ ∥₁`: no function hands out the
+  run or the clock.
+- A killed run has its prefixes only, with no single clock.
+- Only for the programs that the certificate takes. The checker refuses
+  statics, generic code, vectors, atomics and system calls, and programs that
+  take more than 4,096 steps.
+- The models of Linux and the processor are trusted.
+
+`check.sh` checks these modules after the certificate. `altered.py` also makes
+one statement false at a time, and the checker must refuse it: a clock that may
+go back, a clock that may stop, a killed run claimed to have exited, and one
+run of MIR for a run that needn't be fair.
 
 ## On ARM64 Linux
 

@@ -87,6 +87,35 @@ def control(antt, tree, name, expected, source=(), entry="main", again=TEXT, dat
     return good, f"{name}: {told}" + ("" if good else f"\n{out[-3000:]}")
 
 
+def plant(antt, tree, module, name, refused_at, old, new):
+    """One statement of MODULE is made false, or loses a premise. The checker must refuse it where its proof doesn't fit."""
+    folder = "altered-" + re.sub(r"\W+", "-", name)
+    root = tree / "rattle"
+    shutil.copytree(root / "contract", root / folder)
+    path = root / folder / "src" / f"{module}.antt"
+    path.write_text(edited(path.read_text(), [(old, new)], name))
+    env = dict(os.environ, ANTT_CACHE_DIR=str(tree / "cache"), LC_ALL="C.UTF-8")
+    run = subprocess.run([antt, "check", *LIMITS, f"{folder}/src/{module}.antt"], cwd=root, env=env, capture_output=True,
+                         text=True)
+    out = run.stdout + run.stderr
+    errors = re.findall(r"^\S+\.antt:\d+:\d+: (?!note|warning|DependsOn)(\w+): (?:in `([^`]+)`)?", out, re.M)
+    good = errors == [("TypeMismatch", refused_at)] and run.returncode == 1
+    told = ", ".join(f"{kind} in {found}" for kind, found in errors) or "accepted"
+    return good, f"{name}: {told}" + ("" if good else f"\n{out[-3000:]}")
+
+
+PLANTS = [
+    ("Relation", "a clock that may go back", "clock_never_goes_back",
+     "it.clock time ≤ it.clock (suc time)", "it.clock (suc time) ≤ it.clock time"),
+    ("Relation", "a clock that may stop", "clock_never_stops",
+     "target ≤ it.clock time", "it.clock time ≤ target"),
+    ("Runs", "a killed run claimed to have exited", "when_killed",
+     "→ ((snapshot now).status ≡ running) × ∥", "→ ((snapshot now).status ≡ exited 42) × ∥"),
+    ("Relation", "one run of MIR without fairness", "one_run",
+     "(is_fair : Run-Fair run)", "(is_fair : IsNeverKilled run.state)"),
+]
+
+
 def controls(pieces):
     first = int(re.search(r"^words_0_0 = \[ \d+, \d+, \d+, (\d+),", pieces, re.M)[1])
     code = re.search(r"^words_7_0 = \[ (\d+),", pieces, re.M)[1]
@@ -137,9 +166,13 @@ def controls(pieces):
 if __name__ == "__main__":
     antt, tree = (Path(arg).resolve() for arg in sys.argv[1:3])
     rows = controls((tree / "rattle/contract/src/Pieces.antt").read_text())
-    if sys.argv[3:]: rows = [row for row in rows if any(word in row[0] for word in sys.argv[3:])]
+    plants = PLANTS
+    if sys.argv[3:]:
+        rows = [row for row in rows if any(word in row[0] for word in sys.argv[3:])]
+        plants = [row for row in plants if any(word in row[1] for word in sys.argv[3:])]
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda row: control(antt, tree, *row), rows))
+        results += list(pool.map(lambda row: plant(antt, tree, *row), plants))
     for good, line in results:
         print("PASS" if good else "FAIL", line)
     sys.exit(not all(good for good, _ in results))

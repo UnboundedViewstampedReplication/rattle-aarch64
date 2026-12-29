@@ -14,4 +14,11 @@ mkdir -p closed/src contract/src
 for module in Pages Unwritten Fetching Launched Process Closed Canonical; do cp "$evidence/dr/src/$module.antt" closed/src/; done
 cp "$evidence"/dr/contract/{theory,answer}/*.antt contract/src/
 python3 -I "$evidence/dr/contract/data.py" readings "$evidence/dr/contract/answer/answer.rt" main contract/src
+# For the one process that answer/Killed follows: the model's plain host, and the way the compiler's own tests run a
+# program on the model, under this project's names.
+cp view/a64_linux_user/specs/Proofs/ValidHost.antt contract/src/PlainHost.antt
+sed -E 's/\bX86User\./Rattle.a64_linux_user.specs./g
+        s/\bX86\./Rattle.a64_linux_chip.specs./g
+        s/Rattle\.a64_linux_user\.specs\.Proofs\.ValidHost/BoundImage.PlainHost/g' \
+    compiler/backend/aarch64/linux_tests/files/lemmas/Run.antt >contract/src/Turns.antt
 python3 -I "$evidence/dr/contract/project.py"

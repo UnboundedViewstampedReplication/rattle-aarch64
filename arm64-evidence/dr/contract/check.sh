@@ -17,7 +17,7 @@ evidence=$tree/arm64-evidence
 cd "$tree/rattle"
 
 echo '== The proofs'
-for module in Contract Readings Scripts Stored Evaluated Front Bound Certificate Answer; do
+for module in Contract Readings Scripts Stored Evaluated Front Bound Certificate Answer Relation Turns Killed Runs; do
     sha256sum "contract/src/$module.antt"
     "$antt" check --step-limit 400000000000 --memory-limit "${MEMORY:-9GiB}" -j "${JOBS:-4}" "contract/src/$module.antt" \
         >"$out/$module.log" 2>&1 || { cat "$out/$module.log"; exit 1; }
