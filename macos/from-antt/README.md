@@ -35,14 +35,15 @@ need GNU tools.
 
 ## Measured
 
-On macOS 27.3 on an M2 Max that was also busy with other builds:
+On macOS 27.3 on an M2 Max that was running other work at the same time, one run from a new folder
+with 4 jobs:
 
-| | Wall | CPU | Largest process | Disk |
+| Wall | CPU | Largest process | Together, at most | Disk in `WORK` |
 |---|---|---|---|---|
-| Stage-1 compiler, 4 jobs | 3 h 55 min | 9.5 h | 9.1 GiB (13.5 GiB together) | 5.3 GB |
-| Libraries and test program | about 16 min | not measured | not measured | 0.15 GB |
+| 3 h 16 min | 9.1 h | 8.53 GiB | 11.77 GiB | 6.75 GiB |
 
-The compiler is 119 MB. Core takes about 9 minutes of the second row and std 6.
+The compiler is 119 MB. It compiled the libraries and the test program in 11 min of
+that wall time, core in 6 min and std in 4.
 
 ## What is checked
 
@@ -61,7 +62,10 @@ The compiler is 119 MB. Core takes about 9 minutes of the second row and std 6.
 - No proof covers this compiler. The AArch64 stage-0 backend is unproved, unlike the x86-64 one.
 - It is a first-stage compiler with no prover and no optimizer, not the compiler of a release. The
   later stages aren't built here.
-- 11 of the compiler's functions aren't compiled, as in the list `bootstrap/uncompiled` allows.
+- 11 of the compiler's functions aren't compiled: floating-point square root, rounding and fused
+  multiply-add, a cast to `u128`, and the interpreter's float remainder and rounding to nearest, all in
+  the list that `bootstrap/uncompiled` allows. Each is a single breakpoint instruction, so a compiler
+  that reached one would stop rather than compute something wrong. This run reaches none.
 - macOS's `awk` refuses one expression of `types.awk`, so the script runs a copy with that
   expression in parentheses.
 - The compiler makes only the system calls that the Mac runtime translates. The runs here needed no

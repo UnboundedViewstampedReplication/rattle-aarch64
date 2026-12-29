@@ -91,7 +91,7 @@ def run(command, cwd=None, stdin=None, stdout=None, stderr=None, env=None, label
 
 # ---- What has to be there before anything is built
 
-NEEDS_DISK, NEEDS_MEMORY = 10, 14   # GiB; a run took 5.3 of disk and, in its processes together, 13.5
+NEEDS_DISK, NEEDS_MEMORY = 10, 14   # GiB; a run took 6.75 of disk and, in its processes together, up to 13.5
 
 
 def missing(work, vendor):
