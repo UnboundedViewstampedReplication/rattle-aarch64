@@ -42,6 +42,8 @@ def instructions(binary):
         return None
     lines = []
     for line in data[start.end():].splitlines():
+        # GNU objdump appends condition aliases, e.g. "cs // cs = hs, nlast".
+        line = line.partition("//")[0]
         match = re.fullmatch(r"\s*[0-9a-f]+:?\s+([a-z][a-z0-9.,$%#() +\t\[\]*-]*)", line.rstrip())
         if not match:
             break

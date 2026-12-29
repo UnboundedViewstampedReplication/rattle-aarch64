@@ -86,6 +86,23 @@ ends. It speaks only of the two numbers, or the one, that `main` passes.
 
 ## Run it
 
+### Try the executables
+
+On ARM64 Linux with Bash, Python 3 and GNU coreutils, run this from the
+repository root. Choose a temporary directory that permits execution.
+
+```sh
+out=$(mktemp -d)
+bash arm64-evidence/dr/cases/run.sh "$out/cases" 1
+```
+
+Look for `PASS gcd_252_105`. That program exits with status 21 and prints
+nothing. The script checks each image's digest and runs each of the ten
+programs once. It exits with status 0 when all ten match. Omit the final
+`1` for 100 runs per program. This step needs no AnTT installation.
+
+### Check the certificates
+
 [check.sh](check.sh) needs Linux, a built `antt` and Python 3, and starts no
 ARM64 program. It checks the ten certificates, makes the images again and
 compares them, and runs the changes above. In a fresh folder it takes

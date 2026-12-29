@@ -6,7 +6,8 @@ code in your own repository if you prefer.
 
 ## Choose a first contribution
 
-Have GCC on ARM64 Linux? [Try issue #82](https://github.com/parasxos/rattle-arm64/issues/82).
+[Two builds chose the second input on a tie](https://github.com/parasxos/rattle-arm64/issues/82).
+Can [your compiler](community/maximum/README.md#try-another-compiler) choose the first?
 One command runs all seven cases. You can contribute the output without
 building Rattle or writing code.
 
