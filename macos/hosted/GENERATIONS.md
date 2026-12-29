@@ -132,7 +132,9 @@ python3 -B macos/hosted/resume.py "$CLI" "$BUNDLE" "$WORK/resume" --cli-sha256 "
 This passed on an M2 Max with macOS 27.3 on 2026-12-27, for the compiler
 sources of main at `e8befd42a` with a supplied Rust library. The compiler had
 214 crates and a generation 648 files then. [The report](resume-results.json)
-has the digests and tools.
+has the digests and tools. It used the two scripts of `790d220dc`. Since
+then they take the number of crates from the sources, and two checks of a
+stopped build are less strict, so this run meets today's checks too.
 
 | Build | From checkpoints | Seconds |
 |---|---|---|
