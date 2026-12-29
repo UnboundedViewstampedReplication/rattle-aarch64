@@ -201,7 +201,20 @@ for 4 KiB pages only has to run with 4 KiB and be refused with the larger sizes.
 gh workflow run linux-arm64.yml -f jobs=pages
 ```
 
-`record.json` has the files' hashes, each kernel's release and page size, and each run's status and output. Limits: only the
+[record.json](pages/record.json) is the one of GitHub run 52405684493 (29 December 2026, the checkout of `a3a11ebd97`,
+the compiler of `7114c55084af`):
+
+| kernel | pages | CPU | runs that exited with 0 and printed the same | the control |
+| --- | --- | --- | --- | --- |
+| 7.0.0-1020-azure, the runner's own | 4 KiB | hardware (Neoverse N2), in a virtual machine | 15 of 15 | runs |
+| 6.8.0-149-generic | 4 KiB | emulated by QEMU | 15 of 15 | runs |
+| 6.12.122+deb13-arm64-16k | 16 KiB | emulated by QEMU | 15 of 15 | segmentation fault |
+| 6.8.0-149-generic-64k | 64 KiB | emulated by QEMU | 15 of 15 | segmentation fault |
+
+All four ran the same five files. No 16 KiB kernel ran on a hardware CPU, and no run was on a machine without a
+hypervisor.
+
+The record has the files' hashes, each kernel's release and page size, and each run's status and output. Limits: only the
 first run is on a hardware CPU, and that one is in the runner's virtual machine. The QEMU runs emulate the CPU. It runs these
 programs, not the whole test set, and it is a test, not a proof.
 
