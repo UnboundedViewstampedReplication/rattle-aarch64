@@ -23,40 +23,51 @@ def inputs(names, files):
             ("--interface", files[name] + ".interface", "--codegen-interface", files[name] + ".codegen-interface")]
 
 
+def template(out):
+    """The runtime that the link takes as an input file, prelinked here on a Mac by clang."""
+    common.run(*CLANG, "-O1",
+               "-Wl,-no_adhoc_codesign,-no_fixup_chains,-headerpad,0x200,-x",
+               "-Wl,-segprot,__RRO,r,r,-segprot,__RTEXT,rx,rx,-segprot,__RDATA,rw,rw",
+               RUNTIME / "shim.c", RUNTIME / "gate.s", NATIVE / "runtime.s", "-o", out)
+    return out
+
+
+def linker(host, library, work):
+    """Compile hello.rt and the library into `work` with `host`, and give the function that links them."""
+    libs = ",".join(cross.LIBRARY)
+
+    def rattle(step, name, *rest):
+        # An empty search path: the compiler can find no tool to start.
+        common.run(host, step, "--library-crates", libs, "--crate-name", name, *rest, cwd=work, env={"PATH": ""})
+
+    files = {name: str(work / name) for name in cross.LIBRARY}
+    roots = {name: str(library / name / "src/lib.rt") for name in cross.LIBRARY}
+    files["app"], roots["app"] = str(work / "app"), str(common.ROOT / "macos/hello.rt")
+    deps = dict(cross.LIBRARY, app=("core", "std"))
+    for name in deps:
+        for step in ("interface", "codegen-interface", "object"):
+            level = ["--baseline"] if step == "object" else []
+            rattle(step, name, *level, *inputs(deps[name], files), "--output", f"{files[name]}.{step}", roots[name])
+    objects = [files[name] + ".object" for name in deps]
+
+    def link(output, target, *rest):
+        rattle("link", "app", "--unproved", "--target", target, *rest, "--output", work / output, *objects)
+        return work / output
+
+    return link
+
+
 def check(prefix):
     host, library = prefix / "bin/rattle-host", prefix / "share/rattle/library"
     common.need(host.is_file() and library.is_dir(), f"{prefix} is not a hosted compiler's prefix")
     with common.scratch() as folder:
         work = Path(folder).resolve()
-        template, reference = work / "runtime", work / "c-writer"
-        common.run(*CLANG, "-O1",
-                   "-Wl,-no_adhoc_codesign,-no_fixup_chains,-headerpad,0x200,-x",
-                   "-Wl,-segprot,__RRO,r,r,-segprot,__RTEXT,rx,rx,-segprot,__RDATA,rw,rw",
-                   RUNTIME / "shim.c", RUNTIME / "gate.s", NATIVE / "runtime.s", "-o", template)
-        common.run(*CLANG, "-O2", f"-Wl,-sectcreate,__TEXT,__rtemplate,{template}", NATIVE / "main.c", "-o", reference)
+        runtime, reference = template(work / "runtime"), work / "c-writer"
+        common.run(*CLANG, "-O2", f"-Wl,-sectcreate,__TEXT,__rtemplate,{runtime}", NATIVE / "main.c", "-o", reference)
+        link = linker(host, library, work)
 
-        libs = ",".join(cross.LIBRARY)
-
-        def rattle(step, name, *rest):
-            # An empty search path: the compiler can find no tool to start.
-            common.run(host, step, "--library-crates", libs, "--crate-name", name, *rest, cwd=work, env={"PATH": ""})
-
-        files = {name: str(work / name) for name in cross.LIBRARY}
-        roots = {name: str(library / name / "src/lib.rt") for name in cross.LIBRARY}
-        files["app"], roots["app"] = str(work / "app"), str(common.ROOT / "macos/hello.rt")
-        deps = dict(cross.LIBRARY, app=("core", "std"))
-        for name in deps:
-            for step in ("interface", "codegen-interface", "object"):
-                level = ["--baseline"] if step == "object" else []
-                rattle(step, name, *level, *inputs(deps[name], files), "--output", f"{files[name]}.{step}", roots[name])
-        objects = [files[name] + ".object" for name in deps]
-
-        def link(output, target, *rest):
-            rattle("link", "app", "--unproved", "--target", target, *rest, "--output", work / output, *objects)
-            return work / output
-
-        first = link("first", "aarch64-macos", "--macos-runtime", template)
-        second = link("second", "aarch64-macos", "--macos-runtime", template)
+        first = link("first", "aarch64-macos", "--macos-runtime", runtime)
+        second = link("second", "aarch64-macos", "--macos-runtime", runtime)
         common.need(first.read_bytes() == second.read_bytes(), "two links of one input differ")
         common.run("/usr/bin/codesign", "--verify", "--strict", first)
         common.need(common.run(first) == "Hello from ARM64\n", "the program prints something else")

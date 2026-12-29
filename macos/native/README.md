@@ -173,6 +173,21 @@ panic, by `bazel test //compiler/backend/aarch64/macos/writer:macho_writer_test`
 No theorem says what it writes, or covers the file. Measured on macOS 27.3,
 M2 Max.
 
+## Written on Linux, run on a Mac
+
+```sh
+python3 -B macos/native/from-linux.py template TEMPLATE                  # on the Mac
+python3 -B macos/native/from-linux.py emit COMPILER LIBRARY TEMPLATE OUT # on ARM64 Linux
+python3 -B macos/native/from-linux.py check OUT "$HOSTED_PREFIX" TEMPLATE # on the Mac
+```
+
+`emit` links [hello.rt](../hello.rt) twice with the same option as above, on Linux, with an empty search path.
+`check` wants a position independent ARM64 executable with its load commands and signature, `codesign` to verify
+it and to refuse it with one byte changed, the program to run, and its bytes to equal the Mac's own link. No
+Apple tool runs on Linux, but the template is an input there, made once
+on a Mac with clang and Apple's linker. The record has its hash and one of the sources, and `check` links its own
+copy from that template and the same sources. It is an unproved build of one program.
+
 ## What is reported about a checked O3 build
 
 ```sh
