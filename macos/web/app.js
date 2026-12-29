@@ -11,37 +11,6 @@ const presets = [source.defaultValue, ...[
 const home = document.querySelector('link[rel="canonical"]').href;
 const names = ["folds", "weave", "stairs"];
 const query = new URLSearchParams(window.location.search);
-function linkControl(id, text, label) {
-  const button = byId(id + "-link");
-  const field = byId(id + "-url");
-  const status = byId(id + "-status");
-  const original = button.textContent;
-  let timer;
-  function resetLink() {
-    button.textContent = original;
-    field.hidden = true;
-    status.textContent = "";
-  }
-  button.addEventListener("click", async () => {
-    const link = text();
-    if (!link) return;
-    clearTimeout(timer);
-    try {
-      await navigator.clipboard.writeText(link);
-      if (text() !== link) return;
-      button.textContent = "Copied";
-      status.textContent = label + " link copied.";
-      timer = setTimeout(resetLink, 2200);
-    } catch {
-      if (text() !== link) return;
-      field.value = link;
-      field.hidden = false;
-      field.select();
-      status.textContent = "Copy the selected link.";
-    }
-  });
-  return resetLink;
-}
 let active, url;
 function rowLink() {
   const name = names[presets.indexOf(source.value)];

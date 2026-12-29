@@ -6,9 +6,22 @@
   const first = a.value < b.value ? b : a;
   const second = a.value > b.value ? a : b;
 
+  // The URL contains values *after* binding. Never compare them again.
+  const params = new URLSearchParams(location.search);
+  const digit = key => params.getAll(key).length === 1 && /^[0-9]$/.test(params.get(key));
+  if (digit("a") && digit("b")) {
+    a.value = Number(params.get("a"));
+    b.value = Number(params.get("b"));
+  }
+  const home = document.querySelector('link[rel="canonical"]').href;
+  const clearLink = linkControl("case", () => home + "?a=" + a.value + "&b=" + b.value, "Pair");
   const buttons = document.querySelectorAll("[data-delta]");
   const objects = {a, b};
   function render() {
+    clearLink();
+    const atStart = a.value === 7 && b.value === 7;
+    document.getElementById("question").hidden = !atStart;
+    document.getElementById("changed").hidden = atStart;
     for (const [name, object] of Object.entries({a, b, first, second})) {
       document.getElementById(name).textContent = object.value;
     }
