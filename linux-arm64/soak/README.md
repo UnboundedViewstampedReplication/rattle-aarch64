@@ -17,4 +17,7 @@ threads' stacks.
 With equal work each round memory stays level, and with random sizes it varies. The soak reports the
 median resident memory of the second and the last tenth and doesn't fail on a rise.
 
-The present program has not yet run on Linux.
+On an ARM Linux machine of GitHub (kernel 7.0, 4 KiB pages, 4 processors) the hour passed: 218,516
+rounds, 874,064 checked answers, no failure. Peak resident memory was 36,760 KiB, with a median of
+34,264 KiB in the second tenth and 34,964 KiB in the last, and at most 6 descriptors and 6 threads were
+open. The control was refused ([run 52349776217](https://github.com/parasxos/rattle-arm64/actions/runs/52349776217)).
