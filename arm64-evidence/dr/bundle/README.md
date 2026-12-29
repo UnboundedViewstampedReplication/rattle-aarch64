@@ -52,9 +52,8 @@ pointer that it never moved, or read a byte that it never wrote.
 
 [bundle.py](bundle.py) builds, checks and runs a bundle: the source, the
 ARM64 file, the four modules of data for the
-[certificate of DR06](../contract/README.md), a report and a log. It is the
-part of DR10 that these cases need, for a `#[total] fn main() -> u8` whose
-only clause is `ensures { result ≡ N }`.
+[certificate of DR06](../contract/README.md), a report and a log, for a
+`#[total] fn main() -> u8` whose only clause is `ensures { result ≡ N }`.
 
 `check` believes nothing in the bundle. It writes the proof's data again from
 the source and the program, has AnTT check the certificate and the
@@ -65,6 +64,41 @@ bytes that it checked.
 A bundle names the version that it was made for. That is a digest of every
 module that the certificate can rest on, the checker's sources and the
 scripts, so a change to any of them makes older bundles stale.
+
+## DR10: build, check and run
+
+A bundle holds the source, the exact program, the proof, a report that a
+machine can read and the checker's log. `build`, `check` and `run` are three
+commands.
+
+```sh
+export ANTT=/path/to/antt BUNDLE_TREE=OUT/tree
+python3 -IB bundle.py build main.rt -o BUNDLE
+python3 -IB bundle.py check BUNDLE
+python3 -IB bundle.py run BUNDLE
+```
+
+**The claim.** Take a source of the covered kind, `#[total] fn main() -> u8`
+whose only clause is `ensures { result ≡ N }`. A bundle of it, copied
+anywhere and run with `run` on ARM64 Linux, starts only bytes whose
+certificate AnTT has just checked again from the bundle's own source and
+program, and they end with status N.
+
+**What it rests on.** `check` has AnTT admit `is_bound`, `promises_status`,
+`starts_at_header_entry`, `ends_with_status`, `is_not_endless` and
+`is_in_report`. The theorems are about the model. Their premises are a host
+and a start that satisfy `IsHost` and `IsStart`, and any allocator. The status
+is N, or the process had no room for its stack, only if no signal from
+outside killed it. That it ends is about fair runs.
+
+**What you trust besides the models.** `bundle.py` itself: it decides what is
+asked of AnTT and what is started. The bundle is not signed.
+
+`run` reads each file once, and what it starts is a private copy of the bytes
+that it checked, not the file again. `refuse.py` replaces the program while the
+check runs and sees the checked bytes start. [native.py](native.py) builds a
+bundle on an ARM64 processor, runs a copy of it with no runner, and sees a
+copy whose `mov` of 42 says 43 refused.
 
 ## What is refused
 
@@ -119,22 +153,14 @@ proof and report through, and `refuse.py` failed each time.
 - **Later instructions.** `Granted` is about each state that the audit
   reaches. That a process goes through the same states is proved in general
   only for the first of them.
-- **ARM64 hardware.** This check ran on x86 Linux. A script that notes what it
-  was given stood for the processor, and got the good program once. That
-  program is the image of `literal` in DR07, byte for byte, which ran 100
-  times on ARM64 Linux with status 42.
-- **The rest of DR10.** A bundle isn't signed. It says nothing about who made
-  it.
 - **Trusted:** AnTT with its native numbers and texts, and its cache in the
   output folder, the models of Linux and the processor, the reference front
   end's reading of the source, and `bundle.py`.
 
 ## Run it
 
-[check.sh](check.sh) needs Linux, a built `antt` and Python 3, and starts no
-ARM64 program. A run in a fresh folder took 14 minutes on four x86 cores, about
-five of them for the refusals. In the folder that DR06's check filled for the
-same commit, only the refusals take long.
+[check.sh](check.sh) needs ARM64 Linux, a built `antt` and Python 3. Its last
+step starts the one program that it has proved.
 
 ```sh
 ANTT=/path/to/antt arm64-evidence/dr/bundle/check.sh OUT

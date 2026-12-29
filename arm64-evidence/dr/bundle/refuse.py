@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -298,6 +299,29 @@ def main(antt, tree, words):
         if len(started) != 1 or digest != hashlib.sha256(whole["program"]).hexdigest() or str(good) in place:
             raise SystemExit(f"FAIL the runner was given {started}")
         print("PASS the runner was started once, with a private copy of the checked bytes", flush=True)
+        # The file is read once. A program that takes its place while the check runs is not the one that starts.
+        swapped, swaps = scratch / "swapped", scratch / "swaps"
+        shutil.copytree(good, swapped)
+        swaps.mkdir()
+        other = whole["program"]
+        move = the_move(other)
+        other = patched(other, other.index(move, TEXT), struct.pack("<I", struct.unpack("<I", move)[0] + (1 << 5)))
+        works = lambda: set((tree / "rattle").glob("bundle-*"))
+        before = works()
+        command = [sys.executable, "-IB", HERE / "bundle.py", "run", swapped, "--runner", tool.runner(swaps)]
+        with subprocess.Popen(command, env=tool.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
+            # The check's own folder appears after the bundle has been read.
+            while not works() - before:
+                if running.poll() is not None: raise SystemExit("FAIL the run ended before its check began")
+                time.sleep(0.05)
+            (swapped / "program").write_bytes(other)
+            out, err = running.communicate(timeout=1800)
+        started = (swaps / "started").read_text().split() if (swaps / "started").exists() else []
+        if running.returncode or not out.startswith("PASS ran swapped, status 42") or err:
+            raise SystemExit(f"FAIL a program swapped during the check\n{out}{err}")
+        if len(started) < 2 or started[1] != hashlib.sha256(whole["program"]).hexdigest():
+            raise SystemExit(f"FAIL the runner was given {started}, not the checked bytes")
+        print("PASS the program was swapped during the check, and the checked bytes were started", flush=True)
         # The older theory takes the false claim, as a stale bundle has to show.
         tool.accepts("the older theory's build of a false claim", "built old, status 42", "build", scratch / "old.rt", "-o", old,
                      project="older")
