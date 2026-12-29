@@ -26,6 +26,8 @@ class Pauses(unittest.TestCase):
             for way in (*measure.WAYS, "swap and move"):
                 with self.subTest(store=kind, way=way):  # run() verifies what was stored.
                     row = measure.run(kind, way, self.programs, 10, 0, 2, 0.5)
+                    if way != "restart" and not row["clicks"]:  # A busy machine answers none in half a second.
+                        row = measure.run(kind, way, self.programs, 10, 0, 2, 5)
                     self.assertGreater(row["clicks"] + (way == "restart"), 0)
                     if kind == "page" or way == "swap and move":
                         self.assertEqual(row["moved"], 10)

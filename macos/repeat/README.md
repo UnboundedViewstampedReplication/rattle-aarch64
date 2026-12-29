@@ -113,4 +113,5 @@ python3 -B macos/repeat/test_stress.py -v
 It runs small scripts and `guest.rs` as rustc builds it. The check has to find six
 planted faults, such as a lost addition and a task that nobody wakes, a hang, a wrong
 status, and a program that fails only beside another copy and passes alone. It needs
-no Rattle compiler.
+no Rattle compiler. The right guest may hang in up to three of its 40 runs on a Mac, for the fault of macOS
+above, if the first of these then passes alone. Any other failure of it is an error.

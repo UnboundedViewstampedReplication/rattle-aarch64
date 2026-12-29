@@ -162,6 +162,16 @@ class Selection(unittest.TestCase):
         self.assertEqual(found["library/net/threads"]["output"], "xx\n3\n1\n")
 
 
+def fault(found, mac):
+    """What is wrong with the runs of the right guest. macOS can leave a `read` asleep after the other end's
+    `shutdown` (README, lost-end.c): there up to three of the runs may not end, if the first passes alone."""
+    whys = [it["why"] for it in found.get("failures", [])]
+    if found["failed"] == 0 or (mac and len(whys) <= 3 and all(why.startswith("no end after") for why in whys)
+                                and found["first_failure"]["alone"]["passed"] == 1):
+        return None
+    return whys
+
+
 @unittest.skipUnless(shutil.which("rustc"), "needs rustc")
 class Guest(unittest.TestCase):
     @classmethod
@@ -183,7 +193,19 @@ class Guest(unittest.TestCase):
 
     def test_right(self):
         found = self.results("right", SOURCE, 40, 60, 1, "deny")
-        self.assertEqual((found["passed"], found["failed"], len(set(found["seeds"]))), (40, 0, 40))
+        self.assertIsNone(fault(found, sys.platform == "darwin"))
+        self.assertEqual((found["passed"] + found["failed"], len(set(found["seeds"]))), (40, 40))
+
+    def test_only_the_hang_of_macos_is_let_through(self):
+        def said(whys, alone):
+            return {"failed": len(whys), "failures": [{"why": why} for why in whys],
+                    "first_failure": {"alone": {"passed": alone}}}
+        hang = "no end after 60 seconds, with 0.045 of processor time"
+        self.assertIsNone(fault({"failed": 0}, False))
+        self.assertIsNone(fault(said([hang] * 3, 1), True))
+        for whys, alone, mac in (([hang], 1, False), ([hang] * 4, 1, True), ([hang], 0, True),
+                                 ([hang, "status 134, not 0"], 1, True), (["line 2 is 'a', not 'b'"], 1, True)):
+            self.assertIsNotNone(fault(said(whys, alone), mac), whys)
 
     def test_faults(self):
         def said(name, line, wrong):
