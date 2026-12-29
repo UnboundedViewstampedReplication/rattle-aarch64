@@ -40,11 +40,37 @@ where bit 63 is set on the left. Include your target, compiler revision,
 flags and exit status when sharing a result. The tags show which input won.
 The compiler can produce that result without branching.
 
-### Recorded run
+### Recorded runs
 
-On an M2 Max with macOS 27.3, the [0.3.2 Mac kit](https://github.com/parasxos/rattle-arm64/releases/tag/v0.3.2)
-returned 0 for the single file build and for the hosted compiler in Quick
-and O3 modes. The hosted runs used `--target aarch64-macos --unproved`
-and O3 added `-O3 --no-fallback`. The Rust wrapper returned 0 with
-`rustc 1.100.1`. These results record execution only. In the single file
-and Rust runs, the two changes above gave exits 1 and 5 respectively.
+On 29 December 2026, Julian Altmann and Paris Moschovakos independently
+ran the [same seven pairs](cases.tsv) on macOS 27.3. The original program
+exited 0 in every build. When each tester changed `>` to `>=` in
+`strict`, the test failed on the first pair, `(7, 7)`, as expected.
+
+| Tested by | Chip | Rattle build | Pairs passed |
+| --- | --- | --- | --- |
+| Julian Altmann | M4 | v0.1.4 (`e4a4a62eb`) | 7 of 7 |
+| Paris Moschovakos | M2 Max | [Mac kit 0.3.2](https://github.com/parasxos/rattle-arm64/releases/tag/v0.3.2) | 7 of 7 |
+
+#### Julian Altmann, M4
+
+Julian reported three builds with `--unproved --target arm64-macos`.
+He ran the default build, then added `-O3 --no-fallback`, then
+`-O3 --whole-program --no-fallback`. No functions fell back or were
+declined. The Rust wrapper passed with `rustc 1.100.1 --edition 2021 -O`.
+
+With whole-program optimization, both functions used `cmp`, two `and`
+instructions, `csel` and `ret`. The condition on `csel` was `ls` for
+`strict` and `lo` for `inclusive`. With `-O3 --no-fallback`, the modified
+program exited 1.
+
+#### Paris Moschovakos, M2 Max
+
+Paris ran the single file build and the hosted compiler in Quick and
+O3 modes. Both hosted builds used `--target aarch64-macos --unproved`.
+O3 added `-O3 --no-fallback`. The Rust wrapper passed with `rustc 1.100.1`.
+In the single file and Rust runs, the modified `strict` gave exit 1
+and the signed comparison gave exit 5.
+
+These runs check which input won for seven pairs. They give no proof
+for other inputs or for the Mac executables.
