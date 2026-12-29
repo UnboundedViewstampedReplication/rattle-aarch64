@@ -253,7 +253,16 @@ def _build_whole(ctx, crate):
     inputs = depset([interface for _, interface in crates] + _profile(ctx), transitive = [crate.bodies])
     return _run_step(ctx, "build", "unproved", ctx.actions.args().add_all(words), inputs)
 
+def _binary_stand_in(ctx):
+    """The twin's providers, and a copy of its executable as the program's own."""
+    twin = ctx.attr.twin
+    mark = [twin[UnprovedInfo]] if UnprovedInfo in twin else []
+    published = _publish(ctx, ctx.executable.twin)
+    return mark + [twin[CrateInfo], DefaultInfo(executable = published, files = depset([published])), twin[OutputGroupInfo]]
+
 def _binary_impl(ctx):
+    if ctx.attr.twin:
+        return _binary_stand_in(ctx)
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
@@ -375,7 +384,9 @@ _TWIN = {
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES | _TWIN)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | {
+        "twin": attr.label(doc = "As a library's `twin`, for a program.", providers = [CrateInfo], executable = True, cfg = "target"),
+    },
     executable = True,
 )
 _crate_test = rule(
@@ -505,7 +516,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **(_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes), twin) | _twinned(twin)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], twin = None, **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -522,8 +533,10 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     if cc_deps == None and rust_deps == None:
         if foreign_stack or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
-        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config))
+        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes, twin) | _twinned(twin) | config))
         return
+    if twin:
+        fail("%s calls foreign code, so it has no `twin`" % name)
 
     if attributes.get("proved", True) != bool(foreign):
         fail("%s calls foreign code, so it needs either foreign `axioms` or `proved = False`" % name)

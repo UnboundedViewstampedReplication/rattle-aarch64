@@ -58,7 +58,7 @@ while [ $# -ge 2 ]; do
   copy=$1
   listed=$2
   shift 2
-  shared=$(printf '%s\n' "$copy" | sed 's#backend/aarch64/#backend/#')
+  shared=$(printf '%s\n' "$copy" | sed -e 's#backend/aarch64/verified/#cli/verified/#' -e 's#backend/aarch64/#backend/#')
   sort "$listed" > "$TEST_TMPDIR/listed"
   diff "$shared" "$copy" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/listed" - || {
     echo "$copy differs from $shared in other lines than $listed lists" >&2

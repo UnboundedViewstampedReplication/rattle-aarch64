@@ -33,6 +33,8 @@ TWINS = {
     "assembler": struct(folder = "compiler/backend/x86/assembler", label = "//compiler/backend/aarch64/virtual:assembler", default = True),
     # The assembler's tests with AArch64's bytes. Only Bazel builds them.
     "assembler_tests": struct(folder = "compiler/backend/x86/assembler/tests", label = "//compiler/backend/aarch64/virtual/tests:assembler_tests", default = True, overlay = False),
+    # The compiler without its prover, which refuses a program that the theorem doesn't cover. Only Bazel builds it.
+    "verified": struct(folder = "compiler/cli/verified", label = "//compiler/backend/aarch64/verified:verified", default = True, overlay = False),
     "frame_items": struct(folder = "tools/frames/items", label = "//tools/frames/aarch64:frame_items", default = True),
     # The bottom of the optimizing generator.
     "o3_asm": struct(folder = "compiler/backend/codegen/optimizing/x86/asm", label = "//compiler/backend/aarch64/o3/asm:x64_asm", default = True),
