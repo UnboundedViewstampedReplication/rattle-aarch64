@@ -24,7 +24,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle supports x86-64 Linux, and AArch64 Linux as an experimental port. On AArch64 a build checks the same contracts and proofs of your program, but **no theorem covers the executable**: the theorem that the build checks is about the program's MIR. Parts of the AArch64 backend are proved, among them the baseline generator and the linker. The dev and O3 generators' code is tested, not proved. [The port's page](compiler/backend/aarch64/PORT.md#what-is-proved) says which part is which, and [its claims](compiler/backend/aarch64/REPRODUCE.md) come each with a command.
+Rattle supports x86-64 Linux, and AArch64 Linux as an experimental port. On AArch64 a build checks the same contracts and proofs of your program, but **the theorem that the build checks is about the program's MIR**, and the compiler says that no theorem covers the executable. The backend's own proof is apart from that check: `backend::build`, which the command line calls, is proved to return bytes that are built from the program, at every level, for programs whose system calls are plain. That claim is partial, and the command line around those bytes and their writing to disk are not proved. [The port's page](compiler/backend/aarch64/PORT.md#what-is-proved) says which part is which, and [its claims](compiler/backend/aarch64/REPRODUCE.md) come each with a command.
 
 The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 

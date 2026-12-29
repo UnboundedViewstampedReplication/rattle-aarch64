@@ -1,6 +1,6 @@
 # Building on AArch64 Linux
 
-The port is experimental. What its proofs cover, and what they don't, is in [PORT.md](PORT.md). No theorem covers an AArch64 executable that the command line writes.
+The port is experimental. What its proofs cover, and what they don't, is in [PORT.md](PORT.md). [Which part of an executable](PORT.md#what-is-proved) a theorem covers is said there.
 
 On 24 December 2026 this page's commands ran on a new machine (8 cores, 16 GiB of memory, Amazon Linux 2023), with a compiler built
 beforehand in place of `build/rattle`: the machine check, the Rust tools and `cat` passed. `apt-get` doesn't exist there, the bootstrap
