@@ -43,7 +43,9 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 [Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html) · Move one ARM64 store from −256 to −264 bytes. Compare the instructions with [Christopher Owen’s compiler](https://github.com/parasxos/rattle-arm64/issues/33).
 
-Which 7 wins when a program asks for the larger of two sevens? [See two ARM64 answers](community/maximum/README.md), then [try your compiler](community/maximum/README.md#try-another-compiler). [GCC and Apple Clang both chose the second input](https://github.com/parasxos/rattle-arm64/issues/82). Can you find a build that chooses the first?
+[Which 7 wins?](community/maximum/README.md) · [GCC and Apple Clang both picked the second 7](https://github.com/parasxos/rattle-arm64/issues/82). What does [your compiler](community/maximum/README.md#try-another-compiler) do?
+
+[Have an M4 Mac?](https://github.com/parasxos/rattle-arm64/issues/83) · Record 34 instruction runs to compare with our M2 Max. No Rattle build needed.
 
 [Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 

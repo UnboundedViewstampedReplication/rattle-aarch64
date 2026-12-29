@@ -11,6 +11,10 @@ Can [your compiler](community/maximum/README.md#try-another-compiler) choose the
 One command runs all seven cases. You can contribute the output without
 building Rattle or writing code.
 
+On an M4 Mac, [record 34 instruction runs](https://github.com/parasxos/rattle-arm64/issues/83)
+and share two text files. The [existing run](arm64-evidence/wc/records/oracle.txt)
+used an M2 Max.
+
 | If you have | Try | What to share |
 | --- | --- | --- |
 | A compiler | [Run seven maximum cases](community/maximum/README.md#try-another-compiler) | The instructions that pick the result, including when both inputs are equal |
