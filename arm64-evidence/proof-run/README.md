@@ -75,26 +75,38 @@ The 8 gaps:
 
 ## Since that commit
 
-Three of the 8 gaps are closed. Each target below was run alone, in the arm64 proof view, on arm64 Linux, the
-first two on the branch that became the named commit:
+Four of the 8 gaps are closed. `mapped.tsv` stays as it was at that commit.
+
+Each target below was run in the arm64 proof view, on arm64 Linux, all but the third
+on the branch that became the named commit:
 
 | Target | Passes since | How |
 |---|---|---|
 | `build/objects:objects_test` | `93b1cf114` | the arm64 view now leads it to the builder's proof |
 | `build/theory/tests:rewrite_tests_test` | `316386f1a` | proofs for the shape that arm64's builder has |
 | `cli/rattle:rattle_verdict_test` | `f79eeed57` | first run on arm64: 2,947 s, no result from a disk cache |
+| `cli/verified:verified_verdict_test` | `30b42af86` | an arm64 form of the crate, below; one run with `cli/rattle`'s verdict again: 5,672 s, no disk cache |
 
 The verdict of `cli/rattle` is conditional, as its build file states for every target: it assumes the contracts of
-the functions through which the compiler calls AnTT.
+the functions through which the compiler calls AnTT. `cli/verified` doesn't call AnTT, and its build file names no
+axioms.
 
 That run also found a fault of this port. `mac_executable`, which `08a37b317` added to the shared `cli/rattle` on
 29 December, had no row in `specs/Allows.antt`, so the crate's theorem was refused in every view, the x86-64 one
 included, until `f79eeed57`. The function's code did not change. The x86-64 view was not run again.
 
-Five gaps are left: `o3_refinement_tests`, `o3_emission_tests`, `flat_tests`, `assembler_tests` and `cli/verified`.
-The last one is no longer only untried: everything below it is proved, and its own theorem is refused on arm64. That
-theorem speaks of every program. The arm64 proof holds for a program without the system calls that
-[PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#system-calls-outside-the-theorem) names, and this compiler does not check that.
+**What closed `cli/verified`.** Its theorem speaks of every program, and the arm64 backend's holds for a program without
+the system calls that [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#system-calls-outside-the-theorem) names. The claim is upstream's, word for word. On
+arm64 the compiler now drops what `main` and the statics don't reach, looks for those calls in what is left, and
+refuses the program by the call's name if it finds one. So it refuses some programs that x86-64 compiles. The two
+builders that read MIR, `baseline_driver` and `o3_driver`, look at the whole program before they drop anything, so
+they also refuse a program that has such a call in code that never runs. The x86-64 view was not run again.
+
+As a control, the check was handed no crates in place of the ones that are kept. Then the theorem of
+`aarch64/reached` is refused, at the clause that says that a program without a named call makes only covered calls.
+The verdict needs that theorem.
+
+Four gaps are left: `o3_refinement_tests`, `o3_emission_tests`, `flat_tests` and `assembler_tests`.
 
 ## By obligation
 
