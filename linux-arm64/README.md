@@ -282,7 +282,22 @@ run in the container and have to give the same status and output, which the chec
 
 No build prints a record of its mode, so the check reads it from the two files: at baseline
 `marks::score`, `tally::add` and `tally::largest` are called from other crates, and at O3 none of them is
-left. `access` has only macros, so no file holds a function of it. The controls offer the baseline file
+left. The check also prints every call of the three crates into another crate at baseline, with what the O3
+file shows of it.
+
+Each library is reached by calls that start in the three crates:
+
+| library | reached through |
+|---|---|
+| `core` | `app::main` calls `core::iter::iterator::Iterator::collect` |
+| `os` | the thread local's `access` function calls `os::thread_local::replace` |
+| `access` | macros only, so no function of its own: `tally::add` calls `tally::impl-LAST-LocalKey::replace`, which `access::thread_local!` wrote |
+| `heap` | the worker's `Box::new` leads to `heap::alloc::impl-Allocator-for-Heap::allocate` |
+| `global` | the same chain goes through `global::extern-allocate` |
+| `alloc` | `app::main` calls `alloc::boxed::impl-Deref-for-Box-T-A::deref` |
+| `std` | `app::main` calls `std::fmt::printing::impl-Printer-2::display` |
+
+The controls offer the baseline file
 as the O3 one, and build a program that O3 compiles only at its second try: with `--no-fallback` it is
 refused and leaves no file. `--no-fallback` refuses a second try; a single function that a pass leaves
 as it was is only named, by `--notes`. Nothing is proved.

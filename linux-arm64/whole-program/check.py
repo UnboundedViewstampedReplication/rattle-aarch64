@@ -71,6 +71,19 @@ def crate_of(name):
     return name.split("::")[0]
 
 
+def reached(calls, roots):
+    """The shortest chain of calls from a function of `roots` to each library that one leads to."""
+    chains = {name: [name] for name in sorted(roots)}
+    queue, found = list(chains), {}
+    for name in queue:
+        for called in sorted(calls.get(name, ())):
+            if called not in chains:
+                chains[called] = chains[name] + [called]
+                queue.append(called)
+                found.setdefault(crate_of(called), chains[called])
+    return found
+
+
 def mode(data):
     """What the file itself shows of how it was built: "baseline", "whole program", or a refusal."""
     names, calls = code_of(data)
@@ -131,13 +144,31 @@ def main():
             sys.exit(f"FAIL: wanted status and output {wanted!r}")
         print("both levels: status 0 and the output that Python works out")
 
-        # `access` has only macros, so no file holds a function of it: tally.rt uses its `thread_local!`.
-        used = {crate_of(name) for name in code_of(files["baseline"])[0]}
-        missing = [n for n, _ in LIBRARY if n != "access" and n not in used]
+        # Each library has to be reached by calls that start in the three crates. `access` has only macros, so
+        # no file holds a function of it: what `thread_local!` wrote into tally.rt stands for it.
+        names, calls = code_of(files["baseline"])
+        crates = [n for n, _, _ in OWN]
+        roots = {name for name in names if crate_of(name) in crates}
+        chains = reached(calls, roots)
+        written = "tally::impl-LAST-LocalKey::replace"
+        if written in calls.get("tally::add", ()):
+            chains["access"] = ["tally::add", written]
+        missing = [n for n, _ in LIBRARY if n not in chains]
         if missing:
-            sys.exit(f"FAIL: the baseline file has no function of {missing}")
-        print(f"libraries with functions in the baseline file: {', '.join(n for n, _ in LIBRARY if n != 'access')};"
-              " access, which has only macros, through its thread_local! in tally.rt")
+            sys.exit(f"FAIL: no chain of calls from the three crates reaches {missing}")
+        for library, _ in LIBRARY:
+            note = " (a macro's function; access has no other)" if library == "access" else ""
+            print(f"reached {library}: {' -> '.join(chains[library])}{note}")
+
+        # Every call of the three crates into another crate, and what the O3 file shows of it.
+        left, kept = code_of(files["O3"])
+        still = {called for called_by in kept.values() for called in called_by}
+        looked = sorted((caller, called) for caller in roots for called in calls.get(caller, ())
+                        if called != "_table_0" and crate_of(called) != crate_of(caller))
+        for caller, called in looked:
+            shown = "still called" if called in still else "no call left" if called in left else "not in the file"
+            print(f"cross-crate call at baseline: {caller} -> {called}; at O3: {shown}")
+        print(f"{len(looked)} cross-crate calls looked at")
 
         for level, expected in (("baseline", "baseline"), ("O3", "whole program")):
             shown = mode(files[level])
