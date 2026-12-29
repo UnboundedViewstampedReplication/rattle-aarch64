@@ -95,9 +95,9 @@ def main():
         print("terminal: three lines in, three numbered lines out, status 3")
 
         (work / "in").write_text(GIVEN)
-        subprocess.run(["/usr/bin/open", "-g", "-W", "-n", "--stdin", work / "in", "--stdout", work / "out",
+        # `open -W` fails when the program has ended before it can wait, so the output is waited for instead.
+        subprocess.run(["/usr/bin/open", "-g", "-n", "--stdin", work / "in", "--stdout", work / "out",
                         "--stderr", work / "err", app], check=True, cwd="/", timeout=60)
-        # `open` can't wait for a program that ends at once, so the output is waited for.
         until = time.monotonic() + 30
         while time.monotonic() < until and not ((work / "out").exists() and (work / "out").read_text() == EXPECTED):
             time.sleep(0.2)
