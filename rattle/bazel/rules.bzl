@@ -270,7 +270,9 @@ def _binary_impl(ctx):
     else:
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
     published = _publish(ctx, executable)
-    return [crate, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
+    # A program that an unproved AArch64 twin leaves without a verdict says so, for verdict_test.
+    mark = [UnprovedInfo()] if ctx.attr.proved and _unproved_below(ctx) else []
+    return mark + [crate, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
 
 def _test_impl(ctx):
     files = [ctx.file._runner, ctx.executable.harness, ctx.executable.io_harness, ctx.attr.crate[CrateInfo].test_list]
@@ -307,7 +309,7 @@ def _conditional_binary_impl(ctx):
     if UnprovedInfo in ctx.attr.crate:
         # An AArch64 twin that isn't proved is below it, so no verdict covers it. It links as a program that isn't proved.
         crate, image = ctx.attr.crate[CrateInfo], ctx.executable.image
-        return [crate, DefaultInfo(executable = _publish(ctx, _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [image])))]
+        return [UnprovedInfo(), crate, DefaultInfo(executable = _publish(ctx, _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [image])))]
 
     crate, proof, image = ctx.attr.crate[CrateInfo], ctx.attr.crate[ProofInfo], ctx.executable.image
     options =["--image", image.path] + _level_options(ctx) + _runtime_options(ctx)

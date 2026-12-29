@@ -125,6 +125,7 @@ generator's twin again as a proved crate.
 - It is not a `--target` choice. The build follows the machine that runs it, as `bootstrap.sh` does.
 - `NAME.dev` and `NAME_files` of an x86-64 crate stay the x86-64 crate's, since they are for editing and packaging it.
 - `theorem_test` on a crate that stands for an unproved twin fails its analysis, since it needs `ProofInfo`. All of them are `manual`.
+- `verdict_test` in the proof view fails its analysis for a program with an unproved twin below it, which is linked as it is and has no verdict. In the default view it passes on the linked program.
 
 ## The top statements (`refinement/x86`, `refinement/linux`)
 
