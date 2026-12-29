@@ -36,6 +36,8 @@ def assemble(prefix, work):
     for name in ("rattle-host", "rattle-bootstrap", "antt-core"):
         shutil.copy(prefix / "bin" / name, kit / "bin")
     shutil.copytree(prefix / "lib", kit / "lib")
+    if (prefix / "SOURCE").is_file():
+        shutil.copy(prefix / "SOURCE", kit)
     for name in ("library", "logic"):
         shutil.copytree(prefix / "share/rattle" / name, share / name)
     for name in ("macos", "host"):

@@ -105,7 +105,10 @@ def link_verdict(work, program, crates, checked, fixture, projects, cache, level
     files["output"] = program
     # Only the try that succeeded wrote the image, so the record is that try's.
     retries = [note for note in notes if note.startswith(RETRIES)]
-    return {"writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
+    # A kit names the revision that its compiler was built from in SOURCE.
+    revision = PREFIX / "SOURCE"
+    return {"compiler_revision": revision.read_text().strip() if revision.is_file() else None,
+            "writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
             "verified": "the program's MIR, under the ARM64 Linux model",
             "coverage": COVERAGE[level], "fallbacks": notes,
             "attempt": len(retries) + 1, "retries": retries, "thread_starts": threads,
@@ -121,14 +124,15 @@ def emit_quick(work, image, crates):
     subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
 
 
-def build(source, output, prove, record=None, level="baseline", strict=False, keep_image=None):
+def build(source, output, prove, record=None, level="baseline", strict=False, keep_image=None,
+          keep_mir=None):
     compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict,
-                  keep_image=keep_image)
+                  keep_image=keep_image, keep_mir=keep_mir)
 
 
 def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
-                  level="baseline", strict=False, keep_image=None):
-    for path in (output, record, keep_image):
+                  level="baseline", strict=False, keep_image=None, keep_mir=None):
+    for path in (output, record, keep_image, keep_mir):
         if path and (path.exists() or path.is_symlink()):
             raise ValueError("choose a new output file")
     native = prove and NATIVE.is_file()
@@ -138,6 +142,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
         raise ValueError("--record needs --prove and a kit with bin/rattle-native")
     if keep_image and not native:
         raise ValueError("--keep-image needs --prove and a kit with bin/rattle-native")
+    if keep_mir and not native:
+        raise ValueError("--keep-mir needs --prove and a kit with bin/rattle-native")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp).resolve()
         image, program = work / "image.s", work / "program"
@@ -175,6 +181,8 @@ def compile_graph(source, output, crates, prove, *, fixture=False, record=None,
         os.link(program, output)
         if keep_image:
             os.link(work / "image.elf", keep_image)
+        if keep_mir:
+            os.link(work / "program.mir", keep_mir)
         if record:
             with record.open("x") as out:
                 json.dump(entry, out, indent=2, sort_keys=True)
@@ -214,6 +222,8 @@ def main(argv):
                         help="with --prove, write the linker's inputs to a new JSON file")
     parser.add_argument("--keep-image", type=Path,
                         help="with --prove, keep the image that the linker read in a new file")
+    parser.add_argument("--keep-mir", type=Path,
+                        help="with --prove, keep the MIR that the verdict accepted in a new file")
     parser.add_argument("--run", action="store_true", help="run the result with arguments after --")
     at = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:at])
@@ -221,7 +231,7 @@ def main(argv):
         parser.error("select --quick or --prove, and use --run before program arguments")
     if args.library:
         if not args.prove or any((args.output, args.quick, args.o3, args.no_fallback, args.record,
-                                  args.keep_image, args.run)):
+                                  args.keep_image, args.keep_mir, args.run)):
             parser.error("--library goes with --prove alone")
     elif not args.output:
         parser.error("the following arguments are required: -o/--output")
@@ -241,7 +251,8 @@ def main(argv):
         output = args.output.absolute()
         build(args.source.resolve(strict=True), output, args.prove,
               args.record and args.record.absolute(), level, args.no_fallback,
-              args.keep_image and args.keep_image.absolute())
+              args.keep_image and args.keep_image.absolute(),
+              args.keep_mir and args.keep_mir.absolute())
         if args.run:
             os.execv(output, [str(output), *argv[at + 1:]])
     except subprocess.CalledProcessError as error:

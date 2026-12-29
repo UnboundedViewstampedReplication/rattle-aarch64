@@ -212,6 +212,20 @@ Limits: the retry is injected, a link failure that gives up emptying unused
 statics. The theorem of the verdict is about the MIR only. Measured on macOS
 27.3, M2 Max.
 
+## A receipt for one build
+
+```sh
+python3 -B macos/native/receipt.py "$HOSTED_PREFIX" [--cache DIR]
+python3 -B macos/native/report.py FILE EXECUTABLE --mir MIR
+```
+
+`rattle-mac --prove --record FILE --keep-mir MIR`, with or without `--o3`, keeps the MIR that the verdict
+accepted beside the record. The record ties its hash to the compiler's revision, which the kit names, the
+way the code was generated and the executable. `report.py` refuses the record with any other MIR or
+executable, and names the steps after the MIR that no theorem in the record covers. The check does this at
+both levels, with the accepted MIR of another program and a changed executable as controls. The record
+isn't signed: it finds a file that was exchanged, not one exchanged together with the record.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
