@@ -238,7 +238,7 @@ def redirect(assembly, function, ours, output):
 
 def plain_text_section(path):
     """Clear the attributes of the Rattle code's section, so that the host's linker makes no unwind
-    records for it: they can't reach code that is this far from the host's."""
+    records for it: they can't reach code that is 16 MiB from the host's."""
     data = bytearray(path.read_bytes())
     offset, cleared = 32, False
     for _ in range(struct.unpack_from("<I", data, 16)[0]):
@@ -266,8 +266,7 @@ def check_names(image, *others):
 
 
 def shared(archive, flags, names, output):
-    """Link the archive as a dylib. Its parts keep their distances, from the address 0 on."""
-    flags = [re.sub("0x[0-9a-f]+", lambda at: hex(int(at[0], 16) - (1 << 32)), flag) for flag in flags]
+    """Link the archive as a dylib."""
     subprocess.run(["/usr/bin/xcrun", "clang", "-arch", "arm64", "-dynamiclib",
                     f"-Wl,-force_load,{archive}", *flags, "-install_name", f"@rpath/{output.name}",
                     *(f"-Wl,-exported_symbol,_{name}" for name in names), "-o", output], check=True)
@@ -319,7 +318,15 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         if int(platform.mac_ver()[0].split(".")[0]) >= 26:
             os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")
         clang = ["/usr/bin/xcrun", "clang", "-arch", "arm64", "-O1", "-Wall", "-c"]
-        shim, more, ours = ["-DRAT_LIBRARY"], [], []
+        # The image's code has the distances of its three parts in it. With each part as long as the
+        # distance to the next, a linker that places them one after the other keeps these. Addresses
+        # in the link's flags would do so too, but with them the linker of macOS 15's Xcode (ld-1167.5)
+        # makes __PAGEZERO empty, and macOS kills such a program as it starts.
+        (work / "parts.s").write_text(
+            ".section __DATA,__const\n.p2align 3\n.globl _rat_parts\n_rat_parts:\n"
+            ".quad {}, {}\n".format(*macho.distances(assembly)))
+        flags = [flag for flag in link.split() if flag.startswith("-Wl,-segprot,")]
+        shim, more, ours = ["-DRAT_LIBRARY"], [(work / "parts.s", [])], []
         if contain:
             header, ours, names = contained(header, names, name)
             assembly = redirect(assembly, "pthread_key_create", "rat_contain_key", work / "contained.s")
@@ -341,11 +348,11 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
             [f"#ifndef {guard}", f"#define {guard}", "#include <stdbool.h>", "#include <stddef.h>",
              "#include <stdint.h>", *header, "#endif", ""])
         (work / f"{name}.h").write_text(declared)
-        sources = ((assembly, ["-Wa,-L", "-x", "assembler"]), (RUNTIME / "shim.c", shim),
-                   (RUNTIME / "gate.s", []), (RUNTIME / "library.s", []), *more)
-        objects = []
-        for source, extra in sources:
-            objects.append(work / f"{source.stem if objects else 'rattle'}.o")
+        objects = [macho.assemble(assembly, work, None, lambda source, output, _: subprocess.run(
+            [*clang, "-Wa,-L", "-x", "assembler", source, "-o", output], check=True))]
+        for source, extra in ((RUNTIME / "shim.c", shim), (RUNTIME / "gate.s", []),
+                              (RUNTIME / "library.s", []), *more):
+            objects.append(work / f"{source.stem}.o")
             subprocess.run([*clang, *extra, source, "-o", objects[-1]], check=True)
         check_names(*objects)
         plain_text_section(objects[0])
@@ -354,7 +361,6 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         (output / f"{name}.h").write_text(declared)
         if not contain:
             (output / f"{name}.rs").write_text(bindings)
-        flags = link.removeprefix("// link:").split()
         (output / "link-flags").write_text("\n".join(flags) + "\n")
         if dylib:
             shared(output / f"lib{name}.a", flags, names, output / f"lib{name}.dylib")

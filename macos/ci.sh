@@ -22,6 +22,7 @@ for script in \
     macos/test_reach.py \
     macos/test_sections.py \
     macos/test_collisions.py \
+    macos/library/test_parts.py \
     macos/frames/test_frames.py \
     macos/bootstrap/test_bootstrap.py \
     macos/bootstrap/test_cache.py \

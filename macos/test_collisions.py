@@ -169,9 +169,8 @@ class CollisionTests(unittest.TestCase):
         self.captured()
 
 
-@unittest.skipUnless(MAC, "requires Apple Silicon")
-class LibraryTests(unittest.TestCase):
-    """The library's runtime is another one, and `ar` links nothing. The host is written in C."""
+class LibraryCase(unittest.TestCase):
+    """Builds a handwritten library and C programs with it."""
     KINDS = {"plain": {}, "contained": {"contain": True}, "started": {"explicit_start": True}}
     CALLS = {"plain": "return process_code();", "started": "names_start(); return process_code();",
              "contained": "int code; return try_process_code(&code) ? code : 125;"}
@@ -207,6 +206,11 @@ class LibraryTests(unittest.TestCase):
             sections.quiet(["xcrun", "clang", "-arch", "arm64", "-Wall", "-Werror", source, f"-I{self.out}", *link,
                             "-o", program])
             yield program
+
+
+@unittest.skipUnless(MAC, "requires Apple Silicon")
+class LibraryTests(LibraryCase):
+    """The library's runtime is another one, and `ar` links nothing. The host is written in C."""
 
     def refused(self, kind, extra, message):
         """The names in the message."""

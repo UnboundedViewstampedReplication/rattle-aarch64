@@ -9,6 +9,12 @@
 
 extern const uint64_t rat_entry;
 
+/* The image's three parts as the linker placed them, and the distances between them that its code
+   counts on. */
+extern const char rat_image[], rat_code[] __asm__("section$start$__RTEXT$__text");
+extern const char rat_data[] __asm__("section$start$__RDATA$__data");
+extern const uint64_t rat_parts[2];
+
 static void drop_frame(void *p) {
     struct frame *f = p;
     munmap((void *)(uintptr_t)f->pad, SYSCALL_STACK);
@@ -40,6 +46,11 @@ int rat_mprotect(char *at, size_t length, int rights) {
 __attribute__((constructor))
 #endif
 static void start_library(void) {
+    uint64_t code = (uint64_t)rat_code, data = (uint64_t)rat_data;
+    if (code - (uint64_t)rat_image != rat_parts[0] || data - code != rat_parts[1]) {
+        fprintf(stderr, "rattle library: the linker moved the library's parts apart\n");
+        abort();
+    }
     if (pthread_key_create(&key, drop_frame) != 0) abort();
 #ifdef RAT_CONTAIN
     start_containing();

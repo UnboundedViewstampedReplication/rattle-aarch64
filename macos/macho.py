@@ -153,16 +153,16 @@ def compile_one(source, obj, sdk_path):
                     source, "-o", obj], check=True)
 
 
-def assemble(image, work, sdk_path):
+def assemble(image, work, sdk_path, compile_one=compile_one):
     ro, text = distances(image)
     obj = work / "image.o"
     compile_one(image, obj, sdk_path)
     _, sections = layout(obj, 1)
     actual_ro, actual_text, data = extent(sections)
     check_size(ro, text, data)
-    # LLD places our three segments consecutively. Preserve the relative
+    # LLD places our three segments consecutively, and so does Apple's linker
+    # without -segaddr, which LLD currently ignores. Preserve the relative
     # virtual addresses the compiler used for PC-relative loads and branches.
-    # The Apple linker uses -segaddr, which LLD currently ignores.
     padding = []
     for (seg, name, attr), expected, actual in (
             (("__RRO", "__const", ""), ro, actual_ro),
