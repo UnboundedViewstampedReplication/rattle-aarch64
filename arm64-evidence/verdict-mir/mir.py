@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The MIR that the verdict accepts for five programs, on whichever host runs this.
 
-  mir.py run COMPILER LOGIC OUT [PROGRAM...]   prove each program and keep the verdict's MIR
-  mir.py logic OUT                             lay out the logic libraries of this checkout (on Linux)
+  mir.py run SOURCE COMPILER LOGIC OUT [PROGRAM...]   prove each program and keep the verdict's MIR
+  mir.py logic SOURCE OUT                             lay out SOURCE's logic libraries (on Linux)
   mir.py compare NAME=OUT...                   compare the records of several hosts
 
-The steps are those of macos/package/dev/host/proof.py. The sources are laid out alike in every work folder and
+SOURCE is the checkout that COMPILER was built from, which gives the programs, the library and the logic. The
+steps are those of macos/package/dev/host/proof.py of this checkout. The sources are laid out alike in every work folder and
 named by paths relative to it, so that no host's own paths reach the MIR. LOGIC is a folder with `hashes` and one
 folder of `.antt` files per library.
 """
@@ -23,7 +24,6 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-RATTLE = ROOT / "rattle"
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(ROOT / "macos/package/dev/host"), str(ROOT / "macos")]
 
@@ -39,15 +39,15 @@ PROGRAMS = {
 }
 
 
-def lay_out(work, logic, program):
+def lay_out(rattle, work, logic, program):
     share = work / "share"
     share.mkdir(parents=True)
     shutil.copytree(logic, share / "logic")
-    shutil.copytree(RATTLE / "library", share / "library")
+    shutil.copytree(rattle / "library", share / "library")
     (share / "host").mkdir()
     shutil.copyfile(ROOT / "macos/package/dev/host/Lib.antt", share / "host/Lib.antt")
     for name, package, _, _ in PROGRAMS[program]:
-        source = RATTLE / "tests" / package
+        source = rattle / "tests" / package
         for part in ("src", "specs", "lemmas", "proofs"):
             if (source / part).is_dir():
                 shutil.copytree(source / part, work / name / part)
@@ -61,7 +61,7 @@ def run(args):
     record = {"host": f"{platform.system()} {platform.machine()}", "programs": {}}
     for program in args.programs or PROGRAMS:
         work = out / "work" / program
-        lay_out(work, logic, program)
+        lay_out(args.source.resolve() / "rattle", work, logic, program)
         (out / "cache").mkdir(exist_ok=True)
         crates = [(it, Path("share/library") / it / "src/lib.rt", below) for it, below in cross.LIBRARY.items()]
         crates += [(name, Path(name) / root, ["core", *deps]) for name, _, root, deps in PROGRAMS[program]]
@@ -90,14 +90,16 @@ def run(args):
 def logic(args):
     """The logic libraries of a kit, from this checkout, as macos/package/dev/host/inputs.py stages them."""
     import inputs
+    source = args.source.resolve()
+    rattle = source / "rattle"
     script = """set -euo pipefail; source bootstrap/steps.sh
         mkdir -p build/compiler/proving/logic-hashes/src
         hash_logic | compiler/proving/logic-hashes/quote.sh > build/compiler/proving/logic-hashes/src/lib.rt"""
-    subprocess.run(["bash", "-c", script], cwd=RATTLE, check=True)
-    hashes = (RATTLE / inputs.HASHES).read_bytes()
+    subprocess.run(["bash", "-c", script], cwd=rattle, check=True)
+    hashes = (rattle / inputs.HASHES).read_bytes()
     out = args.out.resolve()
     with tempfile.TemporaryDirectory() as tmp:
-        inputs.logic(out, ROOT, RATTLE, {inputs.HASHES: inputs.digest(hashes)}, Path(tmp).resolve())
+        inputs.logic(out, source, rattle, {inputs.HASHES: inputs.digest(hashes)}, Path(tmp).resolve())
 
 
 def compare(args):
@@ -113,10 +115,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="do", required=True)
     command = commands.add_parser("run")
-    for word in ("compiler", "logic", "out"):
+    for word in ("source", "compiler", "logic", "out"):
         command.add_argument(word, type=Path)
     command.add_argument("programs", nargs="*")
-    commands.add_parser("logic").add_argument("out", type=Path)
+    command = commands.add_parser("logic")
+    for word in ("source", "out"):
+        command.add_argument(word, type=Path)
     commands.add_parser("compare").add_argument("hosts", nargs="+")
     args = parser.parse_args()
     {"run": run, "logic": logic, "compare": compare}[args.do](args)
