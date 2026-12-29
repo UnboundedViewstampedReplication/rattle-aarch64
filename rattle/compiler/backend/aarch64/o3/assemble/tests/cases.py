@@ -355,7 +355,45 @@ def frames():
     return cases
 
 
-SECTIONS = {'compares': compares, 'arith': arith, 'convert': convert, 'moves': moves, 'sync': sync, 'flow': flow, 'conds': conds, 'frames': frames}
+def lanes_of(kind, xs):
+    """The 128 bits whose lanes are `xs`, the first lowest."""
+    w = 32 if kind == 'f32' else 64
+    whole = sum(x << (w * i) for i, x in enumerate(xs))
+    return vec(whole & M64, whole >> 64)
+
+
+def fused():
+    """The vector multiply-add: first * src + dst in each lane, rounded once."""
+    cases = []
+    for kind, count in (('f32', 4), ('f64', 2)):
+        step = 2.0 ** -12 if kind == 'f32' else 2.0 ** -27
+        one = bits_of(1.0, kind)
+        # A separate multiply and add gives another result for each of these.
+        once = [(1.0 + step, 1.0 + step, -(1.0 + 2 * step)), (1.0 + step, 1.0 - step, -1.0),
+                (-(1.0 + step), 1.0 + step, 1.0 + 2 * step)]
+        # Infinities and signed zeros.
+        edges = [(math.inf, 1.0, -math.inf), (math.inf, 0.0, 1.0), (math.inf, -1.0, 1.0), (1.0, 1.0, math.inf),
+                 (0.0, 1.0, -0.0), (-0.0, 1.0, -0.0), (-0.0, -0.0, -0.0), (1.0, -1.0, 1.0), (0.0, -1.0, 0.0),
+                 (3e38, 3e38, -math.inf)]
+        triples = [tuple(bits_of(x, kind) for x in t) for t in once + edges]
+        nan, other = bits_of(math.nan, kind), bits_of(math.nan, kind) | 5
+        signalling = bits_of(math.inf, kind) | 3
+        inf, zero = bits_of(math.inf, kind), 0
+        triples += [(nan, one, one), (one, other, one), (one, one, nan | 1 << (31 if kind == 'f32' else 63)),
+                    (nan, other, nan | 9), (signalling, nan, other), (nan, signalling, one), (inf, zero, nan)]
+        vs = values(kind, 30)
+        triples += [tuple(random.choice(vs) for _ in range(3)) for _ in range(120)]
+        random.shuffle(triples)
+        groups = [triples[i:i + count] for i in range(0, len(triples) - count + 1, count)]
+        # (dst, first, src): apart, a high register, and each two the same.
+        for d, first, src in ((0, 1, 2), (9, 10, 11), (1, 1, 2), (2, 1, 2), (0, 1, 1), (1, 1, 1)):
+            inits = [{('v', r): lanes_of(kind, [t[at] for t in g]) for at, r in ((2, d), (0, first), (1, src))}
+                     for g in groups]
+            cases.append(Case(f'vfma {kind} {d} {first} {src}', [('vfma', kind, d, first, src), ('ret',)], inits))
+    return cases
+
+
+SECTIONS = {'fused': fused, 'compares': compares, 'arith': arith, 'convert': convert, 'moves': moves, 'sync': sync, 'flow': flow, 'conds': conds, 'frames': frames}
 
 
 def main():

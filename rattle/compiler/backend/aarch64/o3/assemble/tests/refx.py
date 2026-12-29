@@ -115,6 +115,38 @@ def round_to_int(x, mode):
     return math.copysign(float(n), x)
 
 
+def fused_lane(kind, addend, n, m):
+    """What `fmadd` gives for `n * m + addend`, bit by bit: the lane of a vector multiply-add."""
+    w, exp = (32, 8) if kind == 'f32' else (64, 11)
+    frac = w - 1 - exp
+    top = ((1 << exp) - 1) << frac
+    quiet = 1 << (frac - 1)
+    default = top | quiet
+
+    def nan(v):
+        return v & top == top and v & ((1 << frac) - 1) != 0
+
+    a, b, c = (to_float(v, kind) for v in (n, m, addend))
+    invalid = (math.isinf(a) and b == 0) or (a == 0 and math.isinf(b))
+    for signalling in (True, False):
+        for v in (addend, n, m):
+            if nan(v) and bool(v & quiet) != signalling:
+                if not signalling and v == addend and nan(addend) and invalid:
+                    return default
+                return v | quiet
+    if invalid:
+        return default
+    if all(math.isfinite(v) for v in (a, b, c)):
+        exact = Fraction(a) * Fraction(b) + Fraction(c)
+        if exact == 0:
+            # A sum that cancels is +0, but where the product and the addend are both zero.
+            negative = math.copysign(1.0, a) * math.copysign(1.0, b) < 0 and math.copysign(1.0, c) < 0
+            return 1 << (w - 1) if negative and (a == 0 or b == 0) and c == 0 else 0
+        return frac_to_bits(exact, kind)
+    r = a * b + c
+    return from_float(r, kind) if r == r else default
+
+
 class X86F(X86):
     def __init__(self, regs, xmm):
         super().__init__(regs)
@@ -170,6 +202,14 @@ class X86F(X86):
             self.farith(ins)
         elif k == 'fma':
             self.fma(ins)
+        elif k == 'vfma':
+            _, f, d, first, src = ins
+            w = 32 if f == 'f32' else 64
+            out = 0
+            for at in range(0, 128, w):
+                a, b, c = (self.x[r] >> at & ((1 << w) - 1) for r in (first, src, d))
+                out |= fused_lane(f, c, a, b) << at
+            self.setx(d, out, 'v')
         elif k == 'ucomis':
             self.ucomis(ins)
         elif k == 'i2f':
