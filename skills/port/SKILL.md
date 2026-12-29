@@ -53,7 +53,7 @@ Each folder of `linux-arm64/` has such a `check.py`, listed on its page.
 | `rattle-mac`, baseline or `--quick` | Nothing |
 | `rattle-mac --prove` | The verdict is about the program's MIR. The Mac executable is outside the theorem |
 | `rattle build --unproved` | Nothing |
-| A proved build on ARM64 Linux | Contracts and proofs are checked, about the MIR. No theorem covers the executable |
+| A proved build on ARM64 Linux | Contracts and proofs are checked, about the MIR. Apart from that check, the backend is proved to write bytes that are built from the program: a partial claim, for plain system calls and no foreign code, and not for several threads on real processors |
 | The Mac layer's calls | Nothing: declarations are compared with the SDK, registers and stacks are measured |
 
 Sources: the [compiler's page](../../rattle/README.md), the

@@ -96,8 +96,9 @@ with it, as `bazel test --define=a64_logic=on //compiler/backend/abi/tables:tabl
 - makes `x86/assembler` stand for the virtual crate (`twins.bzl`);
 - gives `object`, `abi/tables/linking` and `abi/tables/recipes` their AArch64 specs and proofs (`proofs_for_machine`).
 
-A passing `verdict_test` or proved binary on AArch64 is a verdict on the program's MIR: no theorem covers the
-executable, and Bazel hides the compiler's note that says so.
+A passing `verdict_test` or proved binary on AArch64 is a verdict on the program's MIR. What the backend's own
+proofs say of the executable, with their limits, is in [PORT.md](PORT.md#what-is-proved). The compiler's note that no theorem
+covers an executable, for a system call that is left out or for foreign code, is hidden by Bazel.
 
 An x86-64 crate whose proofs rest on 47 bits and that has its own AArch64 target is not part of the view:
 `codegen/baseline/refinement:x64_refinement` is `proofs/x64_refinement` there.

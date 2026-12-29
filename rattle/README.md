@@ -24,7 +24,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle supports x86-64 Linux, and AArch64 Linux as an experimental port. On AArch64 a build checks the same contracts and proofs of your program, but **the theorem that the build checks is about the program's MIR**, and the compiler says that no theorem covers the executable. The backend's own proof is apart from that check: `backend::build`, which the command line calls, is proved to return bytes that are built from the program, at every level, for programs whose system calls are plain. That claim is partial, and the command line around those bytes and their writing to disk are not proved. [The port's page](compiler/backend/aarch64/PORT.md#what-is-proved) says which part is which, and [its claims](compiler/backend/aarch64/REPRODUCE.md) come each with a command.
+Rattle supports x86-64 Linux, and AArch64 Linux as an experimental port. On AArch64 a build checks the same contracts and proofs of your program, but **the theorem that the build checks is about the program's MIR**. The backend's own proof is apart from that check: `backend::build`, which the command line calls, is proved to return bytes that are built from the program, at every level, for programs whose system calls are plain. That claim is partial, the command line around those bytes and their writing to disk are not proved, and programs with several threads are not covered on real processors. The compiler says that no theorem covers the executable when the program reaches a system call that the theorem leaves out, or calls foreign code. [The port's page](compiler/backend/aarch64/PORT.md#what-is-proved) says which part is which, and [its claims](compiler/backend/aarch64/REPRODUCE.md) come each with a command.
 
 The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
@@ -32,7 +32,7 @@ A verified program can still abort by running out of stack or heap, and the back
 
 ## Getting started
 
-On AArch64 Linux, [build the compiler](compiler/backend/aarch64/BUILDING.md) first; the two commands below are the same there, and the first one also notes that no theorem covers the executable.
+On AArch64 Linux, [build the compiler](compiler/backend/aarch64/BUILDING.md) first; the two commands below are the same there.
 
 On x86-64 you will need Linux with AVX2, 16 GiB of memory, about 10 GB of disk, network access, gcc, and [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`. [Build the compiler from source](#building-from-source), which takes four to six hours and also needs rustup and 32 GiB of memory, and then run the following from this folder.
 

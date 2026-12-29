@@ -12,7 +12,7 @@ From `rattle/`:
 bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/a64_final:a64_final_test
 ```
 
-The parts are proved: the code generator, the linker, the runtime, the loading of a program, and what the generator needs of the processor and of Linux. This library states the theorem that joins them for a compiled program. Nothing builds its hypotheses (`Unproved` and `TableRuntime`) for a compiled program: the theorem of the codegen crate (`aarch64/proofs/codegen`) goes another way, and doesn't use this library's `IsRelocated`. The compiler says that no theorem covers an arm64 executable ([PORT.md](../../PORT.md#what-is-open)).
+The parts are proved: the code generator, the linker, the runtime, the loading of a program, and what the generator needs of the processor and of Linux. This library states the theorem that joins them for a compiled program. Nothing builds its hypotheses (`Unproved` and `TableRuntime`) for a compiled program: the theorem of the codegen crate (`aarch64/proofs/codegen`) goes another way, and doesn't use this library's `IsRelocated`. What that theorem and the one of `build` (`aarch64/proofs/build`) say of an executable, with their limits, is in [PORT.md](../../PORT.md#what-is-proved).
 
 It rests on the virtual crate, on the proofs of its lowerings (`virtual/theory`), on the refinement crate over it and on the linking crate (`aarch64/baseline/linking`). What the chip is asked for below them, down to the decoder and the linker's words, is proved (`theory/processor`). The theorem of the refinement crate is used as it is.
 

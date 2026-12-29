@@ -16,7 +16,7 @@ These are three claims, and none of them follows from another.
 
 | Claim | Command | A pass shows | It does not show |
 |---|---|---|---|
-| **MIR contract.** `cat`'s MIR meets its contract | `bazel test //tests/programs/cat:cat.baseline_test` | the build checked `cat`'s verdict, and notes that no theorem covers the executable | anything about a file of machine code |
+| **MIR contract.** `cat`'s MIR meets its contract | `bazel test //tests/programs/cat:cat.baseline_test` | the build checked `cat`'s verdict | anything about a file of machine code |
 | **Theorem over computed bytes.** Any file for which `IsBuiltFrom` holds of `cat`'s crates meets the claim | `compiler/backend/aarch64/proofs/cat/check.sh /tmp/cat-check` ([how](proofs/cat/README.md#1-the-theorem)) | `check: PASS`: `antt-core` checked the theorem, with no axiom | that some given file satisfies `IsBuiltFrom` |
 | **File on disk.** The file that runs is what the driver computes from the pinned MIR | `compiler/backend/aarch64/proofs/cat/verify.sh run FILE`, after `verify.sh write FILE` ([how](proofs/cat/README.md#2-the-file)) | a file that differs in any byte is refused, status 3 | a proof: it compares files. The driver's run is trusted |
 
@@ -76,5 +76,5 @@ the one of the last commit landed before it (sha256 `ad251702…`).
 | The builders' own machine code | the ordinary compiler writes it. Their theorems cover their MIR |
 | The order of memory | the model is total store order, stronger than AArch64's. Several threads are not covered for a real processor. The theorems would not catch a missing barrier: in their machine `ldar` and `stlr` act as `ldr` and `str`, and memory is ordered as on x86-64. Ordering on Arm is checked by reading and tests only, and the litmus runs are weak evidence ([PORT.md](PORT.md#what-the-theorem-assumes-of-the-processor)) |
 | Trust in `cat`'s driver | its binary, `run/src/main.rt`, the default view that it is built in, and the tie of its input to the theorem, which nothing in this tree checks ([what stays trusted](proofs/cat/README.md#what-stays-trusted)) |
-| What the command line builds | no theorem covers it |
+| What the command line builds | `backend::build` is proved to return bytes that are built from the program, for plain system calls, and the claim is partial ([PORT.md](PORT.md#what-is-proved)). The command line around it and the write to disk are not proved |
 | The translated system calls that PORT.md lists as not covered, foreign code, programs over 4 GiB | outside the theorem ([PORT.md](PORT.md#what-is-open)) |
