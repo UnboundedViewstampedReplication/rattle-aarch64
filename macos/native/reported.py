@@ -25,7 +25,7 @@ import boundary
 import proved
 import report
 
-THEOREM = "mac_follows_beside applies under premises that report.py names."
+THEOREM = "mac_fair_built_beside applies under premises that report.py names."
 NAMED = "loaded program: " + report.THEOREMS["o3"]
 FOREIGN = """#include <unistd.h>
 __attribute__((constructor)) static void foreign(void) { write(2, "foreign\\n", 8); }

@@ -183,7 +183,7 @@ python3 -B macos/native/reported.py "$HOSTED_PREFIX" --retrying RATTLE_HOST_1 --
 hashes of the checked MIR, the image, the writer and the executable, the tries
 before it, and the functions of the image that start a thread, read from its
 branches to the runtime's thread routine. `report.py FILE EXECUTABLE` names
-[`mac_follows_beside`](../../rattle/compiler/backend/aarch64/proofs/refinement/macquick/specs/BuiltBeside.antt)
+[`mac_fair_built_beside`](../../rattle/compiler/backend/aarch64/proofs/refinement/macquick/specs/BuiltBeside.antt)
 for an executable only if:
 
 - its bytes are those that the successful try wrote,
@@ -191,16 +191,16 @@ for an executable only if:
 - that try wrote a transformed MIR,
 - no thread starts and no foreign object is linked.
 
-Otherwise it says why the program isn't covered. The theorem takes a
-`HasCompiledFormBeside` and that the compiled program stands for the one that
-the MIR optimizer was given. The source of the compiler's `build` states both of a
-successful optimizing build (`HasForm`), whatever copies it made. The record
+Otherwise it says why the program isn't covered. The theorem takes `HasForm`,
+which the source of the compiler's `build` states of a successful optimizing
+build, whatever copies it made: the compiled form, and that the compiled program
+stands for the one that the MIR optimizer was given. The record
 doesn't count the copies. Measured with a compiler with one note added, built
 with `--unproved`: one in `hello`, one in the check's eligible program, four in
 `hostcompare/threads.rt`.
 
 No run checks the rest, and the report says so: that the program the MIR
-optimizer was given is closed, plain and safe; that the host suits it and has no
+optimizer was given is closed and plain, and safe in this launch; that the host suits it and has no
 vDSO file; that the kernel loads and starts the file as `MacLaunch` says, though
 the theorem's image is the ELF image and the file is Mach-O; and that the passes
 before the optimizer keep the program's meaning on a Mac, which is proved only

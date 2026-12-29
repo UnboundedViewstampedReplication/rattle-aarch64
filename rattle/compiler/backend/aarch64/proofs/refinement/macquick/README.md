@@ -21,7 +21,8 @@ ensures of the file (`can_link`, `linked`). The lemmas for the Mac turns are the
 `specs/BuiltBeside.antt` has `mac_follows_beside`: the same Mac lemma for a build at `-O3`, whatever copies it
 made. It takes the `HasCompiledFormBeside` and the stand-in of the program that the MIR optimizer was given,
 both of which the source of the compiler's `build` ensures (`HasForm`). Its premises about safety and the host
-are of that program.
+are of that program. `mac_follows_built_beside` takes them from `HasForm`, and `mac_fair_built_beside` says of
+the same build that a whole fair run is a behaviour of that program.
 
 ## Premises
 

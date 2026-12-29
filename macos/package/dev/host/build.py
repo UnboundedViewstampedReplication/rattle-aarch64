@@ -25,7 +25,7 @@ NATIVE = PREFIX / "bin/rattle-native"
 COVERAGE = {
     "baseline": "No Mac process theorem covers the executable.",
     "quick": "mac_follows_quick applies to these Quick objects only if they have a HasQuickForm.",
-    "o3": "mac_follows_beside applies under premises that report.py names.",
+    "o3": "mac_fair_built_beside applies under premises that report.py names.",
 }
 # How the compiler words the loss of a try that failed, after which it made another.
 RETRIES = ("a try failed", "two tries failed", "the first try failed",

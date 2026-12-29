@@ -22,17 +22,17 @@ THEOREMS = {"quick": (
     "mac_follows_quick (aarch64/proofs/refinement/macquick) applies if these bytes have a "
     "HasQuickForm, which no driver proves; it relates a finite run to the specialized program, "
     "and only mac_fair_quick a whole fair run to the source as written"), "o3": (
-    "mac_follows_beside (aarch64/proofs/refinement/macquick) applies to these bytes: the compiler's "
-    "build ensures (HasForm) of a successful optimizing build its compiled form, with any number of "
-    "copies, which the record doesn't count, and that this program stands for the one that the MIR "
-    "optimizer was given. It relates runs of the compiled program; what it may do and what the "
-    "given program may do are related by the stand-in")}
+    "mac_fair_built_beside (aarch64/proofs/refinement/macquick) applies to these bytes: a whole fair run "
+    "of them is a behaviour of the program that the MIR optimizer was given, and mac_follows_built_beside "
+    "relates a finite run to the compiled program. Both take HasForm, which the compiler's build ensures "
+    "of a successful optimizing build, with any number of copies, which the record doesn't count")}
 # The premises that no run checks, said with the theorem.
 NAMED = {"o3": (
-    "not checked here: that the program the MIR optimizer was given is closed, plain and safe, that "
-    "the host suits it and has no vDSO file, that the kernel loads and starts the file as MacLaunch "
-    "says, and that the passes before the optimizer keep the program's meaning on a Mac, which is "
-    "proved only for Linux's loader")}
+    "not checked here: that the program the MIR optimizer was given is closed and plain, that it's safe "
+    "in this launch, that the host suits it and has no vDSO file, that the kernel loads and starts the "
+    "file as MacLaunch says, and that the passes before the optimizer keep the program's meaning on a "
+    "Mac, which is proved only for Linux's loader. The theorem's foreign code is empty, as in an "
+    "ordinary build: a thread start or a foreign object isn't covered")}
 # The verdict options of the Quick build that the theorem is about. Any other, such as
 # --table-space or --stack-size, changes the layout that it was stated for.
 SETTINGS = {"quick": [], "o3": ["-O3", "--whole-program"]}
