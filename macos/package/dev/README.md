@@ -46,7 +46,16 @@ project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
 rattle-mac "$project" --quick -o ./quick --run
 ```
 
-The [proof driver](host/README.md) runs only on request with `--prove`.
+The [proof driver](host/README.md) runs only on request with `--prove`. To check
+the installed example before building it, with nothing but the kit, run
+
+```sh
+project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
+rattle-mac "$project" --prove -o "$(mktemp -d)/checked" --run
+```
+
+It reports `Program MIR checked` and prints `Hello from ARM64`. The first run
+checks the libraries too, which takes a long time and several GB of memory.
 Version 0.3.2 reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)
 from each crate. Without proof files the driver uses the automatic tactic.
 Since 0.3.1 the driver emits directly from the verified MIR. Earlier versions
