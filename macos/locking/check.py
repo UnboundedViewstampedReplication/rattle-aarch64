@@ -39,7 +39,10 @@ class Process:
 
     def send(self, command):
         self.asked = command
-        self.child.stdin.write(command.encode() + b"\n")
+        try:
+            self.child.stdin.write(command.encode() + b"\n")
+        except BrokenPipeError:
+            pass  # It has ended already. reply() says so, with what it wrote.
 
     def reply(self, seconds=WAIT):
         """The next line, or None if there is none in time."""
