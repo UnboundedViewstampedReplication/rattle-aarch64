@@ -43,6 +43,36 @@ with `--define=a64_logic=on --define=a64_assembler=on --define=a64_quick=on`. Th
 the profile shows a process for every proof step and no test result was cached. Its lists of reused steps and reused
 tests are empty, and every row of `run.tsv` says `ran`. The sources were the commit's before and after the run.
 
+## The targets of the compiler before the port
+
+[mapped.tsv](mapped.tsv) takes each proof target that the compiler had before the port and says what an arm64 build
+proves for it, at commit `78d511692e98cb11fa89a620b7aca5ad63889bd5`: 340 rows, 300 tests and 40 libraries.
+
+| | proved on arm64 | x86 only | gap |
+|---|---|---|---|
+| tests (300) | 286 | 6 | 8 |
+| libraries (40) | 40 | 0 | 0 |
+
+149 of the 326 proved rows ran in the complete fresh run above and 177 in further runs on the same commit, which
+took the targets that its list did not have. None rests on a cached result alone. A test of a theorem or of a verdict
+counts as passed only if the run's record has that proof step for the crate that it tests: the test itself passes as
+soon as the crate is built. A library counts if a record has a step of it and no run refused it.
+
+The column of unmatched dependencies names what stood under a target before the port and has no arm64 counterpart.
+
+The 8 gaps:
+
+- `build/theory/tests:rewrite_tests_test`: its contracts do not check against the shape that arm64's builder has.
+- `build/objects:objects_test`: refused in the arm64 proof view, which does not lead it to the builder's proof.
+- `codegen/common/refinement/tests:o3_refinement_tests_test`: rests on a witness over x86-64's registers, so its
+  own proofs never ran. Its programs are x86-64 machine code.
+- `codegen/optimizing/emission/tests:o3_emission_tests_test`: the same.
+- `codegen/quick/tests:flat_tests_test`: rests on x86-64's vector lemmas, so its own proofs never ran. Some of its
+  statements are about x86-64's machine and would have to be stated anew.
+- `x86/assembler/tests:assembler_tests_test`: three of its claims are not proved on arm64; the behaviour is tested.
+- `cli/rattle:rattle_verdict_test`: built without a verdict.
+- `cli/verified:verified_verdict_test`: built without a verdict.
+
 ## By obligation
 
 The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements
