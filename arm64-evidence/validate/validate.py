@@ -800,7 +800,8 @@ def printer(prefix, work):
               ("limits", "limits", "goal_lemmas std"), ("stack", "base/stack", "goal_lemmas limits std"),
               ("base", "base", "goal_lemmas std_lemmas limits std"),
               ("encoding", "encoding", "base goal_lemmas std_lemmas limits std"),
-              ("mir", "mir", "base stack encoding goal_lemmas std_lemmas limits std")]
+              ("mir", "mir", "base stack encoding goal_lemmas std_lemmas limits std"),
+              ("layout", "backend/abi/layout", "base stack mir goal_lemmas std_lemmas limits std")]
     lines = []
     for name, path, below in crates:
         shutil.copytree(compiler / path / "src", work / name / "src")

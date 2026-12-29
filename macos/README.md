@@ -329,6 +329,8 @@ general compiler bootstrap.
   [experiment with the hosted CLI](hosted/README.md). These require a
   successful native compiler rebuild. A complete source inventory alone
   cannot establish a working optimizer or verifier.
+* [Lower one function's MIR to LLVM IR](llvm-mir/README.md), a small
+  experiment. Nothing in it is proved.
 * [Measure a shared workload](bench/README.md) with Rust and optionally Blood.
   Results are comparable only within one run using the same machine.
 
