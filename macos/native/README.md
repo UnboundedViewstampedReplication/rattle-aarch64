@@ -153,6 +153,26 @@ call and says so, and `--no-fallback` refuses it and publishes nothing. These ar
 claim that O3 declines nothing else. The theorem is about the MIR only. A first run proves the whole standard
 library. Passed on macOS 27.3, M2 Max.
 
+## A link without Apple's tools, in the compiler
+
+```sh
+python3 -B macos/native/writer.py "$HOSTED_PREFIX"
+```
+
+`link` and `build` with `--target aarch64-macos --macos-runtime FILE` write a
+finished executable, laid out and signed ad hoc by the
+[writer](../../rattle/compiler/backend/aarch64/macos/writer/src/lib.rt) in
+Rattle. Without the option they write assembly, as before. `FILE` is the
+runtime template, which clang prelinked from the runtime's C and assembly
+beforehand: it is an input, and the compiler starts no tool. The check links
+[hello.rt](../hello.rt) twice with an empty search path, wants equal bytes,
+equal to what `rattle-native` writes from the same image, verifies the file
+with `codesign`, runs it, and wants `codesign` to refuse it with one byte
+changed. A program with C functions is refused. The writer is proved never to
+panic, by `bazel test //compiler/backend/aarch64/macos/writer:macho_writer_test`.
+No theorem says what it writes, or covers the file. Measured on macOS 27.3,
+M2 Max.
+
 ## Linker scope
 
 `rattle-native --image IMAGE.elf -o OUTPUT` links an image that a compiler's
