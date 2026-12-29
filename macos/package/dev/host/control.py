@@ -15,21 +15,31 @@ def check_import_edit(build, source, output, crates):
     import proof
 
     verify = proof.verify
-    accepted = None
+    accepted = image = None
+    linked = []
+    run = subprocess.run
 
     def verify_then_edit(compiler, share, graph, work, **kwargs):
-        nonlocal accepted
+        nonlocal accepted, image
         mir = verify(compiler, share, graph, work, **kwargs)
         accepted = (work / "program.mir").read_bytes()
         if not accepted or mir != accepted:
             raise ValueError("the verifier did not return the verdict MIR")
+        if build.NATIVE.is_file():
+            image = (work / "image.elf").read_bytes()
         replacement = source.parent / "later.txt"
         replacement.write_text("pub fn choice() -> u8 ensures { result ≡ 0 } { 8 }\n")
         replacement.replace(source.parent / "result.rt")
         return mir
 
+    def watch(argv, *args, **kwargs):
+        # The image is read when the linker gets it: its folder is gone afterwards.
+        if Path(argv[0]).name == "rattle-native":
+            linked.append(Path(argv[argv.index("--image") + 1]).read_bytes())
+        return run(argv, *args, **kwargs)
+
     with patch.object(proof, "verify", verify_then_edit), \
-            patch.object(subprocess, "run", wraps=subprocess.run) as commands:
+            patch.object(subprocess, "run", side_effect=watch) as commands:
         build.compile_graph(source, output, crates, True, fixture=True)
     emitted = []
     for call in commands.call_args_list:
@@ -38,7 +48,11 @@ def check_import_edit(build, source, output, crates):
             raise ValueError("the proof path recompiled source")
         if Path(argv[0]).name == "rattle-emit":
             emitted.append(call.kwargs.get("input"))
-    if not accepted or emitted != [accepted]:
+    # A kit with a linker of its own links the image the verdict wrote; one without feeds the MIR to the emitter.
+    if build.NATIVE.is_file():
+        if not image or emitted or linked != [image]:
+            raise ValueError("the linker did not receive the verdict's image once")
+    elif not accepted or emitted != [accepted]:
         raise ValueError("the emitter did not receive the exact verified MIR once")
 
 
@@ -78,7 +92,7 @@ def check(prefix):
         run(prefix, Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         run(prefix, Path(tmp), edit=True)
-    print("PASS imported body changed from 0 to 8 after verdict, exact MIR emitted, program returned 0")
+    print("PASS imported body changed from 0 to 8 after verdict, what the verdict accepted was compiled, program returned 0")
     with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([sys.executable, "-IB", Path(__file__).resolve(),
                                  prefix, "--negative", tmp], text=True, capture_output=True)
