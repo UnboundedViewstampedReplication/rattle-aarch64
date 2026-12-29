@@ -82,3 +82,11 @@ python3 -IB macos/package/dev/live/smoke.py "$PWD/unpacked/rattle"
 The [public formula](https://github.com/parasxos/homebrew-tap/blob/main/Formula/rattle-arm64.rb)
 pins each archive by commit and SHA256. The installation checks the inner
 manifest before running the tools.
+
+## A new user's first hour
+
+Before a release, `python3 -B macos/package/dev/first_hour.py KIT DIR --prove` runs the commands
+of this page and of the front page on an installed kit, with an empty HOME, the kit and the system
+alone and no network. `DIR` is a folder that doesn't exist yet. It fails when either page gets an
+`sh` block that it doesn't know. `brew` itself is left to the
+[tap check](../../../.github/workflows/mac-tap.yml).

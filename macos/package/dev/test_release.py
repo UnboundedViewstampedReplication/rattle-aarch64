@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of parts.py and tap_formula.py on small made-up files. No Homebrew, no network.
+"""Tests of parts.py and tap_formula.py on small made-up files, and of the pages that first_hour.py reads.
+No Homebrew, no network.
 
   python3 -B test_release.py               the tests that need only this checkout (macos/ci.sh)
   python3 -B test_release.py --published   write the published 0.3.2 formula again; a release step
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import unittest
 
+import first_hour
 import parts
 import tap_formula
 
@@ -123,6 +125,23 @@ class Formula(unittest.TestCase):
                                 f"{self.commit}:rattle-driver-1.2.0.tar.gz")
 
 
+class Pages(unittest.TestCase):
+    def test_every_sh_block_is_known(self):
+        first_hour.pages()
+
+    def test_a_new_or_changed_block_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for change, why in ((lambda t: t + "```sh\nrattle-mac new.rt\n```\n", "knows"),
+                                (lambda t: t.replace("--run\n", "--runn\n", 1), "isn't the one")):
+                for page in first_hour.PAGES:
+                    path = Path(tmp) / page
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    text = (REPO / page).read_text(encoding="utf-8")
+                    path.write_text(change(text) if page == "README.md" else text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, why):
+                    first_hour.pages(Path(tmp))
+
+
 class Published(unittest.TestCase):
     def test_published_formula_again(self):
         for value in PUBLISHED[1:]:
@@ -139,7 +158,7 @@ def main():
     words = [word for word in sys.argv[1:] if word != "--published"]
     if not published:
         print("not among these: the published 0.3.2 formula written again (test_release.py --published)", flush=True)
-    wanted = ["Published"] if published else ["Parts", "Formula"]
+    wanted = ["Published"] if published else ["Parts", "Formula", "Pages"]
     unittest.main(argv=[sys.argv[0], *words], defaultTest=wanted)
 
 
