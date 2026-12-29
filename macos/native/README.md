@@ -12,8 +12,8 @@ printf '42\n' | "$PREFIX/bin/rattle-native" score.rt -o game --run -- win
 
 The example inputs are [hello.rt](../hello.rt) and
 [live/main.rt](../live/main.rt), copied as `score.rt`. The latter prints
-`52`. The driver copies only the input into a private build directory as
-`main.rt`. It uses the kit's adjacent `bin/rattle-bootstrap` and `lib/` to
+`52`. The driver copies only the input into a private build directory,
+under its own name, which the compiler's messages use. It uses the kit's adjacent `bin/rattle-bootstrap` and `lib/` to
 compile a baseline object and link it with the seven standard crates.
 The compiler is the only program the driver invokes before an optional run.
 There is no Python, shell, SDK, external assembler, external linker or

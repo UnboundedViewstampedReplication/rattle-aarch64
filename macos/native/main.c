@@ -14,14 +14,14 @@
 #define LIBS "core,os,access,heap,global,alloc,std"
 #define COMMON "--library-crates", LIBS, "--crate-name", "app"
 static char work[PATH_MAX];
-static const char *names[] = {"main.rt", "app.object", "app.elf", "program"};
+static const char *names[] = {NULL /* the source */, "app.object", "app.elf", "program"};
 
 static void cleanup(void) {
     if (!work[0]) return;
     int dir = open(work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir >= 0) {
         for (size_t i = 0; i < sizeof(names)/sizeof(*names); i++)
-            unlinkat(dir, names[i], 0);
+            if (names[i]) unlinkat(dir, names[i], 0);
         close(dir);
     }
     rmdir(work);
@@ -142,6 +142,13 @@ static void build(const char *src, const char *out) {
     char *compiler = join(bin, "rattle-bootstrap");
     char *lib = join(bin, "../lib");
     if (access(compiler, X_OK)) err(1, "%s", compiler);
+    // The copy keeps the source's own name, so that the compiler's messages name it.
+    // "./" keeps a name that begins with a dash from being read as an option.
+    const char *base = strrchr(src, '/');
+    base = base ? base + 1 : src;
+    char *copy = *base == '-' ? join(".", base) : strdup(base);
+    if (!copy) err(1, "path");
+    names[0] = copy;
     begin(out);
     size_t size;
     byte *source = read_file(src, &size);
@@ -153,7 +160,7 @@ static void build(const char *src, const char *out) {
         "--interface", join(lib, "core.interface"),
         "--codegen-interface", join(lib, "core.codegen-interface"),
         "--interface", join(lib, "std.interface"),
-        "--codegen-interface", join(lib, "std.codegen-interface"), "main.rt", NULL
+        "--codegen-interface", join(lib, "std.codegen-interface"), copy, NULL
     });
     compile((char *[]){
         compiler, "link", COMMON, "--output", "app.elf", "--unproved",

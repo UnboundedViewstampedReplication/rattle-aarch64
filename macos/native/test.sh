@@ -32,5 +32,12 @@ cmp 'hello world' duplicate
 printf 'invalid input\n' > broken.rt
 if native broken.rt -o broken 2>error; then exit 1; fi
 test ! -e broken
+# The compiler's message names the file that was given, also one that looks like an option.
+for name in 'my bad.rt' '-dash.rt'; do
+    printf 'fn main() {\n    let x: u32 = "a";\n}\n' > "./$name"
+    if native "$name" -o broken 2>error; then exit 1; fi
+    grep -qF -- "--> $name:2:18" error || grep -qF -- "--> ./$name:2:18" error
+done
+test ! -e broken
 test -z "$(find . -name '.rattle.*' -print)"
 echo "PASS native single-file builds, empty PATH, matching bytes, stdin, argv, status, signatures and failure cleanup"
