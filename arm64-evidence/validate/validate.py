@@ -529,7 +529,10 @@ class Code:
                     if a[0] == "stack":
                         if sets or not sf:
                             raise Refused("not supported: flags of a stack address")
-                        write(rd, ("stack", a[1] - amount if subtract else a[1] + amount), stack=True)
+                        moved = a[1] - amount if subtract else a[1] + amount
+                        if rd == 31 and moved % 16:
+                            raise Refused("the stack pointer is moved to an address that isn't a multiple of 16")
+                        write(rd, ("stack", moved), stack=True)
                     else:
                         b = const(width, amount)
                         if sets:
@@ -570,6 +573,8 @@ class Code:
                         raise Refused("not supported: this move of a constant")
                 elif w & 0x1F800000 == 0x13000000:  # bit fields
                     opc, immr, imms = w >> 29 & 3, w >> 16 & 63, w >> 10 & 63
+                    if w >> 22 & 1 != sf or immr >= width or imms >= width:
+                        raise Refused(f"not supported: the word {w:#010x} is no bit field instruction")
                     source = number(read(rn))
                     sizes = {7: 8, 15: 16, 31: 32}
                     if opc == 2 and immr == 0 and imms in sizes and sizes[imms] < width:
@@ -608,7 +613,7 @@ class Code:
                             work.append((nxt, other, dict(memory), flags, way, calls))
                         path, taken = split(path, predicate)[0]
                         write(rd, yes if taken else binary("add", no, const(width, increment)))
-                elif w & 0xFFC00C00 in (0xF8000000, 0xF8400000):  # stur, ldur of 64 bits
+                elif w & 0xFFE00C00 in (0xF8000000, 0xF8400000):  # stur, ldur of 64 bits
                     base = read(rn, stack=True) if rn == 31 else registers[rn]
                     if base[0] != "stack":
                         raise Refused("not supported: a load or store that isn't in the own frame")
