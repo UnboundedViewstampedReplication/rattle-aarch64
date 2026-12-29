@@ -12,6 +12,7 @@ keeping their own implementations, release schedules and maintainers.
 | --- | --- | --- |
 | [How far can one frame store reach?](stack/README.md) | A store at −256 bytes fit in one instruction. At −264 we used two. | Show the instructions your compiler emits for each slot and which ones its proof covers. |
 | [What happens when the two inputs to max are equal?](maximum/README.md) | Two branch conditions give the same result and take different paths on a tie. | Trace the choice in a linked Mac executable and identify the claim that covers it. |
+| [How many steps does one swap take?](#one-swap-three-moves) | The ARM64 proof uses three moves for one virtual register swap. | Show where your model requires exactly one step. |
 | [Do the same 35 cases agree on another CPU?](#first-experiment) | We have recorded inputs and outputs for each case. | Run them on a new processor or predict the outputs with another model. |
 
 One case is enough to start. [Share the result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
@@ -125,3 +126,28 @@ Share the chip model, macOS version and the new `before.txt` and `after.txt`.
 Addresses can change between runs. Follow the [model replay instructions](../arm64-evidence/wc/oracle/README.md#replay)
 using your own input states to compare results. Report hardware and model
 checks separately. The Linux comparator expects a different format.
+
+## One swap, three moves
+
+Start with 7 in register `a` and 9 in `b`. The virtual instruction
+`Exchange a b` swaps them. When does the swap finish?
+
+| ARM64 step | a | b | Scratch register X16 |
+| --- | ---: | ---: | ---: |
+| Start | 7 | 9 | unused |
+| Copy a to X16 | 7 | 9 | 7 |
+| Copy b to a | 9 | 9 | 7 |
+| Copy X16 to b | 9 | 7 | 7 |
+
+After the second move, both registers hold 9. The original 7 is still in X16.
+[Follow the three moves](../rattle/compiler/backend/aarch64/virtual/theory/src/QuickForms.antt#L482-L500)
+in `exchange_runs`. The [ordinary rule](../rattle/compiler/backend/aarch64/virtual/specs/Follows.antt#L165-L201)
+requires at least one native step. The final state must represent the virtual result.
+
+This example only swaps registers. For an instruction that qualifies for
+[the atomic rule](../rattle/compiler/backend/aarch64/virtual/specs/Follows.antt#L203-L251),
+exactly one step makes the specified memory access. The steps on either side
+have no data access rights. The model lets another thread change memory before
+or after that access.
+
+The table is a worked example. The links point to the proof source.
