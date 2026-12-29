@@ -63,10 +63,10 @@ def check(prefix, jobs):
         require(parallel == serial, "the parallel check wrote another MIR")
         require(names(many) == names(one), "the parallel check ran other commands")
         require(overlaps(many), "no two crates ran at once")
-        require(len(kept) == len(also_kept) == 4, "not every crate's record was published")
+        require(len(kept) == len(also_kept) == 5, "not the logic step's record and one of each crate were published")
         side = sorted(" and ".join(sorted(pair)) for pair in overlaps(many))
         print(f"PASS same MIR and the same {len(one)} commands with 1 and {jobs} jobs; "
-              f"side by side: {', '.join(side)}; 4 records published by each")
+              f"side by side: {', '.join(side)}; 5 records published by each")
 
         # `caller` needs `helper`, which now promises what it does not do. `sibling` needs neither.
         project.body("result ≡ 1")
