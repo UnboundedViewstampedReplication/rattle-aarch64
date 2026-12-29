@@ -37,10 +37,11 @@ def headers(folder, includes, lines):
     return [asked[at][0] for at in wrong], done.returncode
 
 
-def check(here, names, includes, broken, prefix):
+def check(here, names, includes, broken, prefix, reached=(), planted=None):
     """Build `main.rt` of `here` with `prefix`, follow the call of each of `names`, compare what `layout` prints with
     the headers and what `run` prints with expected.txt. `broken` names the adapter whose call the control takes
-    out."""
+    out. `reached` are functions of libSystem that the run has to reach through the runtime, for std's calls, and the
+    layout run must not. `planted` is a text of main.rt, another for it, and the line that then has to differ."""
     print(f"macOS {platform.mac_ver()[0]}, {platform.machine()}")
     with tempfile.TemporaryDirectory(prefix="rattle-darwin-") as folder:
         folder = Path(folder).resolve()
@@ -78,10 +79,18 @@ def check(here, names, includes, broken, prefix):
         except common.Failed as failure:
             sys.exit(f"FAIL: the calls of the C functions: {failure}")
 
-        def run(what):
-            work = folder / what
+        watch = {}
+        if reached:
+            subprocess.run(["xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=26.0", "-dynamiclib", "-Wall",
+                            "-Werror", here / "calls.c", "-o", folder / "calls.dylib"], check=True)
+            watch = {"env": {**os.environ, "DYLD_INSERT_LIBRARIES": str(folder / "calls.dylib")}}
+        seen = {}
+
+        def run(what, program=folder / "program", name=None):
+            work = folder / (name or what)
             work.mkdir()
-            done = subprocess.run([folder / "program", work, what], capture_output=True, text=True, timeout=60)
+            done = subprocess.run([program, work, what], capture_output=True, text=True, timeout=60, **watch)
+            seen[what] = {line[len("reached "):] for line in done.stderr.splitlines() if line.startswith("reached ")}
             if done.returncode:
                 sys.exit(f"FAIL: {what}: status {done.returncode}\n{done.stdout}{done.stderr}")
             return done.stdout
@@ -99,13 +108,37 @@ def check(here, names, includes, broken, prefix):
         said, expected = run("run"), (here / "expected.txt").read_text()
         if said != expected:
             sys.exit(f"FAIL: the run printed\n{said}")
+        if reached:
+            lacking = sorted(set(reached) - seen["run"])
+            if lacking or seen["layout"] & set(reached):
+                sys.exit(f"FAIL: std's calls: not reached {lacking}, reached without them {seen['layout']}")
+            print(f"std's calls reach libSystem's {', '.join(reached)}; a run without them reaches none")
+        if planted:
+            old, new, line = planted
+            source = (here / "main.rt").read_text()
+            if source.count(old) != 1:
+                sys.exit("FAIL: the control's text is gone")
+            (folder / "wrong").mkdir()
+            (folder / "wrong/main.rt").write_text(source.replace(old, new))
+            build = subprocess.run([sys.executable, "-B", HERE.parent / "bootstrap/build.py", prefix,
+                                    folder / "wrong/main.rt", "-o", folder / "other"], capture_output=True,
+                                   text=True, timeout=1800)
+            if build.returncode:
+                sys.exit(f"FAIL: the control's build:\n{build.stderr}")
+            other = run("run", folder / "other", "control")
+            differ = [(a, b) for a, b in zip(expected.splitlines(), other.splitlines()) if a != b]
+            if differ != [(f"{line} true", f"{line} false")]:
+                sys.exit(f"FAIL: the control differs in {differ}")
+            print(f"control: refused: {line} false, against another field of Darwin's")
         print(said + "PASS")
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    check(HERE, NAMES, ["dirent.h", "errno.h", "fcntl.h", "stddef.h", "sys/stat.h"], "opendir", sys.argv[1])
+    check(HERE, NAMES, ["dirent.h", "errno.h", "fcntl.h", "stddef.h", "sys/stat.h"], "opendir", sys.argv[1],
+          reached=("openat", "fstatat", "mkdirat", "unlinkat", "fdopendir"),
+          planted=("metadata.len() as i64 == status.st_size", "metadata.len() as i64 == status.st_blocks", "same size"))
 
 
 if __name__ == "__main__":
