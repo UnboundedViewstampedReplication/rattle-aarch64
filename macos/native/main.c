@@ -14,14 +14,14 @@
 #define LIBS "core,os,access,heap,global,alloc,std"
 #define COMMON "--library-crates", LIBS, "--crate-name", "app"
 static char work[PATH_MAX];
-static const char *names[] = {NULL /* the source */, "app.object", "app.elf", "program"};
+static const char *names[] = {"app.object", "app.elf", "program"};
 
 static void cleanup(void) {
     if (!work[0]) return;
     int dir = open(work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir >= 0) {
         for (size_t i = 0; i < sizeof(names)/sizeof(*names); i++)
-            if (names[i]) unlinkat(dir, names[i], 0);
+            unlinkat(dir, names[i], 0);
         close(dir);
     }
     rmdir(work);
@@ -68,12 +68,12 @@ static void write_file(const char *path, const byte *data, size_t len, mode_t mo
     if (close(fd)) err(1, "close %s", path);
 }
 
-static void compile(char **args) {
+static void compile(const char *dir, char **args) {
     pid_t pid = fork();
     if (pid < 0) err(1, "fork");
     if (pid == 0) {
         int fd = open("/dev/null", O_RDONLY);
-        if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 || chdir(work)) _exit(126);
+        if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 || chdir(dir)) _exit(126);
         if (fd != STDIN_FILENO) close(fd);
         execv(args[0], args);
         _exit(127);
@@ -101,6 +101,10 @@ static void begin(const char *out) {
     int count = snprintf(work, sizeof(work), "%s.rattle.XXXXXX", slash ? dir : "");
     if (count < 0 || (size_t)count >= sizeof(work)) errx(1, "output path too long");
     if (!mkdtemp(work)) err(1, "create build directory");
+    // The compiler runs elsewhere, so it needs the whole path.
+    char whole[PATH_MAX];
+    if (!realpath(work, whole)) err(1, "%s", work);
+    strcpy(work, whole);
     if (atexit(cleanup)) {
         cleanup();
         errx(1, "cannot register cleanup");
@@ -122,7 +126,7 @@ static void finish(const char *image_path, const char *out, bool hosted) {
     Guest guest = parse(guest_elf, size);
     byte *image = link_image(guest, &size, fixed, fixed_size);
     free(elf);
-    char *program = join(work, names[3]);
+    char *program = join(work, names[2]);
     write_file(program, image, size, 0755);
     free(image);
     // Publish a finished executable on the same filesystem without overwriting.
@@ -142,34 +146,36 @@ static void build(const char *src, const char *out) {
     char *compiler = join(bin, "rattle-bootstrap");
     char *lib = join(bin, "../lib");
     if (access(compiler, X_OK)) err(1, "%s", compiler);
-    // The copy keeps the source's own name, so that the compiler's messages name it.
-    // "./" keeps a name that begins with a dash from being read as an option.
-    const char *base = strrchr(src, '/');
-    base = base ? base + 1 : src;
-    char *copy = *base == '-' ? join(".", base) : strdup(base);
-    if (!copy) err(1, "path");
-    names[0] = copy;
-    begin(out);
+    // The source is compiled where it is, as the Linux command does, so that `mod` finds
+    // the files beside it and messages name the file that was given.
     size_t size;
-    byte *source = read_file(src, &size);
-    write_file(join(work, names[0]), source, size, 0600);
-    free(source);
+    free(read_file(src, &size));
+    char *folder = strdup(src);
+    if (!folder) err(1, "path");
+    char *slash = strrchr(folder, '/');
+    const char *base = slash ? src + (slash - folder) + 1 : src;
+    if (slash) slash[1] = 0;
+    // "./" keeps a name that begins with a dash from being read as an option.
+    char *input = *base == '-' ? join(".", base) : strdup(base);
+    if (!input) err(1, "path");
+    begin(out);
+    char *object = join(work, names[0]);
 
-    compile((char *[]){
-        compiler, "object", COMMON, "--output", "app.object", "--baseline",
+    compile(slash ? folder : ".", (char *[]){
+        compiler, "object", COMMON, "--output", object, "--baseline",
         "--interface", join(lib, "core.interface"),
         "--codegen-interface", join(lib, "core.codegen-interface"),
         "--interface", join(lib, "std.interface"),
-        "--codegen-interface", join(lib, "std.codegen-interface"), copy, NULL
+        "--codegen-interface", join(lib, "std.codegen-interface"), input, NULL
     });
-    compile((char *[]){
+    compile(work, (char *[]){
         compiler, "link", COMMON, "--output", "app.elf", "--unproved",
         join(lib, "core.object"), join(lib, "os.object"), join(lib, "access.object"),
         join(lib, "heap.object"), join(lib, "global.object"), join(lib, "alloc.object"),
         join(lib, "std.object"), "app.object", NULL
     });
 
-    finish(join(work, names[2]), out, false);
+    finish(join(work, names[1]), out, false);
 }
 
 int main(int argc, char **argv) {

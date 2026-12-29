@@ -39,5 +39,20 @@ for name in 'my bad.rt' '-dash.rt'; do
     grep -qF -- "--> $name:2:18" error || grep -qF -- "--> ./$name:2:18" error
 done
 test ! -e broken
+# A second file beside the input is found, and a missing one is named.
+mkdir split
+printf 'mod other;\nfn main() {\n    other::say();\n}\n' > split/app.rt
+printf 'pub fn say() {\n    println!("from other");\n}\n' > split/other.rt
+[ "$(native split/app.rt -o two-files --run)" = 'from other' ]
+printf 'mod absent;\nfn main() {}\n' > split/lone.rt
+if native split/lone.rt -o broken 2>error; then exit 1; fi
+grep -qF -- "can't read ./absent.rt" error
+# A name that would be one of the driver's own files has no .rt; 255 bytes is the longest.
+if native program -o broken 2>error; then exit 1; fi
+long=$(printf 'n%.0s' $(seq 252)).rt
+cp 'example one.rt' "$long"
+native "$long" -o long-name
+cmp 'hello world' long-name
+test ! -e broken
 test -z "$(find . -name '.rattle.*' -print)"
 echo "PASS native single-file builds, empty PATH, matching bytes, stdin, argv, status, signatures and failure cleanup"
