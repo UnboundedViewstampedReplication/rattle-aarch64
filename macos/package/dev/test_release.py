@@ -16,11 +16,13 @@ import hashlib
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
 import first_hour
 import parts
+import resources
 import tap_formula
 
 REPO = Path(__file__).resolve().parents[3]
@@ -142,6 +144,19 @@ class Pages(unittest.TestCase):
                     first_hour.pages(Path(tmp))
 
 
+class Driver(unittest.TestCase):
+    def test_build_lands_in_the_host_folder(self):
+        """Homebrew strips an archive's one top folder, so build.py has to be directly in it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "rattle-driver-1.2.0.tar.gz"
+            resources.driver(Path("/usr/bin/true"), target)
+            with tarfile.open(target) as tar:
+                names = tar.getnames()
+        self.assertIn("rattle/build.py", names)
+        self.assertEqual({name.split("/")[0] for name in names}, {"rattle"})
+        self.assertIn('(libexec/"share/rattle/host").install Dir["*"]', tap_formula.TEMPLATE)
+
+
 class Published(unittest.TestCase):
     def test_published_formula_again(self):
         for value in PUBLISHED[1:]:
@@ -158,7 +173,7 @@ def main():
     words = [word for word in sys.argv[1:] if word != "--published"]
     if not published:
         print("not among these: the published 0.3.2 formula written again (test_release.py --published)", flush=True)
-    wanted = ["Published"] if published else ["Parts", "Formula", "Pages"]
+    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver"]
     unittest.main(argv=[sys.argv[0], *words], defaultTest=wanted)
 
 
