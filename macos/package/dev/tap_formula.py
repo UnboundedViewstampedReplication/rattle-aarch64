@@ -17,6 +17,14 @@ import re
 import string
 import subprocess
 
+# What the formula installs and checks, which assemble.py does too.
+SIGNED = ("rattle-bootstrap", "rattle-native")
+HOSTED = ("rattle-host", "antt-core")
+TREES = ("share/rattle/library", "share/rattle/logic")
+NOTICES = "notices/antt/hosted"
+DRIVER_FOLDER = "share/rattle/host"
+EMITTER = "rattle-emit"
+
 TEMPLATE = '''# SPDX-License-Identifier: Apache-2.0
 class RattleArm64 < Formula
   desc "Rattle compiler, native linker and live developer tools for Apple Silicon"
@@ -39,7 +47,7 @@ class RattleArm64 < Formula
 
   def install
     system "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"
-    %w[rattle-bootstrap rattle-native].each do |command|
+    %w[@SIGNED@].each do |command|
       system "/usr/bin/codesign", "--verify", "--strict", "bin/#{command}"
     end
     libexec.install Dir["*"]
@@ -58,18 +66,18 @@ class RattleArm64 < Formula
     system "/usr/bin/tar", "-xJf", archive
     cd "rattle" do
       system "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"
-      %w[rattle-host antt-core].each do |command|
+      %w[@HOSTED@].each do |command|
         system "/usr/bin/codesign", "--verify", "--strict", "bin/#{command}"
         (libexec/"bin").install "bin/#{command}"
       end
-      (libexec/"share/rattle").install "share/rattle/library", "share/rattle/logic"
-      (libexec/"notices/antt").install "notices/antt/hosted"
+      (libexec/"share/rattle").install @TREES@
+      (libexec/"notices/antt").install "@NOTICES@"
       libexec.install "SHA256SUMS" => "HOST.sha256"
     end
     resource("driver").stage do
       system "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"
-      system "/usr/bin/codesign", "--verify", "--strict", "rattle-emit"
-      (libexec/"share/rattle/host").install Dir["*"]
+      system "/usr/bin/codesign", "--verify", "--strict", "@EMITTER@"
+      (libexec/"@DRIVER_FOLDER@").install Dir["*"]
     end
     bin.install_symlink libexec/"bin/rattle-host" => "rattle"
     bin.install_symlink libexec/"bin/rattle-bootstrap"
@@ -111,6 +119,15 @@ def fill(text, values):
     for key, value in values.items():
         text = text.replace(f"@{key}@", value)
     return text
+
+
+def listed(text):
+    """The files a formula names, with their SHA-256: base, host parts in order, the joined sum, driver."""
+    found = re.findall(r'url "[^"]+/([A-Za-z0-9_.-]+)"\n(?: +version "[^"]+"\n)? +sha256 "([0-9a-f]{64})"', text)
+    whole = re.findall(r'Checksum\.new\("([0-9a-f]{64})"\)', text)
+    if len(found) < 3 or len(whole) != 1:
+        raise ValueError("not a formula that tap_formula.py wrote")
+    return found[0], found[1:-1], whole[0], found[-1]
 
 
 def formula(repo, version, base, host, driver):
@@ -159,7 +176,10 @@ def formula(repo, version, base, host, driver):
     return fill(TEMPLATE, {
         "VERSION": version, "BASE_COMMIT": base_commit, "BASE_NAME": base_name,
         "BASE_SHA": sha(read(base_commit, base_name)), "HOST_RESOURCES": "".join(resources),
-        "HOST_NAMES": " ".join(names), "HOST_SHA": whole.hexdigest(), "DRIVER_COMMIT": driver_commit,
+        "SIGNED": " ".join(SIGNED), "HOSTED": " ".join(HOSTED),
+        "TREES": ", ".join(f'"{name}"' for name in TREES), "NOTICES": NOTICES, "EMITTER": EMITTER,
+        "DRIVER_FOLDER": DRIVER_FOLDER, "HOST_NAMES": " ".join(names),
+        "HOST_SHA": whole.hexdigest(), "DRIVER_COMMIT": driver_commit,
         "DRIVER_NAME": driver_name, "DRIVER_VERSION": number(driver_name),
         "DRIVER_SHA": sha(read(driver_commit, driver_name))})
 

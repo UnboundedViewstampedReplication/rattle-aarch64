@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of parts.py, tap_formula.py and one_source.py on small made-up files, and of the pages that
-first_hour.py reads. No Homebrew, no network.
+"""Tests of parts.py, tap_formula.py, assemble.py, build_release.py and one_source.py on small made-up files,
+and of the pages that first_hour.py reads. No Homebrew, no network.
 
   python3 -B test_release.py               the tests that need only this checkout (macos/ci.sh)
   python3 -B test_release.py --published   write the published 0.3.2 formula again; a release step
@@ -12,7 +12,9 @@ public tags, 59 MB:
     git fetch --depth 1 origin tag archive/2026-12-27/preview/macos-arm64-0.2.0 \\
         tag archive/2026-12-27/preview/macos-arm64-0.3.0 tag packages/macos-arm64-0.3.2
 """
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -21,6 +23,8 @@ import tarfile
 import tempfile
 import unittest
 
+import assemble
+import build_release
 import first_hour
 import one_source
 import parts
@@ -212,6 +216,131 @@ class OneSource(unittest.TestCase):
         self.assertIn("build.py is not that of", self.faults())
 
 
+class Assemble(unittest.TestCase):
+    """A formula from made-up archives, and the install that assemble.py makes of it."""
+    NAMES = ("rattle-tahoe-1.0.0.tar.gz", "rattle-driver-1.0.0.tar.gz", "rattle-host-1.0.0.tar.xz")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.files = self.root / "files"
+        host = self.root / NAME
+        self.archive(host, {"bin/rattle-host": b"host", "bin/antt-core": b"core", "share/rattle/library/a": b"a",
+                            "share/rattle/logic/hashes": b"h", "notices/antt/hosted/LICENSE": b"l"})
+        parts.split(host, self.files, size=200)
+        self.archive(self.files / "rattle-tahoe-1.2.0.tar.gz",
+                     {"bin/rattle-bootstrap": b"boot", "bin/rattle-native": b"native", "SOURCE": b"c"})
+        self.archive(self.files / "rattle-driver-1.2.0.tar.gz", {"build.py": b"build", "rattle-emit": b"emit"})
+        git = ["git", "-C", str(self.files), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        for words in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "files"]):
+            subprocess.run([*git, *words], check=True)
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        self.formula = self.root / "f.rb"
+        self.formula.write_text(tap_formula.formula(
+            self.files, "1.2.0", f"{commit}:rattle-tahoe-1.2.0.tar.gz", f"{commit}:{NAME}",
+            f"{commit}:rattle-driver-1.2.0.tar.gz"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def archive(self, path, files):
+        folder = Path(tempfile.mkdtemp(dir=self.root))
+        files = dict(files)
+        files["SHA256SUMS"] = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, d in files.items()).encode()
+        path.parent.mkdir(exist_ok=True)
+        with tarfile.open(path, "w:xz" if path.suffix == ".xz" else "w:gz") as tar:
+            for name, data in files.items():
+                (folder / "data").write_bytes(data)
+                tar.add(folder / "data", "rattle/" + name)
+
+    def make(self):
+        self.verified = []
+        assemble.assemble(self.formula, self.files, self.root / "prefix", verify=self.verified.append)
+
+    def refused(self, why):
+        with self.assertRaisesRegex(ValueError, why):
+            self.make()
+        self.assertFalse((self.root / "prefix").exists())
+
+    def test_what_the_formula_names(self):
+        base, chunks, whole, driver = tap_formula.listed(self.formula.read_text())
+        on_disk = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.files.iterdir() if p.is_file()}
+        for name in ("SHA256SUMS", NAME + ".sha256"):  # parts.py's own lists, which the formula doesn't name
+            on_disk.pop(name)
+        self.assertEqual(dict([base, *chunks, driver]), on_disk)
+        self.assertEqual(whole, hashlib.sha256((self.root / NAME).read_bytes()).hexdigest())
+        self.make()
+        prefix = self.root / "prefix"
+        self.assertEqual(sorted(p.relative_to(prefix).as_posix() for p in prefix.rglob("*") if p.is_file()), sorted([
+            "HOST.sha256", "SHA256SUMS", "SOURCE", "bin/antt-core", "bin/rattle-bootstrap", "bin/rattle-host",
+            "bin/rattle-native", "notices/antt/hosted/LICENSE", "share/rattle/host/SHA256SUMS",
+            "share/rattle/host/build.py", "share/rattle/host/rattle-emit", "share/rattle/library/a",
+            "share/rattle/logic/hashes"]))
+        self.assertEqual([p.name for p in self.verified],
+                         [*tap_formula.SIGNED, *tap_formula.HOSTED, tap_formula.EMITTER])
+
+    def test_changed_archive(self):
+        path = self.files / "rattle-driver-1.2.0.tar.gz"
+        path.write_bytes(path.read_bytes() + b"\0")
+        self.refused("rattle-driver-1.2.0.tar.gz does not match")
+
+    def test_missing_part(self):
+        (self.files / f"{NAME}.b").rename(self.root / "aside")
+        self.refused(f"{NAME}.b is missing")
+
+    def test_folder_that_exists(self):
+        (self.root / "prefix").mkdir()
+        with self.assertRaisesRegex(ValueError, "exists"):
+            self.make()
+
+
+class Steps(unittest.TestCase):
+    def test_order_and_stop_at_the_first_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+
+            def stub(code):
+                return [sys.executable, "-c", f"raise SystemExit({code})"]
+
+            listed = [("one", stub(0), {}), ("two", lambda: stub(3), {"ok": lambda code, text: code == 3}),
+                      ("three", stub(1), {}), ("four", stub(0), {})]
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "step three failed"):
+                build_release.run(listed, log)
+            lines = [line.split("\t")[:2] for line in (log / "steps.tsv").read_text().splitlines()]
+            self.assertEqual(lines, [["one", "exit 0"], ["two", "exit 3"], ["three", "exit 1"]])
+
+    def test_go_on_from_a_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            def make(name):
+                code = f"import pathlib; pathlib.Path({str(out / name)!r}).touch(exist_ok=False)"
+                return (name, [sys.executable, "-c", code], {"makes": [out / name]})
+
+            listed = [make("one"), make("two"), make("three")]
+            listed[2][2]["makes"].append(out / "two/never")
+            with contextlib.redirect_stdout(io.StringIO()):
+                build_release.run(listed, out / "log")
+                (out / "one").write_bytes(b"kept")
+                build_release.run(listed, out / "log", first="two")
+                with self.assertRaisesRegex(ValueError, "no step four"):
+                    build_release.run(listed, out / "log", first="four")
+            self.assertEqual((out / "one").read_bytes(), b"kept")
+            self.assertEqual(sorted(p.name for p in (out / "aside-1").iterdir()), ["three", "two"])
+            ran = [line.split("\t")[0] for line in (out / "log/steps.tsv").read_text().splitlines()]
+            self.assertEqual(ran, ["one", "two", "three", "two", "three"])
+
+    def test_changed_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "a").write_bytes(b"x")
+            pins = {"in": build_release.digest(folder)}
+            build_release.check_inputs({"in": folder}, pins)
+            (folder / "a").write_bytes(b"y")
+            with self.assertRaisesRegex(ValueError, "not the pinned in"):
+                build_release.check_inputs({"in": folder}, pins)
+
+
 class Published(unittest.TestCase):
     def test_published_formula_again(self):
         for value in PUBLISHED[1:]:
@@ -228,7 +357,7 @@ def main():
     words = [word for word in sys.argv[1:] if word != "--published"]
     if not published:
         print("not among these: the published 0.3.2 formula written again (test_release.py --published)", flush=True)
-    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver", "OneSource"]
+    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver", "OneSource", "Assemble", "Steps"]
     unittest.main(argv=[sys.argv[0], *words], defaultTest=wanted)
 
 
