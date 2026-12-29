@@ -64,6 +64,14 @@ def main():
                     "Optimizer.test_graph"], cwd=ROOT, check=True)
     print(run(ROOT / "arm64-evidence/syscalls", "check.py").decode().strip())
 
+    # Each recorded run names the hashes of what it checked. A later change of a source has to be run again.
+    for record in ("wc/status.py", "wc/cases/cases.py", "ow/status.py", "ow/receipts.py"):
+        done = subprocess.run([sys.executable, "-B", record], cwd=ROOT / "arm64-evidence",
+                              capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"arm64-evidence/{record}: {(done.stderr or done.stdout).strip().splitlines()[-1]}")
+    print("The records of arm64-evidence/wc and ow match their sources")
+
     # The linter can report differences with a zero exit status.
     report = run(RUNTIME, "tests/spec_lint.py").decode().splitlines()
     checks = sum(line.startswith("OK ") for line in report)
