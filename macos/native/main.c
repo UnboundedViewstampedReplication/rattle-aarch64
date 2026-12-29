@@ -181,6 +181,7 @@ static void build(const char *src, const char *out) {
 int main(int argc, char **argv) {
     const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]\n"
         "       rattle-native --image IMAGE.elf -o OUTPUT\n"
+        "       rattle-native --compiler-image IMAGE.elf -o OUTPUT\n"
         "       rattle-native --hosted IMAGE.elf --runtime RUNTIME -o OUTPUT";
     template_at = runtime_start;
     template_size = (uintptr_t)runtime_end - (uintptr_t)runtime_start;
@@ -190,6 +191,14 @@ int main(int argc, char **argv) {
     }
     // Link an image that a compiler's `link --unproved` or `build --unproved` wrote.
     if (argc == 5 && !strcmp(argv[1], "--image") && !strcmp(argv[3], "-o")) {
+        fresh(argv[4]);
+        begin(argv[4]);
+        finish(argv[2], argv[4], false);
+        return 0;
+    }
+    // The same for a compiler's image, which may be larger than a user's program.
+    if (argc == 5 && !strcmp(argv[1], "--compiler-image") && !strcmp(argv[3], "-o")) {
+        max_file = 4 * (size_t)MAX_FILE;
         fresh(argv[4]);
         begin(argv[4]);
         finish(argv[2], argv[4], false);

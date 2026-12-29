@@ -42,6 +42,7 @@ for script in \
     macos/package/dev/test_release.py \
     macos/package/dev/test_proofs.py \
     macos/test_validate.py \
+    macos/from-antt/test_stage1.py \
     macos/rebuild/test_rebuild.py \
     macos/trace/test_trace.py \
     macos/checks/test_developer.py \

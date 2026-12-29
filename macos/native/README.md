@@ -50,6 +50,11 @@ report: the main thread's copy is part of the image's writable segment, and
 the runtime maps each other thread's with its stack. This is a run of unproved
 baseline builds, and no theorem covers either writer.
 
+## A compiler's image
+
+`rattle-native --compiler-image IMAGE.elf -o OUTPUT` is `--image` with four times
+the size limit, for [a compiler built from sources](../from-antt/README.md).
+
 ## Projects
 
 A `.crates` project also links without Apple's tools, at the baseline level.
