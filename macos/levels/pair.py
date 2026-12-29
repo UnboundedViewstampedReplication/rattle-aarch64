@@ -22,6 +22,14 @@ from levels import corpus
 
 FIELDS = ("program", "level", "way", "inputs_sha256", "verdict", "intel_ending", "intel_stdout", "intel_stderr",
           "mac_ending", "mac_stdout", "mac_stderr", "note")
+# Why a program differs where the two systems do. ../mismatches has a small program for each.
+PLATFORM = {
+    "library/io/extensions": "platform: each system has its own device number of /dev/null",
+    "library/net/options": "platform: macOS refuses a multicast send from a socket bound to 127.0.0.1",
+    "library/paths/attributes": "gap of the Mac runtime: it does not answer fchownat",
+    "library/paths/tree": "platform: APFS refuses a file name that is not UTF-8",
+    "library/pointers/heap/rebuild": "platform: the Mac's heap places half megabytes apart",
+}
 
 
 def load(folder, level):
@@ -76,7 +84,8 @@ def table(manifest, level, mac, intel):
             else:
                 verdict = "differs"
             cells = [" or ".join(it[n] for it in side) or "-" for side in sides for n in range(3)]
-            yield (case["id"], level, way, inputs, verdict, *cells, "; ".join(it for it in notes if it) or "-")
+            known = PLATFORM.get(case["id"]) if verdict == "differs" else None
+            yield (case["id"], level, way, inputs, verdict, *cells, "; ".join(it for it in (known, *notes) if it) or "-")
 
 
 def main():
