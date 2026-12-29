@@ -64,6 +64,8 @@ python3 macos/library/verify.py ~/rattle-kit parser.crates -o report
 
 It doesn't write the MIR of the whole library as one verified file, and it says nothing about the code that a compiler makes. The sources are read as text to find the exports, as for `build.py`, so an export that a macro writes is missed.
 
+`python3 macos/library/test_abi.py --image MY_IMAGE` calls the functions of [the Linux ABI check](../../linux-arm64/c-abi/shapes.rt) as exports from C, with the preserved registers, and compares with the same C program written in C. A swapped pair of struct fields is noticed. The calls from Rattle to C with these shapes aren't run on a Mac: a library's exports call no foreign code, and a program's declared C functions take up to eight integers. It was run on macOS 27.3 with a current compiler at the baseline, Quick and `-O3`.
+
 `--check-with PREFIX` has an installed kit check the contracts, theorems and typing of the crates first, on the same copy of the sources that is compiled. A proof that fails fails the build and prints its goal. It says nothing about the code that the compiler then makes of them. `cargo/` does this when `RATTLE_CHECK` names the kit, and `test_proofs.py KIT --image=MY_IMAGE` checks a false contract's way through Cargo.
 
 Limits:
@@ -71,7 +73,7 @@ Limits:
 - A host has room for one static library: its parts are at fixed distances, which `link-flags` states. The parts of a dynamic one are at such distances within it.
 - A Rattle panic ends the host, unless the library was built with `--contain`.
 - The exports can't call foreign functions.
-- A Mac caller packs stack arguments by their size, and the exports' code reads them in multiples of 8 bytes. An export with an argument that the two would put in different places, such as a tenth `u16` behind a ninth `u8`, is refused by name. `test_arguments.py` checks both sides.
+- A Mac caller packs stack arguments by their size. A compiler from before 29 Dec 2026 reads them in multiples of 8 bytes, and with it an export that the two would read differently, such as one with a tenth `u16` behind a ninth `u8` or a `u128` behind one word, is refused by name.
 - An export can't have the name of a function that the library's runtime calls, such as `write`. The build refuses it ([checks](../checks/COLLISIONS.md)).
 - The declarations take scalars, pointers, references, C-layout structs and slices. They are read off the sources' text, so a type behind an alias or a macro is not found.
 - `--compile-with "CMD"` runs any command that takes `MANIFEST -o FILE` as the compiler.

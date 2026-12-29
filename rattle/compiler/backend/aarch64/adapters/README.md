@@ -28,6 +28,7 @@ Where C differs from the x86-64 convention:
 - A struct of floats goes one float to a register, so two singles that Rattle holds in a word are two registers, `s0` and `s1`. Three or four doubles are larger than 16 bytes, so Rattle passes their address, and C has them in registers.
 - A value that doesn't fit in the registers that are left of its kind, words or floats, takes all of them, so what follows of that kind goes on the stack too. Nothing fills the gap. The other kind of register is still free: a ninth double is on the stack, and the `int` after it is in `x0`.
 - A value that is 16-aligned starts in an even register, or at a multiple of 16 on the stack.
+- In a Mac library, what C passes is read as Darwin does it: on the stack each value takes its own size at its own alignment, not whole words, and a 16-aligned value may start in an odd register (`add_darwin`, which `cli` reaches through `abi/mac_adapters`). `macos/library/test_abi.py` calls such exports from C.
 - A large value is copied by the adapter, in its frame, and C gets the copy's address. Three or four doubles that C has on its stack are copied there.
 - A result of up to 16 bytes is in `x0` and `x1`, and floats in `v0` to `v3`. A larger one goes to the address in `x8`.
 
