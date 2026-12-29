@@ -50,4 +50,8 @@ when aligned and a DMB ISH on each side when misaligned. X16 tests the
 address without altering flags, X17 holds computed addresses and X15
 can hold immediate data or a copy of SP. The branch targets are local to
 the emitted sequence. A bare SP relies on ABI alignment. The fence path
-does not promise atomicity. See [the scope and checks](../../../../arm64-evidence/ow/ordering/ordered.md).
+does not promise atomicity. The ordered accesses make the code larger:
+`flat_corpus` went from 2,415,180 to 5,430,916 bytes from MIR and from 2,107,516
+to 4,841,792 from code, and the usual build of `specialized_floor` from 47,636 to
+134,320 bytes (measured on the commit that introduced them and on its parent), so
+these tests have their own expected output for this generator. See [the scope and checks](../../../../arm64-evidence/ow/ordering/ordered.md).
