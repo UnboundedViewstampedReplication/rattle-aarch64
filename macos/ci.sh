@@ -39,6 +39,7 @@ for script in \
     macos/page/test_keep.py \
     macos/pauses/test_measure.py \
     macos/package/test_package.py \
+    macos/package/dev/test_release.py \
     macos/test_validate.py \
     macos/rebuild/test_rebuild.py \
     macos/trace/test_trace.py \
