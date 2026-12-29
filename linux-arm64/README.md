@@ -268,3 +268,21 @@ program, leave a target out of the receipt and name another digest: each is refu
 
 The jobs `release-objects`, `release-image`, `release-link` and `release-run` of the GitHub workflow are the
 same four stages (`jobs=release`), with the published compiler 0.3.0, which skips the proved program.
+
+## Whole-program O3 with no fallback
+
+```
+python3 -B linux-arm64/whole-program/check.py KIT CONTAINER THERE
+```
+
+On a Mac with an installed package KIT, a running ARM64 Linux container CONTAINER and a new folder THERE
+in it. A program of three crates, `marks`, `tally` and `app`, that call each other and use the seven
+libraries is built for Linux at baseline and with `-O3 --whole-program --no-fallback --notes`. Both files
+run in the container and have to give the same status and output, which the check also works out itself.
+
+No build prints a record of its mode, so the check reads it from the two files: at baseline
+`marks::score`, `tally::add` and `tally::largest` are called from other crates, and at O3 none of them is
+left. `access` has only macros, so no file holds a function of it. The controls offer the baseline file
+as the O3 one, and build a program that O3 compiles only at its second try: with `--no-fallback` it is
+refused and leaves no file. `--no-fallback` refuses a second try; a single function that a pass leaves
+as it was is only named, by `--notes`. Nothing is proved.
