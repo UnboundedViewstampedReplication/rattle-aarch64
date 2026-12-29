@@ -73,6 +73,29 @@ The 8 gaps:
 - `cli/rattle:rattle_verdict_test`: built without a verdict.
 - `cli/verified:verified_verdict_test`: built without a verdict.
 
+## Since that commit
+
+Three of the 8 gaps are closed. Each target below was run alone, in the arm64 proof view, on arm64 Linux, the
+first two on the branch that became the named commit:
+
+| Target | Passes since | How |
+|---|---|---|
+| `build/objects:objects_test` | `93b1cf114` | the arm64 view now leads it to the builder's proof |
+| `build/theory/tests:rewrite_tests_test` | `316386f1a` | proofs for the shape that arm64's builder has |
+| `cli/rattle:rattle_verdict_test` | `f79eeed57` | first run on arm64: 2,947 s, no result from a disk cache |
+
+The verdict of `cli/rattle` is conditional, as its build file states for every target: it assumes the contracts of
+the functions through which the compiler calls AnTT.
+
+That run also found a fault of this port. `mac_executable`, which `08a37b317` added to the shared `cli/rattle` on
+29 December, had no row in `specs/Allows.antt`, so the crate's theorem was refused in every view, the x86-64 one
+included, until `f79eeed57`. The function's code did not change. The x86-64 view was not run again.
+
+Five gaps are left: `o3_refinement_tests`, `o3_emission_tests`, `flat_tests`, `assembler_tests` and `cli/verified`.
+The last one is no longer only untried: everything below it is proved, and its own theorem is refused on arm64. That
+theorem speaks of every program. The arm64 proof holds for a program without the system calls that
+[PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#system-calls-outside-the-theorem) names, and this compiler does not check that.
+
 ## By obligation
 
 The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements
