@@ -51,6 +51,7 @@ TWINS = {
     "assembler_theory": struct(folder = "compiler/backend/x86/assembler/theory", label = "//compiler/backend/aarch64/proofs/assembler_theory:assembler_theory", default = True, overlay = False, setting = "a64_logic"),
     "x86_processor": struct(folder = "compiler/backend/refinement/x86", label = "//compiler/backend/aarch64/proofs/a64_x86_processor:x86_processor", default = True, overlay = False, setting = "a64_logic"),
     "plain": struct(folder = "compiler/backend/codegen/plain", label = "//compiler/backend/aarch64/plain:plain", default = True),
+    "reached": struct(folder = "compiler/backend/codegen/reached", label = "//compiler/backend/aarch64/reached:reached", default = True),
     "build": struct(folder = "compiler/backend/build", label = "//compiler/backend/aarch64/build:backend", default = True, proof = "//compiler/backend/aarch64/proofs/build:backend"),
     "beside": struct(folder = "compiler/backend/build/beside", label = "//compiler/backend/aarch64/proofs/beside:beside", default = True, overlay = False, setting = "a64_logic"),
     "assembled": struct(folder = "compiler/backend/build/assembled", label = "//compiler/backend/aarch64/proofs/assembled:assembled", default = True, overlay = False, setting = "a64_logic"),

@@ -1,13 +1,13 @@
 # The compiler on AArch64
 
-This folder holds what the compiler needs to run on AArch64 Linux and emit AArch64 code: an assembler, and twins of the x86-64 crates that emit or assume x86-64. MIR-level proofs are as they are on x86-64. The backend's own proof is carried over in parts: see "What is proved" and "What is open" below. The command line gets the bytes of an executable from `backend::build`, whose proof covers them at every level, for programs whose system calls are plain; the claim is partial, and the command line around those bytes and their writing to disk are read, not proved ([what is proved](#what-is-proved)). The compiler itself still says that no theorem covers an arm64 executable. For one program, `cat`, there is more, below. [REPRODUCE.md](REPRODUCE.md) has each claim with its command.
+This folder holds what the compiler needs to run on AArch64 Linux and emit AArch64 code: an assembler, and twins of the x86-64 crates that emit or assume x86-64. MIR-level proofs are as they are on x86-64. The backend's own proof is carried over in parts: see "What is proved" and "What is open" below. The command line gets the bytes of an executable from `backend::build`, whose proof covers them at every level, for programs whose system calls are plain; the claim is partial, and the command line around those bytes and their writing to disk are read, not proved ([what is proved](#what-is-proved)). The compiler says so for a program with another system call, naming it, and still says that no theorem covers a hosted arm64 image. For one program, `cat`, there is more, below. [REPRODUCE.md](REPRODUCE.md) has each claim with its command.
 
 ## Map of this folder
 
 | Folder | What is in it |
 |---|---|
 | `assembler` | AArch64 instructions, their encoding and the linker's words |
-| `build`, `plain` | the twins of `backend/build` and `codegen/plain` |
+| `build`, `plain`, `reached` | the twins of `backend/build`, `codegen/plain` and `codegen/reached` |
 | `codegen` | AArch64's text of the specs and lemmas of `codegen` |
 | `codegen_theorem_tests`, `linux_tests` | tests of the theorem's claim |
 | `virtual` | x86-64's instructions, lowered to AArch64 |
@@ -52,7 +52,7 @@ The tests against the processor and the kernel are in [`model/tests`](model/test
 | `x86/assembler` | `aarch64/virtual` |
 | `codegen/optimizing/lowering` (for the wrapper of shared generic code) | `aarch64/o3/lowering` |
 | `codegen/optimizing/x86/{asm,layout,assemble}`, `codegen/optimizing/emit` | `aarch64/o3/{asm,layout,assemble,emit}` |
-| `codegen/plain`, `build` | `aarch64/plain`, `aarch64/build` |
+| `codegen/plain`, `codegen/reached`, `build` | `aarch64/plain`, `aarch64/reached`, `aarch64/build` |
 
 `codegen/quick` has a twin, `aarch64/quick`, which a dev build uses. `codegen/optimizing` stays as it is down to selection, and the crates below it have twins in [`aarch64/o3`](o3/README.md), which an O3 build uses.
 
