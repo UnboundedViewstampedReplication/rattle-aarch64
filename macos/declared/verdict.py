@@ -95,6 +95,8 @@ def check(kit, cache):
         callee = folder / "callee.o"
         subprocess.run(["xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=26.0", "-O1", "-Wall", "-Werror",
                         "-c", HERE / "callee.c", "-o", callee], check=True)
+        print("level: --baseline. mac_declared_built is about that build's image. A dev verdict, without "
+              "--baseline, builds through build/specializing and isn't covered; nor is a `build` without a verdict.")
         programs = []
         for name, edits, names in (("accepted", (), ("declared_both",)),
                                    ("false", FALSE_CONTRACT, ("declared_both", "declared_widths"))):

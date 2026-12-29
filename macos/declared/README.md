@@ -6,7 +6,7 @@ integers or Booleans and gives one or none back. The compiler writes the usual
 C name, and prints the list of names that it assumed. The C function runs on the thread's pthread stack,
 where the runtime's own C does, not on the program's. Refused: any other signature, a variadic or generic
 function, an `extern "C" fn` pointer to one, a name of `main` or `rat_*`, an object that defines a name of the
-runtime, a second thread, and `-O3`.
+runtime, two declarations of one C name whose adapters differ, a second thread, and `-O3`.
 
 [declarations.rt](declarations.rt) is the list that the checks here use, [callee.c](callee.c) its C
 side and [main.rt](main.rt) the program. `getpgid` is libSystem's.
@@ -49,9 +49,15 @@ is linked as usual. The check also tries a false contract, which the verdict tak
 disproves when it runs, a body that is wrong under its own contracts and a second thread, and compares
 the adapters of this program and the ordinary one.
 
-The verdict says that the program's MIR keeps `main`'s contract if those contracts hold. No theorem
-says that the Mac program does what the MIR says: the adapters, the assembly, the link and the C side are
-not covered. Without `--axiom`, a Mac verdict is refused.
+The verdict says that the program's MIR keeps `main`'s contract if those contracts hold. Without
+`--axiom`, a Mac verdict is refused.
+
+A theorem, [`mac_declared_built`](../../rattle/compiler/backend/aarch64/proofs/refinement/declared/README.md),
+takes what a successful `--baseline` build ensures of its image to the Mac's turns, under premises that
+it names. It isn't about the assembly that the verdict writes, Apple's link or the C side. A dev verdict,
+without `--baseline`, builds through `build/specializing` and isn't covered. An ordinary `build` of a
+program with C functions isn't covered either: it says "No theorem covers this" of its link. `-O3` is
+refused.
 
 ## What covers a build
 
@@ -65,9 +71,13 @@ one; a second thread, a name of the runtime's, `-O3` and `--mir` get no verdict;
 has gets a verdict and no program ([scope](scope)). A program whose proof fails still builds without one,
 and then only the assumed names are said.
 
-No build is covered by a theorem about its executable. The Mac theorem for declared C functions,
-[`mac_declared`](../../rattle/compiler/backend/aarch64/proofs/refinement/declared/README.md), is about a
-linked image under premises that no build yet produces.
+Each Mac link with declared C functions also runs a proved
+[check](../../rattle/compiler/backend/aarch64/admission/src/binding.rt): each declared function has its
+adapter's code, which branches to its C name, the link defines that name, and the adapters of one name
+have the same words.
+
+No theorem is about a finished executable. `mac_declared_built`, above, is about the image of a
+`--baseline` build.
 
 ## What a build admits
 
