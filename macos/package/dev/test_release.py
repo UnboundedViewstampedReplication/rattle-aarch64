@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of parts.py and tap_formula.py on small made-up files, and of the pages that first_hour.py reads.
-No Homebrew, no network.
+"""Tests of parts.py, tap_formula.py and one_source.py on small made-up files, and of the pages that
+first_hour.py reads. No Homebrew, no network.
 
   python3 -B test_release.py               the tests that need only this checkout (macos/ci.sh)
   python3 -B test_release.py --published   write the published 0.3.2 formula again; a release step
@@ -13,6 +13,7 @@ public tags, 59 MB:
         tag archive/2026-12-27/preview/macos-arm64-0.3.0 tag packages/macos-arm64-0.3.2
 """
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import tempfile
 import unittest
 
 import first_hour
+import one_source
 import parts
 import resources
 import tap_formula
@@ -154,7 +156,60 @@ class Driver(unittest.TestCase):
                 names = tar.getnames()
         self.assertIn("rattle/build.py", names)
         self.assertEqual({name.split("/")[0] for name in names}, {"rattle"})
-        self.assertIn('(libexec/"share/rattle/host").install Dir["*"]', tap_formula.TEMPLATE)
+        self.assertEqual(tap_formula.DRIVER_FOLDER, "share/rattle/host")
+        self.assertIn('(libexec/"@DRIVER_FOLDER@").install Dir["*"]', tap_formula.TEMPLATE)
+
+
+class OneSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.prefix = Path(self.tmp.name) / "prefix"
+        self.commit = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
+        (self.prefix / "bin").mkdir(parents=True)
+        (self.prefix / "share/rattle/host").mkdir(parents=True)
+        for name in one_source.COMPILERS:
+            self.compiler(name, "00ff")
+        for name in one_source.DRIVER:
+            data = subprocess.check_output(["git", "-C", str(REPO), "cat-file", "blob",
+                                            f"{self.commit}:macos/package/dev/host/{name}"])
+            (self.prefix / "share/rattle/host" / name).write_bytes(data)
+        self.records(self.commit)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def compiler(self, name, identity):
+        """A stand-in that writes a header as the compiler does."""
+        path = self.prefix / "bin" / name
+        path.write_text(f"#!/bin/sh\nprintf 'rattle {identity} interface\\n' > core.interface\n")
+        path.chmod(0o755)
+
+    def records(self, commit):
+        digest = hashlib.sha256((self.prefix / "bin/rattle-bootstrap").read_bytes()).hexdigest()
+        (self.prefix / "SOURCE").write_text(commit + "\n")
+        (self.prefix / "BUILDINFO.json").write_text(json.dumps({"source": commit, "compiler_sha256": digest}))
+
+    def faults(self):
+        return "; ".join(one_source.faults(self.prefix, self.commit, REPO))
+
+    def test_one_commit(self):
+        self.assertEqual(self.faults(), "")
+
+    def test_compiler_of_other_sources(self):
+        self.compiler("rattle-host", "11ee")
+        self.assertIn("different sources: rattle-host 11ee, rattle-bootstrap 00ff", self.faults())
+
+    def test_records_of_another_commit(self):
+        self.records("a" * 40)
+        self.assertIn("SOURCE names " + "a" * 40, self.faults())
+
+    def test_another_bootstrap(self):
+        self.compiler("rattle-bootstrap", "00ff\n")
+        self.assertIn("does not describe this rattle-bootstrap", self.faults())
+
+    def test_driver_changed(self):
+        (self.prefix / "share/rattle/host/build.py").write_text("")
+        self.assertIn("build.py is not that of", self.faults())
 
 
 class Published(unittest.TestCase):
@@ -173,7 +228,7 @@ def main():
     words = [word for word in sys.argv[1:] if word != "--published"]
     if not published:
         print("not among these: the published 0.3.2 formula written again (test_release.py --published)", flush=True)
-    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver"]
+    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver", "OneSource"]
     unittest.main(argv=[sys.argv[0], *words], defaultTest=wanted)
 
 
