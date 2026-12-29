@@ -13,6 +13,9 @@ reads each column again from the shim, `gate.s`, [calls.tsv](../observe/calls.ts
 wrapper whose contract is of Linux only, a `system_call` of its own that the table lacks, or `linux::*`.
 `--any-call` builds it as before; such a call then ends the program with status 125.
 
+`fchownat` and `fchown` are answered by the runtime and covered by no theorem: they are not in the profile and a Mac
+proof chain does not move them.
+
 This is a rule of the build tool, not of the language. No contract changes. A packaged kit that holds the build
 script without this folder builds as before.
 

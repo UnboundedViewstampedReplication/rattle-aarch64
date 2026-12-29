@@ -25,7 +25,7 @@ PLANTS = [("shim.c", "    case 124: sched_yield(); r = 0; break;\n",
            "case 45: return truncate((const char *)x[0], (off_t)x[1]);", "number 45, errors"),
           ("fs.h", "case 49: return rat_fs_result(chdir(", "case 49: return rat_fs_result(rmdir(", "number 49, Darwin functions")]
 PROGRAMS = [("use std::os::linux;\nfn main() { linux::tee(0, 0, 0, 0); }\n", "main.rt:2: `tee` is a Linux-only call"),
-            ("use std::os::linux::{self as host, close};\nfn main() { host::fchownat; }\n", "`fchownat` is a Linux-only call"),
+            ("use std::os::linux::{self as host, close};\nfn main() { host::splice; }\n", "`splice` is a Linux-only call"),
             ('#[system_call = "frobnicate"]\nunsafe fn f() -> isize;\n', "`frobnicate` is not a call of the Mac table"),
             ("use std::os::linux::*;\n", "imports every call")]
 

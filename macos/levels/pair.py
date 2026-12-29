@@ -26,7 +26,6 @@ FIELDS = ("program", "level", "way", "inputs_sha256", "verdict", "intel_ending",
 PLATFORM = {
     "library/io/extensions": "platform: each system has its own device number of /dev/null",
     "library/net/options": "platform: macOS refuses a multicast send from a socket bound to 127.0.0.1",
-    "library/paths/attributes": "gap of the Mac runtime: it does not answer fchownat",
     "library/paths/tree": "platform: APFS refuses a file name that is not UTF-8",
     "library/pointers/heap/rebuild": "platform: the Mac's heap places half megabytes apart",
 }

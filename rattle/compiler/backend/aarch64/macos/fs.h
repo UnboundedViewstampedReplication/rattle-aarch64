@@ -302,6 +302,16 @@ static inline int64_t rat_fs_call(uint64_t *x) {
     case 50: return rat_fs_result(fchdir(fd));
     case 52: return rat_fs_result(fchmod(fd, (mode_t)(x[1] & 07777)));
     case 53: return rat_fs_result(fchmodat(dir, path, (mode_t)(x[2] & 07777), 0));
+    case 54: /* fchownat. An owner or group of -1 stays, on both systems. */
+        f = (unsigned)x[4];
+        if (f & ~0x1100u) return -22;
+        if ((f & 0x1000) && path && !*path) {
+            if (fd != -100) return rat_fs_result(fchown(fd, (uid_t)x[2], (gid_t)x[3]));
+            path = ".";
+        }
+        return rat_fs_result(fchownat(dir, path, (uid_t)x[2], (gid_t)x[3],
+                                      f & 0x100 ? AT_SYMLINK_NOFOLLOW : 0));
+    case 55: return rat_fs_result(fchown(fd, (uid_t)x[1], (gid_t)x[2]));
     case 56: return rat_openat(dir, path, (uint32_t)x[2], (mode_t)x[3]);
     case 57: case 61: case 62: return rat_dir_call(x);
     case 67: return rat_fs_result(pread(fd, (void *)x[1], rat_count(x[2]), (off_t)x[3]));

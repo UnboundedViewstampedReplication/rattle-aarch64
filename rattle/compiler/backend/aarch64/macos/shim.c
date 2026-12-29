@@ -322,7 +322,7 @@ void rat_linux_call(struct frame *f) {
     case RAT_MAC_SPAWN: r = rat_mac_spawn((const char *)x[0], (char *const *)x[1]); break;
     case RAT_MAC_WAIT: r = rat_mac_wait(x[0]); break;
     case 17: case 32: case 34: case 35: case 36: case 37: case 38: case 45:
-    case 46: case 48: case 49: case 50: case 52: case 53: case 56: case 57:
+    case 46: case 48: case 49: case 50: case 52: case 53: case 54: case 55: case 56: case 57:
     case 61: case 62: case 67: case 68: case 78: case 79: case 80: case 82:
     case 83: case 88: case 166: case 276: case 285: case 291: case 439:
         r = rat_fs_call(x); break;

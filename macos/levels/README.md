@@ -46,8 +46,9 @@ levels, strict O3 refused none, and no program differed between its five runs.
 | `declared` | 464 | 464 |
 | `bare` | 467 | 467 |
 
-The five that differ are the known ones, explained below, and the table names
-the reason of each. The set leaves 42 programs out, which the table lists too.
+Of the five that differ, four are explained below, and the fifth,
+`library/paths/attributes`, ended with 125 because the Mac runtime didn't answer `fchownat`. It answers it
+now, and the program gives the Linux result. The table names the reason of each. The set leaves 42 programs out, which the table lists too.
 
 ## The panic conversion
 
@@ -65,7 +66,8 @@ set against a number here one to one. The two that differ there also differ here
 
 ## What differs from Linux
 
-All six do so at both levels. A small program for each, with when to expect it, is in [mismatches](../mismatches/README.md).
+All five do so at both levels. The run of the first table, made before the runtime answered
+`fchownat`, has a sixth: `library/paths/attributes`. A small program for each, with when to expect it, is in [mismatches](../mismatches/README.md).
 
 | Program | On the Mac | Why |
 |---|---|---|
@@ -74,9 +76,8 @@ All six do so at both levels. A small program for each, with when to expect it, 
 | `library/net/empty` | Fails in some runs, by `SIGILL` | macOS answers a receive into an empty buffer at once if no datagram has arrived yet. A C program shows it too. [Pull request 44](https://github.com/parasxos/rattle-arm64/pull/44) changes the runtime for it, and isn't part of this run. |
 | `library/io/extensions`, only `declared` | Prints 770 as the device number of `/dev/null`, not 259 | Each system has its own number |
 | `library/paths/tree`, only `declared` | Exit 1, error 84 | It makes a file whose name is the byte `ff`. APFS refuses names that aren't UTF-8, from Python too. |
-| `library/paths/attributes`, only `declared` | Exit 125 | **A gap of our Mac runtime:** it doesn't answer `fchownat` (Linux call 54), nor `fchown` (55) |
 
-The last three panic before they test anything if they are run `bare`, on Linux
+The last two panic before they test anything if they are run `bare`, on Linux
 too, so that way of running hides them.
 
 macOS refuses to limit a program's address space. Four programs ask for that:

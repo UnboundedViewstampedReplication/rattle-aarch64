@@ -297,13 +297,14 @@ Mac runtime of this checkout doesn't answer. It requires the table to be what it
 | --- | ---: | ---: |
 | Supported: answered, and a test program calls it by name | 52 | 35 |
 | Partial: answered for some arguments only | 0 | 1 |
-| Unavailable | 0 | 122 |
-| Untested: answered or has a routine, and no test program calls it by name | 237 | 131 |
+| Unavailable | 0 | 118 |
+| Untested: answered or has a routine, and no test program calls it by name | 237 | 135 |
 
 **What an unavailable call costs:** the program ends at once with status 125 and one line on standard
-error. It gets no error number, so it can't try another way. In the standard library only `chown`,
-`fchown` and `lchown` of `std::os::unix::fs` lead to one. `fchownat` and `gettimeofday` are
-checked to be unavailable.
+error. It gets no error number, so it can't try another way. No function of the standard library that a
+test program uses leads to one, and `gettimeofday` is checked to be unavailable. `fchownat` and `fchown`, under
+`chown`, `fchown` and `lchown` of `std::os::unix::fs`, are answered and checked by
+[test_owner.py](../library/test_owner.py); no theorem covers them.
 
 Limits: "answered" means that the runtime has a case for the call, not that its answer is Linux's.
 On Linux it means that the ARM64 runtime has a routine for the name. The kernel may still refuse

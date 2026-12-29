@@ -13,7 +13,7 @@ RUNTIME = common.ROOT / "rattle/compiler/backend/aarch64/runtime"
 SHIM = common.ROOT / "rattle/compiler/backend/aarch64/macos/shim.c"
 TABLE = common.ROOT / "macos/observe/calls.tsv"
 # Calls that have to stop a program on a Mac, whatever else changes.
-KNOWN = ("fchownat", "gettimeofday")
+KNOWN = ("gettimeofday",)
 
 
 def wrappers():
