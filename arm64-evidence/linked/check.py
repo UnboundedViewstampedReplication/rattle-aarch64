@@ -2,16 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Accounts for every byte of the code of a linked Linux program, at baseline and O3.
 
-  check.py KIT [--source FILE] [--record FILE] [--controls]
+  check.py KIT CONTAINER THERE [--record FILE] [--controls]
 
-KIT is an installed Mac package with the hosted compiler. Each function of the linked file, and each gap
+KIT is an installed Mac package with the hosted compiler, CONTAINER a running ARM64 Linux container, THERE
+a new folder in it, where each linked file also has to run. Each function of the linked file, and each gap
 between functions, is one range. A range is `checked` when every path of the function's MIR and of its
 words in the file has the same branch conditions, calls and result (../validate, a checking tool, not a
-proof). Every other range is listed with the reason. The ranges have to add up to the size of the code.
+proof). It is `refused` when they differ. Every other range is listed with the reason. The ranges have to
+add up to the size of the code. Exit status 0 says that the list is complete, that nothing is refused and
+that both programs ran; it doesn't say that the file is checked.
 """
 import argparse
 import copy
+import hashlib
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +30,7 @@ from build import build  # noqa: E402
 from validate import ASSUMED, Refused, const, text, trunc, zext  # noqa: E402
 
 LEVELS = ("baseline", "O3")
+SAID, STATUS = "total: 83\n", 83
 LIBRARIES = ("core", "os", "access", "heap", "global", "alloc", "std")
 
 
@@ -161,7 +167,7 @@ def one(code, functions, name):
     except (KeyError, IndexError, TypeError, ValueError) as error:
         return "not supported", f"the script can't read it ({type(error).__name__})"
     if sorted(map(shown, expected)) != sorted(map(shown, found)):
-        return "differs", "the paths of the MIR and of the words aren't the same"
+        return "refused", "the paths of the MIR and of the words aren't the same"
     return "checked", f"{len(expected)} paths"
 
 
@@ -183,15 +189,35 @@ def inventory(code, functions, crate):
 
 
 def summary(level, rows, size):
-    print(f"{level}: {size} bytes of code in {len(rows)} ranges")
-    for kind in ("application", "library", "runtime", "gap"):
+    """The coverage: functions and bytes of each kind, then the gaps between functions."""
+    def part(mine, status):
+        found = [r for r in mine if r[4] == status]
+        return f"{status} {len(found)} ({sum(r[2] for r in found)} bytes)"
+
+    print(f"{level}: {size} bytes of code")
+    for kind in ("application", "library", "runtime"):
         mine = [r for r in rows if r[0] == kind]
-        by = {}
-        for r in mine:
-            n, b = by.get(r[4], (0, 0))
-            by[r[4]] = (n + 1, b + r[2])
-        said = ", ".join(f"{status} {n} ({b} bytes)" for status, (n, b) in sorted(by.items()))
-        print(f"  {kind}: {len(mine)} ranges, {sum(r[2] for r in mine)} bytes: {said or 'none'}")
+        print(f"  {kind}: {len(mine)} functions, {sum(r[2] for r in mine)} bytes: "
+              + ", ".join(part(mine, s) for s in ("checked", "refused", "not supported")))
+    gaps = [r for r in rows if r[0] == "gap"]
+    print(f"  between functions: {len(gaps)} gaps, {sum(r[2] for r in gaps)} bytes: "
+          + ", ".join(part(gaps, s) for s in ("padding", "unnamed")))
+
+
+def ran(program, container, there):
+    """Runs the linked file on ARM64 Linux; its status and output."""
+    def docker(*words, data=None):
+        return subprocess.run(["docker", "exec", "-i", container, *words], input=data, capture_output=True,
+                              timeout=120)
+
+    place = f"{there}/{program.name}"
+    if docker("sh", "-c", f"cat > {place} && chmod +x {place}", data=program.read_bytes()).returncode:
+        raise SystemExit(f"the container doesn't take {program.name}")
+    done = docker(place)
+    if done.returncode != STATUS or done.stdout.decode() != SAID:
+        raise SystemExit(f"{program.name} ended with {done.returncode} and printed {done.stdout!r}, "
+                         f"not {STATUS} and {SAID!r}")
+    return done.returncode, done.stdout.decode()
 
 
 def controls(code, functions, crate, rows):
@@ -232,33 +258,41 @@ def controls(code, functions, crate, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("kit", type=Path)
-    parser.add_argument("--source", type=Path, default=HERE / "app.rt")
+    parser.add_argument("container")
+    parser.add_argument("there")
     parser.add_argument("--record", type=Path, help="write one line for each range to this file")
     parser.add_argument("--controls", action="store_true")
     args = parser.parse_args()
-    prefix, source = args.kit.resolve(), args.source.resolve()
-    crate = source.stem.replace("-", "_")
-    lines = ["level\tkind\taddress\tbytes\tfunction\tstatus\tdetail"]
+    prefix, source, crate = args.kit.resolve(), HERE / "app.rt", "app"
+    lines, runs, refused = ["level\tkind\taddress\tbytes\tfunction\tstatus\tdetail"], [], 0
+    if subprocess.run(["docker", "exec", args.container, "mkdir", args.there]).returncode:
+        raise SystemExit(f"{args.there} is not a new folder in the container")
     with tempfile.TemporaryDirectory(prefix="linked-") as folder:
         work = Path(folder).resolve()
         kit = validate.Kit(prefix, work)
-        app = kit.mir("app", source) if crate == "app" else None
-        if app is None:
-            raise SystemExit("the program's root file has to be app.rt")
+        app = kit.mir("app", source)
         for level in LEVELS:
             program = work / f"program-{level}"
             build(prefix, source, program, level)
             code = Linked(program.read_bytes())
             rows = inventory(code, app.functions, crate)
             summary(level, rows, code.size)
+            status, said = ran(program, args.container, args.there)
+            digest = hashlib.sha256(program.read_bytes()).hexdigest()
+            runs.append(f"# {level}: ran on ARM64 Linux, status {status}, output {said!r}, file SHA-256 {digest}")
+            print(f"  the file ran on ARM64 Linux: status {status}, output {said!r}")
             lines += ["\t".join(map(str, (level, r[0], hex(r[1]), *r[2:]))) for r in rows]
-            unresolved = [r for r in rows if r[4] in ("differs", "unnamed")]
-            for r in unresolved:
-                print(f"  {r[4]}: {r[3]} at {r[1]:#x}, {r[2]} bytes")
+            for r in rows:
+                if r[4] == "refused":
+                    refused += 1
+                    print(f"  refused: {r[3]} at {r[1]:#x}, {r[2]} bytes")
             if args.controls and level == "baseline":
                 controls(code, app.functions, crate, rows)
     if args.record:
-        args.record.write_text("\n".join(lines) + "\n")
+        args.record.write_text("\n".join(runs + lines) + "\n")
+    if refused:
+        raise SystemExit(f"{refused} ranges are refused")
+    print("the inventory is complete and nothing is refused; most ranges are not checked")
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ def probe_constant(code, address, bit):
 def judged(code, functions, name, address, bit, seen):
     """(class, reason) of the change of one bit, or None for a run to decide."""
     status, detail = check.one(changed(code, address, code.word(address) ^ 1 << bit), functions, name)
-    if status == "differs":
+    if status == "refused":
         return "rejected", "other paths"
     if status == "not supported":
         return ("rejected", "a rule of the code") if detail.startswith(BROKEN) else ("unknown", "not read")

@@ -1,12 +1,18 @@
 # Every range of a linked Linux program
 
 ```sh
-python3 -B arm64-evidence/linked/check.py KIT --record arm64-evidence/linked/ranges.tsv --controls
+python3 -B arm64-evidence/linked/check.py KIT CONTAINER THERE --record arm64-evidence/linked/ranges.tsv --controls
 ```
 
-KIT is an installed Mac package with the hosted compiler. The check links [app.rt](app.rt) for ARM64 Linux
+KIT is an installed Mac package with the hosted compiler, CONTAINER a running ARM64 Linux container, THERE a
+new folder in it. The check links [app.rt](app.rt) for ARM64 Linux
 at baseline and strict O3 and splits all of the code into ranges: each function, and each gap between
-functions. The ranges have to add up to the size of the code. [ranges.tsv](ranges.tsv) lists every one.
+functions. The ranges have to add up to the size of the code. Each of the two linked files also runs in
+the container and has to print `total: 83` and end with status 83. [ranges.tsv](ranges.tsv) lists every
+range, and above them each run with the file's SHA-256.
+
+Exit status 0 says that the list is complete, that no range is refused (MIR and words differ) and that
+both files ran. It doesn't say that a file is checked.
 
 `checked` means what it means in [../validate](../validate/README.md): every path of the function's MIR
 and of its words in the linked file has the same branch conditions, calls and result. A call that the
