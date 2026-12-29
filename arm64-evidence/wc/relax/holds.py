@@ -8,6 +8,12 @@
                                       one doesn't pass for them
   holds.py PREFIX SOURCE --native     build rattle-native from this checkout and check its files, with
                                       the stubs behind the code and before the image, and refusals
+  holds.py FOLDER --built OTHER IMAGE
+                                      FOLDER is kept/app that rattle/tests/kept_objects/built.py wrote,
+                                      OTHER its kept/two. IMAGE is what `rattle-mac kept_objects/src/app.rt
+                                      --prove --quick --keep-image IMAGE -o FILE` kept, with a kit of the
+                                      same commit. The folder's image has to be that one, its objects the
+                                      recorded ones, and the Mac file of the image has to hold it
 
 SOURCE is a .rt file or a .crates list, PREFIX an installed bootstrap compiler. The comparison is the
 one that Holds.antt states (`words_hold`, `stub_holds`, the bytes of the data); this script is a second
@@ -378,7 +384,94 @@ def controls(elf, data, segments, native=False):
             sys.exit(f"error: accepted {name}")
 
 
+def recorded(folder, objects, image):
+    """These are the objects, and the image, that the verdict wrote."""
+    record = dict(reversed(line.split()) for line in (folder / "record").read_text().splitlines())
+    names = {path.name for path in objects}
+    for name in sorted(set(record) - names - {"image.elf"}):
+        raise ValueError(f"the object {name} is missing")
+    for path in objects:
+        if path.name not in record:
+            raise ValueError(f"the object {path.name} is one too many")
+        if digest(path.read_bytes()) != record[path.name]:
+            raise ValueError(f"{path.name} is not the object that the verdict wrote")
+    if digest(image) != record["image.elf"]:
+        raise ValueError("the image is not the one that the verdict wrote")
+
+
+def of_the_kit(image, kept):
+    """The Mac kit's checked Quick build kept this image."""
+    if image != kept:
+        raise ValueError("the image is not the one of the Mac kit's build")
+
+
+def check_built(folder, other, kept, work):
+    """The objects in `folder` are the recorded ones, and the Mac file of their image holds it."""
+    kit = Path(os.environ.get("RATTLE_KIT", Path.home() / ".local/share/rattle/current")).resolve()
+    objects = sorted((folder / "objects").glob("*.object"))
+    elf, made = (folder / "image.elf").read_bytes(), work / "program"
+    try:
+        of_the_kit(elf, kept.read_bytes())
+    except ValueError as error:
+        sys.exit(f"error: {error}")
+    subprocess.run([kit / "bin/rattle-native", "--image", kept, "-o", made],
+                   check=True, stdin=subprocess.DEVNULL, capture_output=True)
+    data = made.read_bytes()
+    try:
+        recorded(folder, objects, elf)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
+    try:
+        of_the_kit((other / "image.elf").read_bytes(), elf)
+    except ValueError as error:
+        print(f"refused: the other sample's image ({error})")
+    else:
+        sys.exit("error: the other sample's image passed for the kit's")
+    for path in objects:
+        print(f"object {digest(path.read_bytes())}  {path.name}")
+    print(f"image  {digest(elf)}")
+    print(f"file   {digest(data)}")
+    words, calls, segments = check(elf, data, native=True)
+    print(f"holds: {words} words of code, {calls} system calls through stubs, the data and the entry")
+    controls(elf, data, segments, native=True)
+
+    def altered(name, content):
+        place = work / name.replace(" ", "-")
+        place.mkdir()
+        path = place / objects[0].name
+        path.write_bytes(content)
+        return path
+
+    first = objects[0].read_bytes()
+    theirs = (other / "objects" / objects[0].name).read_bytes()
+    if theirs == first:
+        sys.exit("error: the other folder has the same program object")
+    changed = altered("a changed byte", patched(first, len(first) // 2, first[len(first) // 2] ^ 1, 1))
+    table = altered("an altered table", theirs)
+    extra = work / "9999.object"
+    extra.write_bytes(objects[-1].read_bytes())
+    for name, files, expected in (
+            ("an object with a changed byte", [changed, *objects[1:]], "is not the object"),
+            ("an object with an altered table", [table, *objects[1:]], "is not the object"),
+            ("a missing object", objects[:-1], "is missing"),
+            ("one object too many", [*objects, extra], "is one too many")):
+        try:
+            recorded(folder, files, elf)
+        except ValueError as error:
+            if expected not in str(error):
+                sys.exit(f"error: {name} was refused for another reason: {error}")
+            print(f"refused: {name} ({error})")
+        else:
+            sys.exit(f"error: accepted {name}")
+
+
 def main():
+    if sys.argv[2:3] == ["--built"] and len(sys.argv) == 5 and platform.system() == "Darwin":
+        folder = Path(sys.argv[1]).resolve()
+        other, kept = Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
+        with tempfile.TemporaryDirectory() as work:
+            check_built(folder, other, kept, Path(work).resolve())
+        return
     if len(sys.argv) < 3 or platform.system() != "Darwin":
         sys.exit(__doc__)
     prefix, source = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
