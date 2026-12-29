@@ -46,7 +46,8 @@ def watch():
             below.setdefault(int(parent), []).append((int(pid), path.strip()))
         while parents:
             for pid, path in below.get(parents.pop(), []):
-                if path != "/bin/ps":
+                # An exiting process shows only "(name)", with no path to judge.
+                if path != "/bin/ps" and not path.startswith("("):
                     SEEN.add(path)
                 parents.add(pid)
         time.sleep(0.5)
