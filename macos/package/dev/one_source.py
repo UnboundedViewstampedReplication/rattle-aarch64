@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 COMPILERS = ("rattle-host", "rattle-bootstrap")
-DRIVER = ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "Lib.antt")
+DRIVER = ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "install_proofs.py", "Lib.antt")
 
 
 def writer(compiler):

@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import time
+import zlib
 
 from proof_inputs import tracked
 
@@ -111,6 +112,26 @@ def raised(error):
     raise error
 
 
+def unpack(source, target):
+    """Copy a record's file. A name ending .z holds the zlib stream of the file without it.
+
+    A kit stores its records so. Every digest is of the file as the compiler reads it."""
+    source, target = Path(source), Path(target)
+    if source.suffix != ".z":
+        shutil.copyfile(source, target)
+        return
+    stream = zlib.decompressobj()
+    with source.open("rb") as read, target.with_suffix("").open("xb") as write:
+        try:
+            while chunk := read.read(1 << 20):
+                write.write(stream.decompress(chunk))
+            write.write(stream.flush())
+        except zlib.error as error:
+            raise ValueError(f"damaged compressed file: {source}: {error}") from None
+    if not stream.eof or stream.unused_data:
+        raise ValueError(f"damaged compressed file: {source}")
+
+
 class Cache:
     def __init__(self, root, compiler, share, work, run=None):
         self.root, self.work = root, work
@@ -172,7 +193,7 @@ class Cache:
         # The copy is what gets hashed, and what the compiler then reads.
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             copy = Path(tmp) / "tree"
-            shutil.copytree(kept, copy, symlinks=True)
+            shutil.copytree(kept, copy, symlinks=True, copy_function=unpack)
             if tree(copy) != record.get("outputs"):
                 raise ValueError("inputs or artifacts changed")
             copy.rename(folder)
@@ -205,8 +226,9 @@ class Cache:
     def restore(self, entry, name, recipe):
         paths = [entry / f"{name}.{ext}" for ext in SUFFIXES]
         manifest = entry / "record.json"
-        if set(entry.iterdir()) != {*paths, manifest} or any(
-                not stat.S_ISREG(p.lstat().st_mode) for p in [*paths, manifest]):
+        stored = [p if os.path.lexists(p) else p.with_name(p.name + ".z") for p in paths]
+        if set(entry.iterdir()) != {*stored, manifest} or any(
+                not stat.S_ISREG(p.lstat().st_mode) for p in [*stored, manifest]):
             raise ValueError("damaged record layout")
         if manifest.stat().st_size > 8192:
             raise ValueError("invalid proof manifest")
@@ -218,8 +240,8 @@ class Cache:
         # part of a crate's cached outputs in the active compiler directory.
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             copy = Path(tmp)
-            for path in paths:
-                shutil.copyfile(path, copy / path.name)
+            for path in stored:
+                unpack(path, copy / path.name)
             if self.record(copy, name, recipe) != record:
                 raise ValueError("inputs or artifacts changed")
             for path in paths:

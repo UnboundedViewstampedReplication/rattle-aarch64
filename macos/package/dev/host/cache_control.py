@@ -126,6 +126,9 @@ def check(prefix):
 
 def moved(project, prefix):
     """The kit in another place, carrying the records so far, for a user who has none."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import install_proofs
+
     kit = project.work / "moved"
     (kit / "bin").mkdir(parents=True)
     (kit / "share").mkdir()
@@ -141,17 +144,43 @@ def moved(project, prefix):
         folder.mkdir(mode=0o700)
     project.expect("moved kit, its own records", ())
     project.logic_was("moved kit", "hit")
+    def fresh(label):
+        project.cache = project.work / label
+        for folder in (project.cache, project.cache / "v1"):
+            folder.mkdir(mode=0o700)
+
     proof, = shipped.glob("v1/*/sibling.theorem")
     data = bytearray(proof.read_bytes())
     data[len(data) // 2] ^= 1
     proof.write_bytes(data)
     # The run above kept nothing of its own for a crate that it reused.
     project.expect("corrupt record in the kit", ("sibling",), ("sibling",))
+    data[len(data) // 2] ^= 1
+    proof.write_bytes(data)
 
-    def fresh(label):
-        project.cache = project.work / label
-        for folder in (project.cache, project.cache / "v1"):
-            folder.mkdir(mode=0o700)
+    # The same records as the installer keeps them.
+    stored = project.work / "stored"
+    for path in sorted((shipped / "v1").rglob("*")):
+        target = stored / path.relative_to(shipped / "v1")
+        if path.is_file() and path.name != ".lock":
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with path.open("rb") as read:
+                install_proofs.store(read, target)
+    (shipped / "v1").rename(project.work / "unpacked")
+    stored.rename(shipped / "v1")
+    packed, = shipped.glob("v1/*/sibling.theorem.z")
+    for label, rebuilt, refused in (("compressed records in the kit", (), ()),
+                                    ("one byte changed in a compressed file", ("sibling",), ("sibling",)),
+                                    ("a compressed file cut short", ("sibling",), ("sibling",))):
+        data = packed.read_bytes()
+        if label.startswith("one byte"):
+            packed.write_bytes(data[:40] + bytes([data[40] ^ 1]) + data[41:])
+        elif label.startswith("a compressed file"):
+            packed.write_bytes(data[:len(data) // 2])
+        fresh(label.replace(" ", "-"))
+        project.expect(label, rebuilt, refused)
+        project.logic_was(label, "hit")
+        packed.write_bytes(data)
 
     library = sorted((kit / "share/rattle/logic").rglob("*.antt"))[0]
     text = library.read_bytes()

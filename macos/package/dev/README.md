@@ -67,11 +67,31 @@ executable is outside the MIR theorem.
 ## Proof records
 
 `python3 proofs.py PREFIX rattle-proofs-V.tar.xz`, on an installed kit, checks the libraries once
-and packs the records, which `--prove` then reads from `share/rattle/proofs` instead of proving the
-libraries again. It writes the archive only after a copy of the kit at another place has taken every
-library record. The records stay in `rattle-proofs-V.tar.xz.records` if a later step fails, and the
-same command goes on from them. The formula does not install this archive yet. The records are reused only by the
-very compiler, checker, driver and libraries that made them, so make them last.
+and packs the records, a second file of the release. It writes the archive only after a copy of the
+kit at another place has installed it and taken every library record from it. The line in
+`rattle-proofs-V.tar.xz.sha256` goes into the kit as `share/rattle/proofs.sha256`. The records stay
+in `rattle-proofs-V.tar.xz.records` if a later step fails, and the same command goes on from them.
+The records are reused only by the very compiler, checker, driver and libraries that made them, so
+make them last.
+
+`rattle-mac --install-proofs rattle-proofs-V.tar.xz` installs them. It fetches nothing. It refuses a
+file that the kit's list doesn't name, records of another compiler or kit, an incomplete set and a
+set older than the installed one, and then changes nothing. Each file of a record is kept as a zlib
+stream, named `.z`: nothing is left out, a build inflates what it takes, and the digests are those
+of the inflated files. The formula does not install the records yet.
+
+Measured on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, busy with other work, all seven
+libraries:
+
+| What | Figure |
+|---|---|
+| Making the records | 30 minutes (1,826 s) wall, 3,976 s CPU, load 7 to 25 |
+| Memory while making them | 6.3 GB in the largest process, and in all of them together |
+| The records as the compiler reads them | 2,989,838,559 bytes |
+| Download (`.tar.xz`, the records as they are) | 321,724,336 bytes |
+| Installed, compressed | 509,607,239 bytes |
+| `--install-proofs` | 53 s, load 31 |
+| First checked build of hello from the installed records, empty user cache | 40 s, load 24 |
 
 ## Build the base archive
 

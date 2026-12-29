@@ -9,11 +9,13 @@ can fail the proof. It uses std and so every library crate, or those that --libr
 built without --prove first, which finds a kit that cannot build it in seconds. The records are
 filled into FOLDER, by default OUTPUT.tar.xz.records, which stays if a later step fails, and the
 same command then goes on from it. A FOLDER that --records names is never removed. The archive
-holds share/rattle/proofs, to unpack over an install prefix. It is written only after a copy of
-PREFIX that carries it, with no records of the user's own, has proved no library crate and not run
-the logic step.
+holds the records as they are, for `rattle-mac --install-proofs`. It is written only after a copy of
+PREFIX that has installed it, with no records of the user's own, has proved no library crate and not
+run the logic step. OUTPUT.tar.xz.sha256 is the line for the kit's share/rattle/proofs.sha256, without
+which the kit installs nothing.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +26,10 @@ import sys
 import tarfile
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
+from install_proofs import MANIFEST, PLACE, sha256  # noqa: E402
+from proof_cache import environment  # noqa: E402
 
 PROGRAM = "fn main() {}\n"
 
@@ -52,6 +58,14 @@ def owned_by_nobody(entry):
     return entry
 
 
+def manifest(prefix, records):
+    """What the installer checks: the kit that made the records, when, and the size of each file."""
+    files = {path.relative_to(records).as_posix(): path.stat().st_size
+             for path in records.rglob("*") if path.is_file() and path.parent != records}
+    context = environment(prefix / "bin/rattle-host", prefix / "share/rattle")
+    return {"context": context, "made": int(time.time()), "files": files}
+
+
 def pack(prefix, output, libraries=(), records=None):
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file: {output}")
@@ -74,20 +88,28 @@ def pack(prefix, output, libraries=(), records=None):
             check(prefix, source, records, work, "first")
             proved = records / "v1"
             archive = work / "proofs.tar.xz"
+            (work / MANIFEST).write_text(json.dumps(manifest(prefix, proved), sort_keys=True))
             with tarfile.open(archive, "x:xz", preset=2) as tar:
+                tar.add(work / MANIFEST, PLACE + MANIFEST, filter=owned_by_nobody)
                 for path in sorted(proved.iterdir()):
                     if path.is_dir():
-                        tar.add(path, f"share/rattle/proofs/v1/{path.name}", filter=owned_by_nobody)
+                        tar.add(path, PLACE + path.name, filter=owned_by_nobody)
+            digest = sha256(archive)
             moved = work / "moved"
             subprocess.run(["/bin/cp", "-cR", prefix, moved], check=True)
-            with tarfile.open(archive) as tar:
-                tar.extractall(moved, filter="data")
+            (moved / "share/rattle").mkdir(parents=True, exist_ok=True)
+            (moved / "share/rattle/proofs.sha256").write_text(f"{digest}  {output.name}\n")
+            # The second check reads the records as the installer leaves them.
+            subprocess.run([moved / "bin/rattle-mac", "--install-proofs", archive], check=True,
+                           stdin=subprocess.DEVNULL)
+            installed = size(moved / "share/rattle/proofs")
             lines = check(moved, source, work / "empty", work, "second")
             counts = [m for line in lines if (m := re.match(r"Proof cache reused (\d+) of (\d+) crates", line))]
             if (len(counts) != 1 or counts[0][1] != counts[0][2] or counts[0][1] == "0"
                     or not any(line.startswith("Proof cache hit logic ") for line in lines)):
                 raise ValueError("a moved kit did not take every library record; no archive written")
             os.link(archive, output)
+            output.with_name(output.name + ".sha256").write_text(f"{digest}  {output.name}\n")
         except BaseException:
             if records.is_dir():
                 print(f"the records stay in {records}; the same command goes on from them", file=sys.stderr)
@@ -96,7 +118,7 @@ def pack(prefix, output, libraries=(), records=None):
         if not named:
             shutil.rmtree(records)
         cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
-        print(f"{output.name}: {output.stat().st_size} bytes, {unpacked} unpacked; "
+        print(f"{output.name}: {output.stat().st_size} bytes, {installed} installed, {unpacked} of records; "
               f"{counts[0][1]} crates and the logic libraries; "
               f"{time.monotonic() - start:.0f} s, {cpu.ru_utime + cpu.ru_stime:.0f} s CPU")
 
