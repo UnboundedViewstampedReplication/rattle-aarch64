@@ -10,5 +10,6 @@ Rattle is a Rust-like language whose contracts and proofs are written in AnTT, a
 |---|---|
 | Rattle code, contracts or proofs (`.rt` files, `specs/`, `proofs/`) | [skills/rattle/SKILL.md](skills/rattle/SKILL.md), then the one below |
 | AnTT definitions or proofs (`.antt` files) | [skills/antt/SKILL.md](skills/antt/SKILL.md) |
+| Anything on the ARM64 port: its commands, failures, a new system call | [skills/port/SKILL.md](skills/port/SKILL.md) |
 
 The compiler has to be [built from source](rattle/README.md#building-from-source) first, which takes hours. Check for `rattle/build/rattle` before you start that.
