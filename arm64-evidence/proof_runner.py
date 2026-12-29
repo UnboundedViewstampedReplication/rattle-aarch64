@@ -148,6 +148,20 @@ def source_state(revision):
     return "clean" if changed == 0 and new.returncode == 0 and not new.stdout.strip() else "differs"
 
 
+def well(record):
+    """Whether the last try ended without a failure, every test passed and every library was built. A library
+    has no result line of its own. In a fresh run its own step has to be there."""
+    if record["attempts"][-1]["exit"] != 0:
+        return False
+    built = {step["target"] for step in record["steps"]}
+    for target in record["targets"]:
+        result = record["results"].get(target, {}).get("result")
+        library = result is None and not target.endswith("_test")
+        if not (target in built or not record["fresh"] if library else result == "PASSED"):
+            return False
+    return True
+
+
 def run(args, bazel="bazel"):
     targets = list(args.targets)
     if args.plan:
@@ -195,10 +209,9 @@ def run(args, bazel="bazel"):
         step["seconds"] = seconds.get(key)
     after = source_state(args.revision)
     record.update(source="clean" if before == after == "clean" else "differs", steps=list(steps.values()),
-                  results=results, passed=record["attempts"][-1]["exit"] == 0
-                  and all(results.get(t, {}).get("result") == "PASSED" for t in targets),
-                  seconds=round(sum(a["seconds"] for a in record["attempts"]), 1),
+                  results=results, seconds=round(sum(a["seconds"] for a in record["attempts"]), 1),
                   peak_megabytes=max(a["peak_megabytes"] for a in record["attempts"]))
+    record["passed"] = well(record)
     (out / "record.json").write_text(json.dumps(record, indent=1) + "\n")
     for n, a in enumerate(record["attempts"], 1):
         print(f"attempt {n}: exit {a['exit']}, {a['seconds']} s, peak {a['peak_megabytes']} MB, "
@@ -321,7 +334,9 @@ def verdict(revision, planned, records, origins):
 
 
 def read(paths):
-    return [json.loads(path.read_text()) for path in paths]
+    """The records, each judged again from what Bazel did in it."""
+    records = [json.loads(path.read_text()) for path in paths]
+    return [dict(it, passed=well(it)) if "attempts" in it else it for it in records]
 
 
 def timing(path):

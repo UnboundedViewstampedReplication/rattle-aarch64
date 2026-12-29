@@ -5,7 +5,7 @@ import unittest
 
 import proof_runner as runner
 
-A, B, C = "//a:a_test", "//b:b_test", "//c:c_test"
+A, B, C, LIBRARY = "//a:a_test", "//b:b_test", "//c:c_test", "//l:lib"
 
 
 def record(run="r1", revision="c1", targets=(A, B), how="ran", source="clean", cached=False, fresh=True):
@@ -33,8 +33,8 @@ class Verdict(unittest.TestCase):
         self.assertEqual(judge(record(targets=(A,)))["refused"], [f"missing job: {B} has no result"])
 
     def test_library_without_a_result_line(self):
-        built = dict(record(targets=(A,)), targets=[A, "//l:lib"])
-        planned = dict(jobs=[dict(targets=[A, "//l:lib"])])
+        built = dict(record(targets=(A,)), targets=[A, LIBRARY])
+        planned = dict(jobs=[dict(targets=[A, LIBRARY])])
         self.assertEqual(runner.verdict("c1", planned, [built], [])["refused"], [])
 
     def test_stale_source(self):
@@ -48,6 +48,25 @@ class Verdict(unittest.TestCase):
                          [("r1", "c0"), ("unknown", "unknown")])
         for other in (record(how="kept"), record(cached=True), record(fresh=False)):
             self.assertIn("not a full fresh pass", judge(other)["verdict"])
+
+
+class Well(unittest.TestCase):
+    """A run of one test and one library, as `run` records it."""
+    def check(self, wanted, exit=0, result="PASSED", steps=(LIBRARY,), fresh=True, targets=(A, LIBRARY)):
+        ended = dict(attempts=[dict(exit=exit)], targets=list(targets), fresh=fresh,
+                     results={A: dict(result=result, cached=False)},
+                     steps=[dict(step="library", target=t, how="ran") for t in steps])
+        self.assertIs(runner.well(ended), wanted)
+
+    def test_library(self):
+        self.check(True)
+        self.check(False, exit=1)
+        self.check(False, steps=())
+        self.check(True, steps=(), fresh=False)
+
+    def test_test(self):
+        self.check(False, result="FAILED")
+        self.check(False, targets=(A, B, LIBRARY))
 
 
 class Failures(unittest.TestCase):
