@@ -110,7 +110,7 @@ that they are the whole signature, with the values that `link.h` writes.
 **Checked** on a Mac (Apple Silicon) with the elaborator of the installed kit 0.3.2, by
 [check-kit.sh](check-kit.sh) through [check_antt.py](check_antt.py): the five files as published,
 on the three libraries that `MachO.antt` imports, and every false claim of that script refused. The full run,
-[check.sh](check.sh) with `antt` itself, is **not yet run**.
+[check.sh](check.sh) with `antt` itself, checks the five files too ([record](../records/macho.txt)).
 
 ```sh
 bash arm64-evidence/wc/macho/check-kit.sh PREFIX
@@ -181,7 +181,8 @@ and takes under a minute.
 bash ../arm64-evidence/wc/macho/check.sh
 ```
 
-The [record](../records/macho.txt) has 199 declarations, with no holes and
+The [record](../records/macho.txt) has 284 declarations (199 for the writer and loader, 85 for the files of
+`rattle-native`), with no holes and
 none rejected, and the ten controls. The [file record](../records/linked.txt)
 has the hashes of the two real files. From the repository root:
 

@@ -51,7 +51,8 @@ def mach_o():
     from broken import CONTROLS
     from image import RATTLE_EMIT, STATUS, changes, linked, listed
 
-    count = receipt('macho.txt', 'MachO MachORead MachOFetch SmallImage Answer AnswerChanges RattleHeader')
+    count = receipt('macho.txt', 'MachO MachORead MachOFetch SmallImage Answer AnswerChanges RattleHeader '
+                    'NativeHello NativeLayout NativeCheck NativeWriter NativeSupported')
     log = (ROOT / 'records/macho.txt').read_text().splitlines()
     for name, _, _, refused, *_ in CONTROLS:
         line, = [line for line in log if line.startswith(f'PASS {name}: ')]
