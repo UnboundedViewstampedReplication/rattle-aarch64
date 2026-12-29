@@ -301,3 +301,21 @@ The controls offer the baseline file
 as the O3 one, and build a program that O3 compiles only at its second try: with `--no-fallback` it is
 refused and leaves no file. `--no-fallback` refuses a second try; a single function that a pass leaves
 as it was is only named, by `--notes`. Nothing is proved.
+
+## A dynamic program under musl
+
+```
+python3 -B linux-arm64/musl/check.py --rattle PATH
+```
+
+On ARM64 Alpine with gcc, musl-dev, binutils and python3, which is what the job `musl` of the GitHub
+workflow sets up (`jobs=musl`; it isn't part of `all`). The program and the C library of
+[dynamic-glibc](dynamic-glibc) are built with musl's gcc at baseline and at strict O3. Each file has to
+name `/lib/ld-musl-aarch64.so.1` and musl's C library, and print and leave as it does under glibc. The
+controls give the library one counter for all threads, and tell the program to use glibc's loader: both
+are refused.
+
+The image is pinned by digest (alpine 3.25.1, linux/arm64). The packages come from Alpine's mirror and
+are not pinned; the job's log lists them with their versions. The compiler is the pinned build, itself a
+static musl program. No proof is checked, and nothing is linked against musl statically here.
+

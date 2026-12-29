@@ -78,7 +78,9 @@ class Kit:
         version = here / "VERSION"
         compiler = version.read_text().strip() if version.is_file() else str(self.rattle.name)
         cc = self.inside(self.cc, "--version").splitlines()[0]
-        kernel, pages, libc = self.inside("sh", "-c", "uname -r; getconf PAGESIZE; getconf GNU_LIBC_VERSION").splitlines()
+        # getconf knows no version of a libc that isn't glibc.
+        kernel, pages, libc = self.inside(
+            "sh", "-c", "uname -r; getconf PAGESIZE; getconf GNU_LIBC_VERSION 2>/dev/null || echo not glibc").splitlines()
         print(f"kernel {kernel}, {pages}-byte pages, {libc}, {cc}")
         if self.container:
             print(f"cross-built on macOS {platform.mac_ver()[0]} by {compiler}, run in a Linux container")

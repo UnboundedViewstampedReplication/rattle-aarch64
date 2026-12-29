@@ -52,22 +52,33 @@ def library(kit, out, source):
     return [f"-L{out}", "-lhost", "-pthread", f"-Wl,-rpath,{out}", "-pie"]
 
 
-def shape(kit, program):
-    """A position-independent executable that glibc's loader starts, with no writable code."""
+# The program's loader and C library, as readelf names them.
+GLIBC = ("program interpreter: /lib/ld-linux-aarch64.so.1]", "[libc.so.6]")
+
+
+def misshaped(kit, program, libc):
+    """Why the file isn't a position-independent executable for that loader with no writable code, or None."""
     text = kit.inside("readelf", "-hlWd", program)
-    for part in ("DYN (Position-Independent", "ld-linux-aarch64.so.1", "[libhost.so]", "[libc.so.6]"):
+    for part in ("DYN (Position-Independent", "[libhost.so]", *libc):
         if part not in text:
-            fail(f"{program.name}: readelf shows no `{part}`")
+            return f"readelf shows no `{part}`"
     if any(line.split()[:1] == ["LOAD"] and "W" in line and " E " in line for line in text.splitlines()):
-        fail(f"{program.name}: a segment is writable and executable")
+        return "a segment is writable and executable"
+    return None
 
 
-def main():
-    kit = Kit(__doc__, cross=True)
+def shape(kit, program, libc=GLIBC):
+    wrong = misshaped(kit, program, libc)
+    if wrong:
+        fail(f"{program.name}: {wrong}")
+
+
+def check(kit, libc):
+    """Both levels and the control; return the flags that link the library."""
     link = library(kit, kit.work / "lib", HERE / "host.c")
     for level in ("baseline", "O3"):
         program = kit.build(HERE / "hosted.rt", level, "hosted", link)
-        shape(kit, program)
+        shape(kit, program, libc)
         wrong = behaves(kit, program)
         if wrong:
             fail(f"{level}: {wrong}")
@@ -85,6 +96,11 @@ def main():
     if not wrong or "thread 0" not in wrong:
         fail(f"the control was not refused for its reason: {wrong}")
     print("control refused:", wrong)
+    return link
+
+
+def main():
+    check(Kit(__doc__, cross=True), GLIBC)
     print("PASS")
 
 
