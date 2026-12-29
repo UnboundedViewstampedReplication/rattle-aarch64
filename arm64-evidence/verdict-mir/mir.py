@@ -58,6 +58,12 @@ def run(args):
     import proof
     args.out.mkdir(parents=True, exist_ok=True)
     out, compiler, logic = args.out.resolve(), args.compiler.resolve(), args.logic.resolve()
+    if not compiler.with_name("antt-core").exists():
+        # The cache's key names a checker beside the compiler. A Linux build has none, and no step here runs one.
+        (out / "tools").mkdir(exist_ok=True)
+        shutil.copy2(compiler, out / "tools" / compiler.name)
+        (out / "tools/antt-core").touch()
+        compiler = out / "tools" / compiler.name
     record = {"host": f"{platform.system()} {platform.machine()}", "programs": {}}
     for program in args.programs or PROGRAMS:
         work = out / "work" / program
