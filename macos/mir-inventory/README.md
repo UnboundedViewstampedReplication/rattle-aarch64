@@ -26,9 +26,12 @@ targets differ.
 `check.py` runs the refusals on copies of an inventory: a changed byte, a missing file, another
 commit's inventory, a changed function, which has to be named, and a changed source.
 
-On macOS 27.3 (M2 Max), with the compiler of commit 7114c5508 and the logic hashes that the
-installed package ships: 214 crates, 52 MB of MIR. An earlier run with an empty stand-in for those
-hashes gave the same bytes for both targets from two different folders, which wasn't repeated.
+On macOS 27.3 (M2 Max), with the compiler of commit 7114c5508 and the generated files that a Linux
+build of that commit writes: 214 crates, 52 MB of MIR, all of them byte for byte what that Linux
+compiler writes. The installed Mac package ships the hashes of five more libraries than a Linux build
+generates, so with its hashes two crates, `compiler_source` and `logic_hashes`, are from other
+sources. An earlier run with an empty stand-in for the hashes gave the same bytes for both targets from
+two different folders, which wasn't repeated.
 [pinned.json](pinned.json) is the manifest of that
 inventory, and `against` compares another host's inventory with it where the Mac's MIR files aren't
 at hand. A MIR file's first line names its compiler's sources, so `against` also says whether each
