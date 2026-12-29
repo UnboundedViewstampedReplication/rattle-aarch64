@@ -4,7 +4,7 @@
 
   mir.py run SOURCE COMPILER LOGIC OUT [PROGRAM...]   prove each program and keep the verdict's MIR
   mir.py logic SOURCE OUT                             lay out SOURCE's logic libraries (on Linux)
-  mir.py compare NAME=OUT...                   compare the records of several hosts
+  mir.py compare NAME=OUT...                   compare the records of several hosts; fails unless all are equal
 
 SOURCE is the checkout that COMPILER was built from, which gives the programs, the library and the logic. The
 steps are those of macos/package/dev/host/proof.py of this checkout. The sources are laid out alike in every work folder and
@@ -112,9 +112,15 @@ def compare(args):
     hosts = dict(word.split("=", 1) for word in args.hosts)
     records = {name: json.loads((Path(out) / "record.json").read_text())["programs"] for name, out in hosts.items()}
     print("program", *records, sep="\t")
+    apart = []
     for program in PROGRAMS:
         rows = [record.get(program, {"failed": "not run"}) for record in records.values()]
         print(program, *(f"{it['bytes']} {it['sha256'][:16]}" if "sha256" in it else "failed" for it in rows), sep="\t")
+        if not all("sha256" in it for it in rows) or len({it["sha256"] for it in rows}) != 1:
+            apart.append(program)
+    if apart:
+        sys.exit(f"not the same on every host: {', '.join(apart)}")
+    print(f"the same bytes on {len(records)} hosts for {len(PROGRAMS)} programs")
 
 
 def main():
