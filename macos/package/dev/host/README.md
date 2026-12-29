@@ -113,6 +113,9 @@ options, the records of its dependencies and every file that the compiler
 read for it are unchanged, and no second module file has appeared. Its
 stored outputs have to match their SHA-256. The program's own theorem and
 the verdict run every time, and only a successful verdict stores records.
+The output of the logic step, which checks the logic libraries, is kept in the
+same place and under the same conditions, one record for all programs. A
+change to it, to a logic library or to the compiler makes the step run again.
 
 Each record names the run that proved it, `RATTLE_PROOF_RUN` if it is set.
 A later run that reuses it keeps that name, and prints at its end how many

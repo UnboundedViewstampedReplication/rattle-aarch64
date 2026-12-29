@@ -188,7 +188,10 @@ def verify(compiler, share, crates, work, *, fixture=False, projects=None, cache
         name = line.split()[0]
         options.extend(["--logic", f"{name}={logic / name}"])
     main = crates[-1][0]
-    step("logic", main, "checked", *options)
+    if cache is None:
+        step("logic", main, "checked", *options)
+    else:
+        cache.logic(command("logic", main, "checked", *options), work / "checked", run)
     options.extend(["--checked-logic", "checked"])
     trees = {}
     linked = []

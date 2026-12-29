@@ -86,6 +86,24 @@ def note(event, name, detail=""):
     print(f"Proof cache {event} {name} {detail}".rstrip(), file=sys.stderr, flush=True)
 
 
+def tree(folder):
+    """The digest of each file below `folder`, which may hold nothing but files and folders."""
+    files = {}
+    for root, folders, names in os.walk(folder, onerror=raised):
+        for name in (*folders, *names):
+            path = Path(root) / name
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                files[path.relative_to(folder).as_posix()] = digest(path)
+            elif not stat.S_ISDIR(mode):
+                raise ValueError(f"not a regular input: {path}")
+    return files
+
+
+def raised(error):
+    raise error
+
+
 class Cache:
     def __init__(self, root, compiler, share, work, run=None):
         self.root, self.work = root, work
@@ -96,6 +114,62 @@ class Cache:
         self.pins = (share / "logic/hashes").read_bytes()
         self.keys = {}
         self.pending = []
+        self.checked = None  # the logic step's folder and record, to be kept
+
+    def logic(self, command, folder, run):
+        """The output of the logic step: kept and reused whole, by every program.
+
+        The step reads the logic libraries alone, which are part of the context with the compiler,
+        antt-core and these scripts. The crate that the job names changes nothing for it."""
+        words = list(map(str, command))
+        for option in ("--crate-name", "--library-crates"):
+            words[words.index(option) + 1] = ""
+        recipe = identity(["logic", self.context, words])
+        entry = self.root / identity(["logic"])
+        if os.path.lexists(entry):
+            try:
+                origin = self.restore_logic(entry, folder, recipe)
+            except (OSError, ValueError, RecursionError) as error:
+                note("rejected", "logic", str(error))
+            else:
+                note("hit", "logic", f"checked by {origin}")
+                return
+        note("miss", "logic")
+        run([command])
+        self.checked = (entry, folder, {"recipe": recipe, "outputs": tree(folder)})
+
+    def restore_logic(self, entry, folder, recipe):
+        private(entry)
+        manifest, kept = entry / "record.json", entry / "tree"
+        if set(entry.iterdir()) != {manifest, kept} or not stat.S_ISREG(manifest.lstat().st_mode):
+            raise ValueError("damaged record layout")
+        if manifest.stat().st_size > 1 << 22:
+            raise ValueError("invalid proof manifest")
+        record = json.loads(manifest.read_bytes())
+        origin = record.pop("run", "unknown") if isinstance(record, dict) else None
+        if not isinstance(record, dict) or record.get("recipe") != recipe:
+            raise ValueError("compiler, libraries or options changed")
+        # The copy is what gets hashed, and what the compiler then reads.
+        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+            copy = Path(tmp) / "tree"
+            shutil.copytree(kept, copy, symlinks=True)
+            if tree(copy) != record.get("outputs"):
+                raise ValueError("inputs or artifacts changed")
+            copy.rename(folder)
+        return origin
+
+    def install(self, entry, write):
+        """Puts the folder that `write` fills in the place of `entry`, whole or not at all."""
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            staged = Path(tmp) / "new"
+            staged.mkdir(mode=0o700)
+            write(staged)
+            with (self.root / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if os.path.lexists(entry):
+                    private(entry)
+                    entry.rename(Path(tmp) / "old")
+                staged.rename(entry)
 
     def recipe(self, name, deps, commands, policy):
         parents = [(dep, self.keys[dep]) for dep in deps]
@@ -170,20 +244,25 @@ class Cache:
 
     def publish(self):
         # Install only complete records from a successful program verdict.
-        for entry, name, record in self.pending:
+        if self.checked is not None:
+            entry, folder, record = self.checked
+
+            def write(staged):
+                shutil.copytree(folder, staged / "tree", symlinks=True)
+                (staged / "record.json").write_text(json.dumps({**record, "run": self.run}, sort_keys=True))
+
             try:
-                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                    staged = Path(tmp) / "new"
-                    staged.mkdir(mode=0o700)
-                    for ext in SUFFIXES:
-                        file = f"{name}.{ext}"
-                        shutil.copyfile(self.work / file, staged / file)
-                    (staged / "record.json").write_text(json.dumps({**record, "run": self.run}, sort_keys=True))
-                    with (self.root / ".lock").open("a") as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX)
-                        if os.path.lexists(entry):
-                            private(entry)
-                            entry.rename(Path(tmp) / "old")
-                        staged.rename(entry)
+                self.install(entry, write)
+            except (OSError, ValueError) as error:
+                note("skipped", "logic", str(error))
+        for entry, name, record in self.pending:
+            def write(staged):
+                for ext in SUFFIXES:
+                    file = f"{name}.{ext}"
+                    shutil.copyfile(self.work / file, staged / file)
+                (staged / "record.json").write_text(json.dumps({**record, "run": self.run}, sort_keys=True))
+
+            try:
+                self.install(entry, write)
             except (OSError, ValueError) as error:
                 note("skipped", name, str(error))
