@@ -31,7 +31,7 @@ SAID = {"hello": "hello from a static program\n",
         "threads": "squares [0, 1, 4, 9, 16, 25, 36, 49]\ntotal 8000\n"}
 DYNAMIC = ("baseline", "O3")
 SKIPPED = {
-    "musl": "no musl target has been tried",
+    "musl": "not one of this release's targets (a cross-built dynamic program does run under musl: linux-arm64/musl)",
     "shared-libraries": "two libraries and their search paths are checked on ARM64 Linux only, "
                         "in linux-arm64/shared-libraries",
     "c-archive-and-library": "libraries for C are made and checked on ARM64 Linux only",
@@ -286,7 +286,9 @@ def run(folder, digest):
                 print(f"control refused, {label}: {reason}")
             else:
                 sys.exit(f"FAIL: control, {label}: accepted")
-    print(f"PASS: {ran} targets ran, {skipped} skipped. Only proved-static has a proof, and it is of the MIR.")
+    proof = ("Only proved-static has a proof, and it is of the MIR."
+             if "files" in receipt["targets"]["proved-static"] else "None of them has a proof.")
+    print(f"PASS: {ran} targets ran, {skipped} skipped. {proof}")
 
 
 def local(kit, container, work, remote):
