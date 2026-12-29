@@ -102,6 +102,45 @@ process can reach, and DR03 ends at the first instruction.
 [DR06](contract/README.md) joins the postcondition in a source file to such a
 file, and uses `always_exact` for the entry.
 
+## Twelve images, checked by both kernels
+
+The ten images of [cases](cases/README.md) and the two of
+[larger](larger/README.md) are independently built programs. For DR11,
+[kernels.py](kernels.py) takes one of them on ARM64 Linux, from nothing:
+
+1. it builds the image from its source and compares its digest with the one
+   in `cases.txt`,
+2. from an empty cache, AnTT checks the theorems about it, and then each
+   kernel of `antt-core`, the new one and the proved one, checks them again
+   and finds no axiom,
+3. it runs that very file 100 times, and each run ends with the status that
+   was proved.
+
+For one image it also shows that each kernel refuses the proof when one word
+of the image is changed, and that a file with one byte changed is not started.
+
+The [workflow](../../.github/workflows/linux-arm64.yml) does this with
+`jobs=images`, one job and one machine for each image, with `antt` and
+`antt-core` built from the same checkout. Run 52507905286 at commit 995bab18c passed
+for all twelve.
+
+| | |
+| --- | --- |
+| Hardware | GitHub's ARM64 runners, 4 cores and 15 GiB, Linux 7.0.0: Neoverse N2 for seven images, Neoverse V3 for five |
+| AnTT's check, seconds and peak memory | 119 to 215 s, 3.7 to 4.0 GiB |
+| The new kernel | 61 to 91 s, 2.5 to 2.6 GiB |
+| The proved kernel | 67 to 98 s, 2.8 to 2.9 GiB |
+
+Each time and each peak is the range over the twelve images.
+[ran-kernels](ran-kernels/) holds what each job printed, one file for each
+image, with its hardware and the SHA-256 of the two checkers it built.
+
+To do one image here:
+
+```sh
+ANTT=/path/to/antt ANTT_CORE=/path/to/antt-core python3 -B arm64-evidence/dr/kernels.py OUT literal --controls
+```
+
 ## What stays open
 
 - **Later states.** The rights and the fetches are proved for the pages as
