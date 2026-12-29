@@ -1,5 +1,7 @@
 # Same maximum, different path
 
+[C++ source](which-seven.cpp) · [Rattle and Rust test](TIES.md) · [Browser demo](https://parasxos.github.io/rattle-arm64/seven.html)
+
 When both arguments are 7, how do you tell which one a function returned?
 Checking the result alone cannot distinguish the two paths. This small
 Apple Silicon program returns a second value that records whether the
@@ -33,6 +35,35 @@ The [AnTT proof](../../arm64-evidence/wc/max/README.md) covers the original
 six words and the branch condition variants described there. The functions
 here have separate returns to report the path in X1. They are instrumented
 examples. That proof does not cover these modified functions.
+
+## Which seven does C++ keep?
+
+[Change either integer in your browser](https://parasxos.github.io/rattle-arm64/seven.html)
+or compile [which-seven.cpp](which-seven.cpp) in this directory.
+
+```sh
+out=$(mktemp -d)
+c++ -std=c++17 -O2 which-seven.cpp -o "$out/seven" && "$out/seven"
+c++ -std=c++17 -O2 -S which-seven.cpp -o "$out/seven.s"
+```
+
+With two integers `a = 7` and `b = 7`, [the two argument version of
+`std::max`](https://eel.is/c++draft/alg.min.max#10) returns a reference to
+`a`. The expression `a > b ? a : b` selects `b`. Set `a = 8` **after**
+binding both references and they read 8 and 7.
+
+On an M2 Max with Apple Clang 21.0.0 at `-O2`, both functions load the
+integers and compare them with `cmp w8, w9`. The addresses are still
+in `x0` and `x1`. Here is the instruction that returns one of them.
+
+| Function | Instruction | On a tie |
+| --- | --- | --- |
+| `via_max` | `csel x0, x1, x0, lt` | `x0`, the address of `a` |
+| `via_gt` | `csel x0, x0, x1, gt` | `x1`, the address of `b` |
+
+Both conditions are false on a tie. The registers have swapped places.
+For a language without references, [run the tagged comparison](TIES.md)
+to make the choice observable on seven pairs of unsigned integers.
 
 ## Try another compiler
 

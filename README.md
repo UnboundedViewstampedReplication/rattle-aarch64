@@ -29,7 +29,7 @@ sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
 rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
 
-Look for `Hello from ARM64`.
+Look for `Hello from ARM64`. [Download the Mac kit](https://github.com/parasxos/rattle-arm64/releases/tag/v0.3.2) or [run it in GitHub Actions](setup-rattle/README.md).
 
 | Platform | Start here | Try next |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 [Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html) · Move one ARM64 store from −256 to −264 bytes. Compare the instructions with [Christopher Owen’s compiler](https://github.com/parasxos/rattle-arm64/issues/33).
 
-[Which 7 wins?](community/maximum/README.md) · [GCC and Apple Clang both picked the second 7](https://github.com/parasxos/rattle-arm64/issues/82). What does [your compiler](community/maximum/README.md#try-another-compiler) do?
+[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · Change one integer after a tie in C++. [Try the seven pairs in your compiler](community/maximum/TIES.md).
 
 [Have an M4 Mac?](https://github.com/parasxos/rattle-arm64/issues/83) · Record 34 instruction runs to compare with our M2 Max. No Rattle build needed.
 

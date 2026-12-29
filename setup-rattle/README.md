@@ -4,16 +4,18 @@ Use a macOS 26 or newer Apple Silicon runner with Homebrew and the Xcode
 Command Line Tools. The action compiles the bundled `hello.rt`, runs it and
 checks for `Hello from ARM64`. No source checkout is needed for this example.
 
-Replace `<commit>` with the full commit SHA of the action.
+Save as `.github/workflows/hello.yml` and run it from the Actions tab.
 
 ```yaml
+name: Rattle hello
+on: [workflow_dispatch]
 jobs:
   hello:
     runs-on: macos-26
     permissions:
       contents: read
     steps:
-      - uses: parasxos/rattle-arm64/setup-rattle@<commit>
+      - uses: parasxos/rattle-arm64/setup-rattle@e5144c938fc7f12d4576f1a363422528e4d90d48
         id: rattle
       - name: Compile the example project
         env:

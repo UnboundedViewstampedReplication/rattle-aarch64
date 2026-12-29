@@ -79,6 +79,11 @@ uses JavaScript to encode a store at 40 aligned distances below X29.
 The two sample offsets come from the [Linux experiment](../../community/stack).
 The browser displays the encodings without executing ARM64 code.
 
+[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html)
+models reference binding in JavaScript. Compare the output with
+[the C++ source](../../community/maximum/which-seven.cpp). The preview
+image is a 1200 by 630 capture of the initial page.
+
 The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
 links to the standalone demonstrations. To add an entry, give it the
 canonical page URL as its permanent ID, include a short summary and
