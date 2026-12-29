@@ -42,6 +42,7 @@ class Bootstrap(unittest.TestCase):
             out.write_text(IMAGE if "--target" in args else "test linux file")
         else:
             out.write_text(args[1])
+        return subprocess.CompletedProcess(args, 0, stderr=b"")
 
     def produce(self):
         with patch.object(build, "run", self.step), patch.object(handoff, "check_hello"), \

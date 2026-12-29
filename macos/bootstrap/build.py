@@ -116,10 +116,12 @@ def compile_project(compiler, library, source, work, image, *, linux=False, cach
     else:
         schedule(units, compile_unit, jobs)
     def link_to(output, target):
-        command = (compiler, "link", *common, "--crate-name", units[-1][0], "--output", output,
-                   "--unproved", *target, *(p.with_suffix(".object") for p in files.values()))
-        return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=1800, cwd=source.parent,
-                              stderr=subprocess.PIPE)
+        try:
+            return run(compiler, "link", *common, "--crate-name", units[-1][0], "--output", output,
+                       "--unproved", *target, *(p.with_suffix(".object") for p in files.values()),
+                       cwd=source.parent, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            return subprocess.CompletedProcess(error.cmd, error.returncode, stderr=error.stderr)
 
     mac = ["--target", "aarch64-macos"]
     linked = link_to(image, [] if linux else mac)
