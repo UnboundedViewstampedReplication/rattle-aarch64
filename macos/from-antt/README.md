@@ -81,4 +81,8 @@ this script, Apple's clang and `codesign`, and the native writer with its runtim
 macOS loads segments at multiples of 16 KiB, and the AArch64 backend's linker put them at multiples
 of 4 KiB. So the script gives the code and constant sections more room than their items fill, and
 `bootstrap/backend-aarch64/src/Linker.antt` now fills the rest with zeros where it used to require
-that the items end where the section ends.
+that the items end where the section ends. Where the old linker accepts, the new one writes the same bytes: that
+follows from reading the change, and for the compiler's own items in the layout that Linux uses, the
+parts that the change touches, the header and the padding, were computed with both and are equal. The
+old linker refuses a section that is 4096 bytes larger, and the new one takes it. A whole Linux image
+wasn't linked twice.
