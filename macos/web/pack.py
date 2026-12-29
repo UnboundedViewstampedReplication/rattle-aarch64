@@ -19,7 +19,8 @@ def main():
     for name in (WEB / "public.txt").read_text().splitlines():
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*\.[a-zA-Z0-9]+", name):
             parser.error(f"unexpected asset name {name!r}")
-        files.append(WEB / name)
+        if name not in {"sitemap.xml", "indexnow.txt"}:
+            files.append(WEB / name)
     if len(set(files)) != len(files) or any(p.is_symlink() or not p.is_file() for p in files):
         parser.error("check for missing, linked or duplicate assets")
     # A stable date and uncompressed bytes keep the two CI jobs reproducible.

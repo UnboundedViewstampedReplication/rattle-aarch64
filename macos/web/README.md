@@ -83,3 +83,8 @@ The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
 links to the standalone demonstrations. To add an entry, give it the
 canonical page URL as its permanent ID, include a short summary and
 update the feed date. The [host card](host.html) can be printed directly.
+
+When you add a public page, include its canonical URL in [the sitemap](sitemap.xml).
+The [IndexNow file](indexnow.txt) is a public ownership marker scoped to
+`/rattle-arm64/`. Use its full URL as [keyLocation](https://www.indexnow.org/documentation)
+when notifying search engines of changed pages. Both files stay out of the offline kit.
