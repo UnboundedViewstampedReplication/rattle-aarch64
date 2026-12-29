@@ -5,13 +5,15 @@ five programs of `rattle/tests` (`programs/hello`, `programs/cat`, `programs/qua
 and `dialect/closure_bounds`) the three hosts write **the same bytes** (`results.tsv`). So there is no
 target-specific metadata in these files, no semantic change and nothing unexplained.
 
-All three compilers are of revision `7114c55084af` of this port, with its library and logic: on the Mac
-(macOS 27.3, M2 Max) a kit built from it, on both Linux hosts the compilers that the `build` and `intel-build` jobs
-of the workflow built. The x86-64 host is this port's source built for x86-64, not upstream's own release. A later
-compiler on the Mac, of revision `69b40a14a`, wrote the same five files.
+All three compilers were built from revision `7114c55084af` of this port, and checked the programs with its library
+and logic: on the Mac (macOS 27.3, M2 Max) a kit of that revision, on the two Linux hosts the compilers that the
+`build` and `intel-build` jobs of the workflow made. The x86-64 host is this port's source built for x86-64, not
+upstream's own release. **What has changed on `main` since that revision isn't compared.** A Mac compiler of the
+later revision `69b40a14a` wrote the same five files, but no later Linux compiler has been compared with it.
 
-Control: with one byte of `hello`'s text changed, `compare` fails and names `hello`; the two files differ in one
-declaration, `hello::main::string-0`.
+Controls: with one byte of the Mac's `hello.mir` changed, `compare` fails and names `hello`. With one byte of
+`hello`'s text changed in the source, it fails too, and `items.mjs` finds one declaration that differs,
+`hello::main::string-0`.
 
 This compares five programs. It is no proof that the MIR of any program is independent of the host.
 

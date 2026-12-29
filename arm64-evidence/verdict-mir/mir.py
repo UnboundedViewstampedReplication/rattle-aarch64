@@ -111,6 +111,12 @@ def logic(args):
 def compare(args):
     hosts = dict(word.split("=", 1) for word in args.hosts)
     records = {name: json.loads((Path(out) / "record.json").read_text())["programs"] for name, out in hosts.items()}
+    for name, record in records.items():
+        # The files themselves are compared, not the digests that each run noted.
+        for program, it in record.items():
+            if "sha256" in it:
+                data = (Path(hosts[name]) / f"{program}.mir").read_bytes()
+                it |= {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
     print("program", *records, sep="\t")
     apart = []
     for program in PROGRAMS:
