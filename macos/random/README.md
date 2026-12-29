@@ -43,7 +43,7 @@ levels agreed with each other on every accepted case.
 
 | Topic | Compared | Equal | Differ | Why they differ | Refused, mostly by |
 |---|---|---|---|---|---|
-| captures | 106 | 84 | 22 | front end: clones and drop order | rustc: moved values, `FnOnce` |
+| captures | 106 | 84 | 22 | rustc's version: clones and drop order | rustc: moved values, `FnOnce` |
 | comparisons | 200 | 200 | 0 | | |
 | constants | 171 | 171 | 0 | | Rattle: const parameters of other types |
 | files | 200 | 100 | 100 | documented: error numbers | |
@@ -71,13 +71,15 @@ No difference was traced to the ARM64 or Mac part, apart from the documented one
   `upstream.py` writes rustc's 63 as 36 before it compares. That leaves 6 of the 100 cases, which
   make an error from a number of their own (11, 116 or 122), so that each side names another error.
 - Depth of the stack. Two cases recurse deeper than either compiler promises.
-- Clones and drop order. 27 cases of captures and order print the same things at other times, or clone
-  once more. The front end decides this. The pinned nightly rustc has not been run on them, and they
-  were not run on x86-64.
-- `Arc`. rustc's library compares the pointers of two `Arc`s first. Rattle's calls the value's `eq`,
-  which these cases print.
+- rustc's version. The pinned nightly, rustc 1.99.0-nightly of 2026-08-14, prints what Rattle prints
+  for the 22 cases of captures: clones and drop order in `move` closures changed after it.
+- Drop order, 5 cases of order. 4 of them print under the pinned nightly as under 1.100.1. The front
+  end decides this.
+- `Arc`, 4 cases of threads. rustc's library compares the pointers of two `Arc`s first. Rattle's calls
+  the value's `eq`, which these cases print. 2 of them were run under the pinned nightly, which prints
+  as 1.100.1 does.
 
-The smallest drop-order case:
+None of these was run on x86-64. The smallest case of the first kind:
 
 ```rust
 struct Loud { key: u8 }  // drop prints "drop {key}"
@@ -90,8 +92,9 @@ fn main() {
 }
 ```
 
-rustc 1.100.1 prints `in`, `after`, `drop 9`, `drop D`, `drop 4`. All three levels print `in`,
-`drop D`, `drop 4`, `after`, `drop 9`. With a `match` arm in place of the `if let`, they agree.
+rustc 1.100.1 prints `in`, `after`, `drop 9`, `drop D`, `drop 4`. All three levels and the pinned
+nightly print `in`, `drop D`, `drop 4`, `after`, `drop 9`. With a `match` arm in place of the
+`if let`, all agree with 1.100.1.
 
 The published kits up to 0.3.2 refuse a large program with "no room for the stubs after the code".
 The source is already repaired.
