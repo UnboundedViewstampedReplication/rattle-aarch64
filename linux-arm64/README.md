@@ -248,3 +248,23 @@ python3 -B linux-arm64/mac-verdict/check.py KIT --container NAME [--cache DIR]
 `KIT` has `bin/rattle-host` and `share/rattle`. Limits: the proof is about the MIR under the ARM64 Linux model, not about the
 executable. The receipt isn't signed, and the Linux side can't check which compiler made the files: it finds a change on the
 way, not a forgery. The Linux host is a container on the same Mac. A first run proves the standard library, which takes long.
+
+## Programs made on a Mac, carried to Linux by digest
+
+```
+python3 -B linux-arm64/mac-release/release.py local KIT CONTAINER DIR THERE
+```
+
+On an Apple Silicon Mac, KIT is an installed package and CONTAINER a running ARM64 Linux container with
+gcc and python3. The Mac builds static programs at baseline, dev and strict O3, the proved program of
+`macos/clamp`, and the objects of a dynamic glibc program. Linux makes the C library and the images from
+them, the Mac links, and Linux runs everything. No C compiler runs on the Mac.
+
+Every stage writes `receipt.json`, which names each target and the SHA-256 of each of its files, and the
+next stage is given the receipt's own SHA-256. A target that isn't built stays in the receipt with its
+reason and is printed as skipped: musl, shared libraries beside a program, and libraries for C. The
+proved program is skipped with a package that has no `share/rattle/host`. The controls change one byte of a
+program, leave a target out of the receipt and name another digest: each is refused.
+
+The jobs `release-objects`, `release-image`, `release-link` and `release-run` of the GitHub workflow are the
+same four stages (`jobs=release`), with the published compiler 0.3.0, which skips the proved program.
