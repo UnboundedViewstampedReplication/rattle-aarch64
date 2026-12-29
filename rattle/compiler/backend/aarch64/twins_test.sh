@@ -50,24 +50,18 @@ diff -u "$TEST_TMPDIR/in_suites" "$TEST_TMPDIR/are_tests" || {
   exit 1
 }
 
-# SHARED COPY DIFF: arm64's compare.rt is x86-64's but for the lines in compare.diff, so a change of
-# x86-64's file that the copy doesn't take shows here. Sorted, since two versions of diff may pair equal
-# lines differently.
-sort "${13}" > "$TEST_TMPDIR/listed"
-diff "${11}" "${12}" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/listed" - || {
-  echo "aarch64/codegen/src/compare.rt differs from codegen/src/compare.rt in other lines than compare.diff lists" >&2
-  exit 1
-}
-
-# The same for linked.rt: args 14 and 15 are arm64's file and its diff, and x86-64's files follow.
-linked="${14}"
-listed="${15}"
-shift 15
-for file in "$@"; do
-  case "$file" in */codegen/src/linked.rt) shared=$file ;; esac
+# Then pairs of an AArch64 copy and its .diff: the copy is x86-64's file, at the same path without
+# `aarch64/`, but for the lines in the diff, so a change of x86-64's file that the copy doesn't take
+# shows here. Sorted, since two versions of diff may pair equal lines differently.
+shift 10
+while [ $# -ge 2 ]; do
+  copy=$1
+  listed=$2
+  shift 2
+  shared=$(printf '%s\n' "$copy" | sed 's#backend/aarch64/#backend/#')
+  sort "$listed" > "$TEST_TMPDIR/listed"
+  diff "$shared" "$copy" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/listed" - || {
+    echo "$copy differs from $shared in other lines than $listed lists" >&2
+    exit 1
+  }
 done
-sort "$listed" > "$TEST_TMPDIR/linked"
-diff "${shared:?}" "$linked" | grep '^[<>]' | sort | diff -u "$TEST_TMPDIR/linked" - || {
-  echo "aarch64/codegen/src/linked.rt differs from codegen/src/linked.rt in other lines than linked.diff lists" >&2
-  exit 1
-}

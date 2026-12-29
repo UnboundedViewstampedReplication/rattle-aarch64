@@ -66,6 +66,23 @@ fn main() {
     println!("{}", other.join());
 }
 """
+# One C name declared twice, in two modules: with the same types it builds, with others it doesn't.
+TWICE = """mod first {{
+    unsafe extern "C" {{
+        pub safe fn getpgid(pid: i32) -> i32;
+    }}
+}}
+
+mod second {{
+    unsafe extern "C" {{
+        pub safe fn getpgid(pid: {0}) -> {0};
+    }}
+}}
+
+fn main() {{
+    println!("{{}} {{}}", first::getpgid(0), second::getpgid(0));
+}}
+"""
 ASSUMED = "assumed C functions, whose contracts nothing checks: "
 # Declarations that are refused, each with its call.
 UNSUPPORTED = {
@@ -158,6 +175,18 @@ def check(kit, base, has_linker):
         if (child.returncode, said) != (0, f"{child.pid}\n"):
             sys.exit(f"FAIL: with no object: status {child.returncode}, printed {said!r}")
         print(f"a program that calls only libSystem builds with no object, linked by {route(done.stderr)}")
+        (folder / "same.rt").write_text(TWICE.format("i32"))
+        done = build(kit, folder / "same.rt", folder / "same", None)
+        if done.returncode:
+            sys.exit(f"FAIL: two equal declarations of one C name:\n{done.stderr}")
+        child = subprocess.Popen([folder / "same"], stdout=subprocess.PIPE, text=True, process_group=0)
+        said = child.communicate(timeout=60)[0]
+        if (child.returncode, said) != (0, f"{child.pid} {child.pid}\n"):
+            sys.exit(f"FAIL: two equal declarations: status {child.returncode}, printed {said!r}")
+        print("control: two equal declarations of one C name build and answer alike")
+        (folder / "differing.rt").write_text(TWICE.format("u64"))
+        refused(kit, folder / "differing.rt", folder / "differing", None,
+                "has two declarations whose arguments or result differ")
         for name, text in (("pointer", POINTER), ("reserved", RESERVED), ("thread", THREAD), ("wrapped", WRAPPED), ("called", CALLED)):
             (folder / f"{name}.rt").write_text(text)
         refused(kit, folder / "pointer.rt", folder / "pointer", callee, "takes the address of the C function")
