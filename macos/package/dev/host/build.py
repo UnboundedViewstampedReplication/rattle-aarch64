@@ -125,6 +125,14 @@ def emit_quick(work, image, crates):
     subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, check=True)
 
 
+def require_apple_tools(what):
+    """Stop before the compiler runs when link.sh would find no clang."""
+    found = subprocess.run(["/usr/bin/xcrun", "--find", "clang"], capture_output=True)
+    if found.returncode:
+        raise ValueError(f"{what} needs Apple's command line tools, which are missing: "
+                         "run `xcode-select --install`, or build without it")
+
+
 def build(source, output, prove, record=None, level="baseline", strict=False, keep_image=None,
           keep_mir=None):
     compile_graph(source, output, roots(source), prove, record=record, level=level, strict=strict,
@@ -250,6 +258,9 @@ def main(argv):
                   file=sys.stderr, flush=True)
             return
         output = args.output.absolute()
+        # A checked build in a kit with rattle-native needs none of them.
+        if not (args.prove and NATIVE.is_file()):
+            require_apple_tools("--quick" if args.quick else "--prove")
         build(args.source.resolve(strict=True), output, args.prove,
               args.record and args.record.absolute(), level, args.no_fallback,
               args.keep_image and args.keep_image.absolute(),

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fault injection at the proof driver's link boundary, with no external tools."""
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import os
 import subprocess
@@ -66,6 +68,22 @@ class LinkBoundary(unittest.TestCase):
 
     def test_emitter_failure_never_builds_from_source(self):
         self.exercise("failure", "rattle-emit")
+
+
+class AppleTools(unittest.TestCase):
+    def test_missing_tools_are_named_before_any_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "main.rt"
+            source.write_bytes(b"source")
+            words = [str(source), "--quick", "-o", str(Path(tmp) / "app")]
+            said = io.StringIO()
+            with patch.dict(os.environ, DEVELOPER_DIR="/nonexistent"), patch.object(build, "build") as made, \
+                    redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
+                build.main(words)
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertIn("--quick needs Apple's command line tools", said.getvalue())
+            self.assertIn("xcode-select --install", said.getvalue())
+            made.assert_not_called()
 
 
 if __name__ == "__main__":
