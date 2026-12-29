@@ -25,7 +25,8 @@ import boundary
 import proved
 import report
 
-THEOREM = "No Mac process theorem covers the executable."
+THEOREM = "mac_follows_beside applies under premises that report.py names."
+NAMED = "loaded program: " + report.THEOREMS["o3"]
 FOREIGN = """#include <unistd.h>
 __attribute__((constructor)) static void foreign(void) { write(2, "foreign\\n", 8); }
 """
@@ -173,7 +174,8 @@ def check(prefix, cache, retrying, without):
 
         hello = build("hello", proved.PROJECT / "app.crates", proved.PROJECT / "src/main.rt")
         lines = report.report(hello, work / "hello")
-        if any(line.startswith("excluded") for line in lines) or lines[-1] != THEOREM:
+        if any(line.startswith("excluded") for line in lines) \
+                or lines[-3:] != [NAMED, report.NAMED["o3"], report.TRUSTED_O3]:
             raise ValueError(f"an eligible build: {lines}")
 
         source = boundary.ROOT / "macos/hostcompare/threads.rt"
@@ -181,15 +183,31 @@ def check(prefix, cache, retrying, without):
         result = subprocess.run([work / "threads"], capture_output=True, timeout=120)
         if result.returncode != 5 or b"sum 28" not in result.stdout:
             raise ValueError(f"the threaded program: {result}")
-        if not any(line.endswith("starts a thread") for line in report.report(threads, work / "threads")):
+        said = report.report(threads, work / "threads")
+        if not any(line.endswith("starts a thread") for line in said) \
+                or not any(line.startswith("loaded program: not covered: it starts a thread")
+                           for line in said):
             raise ValueError(f"no thread exclusion: {threads}")
+
+        # Another O3 build of the same program, linked after one word of its image is changed.
+        driven(kit, work / "other", proved.PROJECT / "app.crates", cache, "o3")
+        image = work / "other/image.elf"
+        words = bytearray(image.read_bytes())
+        words[len(words) // 2 & ~3] ^= 1
+        image.write_bytes(words)
+        boundary.must(kit / "bin/rattle-native", "--image", image, "-o", work / "changed")
+        said = report.report(hello, work / "changed")
+        if said != ["excluded: no record's successful try wrote this executable",
+                    "loaded program: not covered: no record's successful try wrote it"]:
+            raise ValueError(f"a changed image: {said}")
 
         program, object_file = mixed(kit, work, boundary.ROOT / "macos/hello.rt")
         result = boundary.run(program)
         refused = report.report(hello, program, [object_file])
-        if b"foreign" not in result.stderr or refused != [
+        if b"foreign" not in result.stderr or refused[:2] != [
                 "excluded: foreign object foreign.o",
-                "excluded: no record's successful try wrote this executable"]:
+                "excluded: no record's successful try wrote this executable"] \
+                or not refused[-1].startswith("loaded program: not covered: it links a foreign object"):
             raise ValueError(f"the mixed build: {result} {refused}")
 
         retried = retry(kit, work, cache, retrying, without)["inputs"]["transformed.mir"]
@@ -197,6 +215,7 @@ def check(prefix, cache, retrying, without):
         print(f"PASS eligible hello: {len(hello['fallbacks'])} fallbacks, try {hello['attempt']}; "
               f"{THEOREM}\nexcluded: threads started by {threads['thread_starts']}; it ran\n"
               f"excluded: the mixed build with a foreign object ran and got no claim\n"
+              f"excluded: another build's image with one word changed gets no claim\n"
               f"retried: try 2 wrote transformed MIR {retried[:16]}, which isn't try 1's and is "
               f"that of a build that never empties statics")
 

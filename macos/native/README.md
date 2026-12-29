@@ -182,16 +182,36 @@ python3 -B macos/native/reported.py "$HOSTED_PREFIX" --retrying RATTLE_HOST_1 --
 `rattle-mac --prove --o3 --record FILE` writes, for the try that succeeded, the
 hashes of the checked MIR, the image, the writer and the executable, the tries
 before it, and the functions of the image that start a thread, read from its
-branches to the runtime's thread routine. `report.py FILE EXECUTABLE` claims
-nothing about an executable with other bytes, and names each `--object` given as
-foreign. The coverage line says what theorem covers the executable: today no Mac
-process theorem does.
+branches to the runtime's thread routine. `report.py FILE EXECUTABLE` names
+[`mac_follows_beside`](../../rattle/compiler/backend/aarch64/proofs/refinement/macquick/specs/BuiltBeside.antt)
+for an executable only if:
+
+- its bytes are those that the successful try wrote,
+- the verdict had exactly `-O3 --whole-program`,
+- that try wrote a transformed MIR,
+- no thread starts and no foreign object is linked.
+
+Otherwise it says why the program isn't covered. The theorem takes a
+`HasCompiledFormBeside` and that the compiled program stands for the one that
+the MIR optimizer was given. The source of the compiler's `build` states both of a
+successful optimizing build (`HasForm`), whatever copies it made. The record
+doesn't count the copies. Measured with a compiler with one note added, built
+with `--unproved`: one in `hello`, one in the check's eligible program, four in
+`hostcompare/threads.rt`.
+
+No run checks the rest, and the report says so: that the program the MIR
+optimizer was given is closed, plain and safe; that the host suits it and has no
+vDSO file; that the kernel loads and starts the file as `MacLaunch` says, though
+the theorem's image is the ELF image and the file is Mach-O; and that the passes
+before the optimizer keep the program's meaning on a Mac, which is proved only
+for Linux's loader. It also trusts that the kit's compiler is that source.
 
 The check builds an eligible program, a threaded one and, beside the checked
-route, one that links a C object; all run. The record also names the MIR that the
-successful try's code generator was given, which `rattle-host verdict
---transformed FILE` writes. Without that option every output is the same. The
-check needs a kit whose compiler has it, so one built from this source.
+route, one that links a C object; all run. A second build of the eligible
+program with one word of its image changed gets no claim. The record also names
+the MIR that the successful try's code generator was given, which `rattle-host
+verdict --transformed FILE` writes. Without that option every output is the same.
+The check needs a kit whose compiler has it, so one built from this source.
 
 No program is known to make O3 retry, so the check takes two more compilers,
 `--retrying` and `--without`. Each is the kit's compiler with the same version

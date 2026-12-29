@@ -21,21 +21,37 @@ UNPROVED = ("the accepted MIR to the AArch64 image that the code generator wrote
 THEOREMS = {"quick": (
     "mac_follows_quick (aarch64/proofs/refinement/macquick) applies if these bytes have a "
     "HasQuickForm, which no driver proves; it relates a finite run to the specialized program, "
-    "and only mac_fair_quick a whole fair run to the source as written")}
+    "and only mac_fair_quick a whole fair run to the source as written"), "o3": (
+    "mac_follows_beside (aarch64/proofs/refinement/macquick) applies to these bytes: the compiler's "
+    "build ensures (HasForm) of a successful optimizing build its compiled form, with any number of "
+    "copies, which the record doesn't count, and that this program stands for the one that the MIR "
+    "optimizer was given. It relates runs of the compiled program; what it may do and what the "
+    "given program may do are related by the stand-in")}
+# The premises that no run checks, said with the theorem.
+NAMED = {"o3": (
+    "not checked here: that the program the MIR optimizer was given is closed, plain and safe, that "
+    "the host suits it and has no vDSO file, that the kernel loads and starts the file as MacLaunch "
+    "says, and that the passes before the optimizer keep the program's meaning on a Mac, which is "
+    "proved only for Linux's loader")}
 # The verdict options of the Quick build that the theorem is about. Any other, such as
 # --table-space or --stack-size, changes the layout that it was stated for.
-QUICK_SETTINGS = []
+SETTINGS = {"quick": [], "o3": ["-O3", "--whole-program"]}
 TRUSTED = ("trusted between the driver's message and the written bytes: that the compiler's image "
            "and transformed MIR are of one try, that the linker writes the image as the executable, "
            "that no file changes after the driver hashes it, and that the objects, instances and link "
            "of the successful try are what HasQuickForm asks for")
+# The same between the driver and the theorem about an O3 build.
+TRUSTED_O3 = ("trusted between the driver's message and the written bytes: that the compiler's image "
+              "and transformed MIR are of one try, that the linker writes the image as the Mac file "
+              "that the loader of the theorem loads, that no file changes after the driver hashes it, "
+              "and that the kit's compiler is the source whose contract states HasForm")
 # The hash of an empty file: the successful try's code wasn't made from a transformed MIR.
 NO_MIR = hashlib.sha256(b"").hexdigest()
 
 
 def loaded(record, reasons):
-    """The second line of a Quick build: what covers the loaded program."""
-    if record["settings"] != QUICK_SETTINGS:
+    """The line of a Quick or O3 build that says what covers the loaded program."""
+    if record["level"] in SETTINGS and record["settings"] != SETTINGS[record["level"]]:
         reasons = reasons + [f"other layout or settings: {' '.join(record['settings'])}"]
     if record["inputs"].get("transformed.mir") in (None, NO_MIR):
         reasons = reasons + ["the successful try gave no transformed MIR"]
@@ -56,7 +72,7 @@ def report(record, executable, objects=(), mir=None):
     reasons = ["it links a foreign object"] if objects else []
     if actual != inputs["output"]:
         lines.append("excluded: no record's successful try wrote this executable")
-        if record["level"] == "quick":
+        if record["level"] in THEOREMS:
             lines.append(loaded(record, reasons + ["no record's successful try wrote it"]))
         return lines
     if mir and hashlib.sha256(mir.read_bytes()).hexdigest() != inputs["verdict.mir"]:
@@ -73,10 +89,14 @@ def report(record, executable, objects=(), mir=None):
     lines.extend("retry: " + note for note in record["retries"])
     lines.extend(f"excluded: {caller} starts a thread" for caller in record["thread_starts"])
     lines.extend("unproved: " + step for step in UNPROVED)
-    if record["level"] != "quick":
+    if record["level"] not in THEOREMS:
         return lines + [record["coverage"]]
     lines.append(f"MIR check: passed for MIR {inputs['verdict.mir']}, under the ARM64 Linux model")
-    return lines + [loaded(record, reasons), TRUSTED]
+    line = loaded(record, reasons)
+    if record["level"] == "quick":
+        return lines + [line, TRUSTED]
+    named = [] if "not covered" in line else [NAMED["o3"]]
+    return lines + [line, *named, TRUSTED_O3]
 
 
 def main():

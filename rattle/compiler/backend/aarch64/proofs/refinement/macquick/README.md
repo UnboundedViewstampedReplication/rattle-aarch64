@@ -16,6 +16,13 @@ ensures of the file (`can_link`, `linked`). The lemmas for the Mac turns are the
 - `mac_witness_quick`: one host, launch and process of the model meet the premises about the launch. It is no
   launch that macOS was seen to make.
 
+## The optimizing generator's builds
+
+`specs/BuiltBeside.antt` has `mac_follows_beside`: the same Mac lemma for a build at `-O3`, whatever copies it
+made. It takes the `HasCompiledFormBeside` and the stand-in of the program that the MIR optimizer was given,
+both of which the source of the compiler's `build` ensures (`HasForm`). Its premises about safety and the host
+are of that program.
+
 ## Premises
 
 The finite prefix theorem takes, of the source as written and of one build:

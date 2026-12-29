@@ -20,7 +20,7 @@ import tempfile
 import boundary
 import proved
 
-COVERAGE = "No theorem on this branch covers these Quick objects."
+COVERAGE = "mac_follows_quick applies to these Quick objects only if they have a HasQuickForm."
 # Quick takes no variable above 1 MiB, so it leaves this function to the baseline generator.
 DECLINED = ("#[unconfined]\nfn main() -> u8 {",
             "#[inline(never)]\nfn large() -> u8 {\n    let bytes = [0u8; 2097152];\n"
