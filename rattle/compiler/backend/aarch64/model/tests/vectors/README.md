@@ -15,7 +15,7 @@ On AArch64 Linux:
 
 The vectors go in `OUT`, by default a new directory, which the run prints. They are not in git, because the same seed
 makes the same ones. What is in git is the recorder, the generator, the checks and `sample/`, the first vector of each
-form and file (390 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
+form and file (391 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
 the whole set (`--only`, `--count`, `--seed`) leaves it alone.
 
 For each class there are two files. `CLASS.tsv` has the vectors that ran on (`end` is `ok`) and the system
