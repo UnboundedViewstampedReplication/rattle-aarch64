@@ -23,6 +23,7 @@ keeping their own implementations, release schedules and maintainers.
 | [Can Python call a Rattle library?](fibonacci/README.md) | Simon Massey’s Fibonacci example matched Python on all 48 inputs that fit in a 32-bit result. | Run the same tests against your own library through the C ABI. |
 | [How far can one frame store reach?](stack/README.md) | A store at −256 bytes fit in one instruction. At −264 we used two. | Show the instructions your compiler emits for each slot and which ones its proof covers. |
 | [What happens when the two inputs to max are equal?](maximum/README.md) | Two branch conditions give the same result and take different paths on a tie. | Trace the choice in a linked Mac executable and identify the claim that covers it. |
+| [Which chips support CFINV and RMIF?](flags/README.md) | Clang accepts LSE on Neoverse N1 but rejects these two instructions. | Compare the compiler target with the features reported by Linux. |
 | [How many steps does one swap take?](#one-swap-three-moves) | The ARM64 proof uses three moves for one virtual register swap. | Show where your model requires exactly one step. |
 | [Do the same 35 cases agree on another CPU?](#first-experiment) | We have recorded inputs and outputs for each case. | Run them on a new processor or predict the outputs with another model. |
 
