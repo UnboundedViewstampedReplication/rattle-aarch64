@@ -1,5 +1,9 @@
 # Reuse one compiler across application changes
 
+[Compare UVR’s Rust and Rattle libraries, then replay them in Lima](uvr/).
+On ARM64 Linux the first call took 6.855 s with a cached Preview 3 compiler.
+The next took 0.115 s for the same eight comparisons and 17 Rattle tests.
+
 On ARM64 Linux, build [Preview 3](https://github.com/parasxos/rattle-arm64/releases/tag/v0.1.0-arm64-preview.3)
 once, then restore just the compiler and notices for each new application
 revision. This is a local cache for projects like [UVR](https://github.com/UnboundedViewstampedReplication/uvr-core/issues/251).
