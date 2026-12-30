@@ -6,6 +6,10 @@ keeping their own implementations, release schedules and maintainers.
 
 [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml) · [Contributing and leadership](../CONTRIBUTING.md)
 
+## Use Rattle in another project
+
+[Reuse a Linux compiler](reuse/README.md) · [Run Maraca’s overflow test on a Mac](maraca/README.md) · [Call Rattle from Python](fibonacci/README.md)
+
 ## Pick a question
 
 | Question | What we observed | What another implementation could add |
@@ -110,6 +114,10 @@ fill a skipped output with the archived answer. The comparator stops at the
 first discrepancy, so its partial count gives only the rows checked so far.
 
 ## Apple Silicon
+
+[Compare the M2 Max and cmdaniel's M4 Max](m4-max/README.md) with Python.
+After recording your own run below, compare it with
+`python3 -B community/m4-max/replay.py "$out"`.
 
 The [Mac experiment](../arm64-evidence/wc/oracle/README.md) has its own
 inputs. It checks 26 encodings and 34 executions. On an Apple Silicon Mac
