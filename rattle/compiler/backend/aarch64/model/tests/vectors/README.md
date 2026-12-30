@@ -15,7 +15,7 @@ On AArch64 Linux:
 
 The vectors go in `OUT`, by default a new directory, which the run prints. They are not in git, because the same seed
 makes the same ones. What is in git is the recorder, the generator, the checks and `sample/`, the first vector of each
-form and file (391 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
+form and file (392 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
 the whole set (`--only`, `--count`, `--seed`) leaves it alone.
 
 For each class there are two files. `CLASS.tsv` has the vectors that ran on (`end` is `ok`) and the system
@@ -110,15 +110,15 @@ destination apart, equal to either source and to both, and the sources equal, on
 | Class | Vectors | Forms | Constructors |
 |---|---|---|---|
 | `integer` | 2000 | 90 | `MovZero`, `MovKeep`, `MovNot`, `Mov`, `Alu` and `Alu32` (all 12 operations, with carry), `AluImm`, `AluImm32`, `AluShifted`, `Shift`, `Shift32`, `ShiftImm`, `ShiftImm32`, `Mul`, `Mul32` (multiply, high multiply, divide), `MulAdd`, `MulSub` (and 32), `Bits`, `BitsOn32`, `ZeroExtend`, `SignExtend`, `BitfieldInsert`, `BitfieldExtract`, `ReadThreadPointer`, `WriteThreadPointer` |
-| `memory` | 2000 | 44 | `Load`, `Store`, `LoadSigned` (scaled and unscaled offsets, `sp` bases), `LoadIndexed`, `StoreIndexed`, `LoadPair`, `StorePair` (offset, pre and post index), `LoadAcquire`, `StoreRelease`, `LoadFp`, `StoreFp`, `LoadFpIndexed`, `StoreFpIndexed`, `LoadVector`, `StoreVector` (128 bits). 13 stop with a bus error (`sp` not aligned to 16, or `ldar` and `stlr` across 16 bytes) and 43 with a segmentation
+| `memory` | 2000 | 45 | `Load`, `Store`, `LoadSigned` (scaled and unscaled offsets, `sp` bases), `LoadIndexed`, `StoreIndexed`, `LoadPair`, `StorePair` (offset, pre and post index), `LoadAcquire`, `StoreRelease`, `LoadFp`, `StoreFp`, `LoadFpIndexed`, `StoreFpIndexed`, `LoadVector`, `StoreVector` (128 bits), `Prefetch`. 12 stop with a bus error (`sp` not aligned to 16, or `ldar` and `stlr` across 16 bytes) and 36 with a segmentation
 fault on an address that is not mapped. Some of the others are not aligned to their size. |
 | `atomic` | 2000 | 27 | `Atomic` (add, clear, xor, set, swap, compare and swap) at 8, 16, 32 and 64 bits, 82 vectors each: for compare and swap, about half match (success), a quarter differ in one bit, the rest differ only above the width or are random. `Barrier`, `Nop`, `Pause`. |
 | `control` | 2016 | 16 | `Set`, `Select` and `Relative (BranchIf c)` for **every one of the 14 conditions and every one of the 16 settings of NZCV** (672 vectors). `Relative` `Branch`, `BranchLink`, `BranchIfZero`, `BranchIfNonzero`, `LoadAddress`, `LoadPage`, with offsets that land in the code page and offsets at the limits of each form (they fault at the target). `CallIndirect`, `JumpIndirect`, `Ret` with targets in the code page, not aligned, unmapped, and with bits 48 to 63 set. `Syscall` and `SyscallNamed` (16 each, not run: `SVC`), `Undefined`, `Breakpoint`. |
 | `float` | 2000 | 48 | `Float` (add, subtract, multiply, divide, max, min, sqrt, abs, negate, the five roundings, `TiesAway` too), `FloatMulAdd`, `FloatCompare`, `IntToFloat`, `IntToFloat32`, `FloatToInt`, `FloatToInt32`, `FloatToFloat`, `FloatMove`, `ToFp`, `FromFp`, in both precisions. The values are zeros, ones, the largest and smallest normal numbers, subnormals, infinities, quiet and signalling NaNs with payloads, the numbers around 2^31, 2^53 and 2^63, and random ones. `fpsr` starts at 0, or now and then with some flags set, and is in `out` when it changed. |
 | `vector` | 2000 | 66 | `CountBytes` (`cnt v.8b`) and `AddBytes` (`addv b, v.8b`), on 128-bit registers whose upper half is random and has to be cleared; `MoveVector` and `VectorBits` (`and`, `bic`, `orr`, `eor` on 16 bytes); `VectorLanes` (each operation at each lane width that has it) and `VectorShift` (by the least and the greatest amount, and others). The two halves of their sources differ. |
 
-88 of the 89 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors in `sample/` (30 December
-2026). `Prefetch`, a hint, has none yet. `verify.py coverage`
+All 89 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors in `sample/` (30 December
+2026). `verify.py coverage`
 reads that list, so a constructor that is added later fails the run until it has a form in `classes.py`.
 
 ## How it works

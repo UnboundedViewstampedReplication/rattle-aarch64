@@ -953,6 +953,16 @@ def stack_offset_cases(r, k):
     return out
 
 
+def prefetch_form(r, k):
+    """A prefetch changes nothing and never faults, so half of them name an address that nothing has."""
+    s = State(r)
+    b = base_reg(r, [])
+    s.src(b, fault_base(r) if r.chance(1, 2) else ARENA + 8 * r.below(64))
+    o = 8 * r.below(64)
+    text = 'prfm pldl1keep, [%s%s]' % (xr(b, sp=True), ', #%d' % o if o else '')
+    return Case('Prefetch %s' % addr_text(b, o), text, x=s.x, nzcv=r.below(16), mem=window(r), expect='ok')
+
+
 def memory_forms():
     f = []
     f.append(('fixed: scaled offsets from sp', stack_offset_cases, 0))
@@ -974,6 +984,7 @@ def memory_forms():
         f.append(('StoreFpIndexed %s' % prec, indexed_form(True, None, 8 if prec == 'Double' else 4, fp=prec), 1))
     f.append(('LoadVector', fp_load_store_form(False, 'Vector'), 1))
     f.append(('StoreVector', fp_load_store_form(True, 'Vector'), 1))
+    f.append(('Prefetch', prefetch_form, 1))
     return f
 
 
