@@ -224,7 +224,7 @@ def unproved_libraries(prefix):
     return ("rattle-mac: nothing was built: this kit has no usable proof records for its libraries. Choose one:\n"
             "  install the release's records, then build again:\n"
             f"    {shlex.quote(str(prefix / 'bin/rattle-mac'))} --install-proofs rattle-proofs-V.tar.xz\n"
-            "  add --prove to prove the libraries here, once: 30 minutes and 6.3 GB of memory on an\n"
+            "  add --prove to prove the libraries here, once: 30 minutes and 8.5 GB of memory on an\n"
             "    Apple M2 Max (12 cores, 64 GB) at load 7 to 25\n"
             "  add --unproved: no theorem covers the program\n")
 

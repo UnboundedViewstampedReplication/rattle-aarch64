@@ -110,7 +110,7 @@ seven libraries:
 | What | Figure |
 |---|---|
 | Making the records | 22 minutes (1,345 s) wall, 3,573 s CPU |
-| Memory while making them | 8.5 GB in the largest process, and in all of them together (6.3 GB in an earlier run, the figure that the command's own message gives) |
+| Memory while making them | 8.5 GB in the largest process, and in all of them together (6.3 GB in an earlier run) |
 | The records as the compiler reads them | 2,989,838,559 bytes |
 | Download (`.tar.xz`, the records as they are) | 321,723,460 bytes |
 | Installed, compressed | 509,607,188 bytes |
