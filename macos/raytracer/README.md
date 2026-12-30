@@ -106,7 +106,19 @@ That is 1.11 and 1.23 times the published compiler's cycles, and 1.57 and 1.88 t
 programs gave the same picture of each scene. Before that commit, main's O3 left 11 of 435 functions
 to the baseline generator, because it had no proof for the vector multiply-add. It now leaves none.
 
-The larger size, 480×270 and 640×360:
+**The 0.4.0 compiler (5a723b4d9) is slower at O3 than 0.3.2.** These are billions of cycles at the larger size
+on the M2 Max, the median of seven runs in turns. No run was more than 1 % from its median:
+
+| Picture | 0.4.0 | 0.3.2 | Ratio |
+| --- | ---: | ---: | ---: |
+| town, 480×270 | 28.3 | 24.0 | 1.18 |
+| stairs, 640×360 | 24.1 | 18.1 | 1.33 |
+
+The pictures are the same. 0.3.2's program has 114 vector multiply-adds (`fmla`). 0.4.0's has none and does
+each lane by itself, because the description of the processor that the proofs rest on doesn't have that
+instruction. We didn't measure how much of the difference comes from that.
+
+The tables below are 0.3.2's. The larger size, 480×270 and 640×360:
 
 | Picture | Level | Seconds, M1 | Processor s, M1 | Seconds, M2 Max | Processor s, M2 Max | Billion cycles, M2 Max | Memory, MB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
