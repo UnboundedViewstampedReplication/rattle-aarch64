@@ -19,7 +19,7 @@
 
 ## Run your first program
 
-**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [record 35 instructions](community/README.md#record-on-linux-arm64).
+**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [reuse a pinned compiler](community/reuse/README.md).
 
 **On Apple Silicon**, use macOS 26 or newer, Homebrew and the Xcode Command Line Tools.
 
@@ -29,7 +29,9 @@ sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
 rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
 
-Look for `Hello from ARM64`. [Download the Mac kit](https://github.com/parasxos/rattle-arm64/releases/tag/v0.3.2) or [run it in GitHub Actions](setup-rattle/README.md).
+Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.0](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.0) checks the program’s intermediate representation by default. On [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md), add `--prove`.
+
+[Run it in GitHub Actions](setup-rattle/README.md) · [Test a Maraca project](community/maraca/README.md) · [Call Rattle from Python on Linux](community/fibonacci/README.md)
 
 | Platform | Start here | Try next |
 | --- | --- | --- |

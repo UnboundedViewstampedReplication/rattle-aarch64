@@ -1,8 +1,8 @@
 # Set up Rattle on Apple Silicon
 
 Use a macOS 26 or newer Apple Silicon runner with Homebrew and the Xcode
-Command Line Tools. The action compiles the bundled `hello.rt`, runs it and
-checks for `Hello from ARM64`. No source checkout is needed for this example.
+Command Line Tools. The action checks the MIR of the bundled `hello.rt`, compiles and runs it,
+then checks for `Hello from ARM64`. No source checkout is needed for this example.
 
 Save as `.github/workflows/hello.yml` and run it from the Actions tab.
 
@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: parasxos/rattle-arm64/setup-rattle@e5144c938fc7f12d4576f1a363422528e4d90d48
+      - uses: parasxos/rattle-arm64/setup-rattle@6fdb62f922d58daf406c931a24e6c44d77ebf4bb
         id: rattle
       - name: Compile the example project
         env:
@@ -27,11 +27,14 @@ jobs:
 The `prefix` output contains `bin/rattle` and `bin/rattle-mac`. The `kit`
 output points to `libexec`. The `version` output is the package version.
 
-The action installs [0.3.2](https://github.com/parasxos/homebrew-tap/blob/55e302817a3a8762357e494ecd69644a9291fef6/Formula/rattle-arm64.rb)
+The action installs [0.4.0](https://github.com/parasxos/homebrew-tap/blob/cd779b700763caf315136c84436eb6e793a710da/Formula/rattle-arm64.rb)
 with `brew install --skip-link` and leaves `PATH` alone. Homebrew supplies
 Bash and Python. A matching installation is reused. If a different version
 or an incompatible tap is present, use a fresh runner. The action leaves
 the installation and tap on the runner.
 
 Use trusted code only. The [Mac toolchain](../macos/package/dev/README.md)
-is experimental. The smoke test checks execution and makes no proof claim.
+is experimental. The verdict checks the program’s intermediate representation
+(MIR). It does not cover the executable or the Mac runtime.
+The [workflow](../.github/workflows/setup-rattle.yml) checks the compiler
+digest and rejects an altered copy.
