@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for `relay` does what `relaying` does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Assembler use Is, RefersToAddress
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Alu, AluImm, Bits64, Branch, BranchIf, Equal, GreaterOrEqual, Load, LoadAcquire, Relative, Sp,
+    Sub, SubFlags, X0, X9, X27, X30, Zr
+from Rattle.a64_assembler.specs.Loaded use displace
+from Rattle.a64_native.specs.Chip64 use Shows64
+use Rattle.a64_native.specs.Chip64 as Native
+from Rattle.a64_small.specs.Core64 use Core64
+from Rattle.a64_small.specs.Flags64 use test
+from Rattle.a64_small.specs.Machine64 use IsTarget, execute64
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Instructions use Rax, Rdi, Rsp, R14, R15, Register as Virtual
+from Rattle.assembler.specs.Lowering use real
+from Rattle.o3_interface.specs.Boundary use
+    AtReturn, HasOpened, IsAtEntry, IsCalled, Overflows, entry_words, pc
+from Rattle.o3_interface.specs.Emitted use
+    Emitted, HoldsNext, Performs, Runs, arrives, assumes, executes
+from Rattle.o3_interface.specs.Frame use
+    AvoidsSpills, CpuOf, Frame, GrantsFrame, IsSane, KeepsSpills, Scene, Shows, core, frame_at,
+    space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+use Rattle.o3_refinement_tests.specs.Lemmas.Running
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use placed
+from Rattle.o3_refinement_tests.specs.Lemmas.Stepping use
+    cpu_with, run, run_branch, shows_start
+from Rattle.o3_refinement_tests.specs.Lemmas.Words use allowed_at, load_le-load, store_le-load_le
+from Rattle.o3_refinement_tests.specs.Relay use
+    Stage, calling, found, leaving, names, relaying, testing, waiting
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+use Rattle.wide_run.specs.Run
+from Rattle.wide_run.specs.Run use Act, Bytes, go, perm_of, stuck
+from Rattle.x64_refinement.specs.Convention use callee_saved
+use RattleFunction.Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use FunctionId
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+--    sub x9, sp, #16; cmp x9, x27; b.ge 1f; b overflow
+-- 1: ldar x9, [x0]; cmp x9, #0; b.eq 1b
+--    ldr x0, [x0]; b other
+pub record HasCode (own : Scene) (other : FunctionId) : Type 0 where
+  pub is_aligned : own.entry % 4 ≡ 0
+  pub is_low : own.entry + 36 < 2 ^ 48
+  pub lower : Is (AluImm Sub X9 Sp 16 false) (placed own.linked) own.entry (own.entry + 4)
+  pub compare : Is (Alu SubFlags Zr X9 X27) (placed own.linked) (own.entry + 4) (own.entry + 8)
+  pub check :
+      Is (Relative (BranchIf GreaterOrEqual) 8) (placed own.linked) (own.entry + 8)
+        (own.entry + 12)
+  pub over :
+      RefersToAddress Branch (own.linked.address (Symbol.Runtime Runtime.Overflow))
+        (placed own.linked) (own.entry + 12) (own.entry + 16)
+  pub over_is_target : IsTarget (own.linked.address (Symbol.Runtime Runtime.Overflow))
+  pub acquire :
+      Is (LoadAcquire Bits64 X9 (record { base = X0; offset = pos 0 })) (placed own.linked)
+        (own.entry + 16) (own.entry + 20)
+  pub test_word : Is (AluImm SubFlags Zr X9 0 false) (placed own.linked) (own.entry + 20) (own.entry + 24)
+  pub branch :
+      Is (Relative (BranchIf Equal) 4294967288) (placed own.linked) (own.entry + 24)
+        (own.entry + 28)
+  pub load :
+      Is (Load Bits64 X0 (record { base = X0; offset = pos 0 })) (placed own.linked) (own.entry + 28)
+        (own.entry + 32)
+  pub jump :
+      RefersToAddress Branch (own.linked.address (Symbol.Function other)) (placed own.linked)
+        (own.entry + 32) (own.entry + 36)
+  pub jump_is_target : IsTarget (own.linked.address (Symbol.Function other))
+
+ahead : (a : ℕ) → a < 2 ^ 48 → displace a 8 ≡ a + 8
+unfolding Rattle.a64_assembler.specs.Loaded.sign_extend
+ahead _ is_low = grind_qf only is_low
+
+behind : (a : ℕ) → 8 ≤ a → a < 2 ^ 48 → displace a 4294967288 ≡ a - 8
+unfolding Rattle.a64_assembler.specs.Loaded.sign_extend
+behind _ is_high is_low = grind_qf only (is_high, is_low)
+
+mod _ (own : Scene) (other : FunctionId) (code : HasCode own other) where
+  abbrev scene : Scene
+  scene = record own { names = names other; area = 0 }
+
+  mod _ (start : CpuOf scene) where
+    abbrev frame : Frame scene
+    frame = frame_at scene start ((core scene start).register Rsp)
+
+    record Inside (at pointer : ℕ) (bytes : Bytes) (cpu : CpuOf scene) : Type 0 where
+      entry : IsAtEntry frame
+      is_at : pc scene cpu ≡ at
+      has_bytes : bytes ≡ cpu.bytes
+      rsp : (core scene cpu).register Rsp ≡ (core scene start).register Rsp
+      saved :
+          map (core scene cpu).register callee_saved ≡ map (core scene start).register callee_saved
+      thread : (core scene cpu).register R14 ≡ (core scene start).register R14
+      limit : (core scene cpu).register R15 ≡ (core scene start).register R15
+      link : (core scene cpu).link ≡ (core scene start).link
+      spills : KeepsSpills frame 0 start.bytes cpu.bytes
+      rdi : (core scene cpu).register Rdi ≡ pointer
+
+    abbrev Holds : ℕ → Stage → Bytes → CpuOf scene → Type 0
+    Holds rank (waiting pointer) bytes cpu =
+        Inside (own.entry + 16) pointer bytes cpu × (0 < rank)
+    Holds _ (testing pointer word) bytes cpu =
+        Inside (own.entry + 20) pointer bytes cpu × ((core scene cpu).register Rax ≡ word)
+    Holds _ (found pointer) bytes cpu = Inside (own.entry + 28) pointer bytes cpu
+    Holds _ (calling word) bytes cpu = Inside (own.entry + 32) word bytes cpu
+    Holds _ (leaving word) bytes cpu = AtReturn frame [ word ] bytes cpu
+
+    shown : {at pointer : ℕ} {bytes : Bytes} {cpu : CpuOf scene}
+        → Inside at pointer bytes cpu
+        → Shows frame bytes cpu
+    shown inside address _ = sym (ap (λ (it : Bytes). it address) inside.has_bytes)
+
+    shows : (rank : ℕ) (s : Stage) (bytes : Bytes) (cpu : CpuOf scene)
+        → Holds rank s bytes cpu
+        → Shows frame bytes cpu
+    shows _ (waiting _) _ _ holds = shown holds.0
+    shows _ (testing _ _) _ _ holds = shown holds.0
+    shows _ (found _) _ _ holds = shown holds
+    shows _ (calling _) _ _ holds = shown holds
+    shows _ (leaving _) _ _ holds = holds.shows
+
+    -- The A64 registers of a processor that is inside, as the instructions read them.
+    abbrev here : CpuOf scene → Core64
+    here cpu = Native.core_of own.host.chip cpu
+
+    at_start : {at pointer : ℕ} {bytes : Bytes} {cpu : CpuOf scene}
+        → Inside at pointer bytes cpu
+        → Shows64 own.host.chip cpu.registers at (here cpu)
+    at_start {cpu = cpu} inside =
+        subst (λ at. Shows64 own.host.chip cpu.registers at (here cpu)) inside.is_at
+          (shows_start scene cpu)
+
+    -- The registers are now these, and memory is the same.
+    still_inside :
+        {from pointer : ℕ} {bytes : Bytes} {cpu : CpuOf scene} (at new : ℕ) (s : Core64)
+        (later : CpuOf scene)
+        → Inside from pointer bytes cpu
+        → Shows64 own.host.chip later.registers at s
+        → later.bytes ≡ cpu.bytes
+        → s.register (real Rsp) ≡ (core scene cpu).register Rsp
+        → map (λ r. s.register (real r)) callee_saved ≡ map (core scene cpu).register callee_saved
+        → s.register (real R14) ≡ (core scene cpu).register R14
+        → s.register (real R15) ≡ (core scene cpu).register R15
+        → s.register X30 ≡ (core scene cpu).link
+        → s.register (real Rdi) ≡ new
+        → Inside at new bytes later
+    still_inside _ _ _ _ inside now same rsp saved thread limit link rdi = record {
+      entry = inside.entry;
+      is_at = now.is_at;
+      has_bytes = inside.has_bytes ∙ sym same;
+      rsp = ap (λ (it : _ → ℕ). it (real Rsp)) now.register ∙ rsp ∙ inside.rsp;
+      saved =
+          ap (λ (it : _ → ℕ). map (λ r. it (real r)) callee_saved) now.register ∙ saved
+          ∙ inside.saved;
+      thread = ap (λ (it : _ → ℕ). it (real R14)) now.register ∙ thread ∙ inside.thread;
+      limit = ap (λ (it : _ → ℕ). it (real R15)) now.register ∙ limit ∙ inside.limit;
+      link = ap (λ (it : _ → ℕ). it X30) now.register ∙ link ∙ inside.link;
+      spills = λ it high spilled.
+          ap (λ (all : Bytes). all it) same ∙ inside.spills it high spilled;
+      rdi = ap (λ (it : _ → ℕ). it (real Rdi)) now.register ∙ rdi;
+    }
+
+    called_again : {at pointer : ℕ} {bytes : Bytes} {cpu : CpuOf scene}
+        → Inside at pointer bytes cpu
+        → IsCalled own.host.setting (core scene cpu)
+    called_again inside =
+        let before = inside.entry.is_called in
+        record {
+          can_return = rw inside.link before.can_return;
+          is_aligned = rw inside.rsp before.is_aligned;
+          has_thread_pointer = inside.thread ∙ before.has_thread_pointer;
+          has_limit = inside.limit ∙ before.has_limit;
+          is_above_limit = rw (inside.limit, inside.rsp) before.is_above_limit;
+        }
+
+    opens : (readable writable : ℕ → Bool)
+        → IsAtEntry frame
+        → GrantsFrame frame readable writable
+        → Runs scene readable writable
+            (λ _ cpu.
+              Overflows frame cpu
+              ⊎ (HasOpened frame cpu
+                  × (rank : ℕ) × (junk : Run.Junk) × Holds rank
+                      (relaying.enter frame.base (entry_words frame) junk)
+                      cpu.bytes cpu))
+            0 start
+    opens readable writable entry _ =
+        let Goal = λ (_ : ℕ) (cpu : CpuOf scene).
+          Overflows frame cpu
+          ⊎ (HasOpened frame cpu
+              × (rank : ℕ) × (junk : Run.Junk) × Holds rank
+                  (relaying.enter frame.base (entry_words frame) junk)
+                  cpu.bytes cpu) in
+        let first : Inside own.entry ((core scene start).register Rdi) start.bytes start = record {
+          entry = entry;
+          is_at = entry.is_at;
+          has_bytes = refl;
+          rsp = refl;
+          saved = refl;
+          thread = refl;
+          limit = refl;
+          link = refl;
+          spills = λ _ _ _. refl;
+          rdi = refl;
+        } in
+        run scene readable writable Goal (AluImm Sub X9 Sp 16 false) code.lower (at_start first)
+          refl tt (λ _. tt) (λ _. refl)
+          λ result one shows_one bytes_one.
+            let lowered = execute64 (AluImm Sub X9 Sp 16 false) (own.entry + 4) result (here start) in
+            run scene readable writable Goal {s = lowered} (Alu SubFlags Zr X9 X27) code.compare
+              shows_one (sym bytes_one) tt (λ _. tt) (λ _. refl)
+              λ other two shows_two bytes_two.
+                let compared =
+                  execute64 (Alu SubFlags Zr X9 X27) (own.entry + 8) other lowered in
+                let low : own.entry + 36 < 2 ^ 48 = code.is_low in
+                let aligned = code.is_aligned in
+                let back : own.entry + 12 - 4 ≡ own.entry + 8 = omega only in
+                let target : displace (own.entry + 12 - 4) 8 ≡ own.entry + 16 =
+                  ap (λ (n : ℕ). displace n 8) back ∙ ahead _ (omega only low) ∙ omega only in
+                run scene readable writable Goal {s = compared}
+                  (Relative (BranchIf GreaterOrEqual) 8) code.check shows_two
+                  (sym (bytes_two ∙ bytes_one))
+                  (subst⁻¹ IsTarget target (omega only low, omega only aligned), refl)
+                  (λ _. tt) (λ _. refl)
+                  λ _ three shows_three bytes_three.
+                    let same : three.bytes ≡ start.bytes = bytes_three ∙ bytes_two ∙ bytes_one in
+                    by_test (test GreaterOrEqual compared.flags)
+                      (λ taken.
+                        let now : Shows64 own.host.chip three.registers (own.entry + 16) compared =
+                          subst
+                            (λ (at : ℕ). Shows64 own.host.chip three.registers at compared)
+                            (ap (λ b. cond b (displace (own.entry + 12 - 4) 8) (own.entry + 12)) taken
+                              ∙ target)
+                            shows_three in
+                        arrives (
+                          inr
+                            (record {
+                              is_placed = record {
+                                is_aligned = λ never. absurd (omega only never);
+                                is_inside =
+                                    omega only
+                                      (entry.is_called.has_limit, entry.is_called.is_above_limit);
+                                is_above_start =
+                                    omega only
+                                      (entry.is_called.has_limit, entry.is_called.is_above_limit);
+                                is_below_top = λ never. absurd (omega only never);
+                              };
+                              keeps_bytes = λ address _. ap (λ (it : Bytes). it address) same;
+                            },
+                              1, λ _. 0,
+                              (subst
+                                  (λ (all : Bytes). Inside (own.entry + 16)
+                                    ((core scene start).register Rdi) all three)
+                                  (sym same)
+                                  (still_inside _ _ compared three first now same refl refl refl refl
+                                    refl refl),
+                                omega))))
+                      λ other_way.
+                        let now : Shows64 own.host.chip three.registers (own.entry + 12) compared =
+                          subst
+                            (λ (at : ℕ). Shows64 own.host.chip three.registers at compared)
+                            (ap (λ b. cond b (displace (own.entry + 12 - 4) 8) (own.entry + 12))
+                              other_way)
+                            shows_three in
+                        run_branch scene readable writable Goal code.over code.over_is_target
+                          now.is_at λ _ later _ moved _ _.
+                            arrives (inl (record { is_at = moved }))
+
+    mod _ (pointer : ℕ) (bytes : Bytes) (cpu : CpuOf scene)
+        (inside : Inside (own.entry + 16) pointer bytes cpu)
+        (sane : IsSane own.host.setting cpu.bytes) (seen : Bytes)
+        (are_bytes : Run.AreBytes seen) (is_aligned : pointer % 8 ≡ 0)
+        (is_low : pointer + 8 ≤ 2 ^ 48) where
+      abbrev rights : Processor.Rights
+      rights = Processor.atomic (Processor.reads (range pointer 8))
+
+      abbrev with_seen : CpuOf scene
+      with_seen = cpu_with scene cpu.registers seen
+
+      abbrev before : Core64
+      before = here with_seen
+
+      abbrev word : Core64
+      word =
+          execute64 (LoadAcquire Bits64 X9 (record { base = X0; offset = pos 0 })) (own.entry + 20) 0
+            before
+
+      acquires :
+          own.host.chip.MayRun own.host.setting.image rights with_seen
+          × ((after : CpuOf scene)
+              → own.host.chip.Step own.host.setting.image rights with_seen after
+              → Shows64 own.host.chip after.registers (own.entry + 20) word × (after.bytes ≡ seen))
+      acquires =
+          let address : (before.register X0 + 0) % 2 ^ 64 ≡ pointer =
+            omega only (inside.rdi, is_low) in
+          let (may_run, goes) =
+            own.host.follows.native.executes own.host.setting.image (placed own.linked) rights
+              (LoadAcquire Bits64 X9 (record { base = X0; offset = pos 0 })) (own.entry + 16)
+              (own.entry + 20) cpu.registers before own.host.is_linked.has_code code.acquire
+              (subst (λ (at : ℕ). Shows64 own.host.chip cpu.registers at before) inside.is_at
+                (shows_start scene with_seen))
+              are_bytes
+              (λ address n found.
+                subst (λ (it : ℕ). it < 256) (sane.has_image address n found)
+                  (sane.has_bytes address))
+              (tt, omega only (address, is_aligned))
+              (ap (λ it. Processor.reads (range it 8)) address, omega only (address, is_aligned),
+                omega only (address, is_low))
+              tt in
+          (may_run,
+            λ after went.
+              let (_, _, now, has_bytes) = goes after went in
+              (now, has_bytes))
+
+    loaded : (held : Held) (bytes : Bytes) (pointer word : ℕ)
+        → Run.load (memory_of (space frame) held bytes) 8 pointer ≡ some word
+        → (allowed can_read (perm_of (memory_of (space frame) held bytes)) 8 pointer ≡ true)
+          × (load_bytes bytes 8 pointer ≡ word)
+    unfolding Run.load
+    loaded _ _ _ _ is = grind_qf only is
+
+    performs : (rank : ℕ) (held : Held) (s : Stage) (bytes : Bytes) (cpu : CpuOf scene)
+        → AvoidsSpills frame held
+        → Holds rank s bytes cpu
+        → Performs frame relaying Holds rank held bytes cpu
+            (relaying.act s (memory_of (space frame) held bytes))
+    unfolding load Rattle.a64_model.specs.Base.load
+    performs rank _ (waiting pointer) bytes cpu _ (inside, is_ranked) = λ _ _ _ _. assumes λ sane _.
+        arrives (
+          inr ((shown inside,
+              λ seen _ are_bytes can.
+                let it =
+                  acquires pointer bytes cpu inside sane seen are_bytes can.is_aligned can.is_low in
+                (it.0,
+                  λ after went address.
+                    ap (λ (all : Bytes). all address) (it.1 after went).1
+                    ∙ sym (store_le-load_le 8 pointer seen are_bytes address))),
+            λ never. absurd (cc only never),
+            λ results after _ accessed _ _ _. assumes λ now _.
+              let can = accessed.can_access in
+              let are_bytes = accessed.are_bytes in
+              let read =
+                word pointer bytes cpu inside sane accessed.seen are_bytes can.is_aligned
+                  can.is_low in
+              let (stepped, has_bytes) =
+                (acquires pointer bytes cpu inside sane accessed.seen are_bytes can.is_aligned
+                    can.is_low).1
+                  accessed.stepped accessed.step in
+              let registers : own.host.chip.register after.registers ≡ read.register =
+                ap own.host.chip.register accessed.same_registers ∙ stepped.register in
+              let address : ((here cpu).register X0 + 0) % 2 ^ 64 ≡ pointer =
+                omega only (inside.rdi, can.is_low) in
+              arrives (λ _. 0, 0, inr is_ranked,
+                (record {
+                  entry = inside.entry;
+                  is_at = ap own.host.chip.program_counter accessed.same_registers ∙ stepped.is_at;
+                  has_bytes = refl;
+                  rsp = ap (λ (it : _ → ℕ). it (real Rsp)) registers ∙ inside.rsp;
+                  saved =
+                      ap (λ (it : _ → ℕ). map (λ r. it (real r)) callee_saved) registers
+                      ∙ inside.saved;
+                  thread = ap (λ (it : _ → ℕ). it (real R14)) registers ∙ inside.thread;
+                  limit = ap (λ (it : _ → ℕ). it (real R15)) registers ∙ inside.limit;
+                  link = ap (λ (it : _ → ℕ). it X30) registers ∙ inside.link;
+                  spills = λ it high spilled.
+                      accessed.kept_after it high spilled
+                      ∙ ap (λ (all : Bytes). all it) has_bytes
+                      ∙ accessed.kept_before it high spilled
+                      ∙ inside.spills it high spilled;
+                  rdi = ap (λ (it : _ → ℕ). it (real Rdi)) registers ∙ inside.rdi;
+                },
+                ap (λ (it : _ → ℕ). it (real Rax)) registers
+                  ∙ ap (λ it. load 8 it accessed.seen) address
+                  ∙ sym (load_le-load 8 pointer accessed.seen are_bytes)
+                  ∙ sym (ap (λ (it : List ℕ). get_or it 0 0) accessed.has_results)))))
+    performs rank _ (testing pointer word) bytes cpu _ (inside, has_word) = λ readable writable _ _.
+        let next = λ (_ : Run.Junk). cond (eqb word 0) (waiting pointer) (found pointer) in
+        let Goal = HoldsNext frame relaying Holds rank next bytes in
+        let low : own.entry + 36 < 2 ^ 48 = code.is_low in
+        let aligned = code.is_aligned in
+        let back : own.entry + 28 - 4 ≡ own.entry + 24 = omega only in
+        let target : displace (own.entry + 28 - 4) 4294967288 ≡ own.entry + 16 =
+          ap (λ (n : ℕ). displace n 4294967288) back ∙ behind _ (omega only) (omega only low)
+          ∙ omega only in
+        run scene readable writable Goal (AluImm SubFlags Zr X9 0 false) code.test_word
+          (at_start inside) refl tt (λ _. tt) (λ _. refl)
+          λ result one shows_one bytes_one.
+            let compared =
+              execute64 (AluImm SubFlags Zr X9 0 false) (own.entry + 24) result (here cpu) in
+            run scene readable writable Goal {s = compared} (Relative (BranchIf Equal) 4294967288)
+              code.branch shows_one (sym bytes_one)
+              (subst⁻¹ IsTarget target (omega only low, omega only aligned), refl)
+              (λ _. tt) (λ _. refl)
+              λ _ two shows_two bytes_two.
+                let same : two.bytes ≡ cpu.bytes = bytes_two ∙ bytes_one in
+                by_test (eqb word 0)
+                  (λ is_zero.
+                    let taken : test Equal compared.flags ≡ true =
+                      ap (λ n. eqb n 0) has_word ∙ is_zero in
+                    let now : Shows64 own.host.chip two.registers (own.entry + 16) compared =
+                      subst (λ (at : ℕ). Shows64 own.host.chip two.registers at compared)
+                        (ap (λ b. cond b (displace (own.entry + 28 - 4) 4294967288) (own.entry + 28))
+                            taken
+                          ∙ target)
+                        shows_two in
+                    arrives (λ _. 0, 1, inl omega,
+                        rw is_zero
+                          (still_inside _ _ compared two inside now same refl refl refl refl refl
+                            inside.rdi, omega)))
+                  λ is_other.
+                    let not_taken : test Equal compared.flags ≡ false =
+                      ap (λ n. eqb n 0) has_word ∙ is_other in
+                    let now : Shows64 own.host.chip two.registers (own.entry + 28) compared =
+                      subst (λ (at : ℕ). Shows64 own.host.chip two.registers at compared)
+                        (ap (λ b. cond b (displace (own.entry + 28 - 4) 4294967288) (own.entry + 28))
+                          not_taken)
+                        shows_two in
+                    arrives (λ _. 0, 0, inl omega,
+                        rw is_other
+                          (still_inside _ _ compared two inside now same refl refl refl refl refl
+                            inside.rdi))
+    performs rank held (found pointer) bytes cpu _ inside = by_load _ refl
+      where
+        by_load : (it : Option ℕ)
+            → Run.load (memory_of (space frame) held bytes) 8 pointer ≡ it
+            → Performs frame relaying Holds rank held bytes cpu (elim it as (λ _. Act Stage) [
+              | some word ↦ go (λ _. calling word) (memory_of (space frame) held bytes)
+              | none ↦ stuck
+            ])
+        by_load none _ = tt
+        by_load (some word) is = λ readable writable within _.
+            let (may, has_word) = loaded held bytes pointer word is in
+            let can = λ (address : ℕ) (high : pointer ≤ address) (low : address < pointer + 8).
+              (within address).0 (allowed_at can_read _ 8 pointer may address high low) in
+            let Goal = HoldsNext frame relaying Holds rank (λ _. calling word) bytes in
+            assumes λ sane mapped.
+              let first = mapped pointer (grind_qf only (can pointer omega omega)) in
+              let last = mapped (pointer + 7) (grind_qf only (can (pointer + 7) omega omega)) in
+              let address : ((here cpu).register X0 + 0) % 2 ^ 64 ≡ pointer =
+                omega only (inside.rdi, last.1) in
+              run scene readable writable Goal
+                (Load Bits64 X0 (record { base = X0; offset = pos 0 })) code.load (at_start inside) refl
+                tt
+                (λ _.
+                  record {
+                    each = λ it high low.
+                        can it (omega only (high, address)) (omega only (low, address));
+                    is_low = omega only (address, last.1);
+                  })
+                (λ _. refl)
+                λ result one shows_one bytes_one.
+                  let read =
+                    execute64 (Load Bits64 X0 (record { base = X0; offset = pos 0 })) (own.entry + 32)
+                      result (here cpu) in
+                  arrives (λ _. 0, 0, inl omega,
+                      still_inside _ _ read one inside shows_one bytes_one refl refl refl refl refl (
+                        ap (λ it. load 8 it cpu.bytes) address
+                        ∙ sym (load_le-load 8 pointer cpu.bytes sane.has_bytes)
+                        ∙ ap (λ it. load_bytes it 8 pointer) (sym inside.has_bytes)
+                        ∙ has_word))
+    performs rank _ (calling word) bytes cpu _ inside = λ readable writable _ _.
+        run_branch scene readable writable _ code.jump code.jump_is_target inside.is_at
+          λ _ later moved now same_cores same_bytes.
+            let same_rsp : (core scene later).register Rsp ≡ (core scene start).register Rsp =
+              ap (λ (it : _). it.register Rsp) same_cores ∙ inside.rsp in
+            arrives (
+              inr ((λ address _.
+                    ap (λ (it : Bytes). it address) (same_bytes ∙ sym inside.has_bytes),
+                  record {
+                    is_at = now;
+                    is_called =
+                        subst⁻¹ (IsCalled own.host.setting) same_cores (called_again inside);
+                    has_words =
+                        ap (λ (it : _). [ it.register Rdi ]) same_cores
+                        ∙ ap (λ it. [ it ]) inside.rdi;
+                    is_below = (omega only same_rsp, λ never. absurd (omega only never));
+                  }),
+                λ _. omega only moved,
+                λ results after _ returned _ _ _. arrives (λ _. 0, 0, inl omega,
+                  record {
+                    shows = λ _ _. refl;
+                    is_back = record {
+                      is_at =
+                          returned.is_back.is_at
+                          ∙ ap (λ (it : _). it.link) same_cores ∙ inside.link;
+                      has_popped = returned.is_back.has_popped ∙ same_rsp;
+                      keeps_registers =
+                          returned.is_back.keeps_registers
+                          ∙ ap (λ (it : _). map it.register callee_saved) same_cores
+                          ∙ inside.saved;
+                    };
+                    has_results = ap (λ (it : List ℕ). [ get_or it 0 0 ]) returned.has_results;
+                  })))
+    performs _ _ (leaving _) _ _ _ at_return = λ _ _ _. arrives at_return
+
+    pub is_emitted : Emitted frame relaying
+    is_emitted = record { Holds = Holds; shows = shows; opens = opens; performs = performs }
