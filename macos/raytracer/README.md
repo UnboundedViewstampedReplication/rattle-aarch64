@@ -116,7 +116,15 @@ on the M2 Max, the median of seven runs in turns. No run was more than 1 % from 
 
 The pictures are the same. 0.3.2's program has 114 vector multiply-adds (`fmla`). 0.4.0's has none and does
 each lane by itself, because the description of the processor that the proofs rest on doesn't have that
-instruction. We didn't measure how much of the difference comes from that.
+instruction.
+
+Main has `fmla` in that description since 30 December 2026 ([the check on the chip](../../arm64-evidence/fmla/README.md)),
+and O3 uses it 114 times again. The same sizes and unit, the median of nine runs in turns, none more than 3 % from its median:
+
+| Picture | Main with `fmla` | 0.4.0 | 0.3.2 | Main to 0.4.0 | Main to 0.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| town, 480×270 | 24.2 | 28.1 | 23.8 | 0.86 | 1.02 |
+| stairs, 640×360 | 18.4 | 23.7 | 18.0 | 0.78 | 1.03 |
 
 The tables below are 0.3.2's. The larger size, 480×270 and 640×360:
 

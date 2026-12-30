@@ -117,7 +117,8 @@ fault on an address that is not mapped. Some of the others are not aligned to th
 | `float` | 2000 | 48 | `Float` (add, subtract, multiply, divide, max, min, sqrt, abs, negate, the five roundings, `TiesAway` too), `FloatMulAdd`, `FloatCompare`, `IntToFloat`, `IntToFloat32`, `FloatToInt`, `FloatToInt32`, `FloatToFloat`, `FloatMove`, `ToFp`, `FromFp`, in both precisions. The values are zeros, ones, the largest and smallest normal numbers, subnormals, infinities, quiet and signalling NaNs with payloads, the numbers around 2^31, 2^53 and 2^63, and random ones. `fpsr` starts at 0, or now and then with some flags set, and is in `out` when it changed. |
 | `vector` | 2000 | 66 | `CountBytes` (`cnt v.8b`) and `AddBytes` (`addv b, v.8b`), on 128-bit registers whose upper half is random and has to be cleared; `MoveVector` and `VectorBits` (`and`, `bic`, `orr`, `eor` on 16 bytes); `VectorLanes` (each operation at each lane width that has it) and `VectorShift` (by the least and the greatest amount, and others). The two halves of their sources differ. |
 
-All 73 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors. `verify.py coverage`
+88 of the 89 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors in `sample/` (30 December
+2026). `Prefetch`, a hint, has none yet. `verify.py coverage`
 reads that list, so a constructor that is added later fails the run until it has a form in `classes.py`.
 
 ## How it works

@@ -115,6 +115,10 @@ disk cache: 175 of 175 targets pass, both verdicts of the compiler among them. O
 `baseline_driver/tests/pruned:pruned_test`, first didn't build, for want of `#[unconfined]` in its two programs, and
 passed in a second run with that added. No other file of the proofs differs between the two runs.
 
+`fmla` by vector, added later that day, was checked in the same way: 184 of 184 targets pass in one run, in an emptied
+workspace with no disk cache, both verdicts among them. Then the 72 other targets of `compiler/backend/aarch64` and of
+O3's tests that depend on it passed in the same workspace. The ten replays of `aarch64/proofs/cat` weren't run again.
+
 ## The version of 0.4.0
 
 Commit `bf062a81dfe4ea0f8c5108f9c29c287872e3704f`, 30 December 2026, on arm64 Linux. The later commits up to the
