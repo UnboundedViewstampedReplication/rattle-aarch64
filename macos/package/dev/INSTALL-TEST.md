@@ -92,3 +92,21 @@ The program with the project specification and explicit `omega` proof passed
 the MIR verdict. The signed executable exited 0. Changing the term to `8`
 produced a diagnostic at `proofs/Lib.antt:5:32` and no executable.
 This check did not rebuild the full standard library or run on macOS 26.
+
+## Checked by default in 0.4.0
+
+On December 30, 2026, the same Mac installed 0.4.0 into its normal Homebrew prefix from
+[the public formula](https://github.com/parasxos/homebrew-tap/blob/cd779b700763caf315136c84436eb6e793a710da/Formula/rattle-arm64.rb).
+No earlier version was installed. Homebrew fetched the package and the
+[proof records](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.0) and finished in
+3 minutes 49 seconds. The installed folder holds 8,245 files and 774.2 MB.
+
+The [first command of the guide](README.md) took 41 seconds. It took all seven libraries from the
+installed records, reported `Program MIR checked` and printed `Hello from ARM64`. The installed
+driver also passed its [two controls](host/README.md): it refused a false postcondition and a
+broken proof term, and it compiled what the verdict accepted after an imported file had changed.
+
+The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.3.2, upgrades it to 0.4.0 through
+the tap and repeats these steps on GitHub's macOS 26 runner. The installed `rattle-mac` checks and
+builds with an empty PATH too, since the formula gives it its own Python. The kit's own
+`libexec/bin/rattle-mac` needs `--unproved` there.

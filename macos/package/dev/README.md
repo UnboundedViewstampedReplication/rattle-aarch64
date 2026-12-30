@@ -9,14 +9,22 @@ sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
 rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
 
-Look for `Hello from ARM64`. Each run writes to a fresh temporary directory.
+Look for `Hello from ARM64`. Run `brew list --versions rattle-arm64` to see which version you installed.
+
+| Version | What the command above checks |
+| --- | --- |
+| [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md) | It builds and runs the example. Add `--prove` to check the program's intermediate representation (MIR). |
+| 0.4.0 | It checks the MIR by default. Use `--unproved` to skip this check. |
+
+The MIR verdict covers neither the Mac executable nor the runtime.
+The rest of this guide describes 0.4.0.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.
 The aliases in this tap are `rattle` and `rattle-macos`. Prefer the full
 name when several taps provide Rattle. Run `brew test parasxos/tap/rattle-arm64`
 to try the examples or `brew uninstall parasxos/tap/rattle-arm64` to remove it.
 
-[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.3.2 on macOS 27.3.
+[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.4.0 on macOS 27.3.
 The deployment target is 26.0. This release has not been tested on macOS 26.
 
 The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2cd668ee17446b78d2d7be0aca1e7ccfa)
@@ -34,19 +42,19 @@ For interactive operation you need a logged-in desktop session.
 
 ## A build checks proofs
 
-`rattle-mac program.rt -o out` asks for a verdict on the program's MIR before it writes `out`, as
-`--prove` does. `--unproved` is the way out: a plain build and `--quick` need it, and each such build
-says that no theorem covers it. A checked build has no `--emit-asm`, `--apple-link`, `--cache` or
-assembly input, and says so. In a kit that has no proof records for its libraries, and where none were proved before, the
-plain command writes nothing, ends with status 2 and names three ways on: install the records,
-`--prove` to prove the libraries here, or `--unproved`. Records of another compiler count as none.
+`rattle-mac program.rt -o out` checks the program's MIR before writing `out`.
+For Quick, choose `--quick --prove` or `--quick --unproved` explicitly.
+A checked build rejects `--emit-asm`, `--apple-link`, `--cache` and assembly input.
+If there are no matching library proof records, the default build exits with
+status 2 without writing `out`. Install the records, add `--prove` to check the
+libraries locally, or use `--unproved` to skip proof checking.
 The one command that shows which compiler each form starts and when it stops, with stand-ins, is
 `python3 -B test_default.py`.
 
 ## Hosted compiler
 
-[Formula 0.3.2](https://github.com/parasxos/homebrew-tap/blob/c15f8860fa5a0c0d3efc823d4cb10d2a957d8baa/Formula/rattle-arm64.rb)
-adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/394e513e02d7b049615cc5d08c476687fab1ae51)
+[Formula 0.4.0](https://github.com/parasxos/homebrew-tap/blob/cd779b700763caf315136c84436eb6e793a710da/Formula/rattle-arm64.rb)
+adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/0e874ef3f41faa1faed661222d1152e8e46a52d5)
 in the same installation. It includes the full `rattle` CLI, matching
 library sources, 42 logic libraries and the proof driver. To try Quick
 with the installed project, use a fresh output name.
@@ -57,17 +65,18 @@ project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
 rattle-mac "$project" --quick --unproved -o ./quick --run
 ```
 
-The [proof driver](host/README.md) runs only on request with `--prove`. To check
-the installed example before building it, with nothing but the kit, run
+To run the [proof driver](host/README.md) explicitly on the installed example,
+use the same command on 0.3.2 and 0.4.0.
 
 ```sh
 project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
 rattle-mac "$project" --prove -o "$(mktemp -d)/checked" --run
 ```
 
-It reports `Program MIR checked` and prints `Hello from ARM64`. The first run
-checks the libraries too, which takes a long time and several GB of memory.
-Version 0.3.2 reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)
+It reports `Program MIR checked` and prints `Hello from ARM64`. Formula 0.4.0
+installs the libraries' proof records, so only the program is checked. Without
+matching records, checking the libraries can take many minutes and several GB of
+memory. Since 0.3.2 the driver reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)
 from each crate. Without proof files the driver uses the automatic tactic.
 Since 0.3.1 the driver emits directly from the verified MIR. Earlier versions
 could compile a changed imported module after the verdict.
