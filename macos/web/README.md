@@ -80,7 +80,7 @@ The two sample offsets come from the [Linux experiment](../../community/stack).
 The browser displays the encodings without executing ARM64 code.
 
 [Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html)
-models reference binding in JavaScript. **Copy link to this pair** shares
+models reference binding in JavaScript. **Copy pair link** shares
 only the two digits after binding. For example, [lower a to 6](https://parasxos.github.io/rattle-arm64/seven.html?a=6&b=7).
 Both references were bound at 7 before the change. Compare the output with
 [the C++ source](../../community/maximum/which-seven.cpp). The source
@@ -89,10 +89,19 @@ opens just the two reference functions with ARM64 GCC 15.2 and
 `-std=c++17 -O2`. Change `>` to `>=` in `via_gt` to see `gt` become
 `ge`. The link needs an internet connection and includes no visitor input.
 
+The [C challenge](seven.html#compare) opens [maximum.c](../../community/maximum/maximum.c)
+with ARM64 GCC 15.2 and `-std=c99 -O2`. The two assembly listings come from
+Compiler Explorer with `carm64g1520` and `armv8-cclang2110`. Reading the
+assembly tells us which input register wins. Checking just the returned
+integer would miss the difference.
+
 [Where will it return?](https://parasxos.github.io/rattle-arm64/return.html)
 uses row 23 of the [two Mac recordings](../../community/m4-max/README.md).
 The button shifts X30 in a copy, keeping the destination fixed. The
 [comparison page](compare.html) links each experiment to its original data.
+The [hardware table](compare.html#hardware) and [CSV](cpu-results.csv)
+show [Punnerud’s original trial](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8222165707).
+Keep the counts for each CPU separate from later compiler revisions.
 
 The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
 links to the standalone demonstrations. To add an entry, give it the

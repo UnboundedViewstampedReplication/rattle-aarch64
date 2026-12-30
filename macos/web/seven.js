@@ -44,13 +44,16 @@
   render();
   document.getElementById("instrument").hidden = false;
 
-  // Build the link locally. Only the two public functions go to Compiler Explorer.
-  const source = document.getElementById("cpp").textContent;
-  const compilers = [{id: "arm64g1520", options: "-std=c++17 -O2"}];
-  const sessions = [{id: 1, language: "c++", compilers, source}];
-  const encoded = encodeURIComponent(btoa(JSON.stringify({sessions})));
-  for (const link of document.querySelectorAll("[data-explorer]")) {
-    link.href = "https://godbolt.org/clientstate/" + encoded;
-    link.hidden = false;
+  // Encode the public examples locally. No user input goes into these links.
+  function explorer(selector, sourceId, language, id, options) {
+    const source = document.getElementById(sourceId).textContent;
+    const sessions = [{id: 1, language, compilers: [{id, options}], source}];
+    const encoded = encodeURIComponent(btoa(JSON.stringify({sessions})));
+    for (const link of document.querySelectorAll(selector)) {
+      link.href = "https://godbolt.org/clientstate/" + encoded;
+      link.hidden = false;
+    }
   }
+  explorer("[data-explorer]", "cpp", "c++", "arm64g1520", "-std=c++17 -O2");
+  explorer("[data-explorer-c]", "unsigned-max", "c", "carm64g1520", "-std=c99 -O2");
 })();

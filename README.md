@@ -45,11 +45,11 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 [Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html) · Move one ARM64 store from −256 to −264 bytes. Compare the instructions with [Christopher Owen’s compiler](https://github.com/parasxos/rattle-arm64/issues/33).
 
-[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · Change one integer after a tie in C++. [Try the seven pairs in your compiler](community/maximum/TIES.md).
+[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · Change one integer after a tie in C++. [Try the C challenge in your browser](https://parasxos.github.io/rattle-arm64/seven.html#compare).
 
 [Where will it return?](https://parasxos.github.io/rattle-arm64/return.html) · Shift the saved return address in a copy of [cmdaniel’s M4 Max recording](community/m4-max/README.md). Does the jump change?
 
-[Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
+[Compare hardware results](https://parasxos.github.io/rattle-arm64/compare.html#hardware) · [Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 
 ---
 

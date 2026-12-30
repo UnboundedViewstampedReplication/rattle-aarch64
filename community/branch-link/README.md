@@ -1,13 +1,14 @@
 # Where does BL leave the return address?
 
-On 64 bit ARM Linux, save [probe.c](probe.c) in an empty directory.
+On ARM64 Linux or an Apple silicon Mac, save [probe.c](probe.c) in an empty directory.
 Use a C compiler with GNU inline assembly. No Rattle installation is needed.
 
 ```sh
 cc -O2 -Wall -Wextra probe.c -o probe && ./probe
 ```
 
-We got these two lines with GCC 13.3 in an ARM64 Linux guest on an Apple M2 Max.
+On an Apple M2 Max we got the same two lines natively on macOS 27.3 with
+Apple clang 21.0.0 and in an ARM64 Linux guest with GCC 13.3.
 
 ```text
 PASS BL 0x94000003 target=PC+12 X30=PC+4 NZCV=16/16

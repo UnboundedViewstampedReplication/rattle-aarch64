@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-#if !defined(__aarch64__) || !defined(__linux__)
-#error Build this on AArch64 Linux
+#if !defined(__aarch64__) || (!defined(__linux__) && !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+#error Build this on ARM64 Linux or an Apple silicon Mac
 #endif
 #include <stdio.h>
 

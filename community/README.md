@@ -8,9 +8,11 @@ keeping their own implementations, release schedules and maintainers.
 
 [Compare results in your browser](https://parasxos.github.io/rattle-arm64/compare.html) · [Change a saved return address](https://parasxos.github.io/rattle-arm64/return.html)
 
+[Compare hardware runs](https://parasxos.github.io/rattle-arm64/compare.html#hardware) · [Try two calls](branch-link/README.md) · [Check a Pi or Graviton2](https://github.com/parasxos/rattle-arm64/issues/84)
+
 ## Use Rattle in another project
 
-[Reuse a Linux compiler](reuse/README.md) · [Run Maraca’s overflow test on a Mac](maraca/README.md) · [Call Rattle from Python](fibonacci/README.md)
+[Try Mimesis on a Mac](mimesis/README.md) · [Reuse a Linux compiler](reuse/README.md) · [Run Maraca’s overflow test on a Mac](maraca/README.md) · [Call Rattle from Python](fibonacci/README.md)
 
 [Compile Rattle by Example](by-example/README.md) · [Check Mac page sizes](page-size/README.md) · [Generate Open Rattle inputs](open-inputs/README.md)
 
