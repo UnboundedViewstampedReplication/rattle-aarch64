@@ -1,0 +1,30 @@
+# Where does BL leave the return address?
+
+On 64 bit ARM Linux, save [probe.c](probe.c) in an empty directory.
+Use a C compiler with GNU inline assembly. No Rattle installation is needed.
+
+```sh
+cc -O2 -Wall -Wextra probe.c -o probe && ./probe
+```
+
+We got these two lines with GCC 13.3 in an ARM64 Linux guest on an Apple M2 Max.
+
+```text
+PASS BL 0x94000003 target=PC+12 X30=PC+4 NZCV=16/16
+PASS BL 0x94000004 target=PC+16 X30=PC+4 NZCV=16/16
+```
+
+PC here means the address of the call. Before each call we set the four flags to
+each of their 16 possible combinations in turn. At the destination we read
+the instruction address, X30 and the flags before returning. A mismatch
+prints the first failing case for that word and makes the process exit 1.
+
+The first word is the call at [step 23 on two Macs](../m4-max).
+The second comes from the [Open Rattle case](https://github.com/openrattleorg/rattle/blob/f8e8aefc3269fa9646b4e10434ff945426de0973/arm64-model/test/hardware/crosscheck.txt#L511-L513)
+that [ethaenall ran on Apple silicon](https://github.com/openrattleorg/rattle/issues/7#issuecomment-8114784281)
+and [Aphoh ran in the AnTT model](https://github.com/openrattleorg/rattle/issues/7#issuecomment-8127351869).
+This little test isolates the two instructions. It measures neither the full
+programs nor the correctness of a compiler.
+
+[Send the two lines and your CPU model](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml).
+Please mention any VM or emulator.
