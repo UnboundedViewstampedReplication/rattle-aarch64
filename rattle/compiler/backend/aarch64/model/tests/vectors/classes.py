@@ -1751,6 +1751,27 @@ def float_lanes_form(kind, op, prec):
     return gen
 
 
+def fused_form(prec):
+    """`fmla`, which adds the product of two lanes to the third and rounds once."""
+    arr, k = FLOAT_ARRANGEMENTS[prec]
+
+    def gen(r, case):
+        d, n, m = r.pick(FP), r.pick(FP), r.pick(FP)
+        if r.chance(1, 5):
+            d = n
+        if r.chance(1, 8):
+            m = n
+        s = State(r)
+        s.vsrc(d, float_lanes(r, k), 128)
+        s.vsrc(n, float_lanes(r, k), 128)
+        s.vsrc(m, float_lanes(r, k), 128)
+        s.vdst(d)
+        return Case('VectorFused %s %s %s %s' % (prec, V(d), V(n), V(m)),
+                    'fmla v%d.%s, v%d.%s, v%d.%s' % (d, arr, n, arr, m, arr),
+                    v=s.v, nzcv=r.below(16), fpsr=fpsr_in(r))
+    return gen
+
+
 def select_form(r, case):
     d, n, m = r.pick(FP), r.pick(FP), r.pick(FP)
     if r.chance(1, 5):
@@ -1881,6 +1902,8 @@ def vector_forms():
         f.append(('VectorRoot %s' % prec, float_lanes_form('VectorRoot', None, prec), 1))
         for way in ROUND_WAYS:
             f.append(('VectorRound %s %s' % (way, prec), float_lanes_form('VectorRound', way, prec), 1))
+    for prec in FLOAT_ARRANGEMENTS:
+        f.append(('VectorFused ' + prec, fused_form(prec), 1))
     f.append(('VectorSelect', select_form, 1))
     for width in ARRANGEMENTS:
         f.append(('VectorDupLane ' + width, moved_form('VectorDupLane', width), 1))
