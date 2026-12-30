@@ -22,7 +22,9 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate
+import unproved
 import upstream
 
 HERE = Path(__file__).resolve().parent
@@ -37,8 +39,6 @@ kit, source = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(kit / part) for part in ('share/rattle/host', 'share/rattle/macos', 'libexec/macos')]
 import build, cross
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import unproved  # noqa: E402
 crates = build.roots(source)
 command = [str(build.COMPILER), 'build', '--unproved', '-O3', '--threads', '4', '--target', 'aarch64-macos',
            '--library-crates', ','.join(n for n, _, _ in crates if n in cross.LIBRARY),

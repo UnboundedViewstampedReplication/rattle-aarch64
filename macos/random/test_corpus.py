@@ -39,6 +39,33 @@ class Corpus(unittest.TestCase):
         self.assertEqual(text.count('{ let '), 1)
         self.assertIn('let p = bytes', text)
 
+    def test_each_level_runs_its_command(self):
+        """A stand-in kit whose compilers write a program that prints the words they were given."""
+        script = """#!/bin/sh
+if [ "$1" = --help ]; then echo 'usage: --unproved'; exit; fi
+said="$*"
+printf '#!/bin/sh\\necho "%s"\\n' "$said" > program; chmod +x program
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            files = {
+                'bin/rattle-mac': script, 'bin/rattle-baseline': script, 'compiler': script,
+                'link.sh': ':\n',
+                'share/rattle/host/build.py': f'COMPILER = {folder + "/compiler"!r}\n'
+                                              'def roots(source): return [("case", source, ["std"])]\n',
+                'share/rattle/macos/cross.py': f'LIBRARY, LINK = ["std"], {folder + "/link.sh"!r}\n'}
+            for name, text in files.items():
+                (kit / name).parent.mkdir(parents=True, exist_ok=True)
+                (kit / name).write_text(text, encoding='utf-8')
+                (kit / name).chmod(0o755)
+            tools = corpus.Toolchain(kit)
+            crates = [('app', [], 'fn main() {}')]
+            for level, word in (('baseline', '-o program'), ('quick', '--unproved'), ('O3', '-O3')):
+                kind, status, lines = tools.run(level, 'fn main() {}')
+                self.assertEqual((kind, status), ('ran', 0), lines)
+                self.assertIn(word, lines[0])
+                self.assertEqual(tools.run_crates(level, crates, [])[0], 'ran')
+
     def test_an_operator_with_a_condition_is_refused(self):
         for line in ('let y = x as u8;', 'let y = a + b;', 'a += 1;', 'let y = -v;', 'let y = a / b;',
                      'let y = a >> n;', 'let y = v[i];'):

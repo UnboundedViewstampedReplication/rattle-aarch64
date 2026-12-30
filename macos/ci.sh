@@ -29,6 +29,7 @@ for script in \
     macos/test_live.py \
     macos/locking/test_check.py \
     macos/workload/test_check.py \
+    macos/random/test_corpus.py \
     macos/repeat/test_stress.py \
     macos/printing/test_check.py \
     macos/replies/test_replies.py \
