@@ -64,6 +64,12 @@ passed 20 of 20 times and one 19 of 20, with the same hang. The runs of 27 Decem
 runtime of 5f25ae8c6, had five such hangs too. [earlier.json](results/earlier.json) has the
 failures of two runs of 12,200 before, with seed 25.
 
+With 0.4.1 (commit 579d2d49d) on the same Mac and seed 25, 12,198 of 12,200 runs passed. One run of
+`guest.rs` built by the baseline generator and one built by O3 didn't end after 300 seconds. Each then
+passed 20 of 20 times alone. Neither was sampled, so we don't know what they waited for. `guest.rs`
+built with 0.4.0 has the same machine code and data in every section. Only the source path, UUID,
+build ID and signature differ.
+
 ## What it found
 
 **An empty receive didn't wait, now fixed.** `library/net/empty` failed in 121 of

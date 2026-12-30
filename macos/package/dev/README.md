@@ -14,18 +14,19 @@ Look for `Hello from ARM64`. Run `brew list --versions rattle-arm64` to see whic
 | Version | What the command above checks |
 | --- | --- |
 | [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md) | It builds and runs the example. Add `--prove` to check the program's intermediate representation (MIR). |
-| 0.4.0 | It checks the MIR by default. Use `--unproved` to skip this check. |
+| 0.4.0 and 0.4.1 | It checks the MIR by default. Use `--unproved` to skip this check. |
 
 The MIR verdict covers neither the Mac executable nor the runtime.
-The rest of this guide describes 0.4.0.
+The rest of this guide describes 0.4.1.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.
 The aliases in this tap are `rattle` and `rattle-macos`. Prefer the full
 name when several taps provide Rattle. Run `brew test parasxos/tap/rattle-arm64`
 to try the examples or `brew uninstall parasxos/tap/rattle-arm64` to remove it.
 
-[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.4.0 on macOS 27.3.
-The deployment target is 26.0. GitHub's runner with macOS 26.7.3 [passed the same install and upgrade](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826).
+[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.4.1 on macOS 27.3.
+The deployment target is 26.0. GitHub's runner with macOS 26.7.3 passed the same install and upgrade for [0.4.0](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826)
+and [0.4.1](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669).
 
 The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2cd668ee17446b78d2d7be0aca1e7ccfa)
 contains a bootstrap compiler, its 21 library files and a
@@ -54,8 +55,8 @@ The one command that shows which compiler each form starts and when it stops, wi
 
 ## Hosted compiler
 
-[Formula 0.4.0](https://github.com/parasxos/homebrew-tap/blob/cd779b700763caf315136c84436eb6e793a710da/Formula/rattle-arm64.rb)
-adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/0e874ef3f41faa1faed661222d1152e8e46a52d5)
+[Formula 0.4.1](https://github.com/parasxos/homebrew-tap/blob/4e67040971a326c1611e0be476a2607f33e5ef61/Formula/rattle-arm64.rb)
+adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/8c164f5f131ac1e30a01f71ec8bc34d6f4a13fd6)
 in the same installation. It includes the full `rattle` CLI, matching
 library sources, 42 logic libraries and the proof driver. To try Quick
 with the installed project, use a fresh output name.
@@ -67,14 +68,14 @@ rattle-mac "$project" --quick --unproved -o ./quick --run
 ```
 
 To run the [proof driver](host/README.md) explicitly on the installed example,
-use the same command on 0.3.2 and 0.4.0.
+use the same command on 0.3.2 and later.
 
 ```sh
 project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
 rattle-mac "$project" --prove -o "$(mktemp -d)/checked" --run
 ```
 
-It reports `Program MIR checked` and prints `Hello from ARM64`. Formula 0.4.0
+It reports `Program MIR checked` and prints `Hello from ARM64`. Formula 0.4.1
 installs the libraries' proof records, so only the program is checked. Without
 matching records, checking the libraries can take many minutes and several GB of
 memory. Since 0.3.2 the driver reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)
@@ -104,18 +105,18 @@ fetches and installs them, so that a brew user's plain command is checked from t
 December 2026 Homebrew installed 0.4.0 with such a formula, and over 0.3.2, in a folder of its own from
 local files. It changed none of the kit's 5,033 files, and the first plain build was a checked one.
 
-Measured for 0.4.0 on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, at a load of about 7, all
-seven libraries:
+Measured on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, all seven libraries, for 0.4.0 at a
+load of about 7 and for 0.4.1 on a busy Mac:
 
-| What | Figure |
-|---|---|
-| Making the records | 22 minutes (1,345 s) wall, 3,573 s CPU |
-| Memory while making them | 8.5 GB in the largest process, and in all of them together (6.3 GB in an earlier run) |
-| The records as the compiler reads them | 2,989,838,559 bytes |
-| Download (`.tar.xz`, the records as they are) | 321,723,460 bytes |
-| Installed, compressed | 509,607,188 bytes |
-| `--install-proofs` | 43 s |
-| First checked build of hello from the installed records, empty user cache | 30 s |
+| What | 0.4.0 | 0.4.1 |
+|---|---|---|
+| Making the records | 22 minutes (1,345 s) wall, 3,573 s CPU | 41 minutes (2,478 s) wall, 4,777 s CPU, at a load of 17 to 69 |
+| Memory while making them | 8.5 GB in the largest process, and in all of them together (6.3 GB in an earlier run) | 7.2 GB in all of them together |
+| The records as the compiler reads them | 2,989,838,559 bytes | 2,989,838,559 bytes |
+| Download (`.tar.xz`, the records as they are) | 321,723,460 bytes | 321,723,144 bytes |
+| Installed, compressed | 509,607,188 bytes | 509,604,171 bytes |
+| `--install-proofs` | 43 s | 85 s, at a load of 46 |
+| First checked build of hello from the installed records, empty user cache | 30 s | 89 s, at a load of 47 |
 
 ## Build the base archive
 

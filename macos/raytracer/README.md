@@ -91,7 +91,7 @@ both Macs, so there is no deviation to explain.
 publishes the same two pictures, and they have the same pixels too, all 129,600 and 230,400. The
 example's sources are the same there.
 
-**The compiler's version matters more than the Mac.** The published compiler (0.3.2) renders at O3 with
+**The compiler's version matters more than the Mac.** The 0.3.2 compiler renders at O3 with
 1.4 and 1.5 times the cycles of rustc's build, which is `-O` with overflow checks.
 
 The compiler of main at bd01147de ("Lower the vector multiply-add lane by lane") was measured at the
@@ -119,7 +119,8 @@ each lane by itself, because the description of the processor that the proofs re
 instruction.
 
 Main has `fmla` in that description since 30 December 2026 ([the check on the chip](../../arm64-evidence/fmla/README.md)),
-and O3 uses it 114 times again. The same sizes and unit, the median of nine runs in turns, none more than 3 % from its median:
+and O3 uses it 114 times again. 0.4.1 has it.
+The same sizes and unit, the median of nine runs in turns, none more than 3 % from its median:
 
 | Picture | Main with `fmla` | 0.4.0 | 0.3.2 | Main to 0.4.0 | Main to 0.3.2 |
 | --- | ---: | ---: | ---: | ---: | ---: |

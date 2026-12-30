@@ -12,7 +12,8 @@ rustc and Rattle compile the same sources of those three.
 ## With proofs for the three operations, 30 December 2026
 
 O3 on arm64 now proves `Cvtdq2ps`, `Pmaddwd` and `Pmuludq`, so it compiles the functions that it left to the
-baseline. In `compress` and `decompress` it now leaves none, where 0.4.0 leaves six and one.
+baseline. 0.4.1 has these proofs. In `compress` and `decompress` it leaves none, where 0.4.0 leaves six
+and one.
 
 | Run | 0.4.0 O3 | 0.3.2 O3 | O3 now | Quick now |
 | --- | ---: | ---: | ---: | ---: |

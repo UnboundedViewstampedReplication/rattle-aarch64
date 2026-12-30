@@ -105,8 +105,18 @@ installed records, reported `Program MIR checked` and printed `Hello from ARM64`
 driver also passed its [two controls](host/README.md): it refused a false postcondition and a
 broken proof term, and it compiled what the verdict accepted after an imported file had changed.
 
-The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.3.2, upgrades it to 0.4.0 through
+The [workflow of 0.4.0](https://github.com/parasxos/rattle-arm64/blob/4a34c419e6a7777ff3200ce8d201b174b4e05c14/.github/workflows/mac-tap.yml) installs 0.3.2, upgrades it to 0.4.0 through
 the tap and repeats these steps. It [passed on GitHub's runner](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826)
 with macOS 26.7.3 (25G342), with the live app and the removal of the package. The installed `rattle-mac` checks and
 builds with an empty PATH too, since the formula gives it its own Python. The kit's own
 `libexec/bin/rattle-mac` needs `--unproved` there.
+
+## Upgrade to 0.4.1
+
+The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.4.0, upgrades it to 0.4.1 through
+the tap and makes the same checks. It [passed on GitHub's runner](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669)
+with macOS 26.7.3.
+
+On macOS 27.3, `brew upgrade parasxos/tap/rattle-arm64` put 0.4.1 in place of 0.4.0 from the public tap, in
+47 seconds after the download: 8,245 files and 774.2 MB. The first checked build of hello took 29 seconds. It
+took all seven libraries from the installed records, reported `Program MIR checked` and printed `Hello from ARM64`.
