@@ -75,7 +75,7 @@ The 8 gaps:
 
 ## Since that commit
 
-Four of the 8 gaps are closed. `mapped.tsv` stays as it was at that commit.
+Seven of the 8 gaps are closed. `mapped.tsv` stays as it was at that commit.
 
 Each target below was run in the arm64 proof view, on arm64 Linux, all but the third
 on the branch that became the named commit:
@@ -86,6 +86,9 @@ on the branch that became the named commit:
 | `build/theory/tests:rewrite_tests_test` | `316386f1a` | proofs for the shape that arm64's builder has |
 | `cli/rattle:rattle_verdict_test` | `f79eeed57` | first run on arm64: 2,947 s, no result from a disk cache |
 | `cli/verified:verified_verdict_test` | `30b42af86` | an arm64 form of the crate, below; one run with `cli/rattle`'s verdict again: 5,672 s, no disk cache |
+| `codegen/quick/tests:flat_tests_test` | `d361f6351` | an arm64 form of the crate, `aarch64/proofs/flat_tests`: 25 of 25 statements |
+| `codegen/common/refinement/tests:o3_refinement_tests_test` | `f96ba7293` | an arm64 form, `aarch64/proofs/o3_refinement_tests`, over A64 sample code: 35 of 35 claims |
+| `codegen/optimizing/emission/tests:o3_emission_tests_test` | `ae928aaff` | an arm64 form, `aarch64/proofs/o3_emission_tests`: 18 of 24 statements; 6 are about x86-64's stack and bytes and have no counterpart |
 
 The verdict of `cli/rattle` is conditional, as its build file states for every target: it assumes the contracts of
 the functions through which the compiler calls AnTT. `cli/verified` doesn't call AnTT, and its build file names no
@@ -106,7 +109,7 @@ As a control, the check was handed no crates in place of the ones that are kept.
 `aarch64/reached` is refused, at the clause that says that a program without a named call makes only covered calls.
 The verdict needs that theorem.
 
-Four gaps are left: `o3_refinement_tests`, `o3_emission_tests`, `flat_tests` and `assembler_tests`.
+One gap is left: `assembler_tests`.
 
 ## The version of 0.4.0
 

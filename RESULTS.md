@@ -59,7 +59,7 @@ The [test record](arm64-evidence/shared.txt) lists the 271 results and 20 additi
 awk '/^\/\// {print $1}' ../arm64-evidence/shared.txt | xargs -n 16 bazel test --define=a64_twins=none
 ```
 
-The [stage 1 backend check on `hello`](rattle/bootstrap/backend-aarch64/tests/run.sh) stopped before giving a verdict. The ARM64 build theorem test (`//compiler/backend/aarch64/proofs/build:backend_test`) and [page size tests](rattle/compiler/backend/aarch64/link/tests/page_sizes.sh) did not run on this tree. Whole-program code generation proofs for the optimizer and development generator remain open.
+The [stage 1 backend check on `hello`](rattle/bootstrap/backend-aarch64/tests/run.sh) stopped before giving a verdict. The ARM64 build theorem test (`//compiler/backend/aarch64/proofs/build:backend_test`) and [page size tests](rattle/compiler/backend/aarch64/link/tests/page_sizes.sh) did not run on this tree. At that revision, whole-program code generation proofs for the optimizer and development generator were open. `proofs/flat:flat_test` has since proved the code that the development generator writes ([PORT.md](rattle/compiler/backend/aarch64/PORT.md#what-is-proved) has what is proved and what is open).
 
 ## Other test results
 
