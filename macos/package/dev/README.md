@@ -90,21 +90,22 @@ file that the kit's list doesn't name, records of another compiler or kit, an in
 set older than the installed one, and then changes nothing. Each file of a record is kept as a zlib
 stream, named `.z`: nothing is left out, a build inflates what it takes, and the digests are those
 of the inflated files. `tap_formula.py --proofs FILE --proofs-url URL` writes a formula that
-fetches and installs them, so that a brew user's plain command is checked from the first build. No
-such formula has been run by Homebrew.
+fetches and installs them, so that a brew user's plain command is checked from the first build. On 30
+December 2026 Homebrew installed 0.4.0 with such a formula, and over 0.3.2, in a folder of its own from
+local files. It changed none of the kit's 5,033 files, and the first plain build was a checked one.
 
-Measured on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, busy with other work, all seven
-libraries:
+Measured for 0.4.0 on an Apple M2 Max (12 cores, 64 GB) with macOS 27.3, at a load of about 7, all
+seven libraries:
 
 | What | Figure |
 |---|---|
-| Making the records | 30 minutes (1,826 s) wall, 3,976 s CPU, load 7 to 25 |
-| Memory while making them | 6.3 GB in the largest process, and in all of them together |
+| Making the records | 22 minutes (1,345 s) wall, 3,573 s CPU |
+| Memory while making them | 8.5 GB in the largest process, and in all of them together (6.3 GB in an earlier run, the figure that the command's own message gives) |
 | The records as the compiler reads them | 2,989,838,559 bytes |
-| Download (`.tar.xz`, the records as they are) | 321,724,336 bytes |
-| Installed, compressed | 509,607,239 bytes |
-| `--install-proofs` | 53 s, load 31 |
-| First checked build of hello from the installed records, empty user cache | 40 s, load 24 |
+| Download (`.tar.xz`, the records as they are) | 321,723,460 bytes |
+| Installed, compressed | 509,607,188 bytes |
+| `--install-proofs` | 43 s |
+| First checked build of hello from the installed records, empty user cache | 30 s |
 
 ## Build the base archive
 

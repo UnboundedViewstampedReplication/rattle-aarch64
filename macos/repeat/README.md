@@ -47,22 +47,22 @@ the answers in [mac.json](mac.json), which also says why they differ.
 
 ## Results
 
-The runs of 27 December 2026, with seed 26 and four programs at once. The library and
-the runtime are those of commit 5f25ae8c6, and the compiler was built from 5ced2b3c5.
-The Mac is an M2 Max with macOS 27.3, at a load of 32 to 137. Linux 7.0 ran in a
-container on it, without a network.
+The Mac runs are those of 30 December 2026 with the compiler, library and runtime of 0.4.0
+(commit 5a723b4d9), seed 25 and four programs at once, on an M2 Max with macOS 27.3.
+The Linux runs are of 27 December with seed 26, the library of commit 5f25ae8c6 and a
+compiler built from 5ced2b3c5. Linux 7.0 ran in a container on the same Mac, without a
+network.
 
 | System | Runs | Passed | Longest run that passed |
 | --- | --- | --- | --- |
-| [macOS](results/macos.json) | 12,200 | 12,195 | 0.8 s |
+| [macOS](results/macos.json) | 12,200 | 12,195 | 0.6 s |
 | [ARM64 Linux](results/linux.json) | 12,200 | 12,200 | 6.7 s |
 
-The five runs that failed are hangs of `guest.rs`, for the second reason below. Each
-first one passed 20 of 20 times alone. [earlier.json](results/earlier.json) has the
+The five runs that failed are hangs of `guest.rs`, for the second reason below: in each one
+that was sampled the main thread slept in the system's `read`. Alone, two of the three first ones
+passed 20 of 20 times and one 19 of 20, with the same hang. The runs of 27 December, with the
+runtime of 5f25ae8c6, had five such hangs too. [earlier.json](results/earlier.json) has the
 failures of two runs of 12,200 before, with seed 25.
-
-The runtime has changed since 5f25ae8c6. Ten runs of each program at fe51b2f7f, 1,220
-in all, passed on the Mac. The runs of 100 weren't repeated.
 
 ## What it found
 
