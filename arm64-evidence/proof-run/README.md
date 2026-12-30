@@ -75,7 +75,7 @@ The 8 gaps:
 
 ## Since that commit
 
-Seven of the 8 gaps are closed. `mapped.tsv` stays as it was at that commit.
+All 8 gaps are closed. `mapped.tsv` stays as it was at that commit.
 
 Each target below was run in the arm64 proof view, on arm64 Linux, all but the third
 on the branch that became the named commit:
@@ -89,6 +89,7 @@ on the branch that became the named commit:
 | `codegen/quick/tests:flat_tests_test` | `d361f6351` | an arm64 form of the crate, `aarch64/proofs/flat_tests`: 25 of 25 statements |
 | `codegen/common/refinement/tests:o3_refinement_tests_test` | `f96ba7293` | an arm64 form, `aarch64/proofs/o3_refinement_tests`, over A64 sample code: 35 of 35 claims |
 | `codegen/optimizing/emission/tests:o3_emission_tests_test` | `ae928aaff` | an arm64 form, `aarch64/proofs/o3_emission_tests`: 18 of 24 statements; 6 are about x86-64's stack and bytes and have no counterpart |
+| `x86/assembler/tests:assembler_tests_test` | the commit that adds this row | the assembler's contracts promise what the three claims need, with AArch64's own proofs of the tests |
 
 The verdict of `cli/rattle` is conditional, as its build file states for every target: it assumes the contracts of
 the functions through which the compiler calls AnTT. `cli/verified` doesn't call AnTT, and its build file names no
@@ -109,7 +110,7 @@ As a control, the check was handed no crates in place of the ones that are kept.
 `aarch64/reached` is refused, at the clause that says that a program without a named call makes only covered calls.
 The verdict needs that theorem.
 
-One gap is left: `assembler_tests`.
+No gap is left.
 
 ## The version of 0.4.0
 
