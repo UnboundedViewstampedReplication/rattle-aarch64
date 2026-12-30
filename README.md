@@ -1,25 +1,13 @@
 <a id="rattle-arm64"></a>
 [![Rattle ARM64. Native compilers for Apple Silicon and Linux.](macos/web/share.png)](https://parasxos.github.io/rattle-arm64/)
 
-**Rattle ARM64** is an independent port of [Rattle](UPSTREAM.md), a Rust-like systems language with contracts and proofs.
-
-**[Try Bit Loom in your browser](https://parasxos.github.io/rattle-arm64/#demo)**
-
-[52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Meetup kit](https://parasxos.github.io/rattle-arm64/meetup.html) · [Contribute](CONTRIBUTING.md)
-
-<a href="https://parasxos.github.io/rattle-arm64/#demo">
-  <picture>
-    <source media="(prefers-reduced-motion: no-preference)" srcset="macos/web/bit-loom.gif">
-    <img src="macos/web/bit-loom.png" alt="Try Bit Loom. At input 42, switch among Folds, Stairs and Weave to see each result in binary.">
-  </picture>
-</a>
+**Rattle ARM64** brings [Rattle](UPSTREAM.md), a Rust-like language with machine-checked contracts, to Apple Silicon and ARM64 Linux.
+On a Mac, [change a running app and keep its state](https://parasxos.github.io/rattle-arm64/scorekeeper.html). On Linux, [inspect the proof for a compiled program](https://parasxos.github.io/rattle-arm64/proof.html).
 
 <a id="linux-and-apple-silicon"></a>
 <a id="apple-silicon"></a>
 
 ## Run your first program
-
-**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [reuse a pinned compiler](community/reuse/README.md).
 
 **On Apple Silicon**, use macOS 26 or newer, Homebrew and the Xcode Command Line Tools.
 
@@ -31,6 +19,10 @@ rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 
 Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.0](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.0) checks the program’s intermediate representation by default. On [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md), add `--prove`.
 
+[Try it on a live app](https://parasxos.github.io/rattle-arm64/scorekeeper.html#play). Change a win from 10 points to 20, rebuild, then undo. Your score survives both changes.
+
+**On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [reuse a pinned compiler](community/reuse/README.md).
+
 [Run it in GitHub Actions](setup-rattle/README.md) · [Test a Maraca project](community/maraca/README.md) · [Call Rattle from Python on Linux](community/fibonacci/README.md)
 
 | Platform | Start here | Try next |
@@ -41,11 +33,24 @@ Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.0](https://g
 
 Use trusted code only. Rattle has not been security audited. [Proofs for specific Linux executables](arm64-evidence/dr/cases/README.md) do not cover arbitrary builds or Mac binaries.
 
+## Try Rattle in your browser
+
+[Edit a Rattle function](https://parasxos.github.io/rattle-arm64/#demo) and see its output for 64 inputs. Bit Loom compiles a subset of the language to WebAssembly without checking proofs.
+
+[52-second demo](https://parasxos.github.io/rattle-arm64/bit-loom.mp4) · [Meetup kit](https://parasxos.github.io/rattle-arm64/meetup.html) · [Contribute](CONTRIBUTING.md)
+
+<a href="https://parasxos.github.io/rattle-arm64/#demo">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="macos/web/bit-loom.gif">
+    <img src="macos/web/bit-loom.png" alt="Try Bit Loom. At input 42, switch among Folds, Stairs and Weave to see each result in binary.">
+  </picture>
+</a>
+
 ## Bring a result
 
 [Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html) · Move one ARM64 store from −256 to −264 bytes. Compare the instructions with [Christopher Owen’s compiler](https://github.com/parasxos/rattle-arm64/issues/33).
 
-[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · Change one integer after a tie in C++. [Try the C challenge in your browser](https://parasxos.github.io/rattle-arm64/seven.html#compare).
+[Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · [Run seven comparisons with Rattle](https://parasxos.github.io/rattle-arm64/seven.html#rattle) and change one operator to make the first test fail.
 
 [Where will it return?](https://parasxos.github.io/rattle-arm64/return.html) · Shift the saved return address in a copy of [cmdaniel’s M4 Max recording](community/m4-max/README.md). Does the jump change?
 

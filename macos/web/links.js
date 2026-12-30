@@ -33,3 +33,33 @@ function linkControl(id, text, label) {
   });
   return resetLink;
 }
+
+// Keep each command readable even when the clipboard is unavailable.
+for (const block of document.querySelectorAll(".command")) {
+  if (!navigator.clipboard) break;
+  const copy = block.querySelector("button");
+  const code = block.querySelector("code");
+  const status = block.querySelector('[role="status"]');
+  copy.hidden = false;
+  let timer;
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copy.textContent = "Copied";
+      status.textContent = "Copied to clipboard.";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copy.textContent = "Selected";
+      status.textContent = "Copy the selection using your device.";
+    }
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      copy.textContent = "Copy";
+      status.textContent = "";
+    }, 2500);
+  };
+}
