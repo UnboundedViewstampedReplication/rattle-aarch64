@@ -119,7 +119,7 @@ one, and it costs: that workload takes Quick about six times O3's instructions. 
 involve no fallback, while Quick's maps measure mostly the baseline. The code sizes include the
 linked standard library.
 
-That kit is older than 0e862899b. Since then O3 leaves some functions to the baseline too, and
+That kit is older than 0e862899b. From there to 0.4.0 O3 left some functions to the baseline too, and
 [fallback](../fallback/README.md) shows which and what they cost.
 
 ## Seeds and sizes
