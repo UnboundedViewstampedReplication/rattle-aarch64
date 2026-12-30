@@ -1,0 +1,654 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A listing's words at an address are a fragment of the listing. What
+-- `codegen/common/witness`'s `Listing` is on x86-64: every address here is below 2 ^ 27, so that every
+-- branch reaches.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from Rattle.a64_assembler.specs.Assembler use
+    Binds, Fragment, HasFragment, HasLabels, Is, LoadsPage, Nothing, Placement, RefersTo,
+    RefersToLabel, RefersToSymbol, Skips, from_near, jump_kind, label_address, opposite, page_pair, ◌▹◌
+from Rattle.a64_assembler.specs.Encoding use encode, encode_word, only_if, reaches, relative
+from Rattle.a64_assembler.specs.Lemmas.Appends use displace-distance, split_text
+from Rattle.a64_assembler.specs.Loaded use ArePaged, HasText, Linked, displace
+from Rattle.a64_assembler.types use
+    Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink, LoadAddress, LoadPage, MovZero, instruction-Instruction as Instruction,
+    Relative, instruction-RelativeOp as RelativeOp
+from Rattle.object.specs.Code use distance, little_endian
+from Rattle.object.types use Overflow, Runtime, Settings, Table, symbol-Symbol as Symbol
+from Rattle.table_listings.types use
+    Bind, Emit, Fail, FindOverflow, FindSettings, Goto, Line, LoadLimit, Refer, TypeDepth
+from Rattle.tables.specs.Listings use AreListed, IsListed, limit_value
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use all, any
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, length-append
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub sample_limits : CompilationConfig
+sample_limits = record { max_type_depth = 128 }
+
+abbrev pub REACH : ℕ
+REACH = 2 ^ 27
+
+-- ## The lines
+
+abbrev goto_size : RelativeOp → ℕ
+goto_size (BranchIf _) = 8
+goto_size (BranchIfNonzero _) = 8
+goto_size (BranchIfZero _) = 8
+goto_size _ = 4
+
+abbrev refer_size : RelativeOp → ℕ
+refer_size (LoadAddress _) = 8
+refer_size _ = 4
+
+abbrev pub size_of : Line → ℕ
+size_of (Emit _) = 4
+size_of (Refer op _) = refer_size op
+size_of (FindSettings _) = 8
+size_of (LoadLimit _ _) = 4
+size_of (FindOverflow _) = 8
+size_of Fail = 4
+size_of (Goto op _) = goto_size op
+size_of (Bind _) = 0
+
+abbrev pub total_size : List Line → ℕ
+total_size [] = 0
+total_size (first ∷ rest) = size_of first + total_size rest
+
+abbrev binds : (name : ℕ) → Line → Bool
+binds name (Bind other) = eqb other name
+binds _ _ = false
+
+abbrev fine_goto : RelativeOp → Bool
+fine_goto Branch = true
+fine_goto (BranchIf _) = true
+fine_goto (BranchIfNonzero _) = true
+fine_goto (BranchIfZero _) = true
+fine_goto _ = false
+
+abbrev fine_refer : RelativeOp → Bool
+fine_refer BranchLink = true
+fine_refer Branch = true
+fine_refer (LoadAddress _) = true
+fine_refer _ = false
+
+abbrev is_word : Instruction → Bool
+is_word i = eqb (length (encode i)) 4
+
+abbrev pub all_small : List ℕ → Bool
+all_small [] = true
+all_small (n ∷ rest) = ltb n 256 && all_small rest
+
+abbrev is_fine : Line → List Line → Bool
+is_fine (Emit i) _ = is_word i && all_small (encode i)
+is_fine (Refer op _) _ = fine_refer op
+is_fine (LoadLimit to _) _ =
+    is_word (MovZero to 128 0) && all_small (encode (MovZero to 128 0))
+is_fine (Goto (BranchIfNonzero r) _) _ = is_word (Relative (BranchIfZero r) 8)
+is_fine (Goto (BranchIfZero r) _) _ = is_word (Relative (BranchIfNonzero r) 8)
+is_fine (Goto op _) _ = fine_goto op
+is_fine (Bind name) rest = not (any (binds name) rest)
+is_fine _ _ = true
+
+unfoldable pub are_fine : List Line → Bool
+are_fine [] = true
+are_fine (first ∷ rest) = is_fine first rest && are_fine rest
+
+bound_once : (first : Line) (rest : List Line) (name : ℕ)
+    → is_fine first rest ≡ true
+    → any (binds name) rest ≡ true
+    → binds name first ≡ false
+bound_once (Bind other) rest name fine later = elim (ℕ_discrete other name) [
+  | yes same ↦ absurd (grind_qf only (rw same at fine, later))
+  | no differs ↦ grind_qf only differs
+]
+bound_once _ _ _ _ _ = refl
+
+-- Where the label is bound, if the lines start at `from`.
+abbrev pub place_of : (name : ℕ) → List Line → (from : ℕ) → ℕ
+place_of _ [] from = from
+place_of name (first ∷ rest) from =
+    let later = place_of name rest (from + size_of first) in cond (binds name first) from later
+
+place_is_inside : (name : ℕ) (lines : List Line) (from : ℕ)
+    → (from ≤ place_of name lines from) × (place_of name lines from ≤ from + total_size lines)
+place_is_inside _ [] _ = omega
+place_is_inside name (first ∷ rest) from =
+    grind_qf only (place_is_inside name rest (from + size_of first))
+
+words_of_size : (line : Line) → size_of line % 4 ≡ 0
+words_of_size (Refer op _) = either op
+  where
+    either : (op : RelativeOp) → refer_size op % 4 ≡ 0
+    either (LoadAddress _) = omega
+    either _ = omega
+words_of_size (Goto op _) = either op
+  where
+    either : (op : RelativeOp) → goto_size op % 4 ≡ 0
+    either (BranchIf _) = omega
+    either (BranchIfNonzero _) = omega
+    either (BranchIfZero _) = omega
+    either _ = omega
+words_of_size _ = omega
+
+place_is_aligned : (name : ℕ) (lines : List Line) (from : ℕ)
+    → from % 4 ≡ 0
+    → place_of name lines from % 4 ≡ 0
+place_is_aligned _ [] _ aligned = aligned
+place_is_aligned name (first ∷ rest) from aligned =
+    let later =
+      place_is_aligned name rest (from + size_of first)
+        (omega only (aligned, words_of_size first)) in
+    grind_qf only (later, aligned)
+
+-- ## Branches
+
+pub near : (from to : ℕ)
+    → (from < REACH) × (to < REACH) × (from % 4 ≡ 0) × (to % 4 ≡ 0)
+    → reaches 26 (distance from to) ≡ true
+near from to are_near = grind_qf only are_near
+
+pub branch_is_word : (d : ℕ) → reaches 26 d ≡ true → length (encode (Relative Branch d)) ≡ 4
+unfolding encode encode_word relative
+branch_is_word d reached = rw reached refl
+
+call_is_word : (d : ℕ) → reaches 26 d ≡ true → length (encode (Relative BranchLink d)) ≡ 4
+unfolding encode encode_word relative
+call_is_word d reached = rw reached refl
+
+pub skip_is_word : (c : _) → length (encode (Relative (BranchIf c) 8)) ≡ 4
+unfolding encode encode_word relative
+skip_is_word _ = refl
+
+pair_is_two : (r : _) (from target : ℕ) → length (page_pair r from target) ≡ 8
+unfolding page_pair little_endian
+pair_is_two _ _ _ = refl
+
+pub arrives : (from target : ℕ) → (from < REACH) × (target < REACH)
+    → displace from (distance from target) ≡ target
+arrives from target are_near =
+    let zero_from : from ≡ 0 + from = omega only in
+    ap (λ it. displace it (distance from target)) zero_from
+      ∙ displace-distance 0 from target (omega only are_near)
+      ∙ omega only
+
+-- Where the runtime's symbols are.
+pub record IsNear (symbol_at : Symbol → ℕ) : Type 0 where
+  pub table : (index : ℕ) → (symbol_at (Runtime (Table index)) < REACH)
+      × (symbol_at (Runtime (Table index)) % 4 ≡ 0)
+  pub settings : symbol_at (Runtime Settings) < REACH
+  pub overflow : (symbol_at (Runtime Overflow) < REACH) × (symbol_at (Runtime Overflow) % 4 ≡ 0)
+
+-- ## The bytes
+
+abbrev pub Near : (from : ℕ) → Line → Type 0
+Near from line = (from + size_of line < REACH) × (from % 4 ≡ 0)
+
+mod _ (symbol_at : Symbol → ℕ) (label_at : ℕ → ℕ) where
+  abbrev branch_to : (from target : ℕ) → List ℕ
+  branch_to from target = encode (Relative Branch (distance from target))
+
+  abbrev pub line_bytes : Line → (from : ℕ) → List ℕ
+  line_bytes (Emit i) _ = encode i
+  line_bytes (Refer (LoadAddress r) index) from = page_pair r from (symbol_at (Runtime (Table index)))
+  line_bytes (Refer op index) from =
+      encode (Relative op (distance from (symbol_at (Runtime (Table index)))))
+  line_bytes (FindSettings to) from = page_pair to from (symbol_at (Runtime Settings))
+  line_bytes (LoadLimit to _) _ = encode (MovZero to 128 0)
+  line_bytes (FindOverflow to) from = page_pair to from (symbol_at (Runtime Overflow))
+  line_bytes Fail from = branch_to from (symbol_at (Runtime Overflow))
+  line_bytes (Goto (BranchIf c) name) from =
+      encode (Relative (BranchIf (opposite c)) 8) ++ branch_to (from + 4) (label_at name)
+  line_bytes (Goto (BranchIfNonzero r) name) from =
+      encode (Relative (BranchIfZero r) 8) ++ branch_to (from + 4) (label_at name)
+  line_bytes (Goto (BranchIfZero r) name) from =
+      encode (Relative (BranchIfNonzero r) 8) ++ branch_to (from + 4) (label_at name)
+  line_bytes (Goto _ name) from = branch_to from (label_at name)
+  line_bytes (Bind _) _ = []
+
+  abbrev pub spelled : List Line → (from : ℕ) → List ℕ
+  spelled [] _ = []
+  spelled (first ∷ rest) from = line_bytes first from ++ spelled rest (from + size_of first)
+
+mod _ (symbol_at : Symbol → ℕ) (label_at : ℕ → ℕ) (symbols : IsNear symbol_at) where
+  length-line_bytes : (line : Line) (from : ℕ) (rest : List Line)
+      → is_fine line rest ≡ true
+      → Near from line
+      → ((name : ℕ) → (label_at name < REACH) × (label_at name % 4 ≡ 0))
+      → length (line_bytes symbol_at label_at line from) ≡ size_of line
+  length-line_bytes (Emit _) _ _ fine _ _ = grind_qf only fine
+  length-line_bytes (LoadLimit _ _) _ _ fine _ _ = grind_qf only fine
+  length-line_bytes (Refer BranchLink index) from _ _ here _ =
+      call_is_word _ (near from _ (omega only (here, symbols.table index)))
+  length-line_bytes (Refer Branch index) from _ _ here _ =
+      branch_is_word _ (near from _ (omega only (here, symbols.table index)))
+  length-line_bytes (Refer (LoadAddress _) _) _ _ _ _ _ = pair_is_two _ _ _
+  length-line_bytes (Refer _ _) _ _ fine _ _ = absurd (cc only fine)
+  length-line_bytes (FindSettings _) _ _ _ _ _ = pair_is_two _ _ _
+  length-line_bytes (FindOverflow _) _ _ _ _ _ = pair_is_two _ _ _
+  length-line_bytes Fail from _ _ here _ =
+      branch_is_word _ (near from _ (omega only (here, symbols.overflow)))
+  length-line_bytes (Goto Branch name) from _ _ here labels =
+      branch_is_word _ (near from _ (omega only (here, labels name)))
+  length-line_bytes (Goto (BranchIf c) name) from _ _ here labels =
+      let after : length (branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 4 =
+        branch_is_word _ (near (from + 4) (label_at name) (omega only (here, labels name))) in
+      let skip = encode (Relative (BranchIf (opposite c)) 8) in
+      let both : length (skip ++ branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 8 =
+        omega only (length-append skip (branch_to symbol_at label_at (from + 4) (label_at name)),
+          skip_is_word (opposite c), after) in
+      both
+  length-line_bytes (Goto (BranchIfNonzero r) name) from _ fine here labels =
+      let after : length (branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 4 =
+        branch_is_word _ (near (from + 4) (label_at name) (omega only (here, labels name))) in
+      let skip = encode (Relative (BranchIfZero r) 8) in
+      let word : length skip ≡ 4 = grind_qf only fine in
+      let both : length (skip ++ branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 8 =
+        omega only (length-append skip (branch_to symbol_at label_at (from + 4) (label_at name)),
+          word, after) in
+      both
+  length-line_bytes (Goto (BranchIfZero r) name) from _ fine here labels =
+      let after : length (branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 4 =
+        branch_is_word _ (near (from + 4) (label_at name) (omega only (here, labels name))) in
+      let skip = encode (Relative (BranchIfNonzero r) 8) in
+      let word : length skip ≡ 4 = grind_qf only fine in
+      let both : length (skip ++ branch_to symbol_at label_at (from + 4) (label_at name)) ≡ 8 =
+        omega only (length-append skip (branch_to symbol_at label_at (from + 4) (label_at name)),
+          word, after) in
+      both
+  length-line_bytes (Goto _ _) _ _ fine _ _ = absurd (cc only fine)
+  length-line_bytes (Bind _) _ _ _ _ _ = refl
+
+  pub length-spelled : (lines : List Line) (from : ℕ)
+      → are_fine lines ≡ true
+      → (from + total_size lines < REACH) × (from % 4 ≡ 0)
+      → ((name : ℕ) → (label_at name < REACH) × (label_at name % 4 ≡ 0))
+      → length (spelled symbol_at label_at lines from) ≡ total_size lines
+  unfolding are_fine
+  length-spelled [] _ _ _ _ = refl
+  length-spelled (first ∷ rest) from fine inside labels =
+      omega only (length-append (line_bytes symbol_at label_at first from)
+          (spelled symbol_at label_at rest (from + size_of first)),
+        length-line_bytes first from rest (grind_qf only fine) (omega only inside) labels,
+        length-spelled rest (from + size_of first) (grind_qf only fine)
+          (omega only (inside, words_of_size first)) labels)
+
+-- ## They are the listing
+
+mod _ (at : Placement) (symbols : IsNear at.image.address) where
+  abbrev label_of : ℕ → ℕ
+  label_of name = label_address at name
+
+  abbrev Holds : Line → (from : ℕ) → Type 0
+  Holds line from = HasText at.image.text from (line_bytes at.image.address label_of line from)
+
+  goes : (from target : ℕ)
+      → HasText at.image.text from (branch_to at.image.address label_of from target)
+      → (from < REACH) × (target < REACH) × (from % 4 ≡ 0) × (target % 4 ≡ 0)
+      → RefersTo Branch target at from (from + 4)
+  goes from target text are_near =
+      let word = branch_is_word _ (near from target are_near) in
+      (distance from target,
+        record {
+          has_text = text;
+          ends = ap (from +◌) (sym word);
+          in_range = word;
+          is_aligned = omega only are_near;
+        },
+        arrives from target (omega only are_near))
+
+  calls : (from target : ℕ)
+      → HasText at.image.text from (encode (Relative BranchLink (distance from target)))
+      → (from < REACH) × (target < REACH) × (from % 4 ≡ 0) × (target % 4 ≡ 0)
+      → RefersTo BranchLink target at from (from + 4)
+  calls from target text are_near =
+      let word = call_is_word _ (near from target are_near) in
+      (distance from target,
+        record {
+          has_text = text;
+          ends = ap (from +◌) (sym word);
+          in_range = word;
+          is_aligned = omega only are_near;
+        },
+        arrives from target (omega only are_near))
+
+  loads : (r : _) (from target : ℕ)
+      → HasText at.image.text from (page_pair r from target)
+      → (from < REACH) × (target < REACH) × (from % 4 ≡ 0)
+      → LoadsPage r target at from (from + 8)
+  loads r from target text are_near = record {
+    has_text = text;
+    ends = refl;
+    is_paged = omega only are_near;
+    is_aligned = omega only are_near;
+  }
+
+  branches : (c : _) → jump_kind (BranchIf c) ≡ Branch
+  branches _ = refl
+
+  other_branches : (r : _) → jump_kind (BranchIfNonzero r) ≡ Branch
+  other_branches _ = refl
+
+  zero_branches : (r : _) → jump_kind (BranchIfZero r) ≡ Branch
+  zero_branches _ = refl
+
+  two_words : (from : ℕ) → from + 4 + 4 ≡ from + 8
+  two_words _ = omega only
+
+  is_listed : (line : Line) (from : ℕ) (rest : List Line)
+      → is_fine line rest ≡ true
+      → Holds line from
+      → Near from line
+      → ((name : ℕ) → (label_of name < REACH) × (label_of name % 4 ≡ 0))
+      → ((name : ℕ) → binds name line ≡ true → label_of name ≡ from)
+      → IsListed sample_limits (λ name. name) line at from (from + size_of line)
+  is_listed (Emit i) from _ fine text here _ _ =
+      let word : length (encode i) ≡ 4 = grind_qf only fine in
+      record {
+        has_text = text;
+        ends = ap (from +◌) (sym word);
+        in_range = word;
+        is_aligned = omega only here;
+      }
+  is_listed (LoadLimit to TypeDepth) from _ fine text here _ _ =
+      let word : length (encode (MovZero to 128 0)) ≡ 4 = grind_qf only fine in
+      let end = from + 4 in
+      record {
+        middle = end;
+        first = record {
+          has_text = text;
+          ends = ap (from +◌) (sym word);
+          in_range = word;
+          is_aligned = omega only here;
+        };
+        rest = record {
+          middle = end;
+          first = refl;
+          rest = record { middle = end; first = refl; rest = refl };
+        };
+      }
+  is_listed (Refer BranchLink index) from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near
+          (calls from _ text (omega only (here, symbols.table index)));
+      }
+  is_listed (Refer Branch index) from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near
+          (goes from _ text (omega only (here, symbols.table index)));
+      }
+  is_listed (Refer (LoadAddress r) index) from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near (loads r from _ text (omega only (here, symbols.table index)));
+      }
+  is_listed (Refer _ _) _ _ fine _ _ _ _ = absurd (cc only fine)
+  is_listed (FindSettings to) from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near (loads to from _ text (omega only (here, symbols.settings)));
+      }
+  is_listed (FindOverflow to) from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near (loads to from _ text (omega only (here, symbols.overflow)));
+      }
+  is_listed Fail from _ _ text here _ _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = from_near (goes from _ text (omega only (here, symbols.overflow)));
+      }
+  is_listed (Goto Branch name) from _ _ text here labels _ =
+      record {
+        middle = from;
+        first = refl;
+        rest = goes from _ text (omega only (here, labels name));
+      }
+  is_listed (Goto (BranchIf c) name) from _ _ text here labels _ =
+      let skip = encode (Relative (BranchIf (opposite c)) 8) in
+      let word : length skip ≡ 4 = skip_is_word _ in
+      let parts = split_text skip _ text in
+      let after : from + length skip ≡ from + 4 = ap (from +◌) word in
+      let branch =
+        subst (λ n. HasText at.image.text n (branch_to at.image.address label_of (from + 4) (label_of name)))
+          after parts.1 in
+      record {
+        middle = from + 4;
+        first = record {
+          has_text = parts.0;
+          ends = sym after;
+          in_range = word;
+          is_aligned = omega only here;
+        };
+        rest = subst (λ to. RefersTo (jump_kind (BranchIf c)) (label_address at name) at (from + 4) to)
+          (two_words from)
+          (subst (λ op. RefersTo op (label_address at name) at (from + 4) (from + 4 + 4))
+            (sym (branches c))
+            (goes (from + 4) (label_address at name) branch (omega only (here, labels name))));
+      }
+  is_listed (Goto (BranchIfNonzero r) name) from _ fine text here labels _ =
+      let skip = encode (Relative (BranchIfZero r) 8) in
+      let word : length skip ≡ 4 = grind_qf only fine in
+      let parts = split_text skip _ text in
+      let after : from + length skip ≡ from + 4 = ap (from +◌) word in
+      let branch =
+        subst (λ n. HasText at.image.text n (branch_to at.image.address label_of (from + 4) (label_of name)))
+          after parts.1 in
+      record {
+        middle = from + 4;
+        first = record {
+          has_text = parts.0;
+          ends = sym after;
+          in_range = word;
+          is_aligned = omega only here;
+        };
+        rest = subst (λ to. RefersTo (jump_kind (BranchIfNonzero r)) (label_address at name) at (from + 4) to)
+          (two_words from)
+          (subst (λ op. RefersTo op (label_address at name) at (from + 4) (from + 4 + 4))
+            (sym (other_branches r))
+            (goes (from + 4) (label_address at name) branch (omega only (here, labels name))));
+      }
+  is_listed (Goto (BranchIfZero r) name) from _ fine text here labels _ =
+      let skip = encode (Relative (BranchIfNonzero r) 8) in
+      let word : length skip ≡ 4 = grind_qf only fine in
+      let parts = split_text skip _ text in
+      let after : from + length skip ≡ from + 4 = ap (from +◌) word in
+      let branch =
+        subst (λ n. HasText at.image.text n (branch_to at.image.address label_of (from + 4) (label_of name)))
+          after parts.1 in
+      record {
+        middle = from + 4;
+        first = record {
+          has_text = parts.0;
+          ends = sym after;
+          in_range = word;
+          is_aligned = omega only here;
+        };
+        rest = subst (λ to. RefersTo (jump_kind (BranchIfZero r)) (label_address at name) at (from + 4) to)
+          (two_words from)
+          (subst (λ op. RefersTo op (label_address at name) at (from + 4) (from + 4 + 4))
+            (sym (zero_branches r))
+            (goes (from + 4) (label_address at name) branch (omega only (here, labels name))));
+      }
+  is_listed (Goto _ _) _ _ fine _ _ _ _ = absurd (cc only fine)
+  is_listed (Bind name) _ _ _ _ _ _ placed = (omega only, placed name grind_qf)
+
+  are_listed : (lines : List Line) (from : ℕ)
+      → are_fine lines ≡ true
+      → HasText at.image.text from (spelled at.image.address label_of lines from)
+      → (from + total_size lines < REACH) × (from % 4 ≡ 0)
+      → ((name : ℕ) → (label_of name < REACH) × (label_of name % 4 ≡ 0))
+      → ((name : ℕ) → any (binds name) lines ≡ true → label_of name ≡ place_of name lines from)
+      → AreListed sample_limits (λ name. name) lines at from
+          (from + total_size lines)
+  unfolding are_fine
+  are_listed [] _ _ _ _ _ _ = omega only
+  are_listed (first ∷ rest) from fine text inside labels placed =
+      let middle = from + size_of first in
+      let parts = split_text (line_bytes at.image.address label_of first from) _ text in
+      let ends : middle + total_size rest ≡ from + (size_of first + total_size rest) = omega only in
+      let is_first : is_fine first rest ≡ true = grind_qf only fine in
+      let here : Near from first = omega only inside in
+      let size = length-line_bytes at.image.address label_of symbols first from rest is_first here labels in
+      record {
+        middle = middle;
+        first =
+            is_listed first from rest is_first parts.0 here labels
+              λ name found. placed name (rw found) ∙ rw found;
+        rest = subst
+          (AreListed sample_limits (λ name. name) rest at middle) ends (
+            are_listed rest middle (grind_qf only fine)
+              (subst
+                (λ n.
+                  HasText at.image.text (from + n)
+                    (spelled at.image.address label_of rest middle))
+                size parts.1)
+              (omega only (inside, words_of_size first))
+              labels
+              λ name later.
+                let not_here = bound_once first rest name is_first later in
+                placed name (rw (not_here, later)) ∙ rw not_here);
+      }
+
+-- The words of the lines at `base`.
+unfoldable pub assembled : (symbol_at : Symbol → ℕ) → List Line → (base : ℕ) → List ℕ
+assembled symbol_at lines base = spelled symbol_at (λ name. base + (place_of name lines base - base)) lines base
+
+pub has_listing : (linked : Linked) (lines : List Line) (base : ℕ)
+    → are_fine lines ≡ true
+    → (symbols : IsNear linked.address)
+    → (base + total_size lines < REACH) × (base % 4 ≡ 0) × (REACH ≤ linked.end)
+    → HasText linked.text base (assembled linked.address lines base)
+    → HasFragment linked base (AreListed sample_limits (λ name. name) lines)
+unfolding assembled
+has_listing linked lines base fine symbols inside text =
+    let offset = λ (label : ℕ). place_of label lines base - base in
+    let has_label : HasLabels linked base offset =
+      λ label. omega only (inside, place_is_inside label lines base,
+        place_is_aligned label lines base inside.1) in
+    let at : Placement = record {
+      image = linked;
+      base = base;
+      offset = offset;
+      has_label = has_label;
+      is_aligned = inside.1;
+    } in
+    let found : (name : ℕ) → label_address at name ≡ place_of name lines base =
+      λ name. omega only (place_is_inside name lines base) in
+    record {
+      offset = offset;
+      has_label = has_label;
+      is_aligned = inside.1;
+      to = base + total_size lines;
+      meets =
+          are_listed at symbols lines base fine
+            text
+            (omega only inside)
+            (λ name. omega only (found name, inside, place_is_inside name lines base,
+              place_is_aligned name lines base inside.1))
+            λ name _. found name;
+    }
+
+pub length-assembled : (symbol_at : Symbol → ℕ) (symbols : IsNear symbol_at) (lines : List Line)
+      (base : ℕ)
+    → are_fine lines ≡ true
+    → (base + total_size lines < REACH) × (base % 4 ≡ 0)
+    → length (assembled symbol_at lines base) ≡ total_size lines
+unfolding assembled
+length-assembled symbol_at symbols lines base fine inside =
+    length-spelled symbol_at (λ name. base + (place_of name lines base - base)) symbols lines base fine inside
+      λ name. omega only (inside, place_is_inside name lines base,
+        place_is_aligned name lines base inside.1)
+
+-- ## Bytes
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes bytes = (i : ℕ) → get_or bytes i 0 < 256
+
+pub tested_bytes : (bytes : List ℕ) → all_small bytes ≡ true → AreBytes bytes
+tested_bytes [] _ _ = omega only
+tested_bytes (_ ∷ _) passes zero = grind_qf only passes
+tested_bytes (_ ∷ rest) passes (suc i) = tested_bytes rest (grind_qf only passes) i
+
+pub joined_bytes : (first rest : List ℕ) → AreBytes first → AreBytes rest → AreBytes (first ++ rest)
+joined_bytes [] _ _ later i = later i
+joined_bytes (_ ∷ _) _ early _ zero = early 0
+joined_bytes (_ ∷ first) rest early later (suc i) =
+    joined_bytes first rest (λ j. early (suc j)) later i
+
+pub little_endian_bytes : (count n : ℕ) → AreBytes (little_endian count n)
+unfolding little_endian
+little_endian_bytes zero _ _ = omega only
+little_endian_bytes (suc _) _ zero = omega only
+little_endian_bytes (suc count) n (suc i) = little_endian_bytes count (n / 256) i
+
+word_bytes : (ok : Bool) (n : ℕ) → AreBytes (only_if ok n)
+word_bytes false _ _ = omega only
+word_bytes true _ zero = omega only
+word_bytes true _ (suc zero) = omega only
+word_bytes true _ (suc (suc zero)) = omega only
+word_bytes true _ (suc (suc (suc zero))) = omega only
+word_bytes true _ (suc (suc (suc (suc _)))) = omega only
+
+op_bytes : (op : _) (d : ℕ) → AreBytes (relative op d)
+unfolding relative
+op_bytes Branch _ = word_bytes _ _
+op_bytes BranchLink _ = word_bytes _ _
+op_bytes (BranchIf _) _ = word_bytes _ _
+op_bytes (BranchIfZero _) _ = word_bytes _ _
+op_bytes (BranchIfNonzero _) _ = word_bytes _ _
+op_bytes (LoadAddress _) _ = word_bytes _ _
+op_bytes (LoadPage _) _ = word_bytes _ _
+
+either_bytes : (ok : Bool) (bytes : List ℕ) → AreBytes bytes → AreBytes (cond ok bytes [])
+either_bytes true _ are_bytes = are_bytes
+either_bytes false _ _ = λ _. omega only
+
+pub relative_bytes : (op : _) (d : ℕ) → AreBytes (encode (Relative op d))
+unfolding encode encode_word
+relative_bytes op d = either_bytes _ _ (op_bytes op d)
+
+pair_bytes : (r : _) (from target : ℕ) → AreBytes (page_pair r from target)
+unfolding page_pair
+pair_bytes r from target = joined_bytes _ _ (little_endian_bytes 4 _) (little_endian_bytes 4 _)
+
+mod _ (symbol_at : Symbol → ℕ) (label_at : ℕ → ℕ) where
+  line_are_bytes : (line : Line) (from : ℕ) (rest : List Line) → is_fine line rest ≡ true
+      → AreBytes (line_bytes symbol_at label_at line from)
+  line_are_bytes (Emit i) _ _ fine = tested_bytes _ (grind_qf only fine)
+  line_are_bytes (LoadLimit _ _) _ _ fine = tested_bytes _ (grind_qf only fine)
+  line_are_bytes (Refer (LoadAddress r) _) _ _ _ = pair_bytes _ _ _
+  line_are_bytes (Refer _ _) _ _ _ = relative_bytes _ _
+  line_are_bytes (FindSettings _) _ _ _ = pair_bytes _ _ _
+  line_are_bytes (FindOverflow _) _ _ _ = pair_bytes _ _ _
+  line_are_bytes Fail _ _ _ = relative_bytes _ _
+  line_are_bytes (Goto (BranchIf _) _) _ _ _ =
+      joined_bytes _ _ (relative_bytes _ _) (relative_bytes _ _)
+  line_are_bytes (Goto (BranchIfNonzero _) _) _ _ _ =
+      joined_bytes _ _ (relative_bytes _ _) (relative_bytes _ _)
+  line_are_bytes (Goto (BranchIfZero _) _) _ _ _ =
+      joined_bytes _ _ (relative_bytes _ _) (relative_bytes _ _)
+  line_are_bytes (Goto _ _) _ _ _ = relative_bytes _ _
+  line_are_bytes (Bind _) _ _ _ = λ _. omega only
+
+  pub spelled_bytes : (lines : List Line) (from : ℕ) → are_fine lines ≡ true
+      → AreBytes (spelled symbol_at label_at lines from)
+  unfolding are_fine
+  spelled_bytes [] _ _ = λ _. omega only
+  spelled_bytes (first ∷ rest) from fine =
+      joined_bytes _ _ (line_are_bytes first from rest (grind_qf only fine))
+        (spelled_bytes rest _ (grind_qf only fine))

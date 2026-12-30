@@ -1,0 +1,500 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routine that finds the remainder of two floats. Its statement is in the virtual instructions,
+-- so it has lines of its own: an instruction, loaded as its lowering, a jump, or a label.
+
+from Prim use omega, grind_qf
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Lemmas.Appends use split_text
+from Rattle.a64_assembler.specs.Loaded use HasText, Linked
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, HasFragment, Is, Nothing, Placement, RefersToLabel, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Encoding use AllEncode, InRange, RattleRange, encode, encode_all
+from Rattle.assembler.specs.Instructions use Instruction
+from Rattle.assembler.specs.Lemmas.Lengths use length-encode
+from Rattle.assembler.specs.Lowering use is_lowered, lower_spec
+from Rattle.o3_image.specs.Lemmas.Listing use
+    AreBytes, REACH, all_small, arrives, branch_is_word, joined_bytes, near, relative_bytes,
+    skip_is_word, tested_bytes
+from Rattle.object.specs.Code use distance
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Encoding as N
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Alu, And, Below, BelowOrEqual, Cmp, Condition, Equal, Float, FromXmm,
+    FloatOp, Imm, Jump, JumpIf, Mov, MovAbs, Or, R8, Rax, Rcx, Rdi, Rdx, Reg, Relative, Ret, Rsi, ToXmm,
+    Xmm0, Xmm1
+from Rattle.x64_refinement.specs.Internal.Codegen use small
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ApplyFloat, Doubling, FloatRemainder, Halving, LongDivision, SplitSigns, UnlessInvalid,
+    half_pattern, infinity_pattern, nan_pattern, sign_pattern
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use RemainderRoutine
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The lines
+
+pub data Line : Type 0 where
+  put : (i : Instruction) → is_lowered i ≡ true → RattleRange i → Line
+  go : ℕ → Line
+  when_ : Condition → ℕ → Line
+  mark : ℕ → Line
+
+abbrev pub size_of : Line → ℕ
+size_of (put i _ _) = 4 * length (lower_spec i)
+size_of (go _) = 4
+size_of (when_ _ _) = 8
+size_of (mark _) = 0
+
+abbrev pub total_size : List Line → ℕ
+total_size [] = 0
+total_size (line ∷ rest) = size_of line + total_size rest
+
+abbrev all_words : List A.Instruction → Bool
+all_words [] = true
+all_words (a ∷ rest) =
+    eqb (length (N.encode a)) 4 && all_small (N.encode a) && all_words rest
+
+abbrev is_fine : Line → Bool
+is_fine (put i _ _) = all_words (lower_spec i)
+is_fine _ = true
+
+abbrev pub are_fine : List Line → Bool
+are_fine [] = true
+are_fine (line ∷ rest) = is_fine line && are_fine rest
+
+-- A label is where its mark is, so many bytes from the start.
+abbrev pub place : (label : ℕ) → List Line → ℕ
+place _ [] = 0
+place label (mark other ∷ rest) = cond (eqb label other) 0 (place label rest)
+place label (line ∷ rest) = size_of line + place label rest
+
+-- Every mark is where its label is found, which holds if no label is marked twice.
+abbrev pub agrees : (all : List Line) → List Line → (from : ℕ) → Bool
+agrees _ [] _ = true
+agrees all (mark label ∷ rest) from = eqb (place label all) from && agrees all rest from
+agrees all (line ∷ rest) from = agrees all rest (from + size_of line)
+
+mod _ (label_at : ℕ → ℕ) where
+  abbrev pub line_bytes : Line → (from : ℕ) → List ℕ
+  line_bytes (put i _ _) _ = encode i
+  line_bytes (go label) from = encode (Relative Jump (distance (from + 4) (label_at label)))
+  line_bytes (when_ c label) from =
+      encode (Relative (JumpIf c) (distance (from + 8) (label_at label)))
+  line_bytes (mark _) _ = []
+
+  abbrev pub spelled : List Line → (from : ℕ) → List ℕ
+  spelled [] _ = []
+  spelled (line ∷ rest) from = line_bytes line from ++ spelled rest (from + size_of line)
+
+abbrev pub Listed : List Line → Fragment
+Listed [] = Nothing
+Listed (put i _ _ ∷ rest) = Is i ▹ Listed rest
+Listed (go label ∷ rest) = RefersToLabel Jump label ▹ Listed rest
+Listed (when_ c label ∷ rest) = RefersToLabel (JumpIf c) label ▹ Listed rest
+Listed (mark label ∷ rest) = Binds label ▹ Listed rest
+
+-- ## Loading
+
+all_encode : (words : List A.Instruction) → all_words words ≡ true → AllEncode words
+all_encode [] _ = tt
+all_encode (a ∷ rest) fine = (grind_qf only fine, all_encode rest (grind_qf only fine))
+
+in_range : (i : Instruction) → is_lowered i ≡ true → RattleRange i
+    → all_words (lower_spec i) ≡ true → InRange i
+in_range i lowered range words = (lowered, range, all_encode (lower_spec i) words)
+
+jump_fits : (from target : ℕ) → (from < REACH) × (target < REACH) × (from % 4 ≡ 0) × (target % 4 ≡ 0)
+    → InRange (Relative Jump (distance (from + 4) target))
+unfolding lower_spec
+jump_fits from target are_near =
+    let same : (distance (from + 4) target + 4) % 2 ^ 32 ≡ distance from target =
+      omega only are_near in
+    (refl, omega, (subst⁻¹ (λ d. length (N.encode (A.Relative A.Branch d)) ≡ 4) same
+        (branch_is_word _ (near from target are_near)), tt))
+
+when_fits : (c : Condition) (from target : ℕ)
+    → (from + 4 < REACH) × (target < REACH) × (from % 4 ≡ 0) × (target % 4 ≡ 0)
+    → InRange (Relative (JumpIf c) (distance (from + 8) target))
+unfolding lower_spec
+when_fits c from target are_near =
+    let same : (distance (from + 8) target + 4) % 2 ^ 32 ≡ distance (from + 4) target =
+      omega only are_near in
+    (refl, omega, (skip_is_word _,
+        (subst⁻¹ (λ d. length (N.encode (A.Relative A.Branch d)) ≡ 4) same
+          (branch_is_word _ (near (from + 4) target (omega only are_near))), tt)))
+
+-- ## Where the labels are
+
+place-inside : (label : ℕ) (lines : List Line)
+    → (place label lines ≤ total_size lines) × (place label lines % 4 ≡ 0)
+      × (total_size lines % 4 ≡ 0)
+place-inside _ [] = (omega, refl, refl)
+place-inside label (put i _ _ ∷ rest) =
+    let tail = place-inside label rest in (omega only tail.0, omega only tail.1, omega only tail.2)
+place-inside label (go _ ∷ rest) =
+    let tail = place-inside label rest in (omega only tail.0, omega only tail.1, omega only tail.2)
+place-inside label (when_ _ _ ∷ rest) =
+    let tail = place-inside label rest in (omega only tail.0, omega only tail.1, omega only tail.2)
+place-inside label (mark other ∷ rest) =
+    let tail = place-inside label rest in
+    let found = here_or (eqb label other) (place label rest) (total_size rest)
+          (omega only tail.0) (omega only tail.1) in
+    (omega only found.0, found.1, omega only tail.2)
+  where
+    here_or : (here : Bool) (later size : ℕ) → later ≤ size → later % 4 ≡ 0
+        → (cond here 0 later ≤ size) × (cond here 0 later % 4 ≡ 0)
+    here_or true _ _ _ _ = (omega, refl)
+    here_or false _ _ inside aligned = (inside, aligned)
+
+-- ## The bytes
+
+jump_size : (d : ℕ) → (fits : InRange (Relative Jump d)) → length (encode (Relative Jump d)) ≡ 4
+unfolding lower_spec
+jump_size d fits = length-encode _ fits
+
+when_size : (c : Condition) (d : ℕ) → (fits : InRange (Relative (JumpIf c) d))
+    → length (encode (Relative (JumpIf c) d)) ≡ 8
+unfolding lower_spec
+when_size c d fits = length-encode _ fits
+
+mod _ (at : Placement) where
+  one : (i : Instruction) (from to target : ℕ)
+      → (fits : InRange i)
+      → HasText at.image.text from (encode i)
+      → to ≡ from + length (encode i)
+      → from % 4 ≡ 0
+      → Is i at from to
+  one i from to target fits text ends aligned = record {
+    has_text = text;
+    ends = ends;
+    in_range = fits;
+    is_aligned = aligned;
+  }
+
+  is_listed : (all : List Line)
+      → ((label : ℕ) → at.offset label ≡ place label all)
+      → at.base % 4 ≡ 0
+      → at.base + total_size all < REACH
+      → (lines : List Line) (rel : ℕ)
+      → are_fine lines ≡ true
+      → agrees all lines rel ≡ true
+      → rel + total_size lines ≤ total_size all
+      → rel % 4 ≡ 0
+      → HasText at.image.text (at.base + rel)
+          (spelled (λ label. at.base + at.offset label) lines (at.base + rel))
+      → Listed lines at (at.base + rel) (at.base + rel + total_size lines)
+  is_listed all offsets aligned reached [] rel _ _ _ _ _ = omega
+  is_listed all offsets aligned reached (put i lowered range ∷ rest) rel fine marks inside even text =
+      let parts = split_text (encode i) _ text in
+      let fits = in_range i lowered range (grind_qf only fine) in
+      let size : length (encode i) ≡ 4 * length (lower_spec i) = length-encode i fits in
+      let next : at.base + rel + length (encode i) ≡ at.base + (rel + 4 * length (lower_spec i)) =
+        omega only size in
+      let after : at.base + rel + 4 * length (lower_spec i)
+            ≡ at.base + (rel + 4 * length (lower_spec i)) =
+        omega only in
+      let moved = subst (λ m. HasText at.image.text (at.base + rel + length (encode i))
+                  (spelled (λ label. at.base + at.offset label) rest m))
+                after parts.1 in
+      let tail = is_listed all offsets aligned reached rest (rel + 4 * length (lower_spec i))
+            (grind_qf only fine) marks (omega only inside) (omega only even)
+            (subst (λ n. HasText at.image.text n
+                (spelled (λ label. at.base + at.offset label) rest
+                  (at.base + (rel + 4 * length (lower_spec i)))))
+              next moved) in
+      record {
+        middle = at.base + (rel + 4 * length (lower_spec i));
+        first = one i (at.base + rel) _ 0 fits parts.0 (omega only size) (omega only (aligned, even));
+        rest = subst (λ to. Listed rest at (at.base + (rel + 4 * length (lower_spec i))) to)
+          (omega only) tail;
+      }
+  is_listed all offsets aligned reached (go label ∷ rest) rel fine marks inside even text =
+      let here = place-inside label all in
+      let target = at.base + at.offset label in
+      let near_both : (at.base + rel < REACH) × (target < REACH) × ((at.base + rel) % 4 ≡ 0)
+            × (target % 4 ≡ 0) =
+        omega only (reached, inside, offsets label, here, aligned, even) in
+      let d = distance (at.base + rel + 4) target in
+      let fits = jump_fits (at.base + rel) target near_both in
+      let size = jump_size d fits in
+      let parts = split_text (encode (Relative Jump d)) _ text in
+      let after : at.base + rel + 4 ≡ at.base + (rel + 4) = omega only in
+      let moved = subst (λ m. HasText at.image.text (at.base + rel + length (encode (Relative Jump d)))
+                  (spelled (λ l. at.base + at.offset l) rest m))
+                after parts.1 in
+      let next : at.base + rel + length (encode (Relative Jump d)) ≡ at.base + (rel + 4) = omega only size in
+      let tail = is_listed all offsets aligned reached rest (rel + 4) (grind_qf only fine) marks
+            (omega only inside) (omega only even)
+            (subst (λ n. HasText at.image.text n
+                (spelled (λ l. at.base + at.offset l) rest (at.base + (rel + 4))))
+              next moved) in
+      let step_4 : at.base + rel + 4 ≡ at.base + (rel + 4) = omega only in
+      record {
+        middle = at.base + (rel + 4);
+        first = (d,
+          one _ (at.base + rel) _ 0 fits parts.0 (omega only size) (omega only near_both),
+          subst (λ p. Rattle.a64_assembler.specs.Loaded.displace p d ≡ target)
+            step_4
+            (arrives (at.base + rel + 4) target
+              (omega only (reached, inside, offsets label, here))));
+        rest = subst (λ to. Listed rest at (at.base + (rel + 4)) to) (omega only) tail;
+      }
+  is_listed all offsets aligned reached (when_ c label ∷ rest) rel fine marks inside even text =
+      let here = place-inside label all in
+      let target = at.base + at.offset label in
+      let near_both : (at.base + rel + 4 < REACH) × (target < REACH) × ((at.base + rel) % 4 ≡ 0)
+            × (target % 4 ≡ 0) =
+        omega only (reached, inside, offsets label, here, aligned, even) in
+      let d = distance (at.base + rel + 8) target in
+      let fits = when_fits c (at.base + rel) target near_both in
+      let size = when_size c d fits in
+      let parts = split_text (encode (Relative (JumpIf c) d)) _ text in
+      let after : at.base + rel + 8 ≡ at.base + (rel + 8) = omega only in
+      let moved = subst (λ m. HasText at.image.text (at.base + rel + length (encode (Relative (JumpIf c) d)))
+                  (spelled (λ l. at.base + at.offset l) rest m))
+                after parts.1 in
+      let next : at.base + rel + length (encode (Relative (JumpIf c) d)) ≡ at.base + (rel + 8) = omega only size in
+      let tail = is_listed all offsets aligned reached rest (rel + 8) (grind_qf only fine) marks
+            (omega only inside) (omega only even)
+            (subst (λ n. HasText at.image.text n
+                (spelled (λ l. at.base + at.offset l) rest (at.base + (rel + 8))))
+              next moved) in
+      let step_8 : at.base + rel + 8 ≡ at.base + (rel + 8) = omega only in
+      record {
+        middle = at.base + (rel + 8);
+        first = (d,
+          one _ (at.base + rel) _ 0 fits parts.0 (omega only size) (omega only near_both),
+          subst (λ p. Rattle.a64_assembler.specs.Loaded.displace p d ≡ target)
+            step_8
+            (arrives (at.base + rel + 8) target
+              (omega only (reached, inside, offsets label, here))));
+        rest = subst (λ to. Listed rest at (at.base + (rel + 8)) to) (omega only) tail;
+      }
+  is_listed all offsets aligned reached (mark label ∷ rest) rel fine marks inside even text =
+      let same : place label all ≡ rel = grind_qf only marks in
+      let none_taken : at.base + rel + 0 ≡ at.base + rel = omega only in
+      let tail = is_listed all offsets aligned reached rest rel (grind_qf only fine)
+            (grind_qf only marks) (omega only inside) even
+            (subst (λ n. HasText at.image.text (at.base + rel)
+                (spelled (λ l. at.base + at.offset l) rest n))
+              none_taken text) in
+      record {
+        middle = at.base + rel;
+        first = (refl, omega only (offsets label, same));
+        rest = subst (λ to. Listed rest at (at.base + rel) to) (omega only) tail;
+      }
+
+pub has_lines : (image : Linked) (base : ℕ) (lines : List Line)
+    → are_fine lines ≡ true
+    → agrees lines lines 0 ≡ true
+    → (base + total_size lines < REACH) × (base % 4 ≡ 0) × (REACH ≤ image.end)
+    → HasText image.text base (spelled (λ label. base + place label lines) lines base)
+    → HasFragment image base (Listed lines)
+has_lines image base lines fine marks inside text =
+    let labels : (label : ℕ)
+        → (base + place label lines ≤ image.end) × (place label lines < 2 ^ 31) =
+      λ label.
+          let here = place-inside label lines in
+          omega only (here, inside) in
+    let at : Placement = record {
+          image = image;
+          base = base;
+          offset = λ label. place label lines;
+          has_label = labels;
+        } in
+    record {
+      offset = λ label. place label lines;
+      has_label = labels;
+      to = base + total_size lines;
+      meets =
+          let start : base + 0 ≡ base = omega only in
+          let loaded = is_listed at lines (λ _. refl) inside.1 inside.0 lines 0 fine marks
+                (omega only) refl
+                (subst (λ n. HasText image.text n (spelled (λ l. base + place l lines) lines n))
+                  (sym start) text) in
+          let end : base + 0 + total_size lines ≡ base + total_size lines = omega only in
+          subst (λ from. Listed lines at from (base + total_size lines)) start
+            (subst (λ to. Listed lines at (base + 0) to)
+              end loaded);
+    }
+
+-- ## The routine
+
+pub small_fits : RattleRange (Alu Cmp Rdx (Imm (pos 0)))
+small_fits = omega
+
+record Listing (fragment : Fragment) : Type 1 where
+  before : List Line → List Line
+  meets : (rest : List Line) (at : Placement) (from to : ℕ)
+      → Listed (before rest) at from to
+      → (fragment ▹ Listed rest) at from to
+
+abbrev emit : {i : Instruction} → (lowered : is_lowered i ≡ true) → (range : RattleRange i)
+    → Listing (Is i)
+emit {i} lowered range =
+    record { before = λ rest. put i lowered range ∷ rest; meets = λ _ _ _ _ it. it }
+
+abbrev jump : (label : ℕ) → Listing (RefersToLabel Jump label)
+jump label = record { before = λ rest. go label ∷ rest; meets = λ _ _ _ _ it. it }
+
+abbrev bind : (label : ℕ) → Listing (Binds label)
+bind label = record { before = λ rest. mark label ∷ rest; meets = λ _ _ _ _ it. it }
+
+abbrev branch : (c : Condition) (label : ℕ) → Listing (RefersToLabel (JumpIf c) label)
+branch c label = record { before = λ rest. when_ c label ∷ rest; meets = λ _ _ _ _ it. it }
+
+infixr 20 ◌▸◌
+abbrev ◌▸◌ : {First Next : Fragment} → Listing First → Listing Next → Listing (First ▹ Next)
+◌▸◌ first next = record {
+  before = λ rest. first.before (next.before rest);
+  meets = λ rest at from to it.
+      let early = first.meets (next.before rest) at from to it in
+      let late = next.meets rest at early.middle to early.rest in
+      record {
+        middle = late.middle;
+        first = record { middle = early.middle; first = early.first; rest = late.first };
+        rest = late.rest;
+      };
+}
+
+abbrev with_label :
+    {fragment : ℕ → Fragment} (label : ℕ) → Listing (fragment label) → Listing (WithLabel fragment)
+with_label label inside = record {
+  before = inside.before;
+  meets = λ rest at from to it.
+      let found = inside.meets rest at from to it in
+      record {
+        middle = found.middle;
+        first = record { label = label; code = found.first };
+        rest = found.rest;
+      };
+}
+
+abbrev add_rax : (format : Format) → Listing (ApplyFloat format FloatOp.Add Rax Rax)
+add_rax binary32 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+add_rax binary64 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+
+abbrev mul_rdi : (format : Format) → Listing (ApplyFloat format FloatOp.Mul Rdi Rdx)
+mul_rdi binary32 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+mul_rdi binary64 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+
+abbrev sub_rsi : (format : Format) → Listing (ApplyFloat format FloatOp.Sub Rsi Rdi)
+sub_rsi binary32 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+sub_rsi binary64 = emit refl tt ▸ emit refl tt ▸ emit refl tt ▸ emit refl tt
+
+abbrev split_signs : (format : Format) → Listing (SplitSigns format)
+split_signs binary32 =
+    emit refl tt ▸ emit refl omega ▸ emit refl tt ▸ emit refl omega ▸ emit refl tt ▸ emit refl tt
+split_signs binary64 =
+    emit refl tt ▸ emit refl omega ▸ emit refl tt ▸ emit refl omega ▸ emit refl tt ▸ emit refl tt
+
+-- The comparison with a register or a small number, and the branch.
+abbrev jump_when : {left : _} {right : _} (condition : Condition) (label : ℕ)
+    → (lowered : is_lowered (Alu Cmp left right) ≡ true) → (range : RattleRange (Alu Cmp left right))
+    → Listing (Is (Alu Cmp left right) ▹ RefersToLabel (JumpIf condition) label)
+jump_when condition label lowered range = emit lowered range ▸ branch condition label
+
+abbrev unless_invalid : (format : Format) (finished : ℕ) → Listing (UnlessInvalid format finished)
+unless_invalid binary32 finished =
+    emit refl omega ▸ emit refl omega
+    ▸ jump_when AboveOrEqual finished refl tt ▸ jump_when Above finished refl tt
+    ▸ jump_when Equal finished refl small_fits
+unless_invalid binary64 finished =
+    emit refl omega ▸ emit refl omega
+    ▸ jump_when AboveOrEqual finished refl tt ▸ jump_when Above finished refl tt
+    ▸ jump_when Equal finished refl small_fits
+
+abbrev doubling : (format : Format) (start : ℕ) → Listing (Doubling format start)
+doubling format start =
+    bind start ▸ emit refl tt ▸ add_rax format ▸ jump_when BelowOrEqual start refl tt
+
+abbrev halving : (format : Format) (halve subtract finished : ℕ)
+    → Listing (Halving format halve subtract finished)
+halving format halve subtract finished =
+    bind halve
+    ▸ jump_when Equal finished refl tt
+    ▸ mul_rdi format
+    ▸ bind subtract
+    ▸ jump_when Below halve refl tt
+    ▸ sub_rsi format
+    ▸ jump halve
+
+abbrev long_division : (format : Format) (double halve subtract finished : ℕ)
+    → Listing (LongDivision format double halve subtract finished)
+long_division binary32 double halve subtract finished =
+    emit refl tt ▸ emit refl tt ▸ doubling binary32 double ▸ emit refl omega ▸ jump subtract
+    ▸ halving binary32 halve subtract finished
+long_division binary64 double halve subtract finished =
+    emit refl tt ▸ emit refl tt ▸ doubling binary64 double ▸ emit refl omega ▸ jump subtract
+    ▸ halving binary64 halve subtract finished
+
+-- Its labels are `double` and the next three.
+abbrev float_remainder : (format : Format) (double : ℕ) → Listing (FloatRemainder format)
+float_remainder format double =
+    with_label double (
+      with_label (double + 1) (
+        with_label (double + 2) (
+          with_label (double + 3) (
+            split_signs format
+            ▸ unless_invalid format (double + 3)
+            ▸ long_division format double (double + 2) (double + 1) (double + 3)
+            ▸ bind (double + 3)
+            ▸ emit refl tt
+            ▸ emit refl tt))))
+
+abbrev routine : Listing RemainderRoutine
+routine = with_label 0 (
+    emit refl tt
+    ▸ emit refl tt
+    ▸ jump_when Equal 0 refl small_fits
+    ▸ float_remainder binary64 1
+    ▸ emit refl tt
+    ▸ bind 0
+    ▸ float_remainder binary32 5
+    ▸ emit refl tt)
+
+unfoldable pub lines : List Line
+lines = routine.before []
+
+mod _ {image : Linked} {base : ℕ} where
+  pub is_remainder_routine :
+      HasFragment image base (Listed lines) → HasFragment image base RemainderRoutine
+  unfolding lines
+  is_remainder_routine it =
+      let found = routine.meets [] _ base it.to it.meets in
+      record { offset = it.offset; has_label = it.has_label; to = found.middle; meets = found.first }
+
+-- ## Bytes
+
+words_are_bytes : (words : List A.Instruction) → all_words words ≡ true
+    → AreBytes (encode_all words)
+unfolding encode_all
+words_are_bytes [] _ = λ _. omega only
+words_are_bytes (a ∷ rest) fine =
+    joined_bytes _ _ (tested_bytes _ (grind_qf only fine))
+      (words_are_bytes rest (grind_qf only fine))
+
+mod _ (label_at : ℕ → ℕ) where
+  line_are_bytes : (line : Line) (from : ℕ) → is_fine line ≡ true
+      → AreBytes (line_bytes label_at line from)
+  unfolding encode lower_spec encode_all
+  line_are_bytes (put i _ _) _ fine = words_are_bytes _ fine
+  line_are_bytes (go _) _ _ =
+      joined_bytes _ _ (relative_bytes _ _) (λ _. omega only)
+  line_are_bytes (when_ _ _) _ _ =
+      joined_bytes _ _ (relative_bytes _ _)
+        (joined_bytes _ _ (relative_bytes _ _) (λ _. omega only))
+  line_are_bytes (mark _) _ _ = λ _. omega only
+
+  pub spelled_bytes : (lines : List Line) (from : ℕ) → are_fine lines ≡ true
+      → AreBytes (spelled label_at lines from)
+  spelled_bytes [] _ _ = λ _. omega only
+  spelled_bytes (first ∷ rest) from fine =
+      joined_bytes _ _ (line_are_bytes first from (grind_qf only fine))
+        (spelled_bytes rest _ (grind_qf only fine))
