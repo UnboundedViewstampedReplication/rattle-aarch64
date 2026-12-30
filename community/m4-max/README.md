@@ -27,6 +27,10 @@ recorded states only.
 
 ## Model checks
 
+[Lean 4.33.1](lean.txt) computed the successor states directly from the
+M4 Max inputs. All 442 fields matched the submitted outputs without
+adjusting any addresses.
+
 [AnTT checked 34 equalities](antt.txt) using these exact M4 Max inputs and
 outputs with native extensions enabled. The checker reported no rejected
 declarations, holes or cache hits. See the [replay instructions](../../arm64-evidence/wc/oracle/README.md#replay).
