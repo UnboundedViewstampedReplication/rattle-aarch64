@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 
 
+# GitHub's Mac checks out a part of the repository, where some scripts miss the modules of others.
+@unittest.skipUnless((ROOT / "arm64-evidence").is_dir(), "needs the whole repository")
 class Scripts(unittest.TestCase):
     def test_each_one_loads(self):
         found = subprocess.run(["git", "-C", ROOT, "grep", "-l", "^import unproved", "--", "*.py"],
