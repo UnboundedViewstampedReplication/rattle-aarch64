@@ -86,9 +86,9 @@ on the branch that became the named commit:
 | `build/theory/tests:rewrite_tests_test` | `316386f1a` | proofs for the shape that arm64's builder has |
 | `cli/rattle:rattle_verdict_test` | `f79eeed57` | first run on arm64: 2,947 s, no result from a disk cache |
 | `cli/verified:verified_verdict_test` | `30b42af86` | an arm64 form of the crate, below; one run with `cli/rattle`'s verdict again: 5,672 s, no disk cache |
-| `codegen/quick/tests:flat_tests_test` | `d361f6351` | an arm64 form of the crate, `aarch64/proofs/flat_tests`: 25 of 25 statements |
-| `codegen/common/refinement/tests:o3_refinement_tests_test` | `f96ba7293` | an arm64 form, `aarch64/proofs/o3_refinement_tests`, over A64 sample code: 35 of 35 claims |
-| `codegen/optimizing/emission/tests:o3_emission_tests_test` | `ae928aaff` | an arm64 form, `aarch64/proofs/o3_emission_tests`: 18 of 24 statements; 6 are about x86-64's stack and bytes and have no counterpart |
+| `codegen/quick/tests:flat_tests_test` | `fff1e2611` | an arm64 form of the crate, `aarch64/proofs/flat_tests`: 25 of 25 statements |
+| `codegen/common/refinement/tests:o3_refinement_tests_test` | `056be1dd2` | an arm64 form, `aarch64/proofs/o3_refinement_tests`, over A64 sample code: 35 of 35 claims |
+| `codegen/optimizing/emission/tests:o3_emission_tests_test` | `d606b0a45` | an arm64 form, `aarch64/proofs/o3_emission_tests`: 18 of 24 statements; 6 are about x86-64's stack and bytes and have no counterpart |
 | `x86/assembler/tests:assembler_tests_test` | the commit that adds this row | the assembler's contracts promise what the three claims need, with AArch64's own proofs of the tests |
 
 The verdict of `cli/rattle` is conditional, as its build file states for every target: it assumes the contracts of
@@ -103,14 +103,17 @@ included, until `f79eeed57`. The function's code did not change. The x86-64 view
 the system calls that [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#system-calls-outside-the-theorem) names. The claim is upstream's, word for word. On
 arm64 the compiler now drops what `main` and the statics don't reach, looks for those calls in what is left, and
 refuses the program by the call's name if it finds one. So it refuses some programs that x86-64 compiles. The two
-builders that read MIR, `baseline_driver` and `o3_driver`, look at the whole program before they drop anything, so
-they also refuse a program that has such a call in code that never runs. The x86-64 view was not run again.
+builders that read MIR, `baseline_driver` and `o3_driver`, do the same since `ab0f81f3d`: until then they also refused
+a program that has such a call in code that nothing reaches. The x86-64 view was not run again.
 
 As a control, the check was handed no crates in place of the ones that are kept. Then the theorem of
 `aarch64/reached` is refused, at the clause that says that a program without a named call makes only covered calls.
 The verdict needs that theorem.
 
-No gap is left.
+No gap is left. On 30 December 2026 the changes since 0.4.0 were checked together, in an emptied workspace and with no
+disk cache: 175 of 175 targets pass, both verdicts of the compiler among them. One of them,
+`baseline_driver/tests/pruned:pruned_test`, first didn't build, for want of `#[unconfined]` in its two programs, and
+passed in a second run with that added. No other file of the proofs differs between the two runs.
 
 ## The version of 0.4.0
 
