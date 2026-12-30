@@ -453,7 +453,9 @@ def begin(work, before, **storage):
     run = Run(work, **storage)
     if not run.start():
         raise RuntimeError("the hosts do not start")
-    run.ask("settle")
+    status, problem = run.ask("settle")
+    if status != ACKED:
+        raise RuntimeError(f"the hosts do not settle: {problem}")
     run.store("switch", "000")
     before(run)
     return run
@@ -546,11 +548,20 @@ def storm(work, options):
                     idle.notify_all()
             time.sleep(own.uniform(0, options.pause))
 
+    # A keep takes an editor's copy as it is, so half of an edit if it comes between its two files.
+    saving = {name: threading.Lock() for name in PEOPLE[1:]}
+
     def of_editor(name):
         def work_on(_):
-            run.edit(name)
+            with saving[name]:
+                run.edit(name)
             run.build(name)
         return (f"{name}'s build", work_on)
+
+    def keep(_):
+        name = rng.choice(PEOPLE[1:])
+        with saving[name]:
+            run.keep(name)
 
     def swap(_):
         built = [op for op in run.ops if op[0] == "build" and op[1] == ACKED]
@@ -565,7 +576,7 @@ def storm(work, options):
     page = ("input", run.input)
     people = [("x", page), ("y", page), ("owner", ("save", lambda _: run.save())),
               ("chief", ("swap", swap), ("undo", lambda _: run.owner("undo")),
-               ("keep", lambda _: run.keep(rng.choice(PEOPLE[1:]))), ("swap", swap)),
+               ("keep", keep), ("swap", swap)),
               ("ada", of_editor("ada")), ("bob", of_editor("bob")),
               ("p", ("payment", lambda n: run.pay("alice", n))), ("q", ("payment", lambda n: run.pay("bob", n))),
               ("r", ("payment", lambda n: run.pay("alice", n))),

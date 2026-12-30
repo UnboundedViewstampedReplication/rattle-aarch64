@@ -78,6 +78,9 @@ and a receipt sent again after its confirmation had failed
   ([compose.py](../page/compose.py)). Its build is stored as any other is.
 * An owner's editor that saves an old buffer over a kept change removes it, as
   with any other tool that writes the file.
+* A keep takes an editor's copy as it is at that moment. If the editor has saved
+  only one of two files of a change by then, the owner gets that half, and the
+  rest with the next keep. `storm` therefore never keeps while that editor saves.
 * After a restart an editor gets no notices about another's build from before.
 
 [macos/stress](../stress/README.md) also kills a keyed host, at seven named

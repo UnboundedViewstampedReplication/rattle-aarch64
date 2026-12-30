@@ -87,7 +87,11 @@ class Host:
 
     def settle(self):
         """Wait until the watcher has nothing left to do."""
+        end = time.monotonic() + 600
         while True:
+            if time.monotonic() > end and self.app.current() is None:
+                # The watcher tries a source once, so a first build that failed never comes.
+                raise RuntimeError(f"no first version after 10 minutes: {self.app.problem}")
             before, looks = self.app.current(), self.looks
             while self.looks < looks + 5:
                 time.sleep(0.02)
