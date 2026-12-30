@@ -33,6 +33,38 @@ We did not run the tracer. Our guest had 4 KiB pages.
 assume 64 KiB pages. The build reused 394 of 903 imported modules from
 the cache during the Compiled check. This result is an execution test.
 
+## Where the second parameter went
+
+On an M2 Max running macOS 27.3 we ran six instructions from
+[Owen’s report](https://github.com/parasxos/rattle-arm64/issues/33#issuecomment-8163726880).
+The second parameter first landed at `x29-40`. We read it back from
+`sp+232`, the same address, before copying it to `x29-264`.
+
+| Instruction word | Change in the parameter frame |
+| --- | --- |
+| `f81003a1` | `x29-256` took `0123456789abcdef` |
+| `f81d83a2` | `x29-40` took `fedcba9876543210` |
+| `f94077e3` | No change. The load returned `fedcba9876543210` in x3 |
+| `f90007e3` | `x29-264` took `fedcba9876543210`. The copy at `x29-40` stayed there |
+
+All 34 words matched after each step. In two separate runs, `f9006be0`
+and `f90067e0` each changed one local and left the other 57 words intact.
+The 48 locals in each run and the two parameters match words 1 to 98
+of the Linux recording.
+
+On little endian ARM64 with Python 3 and `cc`, run
+
+```sh
+python3 -B community/stack/owen/probe.py
+```
+
+[The probe](probe.S) reconstructs the frame sizes from Owen’s offsets.
+For the locals, 256 + 208 gives 464 bytes. For the parameters, 264 + 8
+gives 272 bytes. [The checker](probe.py) reads the six instruction words
+from the linked library and compares snapshots of the bytes from sp up
+to x29, excluding x29. This tests those instructions in isolation.
+Only Owen’s tracer follows the full program one instruction at a time.
+
 ## Run the program
 
 In a fresh ARM64 Linux workspace with Git, Bash, GNU tools, Python 3,
