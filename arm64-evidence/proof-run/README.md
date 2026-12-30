@@ -108,6 +108,22 @@ The verdict needs that theorem.
 
 Four gaps are left: `o3_refinement_tests`, `o3_emission_tests`, `flat_tests` and `assembler_tests`.
 
+## The version of 0.4.0
+
+Commit `bf062a81dfe4ea0f8c5108f9c29c287872e3704f`, 30 December 2026, on arm64 Linux. The later commits up to the
+release change pages, records and Mac test scripts, and nothing that a proof reads.
+
+1. `./bootstrap.sh`, unchanged and from an empty folder, builds the compiler in 2 h 46: its stages 4 and 5 are equal,
+   112,054,960 bytes, SHA-256 `a091973a863e2bcfa501f8ce8255396d596642acefe4b2a058d99491007247bd`. No theorem covers
+   that file.
+2. With that compiler, in a cleaned workspace and with `--disk_cache=`, 12 of 12 tests pass in 3,299 s: `backend_test`,
+   `flat_test` and `o3_driver_test`, the verdicts of `baseline_driver/verified`, `o3_driver/verified`, `cli/verified`
+   and `cli/rattle` (conditional, as above), `cli_test`, `recursion:rattle_test`, `calls_test`, `notes_test` and
+   `twins_test`. That is not the whole inventory of the first section, which was not run again.
+3. The nine theorems of [release.tsv](release.tsv), checked again from their terms by `antt-core` with each of its two
+   kernels: all pass, none rests on an axiom, and each kernel refuses the false claim. What they say is as recorded in
+   [fingerprints](../../rattle/compiler/backend/aarch64/proofs/fingerprints/README.md).
+
 ## By obligation
 
 The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements

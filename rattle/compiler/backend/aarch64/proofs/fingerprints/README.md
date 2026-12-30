@@ -17,11 +17,10 @@ listing, commit, reviews) and a line for each definition with the first 12 digit
 SHA-256 decides, the short hashes name what changed. What the tool does is tested on a small
 library, in a second, by `ANTT_CORE=PATH python3 test_fingerprint.py`.
 
-Recorded are the three driver replays (`replay_baseline`, `replay_quick`, `replay_o3`) and the four
-Mac theorems (`replay_mac_follows_built`, `replay_mac_fair_built`, `replay_mac_io_follows`,
-`replay_mac_declared`). The Mac ones rest on trusted text that changes often: after such a change
-`check` refuses until someone has read what differs and accepted it. The Mac records were made from
-c6b14bef2 and the three driver records from 31b8ce8fc.
+Recorded are the three driver replays (`replay_baseline`, `replay_quick`, `replay_o3`) and the six Mac theorems
+(`replay_mac_follows_built`, `replay_mac_fair_built`, `replay_mac_io_follows`, `replay_mac_declared`,
+`replay_mac_follows_quick`, `replay_mac_fair_quick`), all from bf062a81d. The Mac ones rest on trusted text that
+changes often: after such a change `check` refuses until someone has read what differs and accepted it.
 
 Limits:
 
