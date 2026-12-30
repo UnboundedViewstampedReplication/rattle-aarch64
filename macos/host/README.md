@@ -42,4 +42,5 @@ the logic is refused. The same theorems are the Bazel target `.../macrun/profile
 wrappers are checked against the signatures by `//library/std` as on Linux.
 
 Limits: the permissions and effects are stated in `profile.py`, from the Linux model; the theorems say nothing
-of what macOS does; no Mac prover runs the standard library's proofs.
+of what macOS does. The standard library's proof steps do run on a Mac, for the Linux target that they are
+about ([record](../../arm64-evidence/mac-proof-replay/README.md)).
