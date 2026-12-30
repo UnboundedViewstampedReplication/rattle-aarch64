@@ -50,6 +50,15 @@ cc -march=armv8-a community/flags/linux.c -o "$out/flags" && "$out/flags"
 A 1 means Linux advertises the feature to this process. In a VM, run
 the check inside the guest.
 
+On a Pi 4, Pi 5 or Graviton2, [share your model, the output of
+`getconf PAGESIZE` and the feature line](https://github.com/parasxos/rattle-arm64/issues/84).
+For comparison, our M2 Max Linux guest reported `4096` and
+`LSE=1 FlagM=1 FlagM2=1`. We also [built and ran Hello World](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8226369157)
+with [Punnerud’s experimental Linux release](https://github.com/punnerud/rattle-mpe/releases/tag/linux-arm64-2026-12-30)
+in that guest. This optional step checks the compiler and a small program.
+It does not test thread ordering. Our own [Linux bootstrap](../../rattle/compiler/backend/aarch64/BUILDING.md)
+requires LSE, which a Pi 4 lacks.
+
 | Instruction | Feature | Linux flag |
 | --- | --- | --- |
 | CAS | LSE | `getauxval(AT_HWCAP) & HWCAP_ATOMICS` |

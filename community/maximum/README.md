@@ -69,7 +69,8 @@ to make the choice observable on seven pairs of unsigned integers.
 
 [Try the C challenge in your browser](https://parasxos.github.io/rattle-arm64/seven.html#compare).
 Pick another ARM64 compiler with the same source and `-O2`, then
-[post the Compiler Explorer link](https://github.com/parasxos/rattle-arm64/issues/85). No local build is needed.
+share the Compiler Explorer link on [GitHub](https://github.com/parasxos/rattle-arm64/issues/85)
+or [LinkedIn](https://www.linkedin.com/feed/update/urn:li:activity:7543964162108948480/). No local build is needed.
 
 Can your compiler pick the larger of two unsigned 64-bit numbers without a
 branch? On macOS or Linux with Python 3 and a native C99 compiler,
