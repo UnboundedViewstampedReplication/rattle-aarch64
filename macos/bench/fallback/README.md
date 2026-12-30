@@ -9,18 +9,35 @@ The programs are the zlib example's [compress and decompress](../../compression/
 [trees](programs/trees.rs), [numbers](programs/numbers.rs) and [atomics](programs/atomics.rs), which are small.
 rustc and Rattle compile the same sources of those three.
 
-## Findings
+## With proofs for the three operations, 30 December 2026
 
-- **O3 now leaves the hot loops of compression to the baseline.** It declines six functions of `compress` and one
-  of `decompress`. They are 1.4 to 19.7 % of the code, and 55 to 74 % of the instructions that run.
-- **Those runs take 1.5 to 3.9 times the cycles that they took with the O3 of a day earlier**, which left nothing
-  to the baseline here. At levels 6 and 9 O3 is now slower than Quick.
-- **The cause is three vector operations.** Since 0e862899b, "Prove the arm64 generators and both executable
-  builders", O3 declines a function with a vector operation that has no proof yet (`is_declined` in
+O3 on arm64 now proves `Cvtdq2ps`, `Pmaddwd` and `Pmuludq`, so it compiles the functions that it left to the
+baseline. In `compress` and `decompress` it now leaves none, where 0.4.0 leaves six and one.
+
+| Run | 0.4.0 O3 | 0.3.2 O3 | O3 now | Quick now |
+| --- | ---: | ---: | ---: | ---: |
+| compress, level 1 | 53.5 | 29.5 | 30.7 | 68.7 |
+| compress, level 6 | 365.3 | 92.1 | 98.8 | 298.8 |
+| compress, level 9 | 604.0 | 168.0 | 180.0 | 490.5 |
+| decompress | 42.2 | 18.9 | 18.7 | 75.8 |
+
+Median million cycles on an M2 Max, from 7 rounds in which the builds took turns. All builds wrote the same
+bytes. The compiler for "now" was built from the source with the proofs.
+
+The rest of this page was measured before those proofs.
+
+## Findings before the proofs
+
+- **O3 left the hot loops of compression to the baseline.** It declined six functions of `compress` and one
+  of `decompress`. They were 1.4 to 19.7 % of the code, and 55 to 74 % of the instructions that run.
+- **Those runs took 1.5 to 3.9 times the cycles that they took with the O3 of a day earlier**, which left nothing
+  to the baseline here. At levels 6 and 9 O3 was slower than Quick.
+- **The cause was three vector operations.** Since 0e862899b, "Prove the arm64 generators and both executable
+  builders", O3 declined a function with a vector operation that had no proof yet (`is_declined` in
   [walk.rt](../../../rattle/compiler/backend/aarch64/o3/assemble/src/walk.rt)). The earlier O3 used `Cvtdq2ps`,
-  `Pmaddwd` or `Pmuludq` in exactly the functions that today's O3 declines, and in no other function of the five
-  programs. Proofs for these three would give all of them back to O3.
-- **Trees, numbers and atomics lose nothing.** O3 compiles all their functions, and runs the same number of
+  `Pmaddwd` or `Pmuludq` in exactly the functions that O3 declined, and in no other function of the five
+  programs.
+- **Trees, numbers and atomics lost nothing.** O3 compiled all their functions, and ran the same number of
   instructions as before.
 - **Quick leaves 7 to 50 functions of each program**, most of them generic library code that callers share. They
   matter in two places: `hurry` is 28 % of compress at level 6 and 16 % at level 9, and `first_place` is 5 % of
