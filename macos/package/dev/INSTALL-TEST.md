@@ -1,10 +1,9 @@
 # Homebrew install and upgrade on Apple Silicon
 
-The public formula targets macOS 26 and later. **The 0.3.0 test ran on
-macOS 27.3 only.** A minimum version in a Mach-O header does not show
-that a program ran on that version. The [macOS 26 archive
-run](https://github.com/parasxos/rattle-arm64/actions/runs/52117911165)
-used the earlier 0.1.1 package.
+The public formula targets macOS 26 and later. **0.4.0 was installed and
+upgraded on macOS 26.7.3 and on 27.3**, [below](#checked-by-default-in-040).
+The tests of 0.3.0 to 0.3.2 ran on macOS 27.3 only. A minimum version in a
+Mach-O header does not show that a program ran on that version.
 
 ## Local setup
 
@@ -107,6 +106,7 @@ driver also passed its [two controls](host/README.md): it refused a false postco
 broken proof term, and it compiled what the verdict accepted after an imported file had changed.
 
 The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.3.2, upgrades it to 0.4.0 through
-the tap and repeats these steps on GitHub's macOS 26 runner. The installed `rattle-mac` checks and
+the tap and repeats these steps. It [passed on GitHub's runner](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826)
+with macOS 26.7.3 (25G342), with the live app and the removal of the package. The installed `rattle-mac` checks and
 builds with an empty PATH too, since the formula gives it its own Python. The kit's own
 `libexec/bin/rattle-mac` needs `--unproved` there.
