@@ -54,7 +54,7 @@ class Default(unittest.TestCase):
     def test_refusals_give_their_reason(self):
         for words, why in ((["a.rt", "--quick", "-o", "a"], "add --unproved"),
                            (["a.rt", "--emit-asm", "-o", "a"], "the checked build doesn't have it"),
-                           (["a.s", "-o", "a"], "assembly carries no proof"),
+                           (["a.s", "-o", "a"], "libexec/macos/cross.py' FILE.s -o OUTPUT"),
                            (["a.rt", "--prove", "--unproved", "-o", "a"], "doesn't go with --unproved")):
             done = self.run_it(*words)
             self.assertEqual((done.returncode, done.stdout), (2, ""), words)

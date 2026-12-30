@@ -44,7 +44,8 @@ For interactive operation you need a logged-in desktop session.
 
 `rattle-mac program.rt -o out` checks the program's MIR before writing `out`.
 For Quick, choose `--quick --prove` or `--quick --unproved` explicitly.
-A checked build rejects `--emit-asm`, `--apple-link`, `--cache` and assembly input.
+A checked build rejects `--emit-asm`, `--apple-link`, `--cache` and assembly input. To link assembly, unchecked,
+use `python3 -IB PREFIX/libexec/macos/cross.py FILE.s -o OUTPUT`.
 If there are no matching library proof records, the default build exits with
 status 2 without writing `out`. Install the records, add `--prove` to check the
 libraries locally, or use `--unproved` to skip proof checking.
