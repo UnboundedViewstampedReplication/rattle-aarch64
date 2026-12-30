@@ -45,6 +45,10 @@ archived observation. A single disagreement is worth reporting.
 These examples cover only the recorded inputs and observed state. Agreement
 on all 35 does not prove that the models are equivalent or a compiler is correct.
 
+[Five tagged addresses](tagged/README.md) extend the 35 cases to 40.
+Compare a model against the complete recording or read just the five
+predictions. The original 35 case commands below still use the same data.
+
 ## Try it
 
 From the [repository](https://github.com/parasxos/rattle-arm64) root with
