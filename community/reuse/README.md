@@ -4,6 +4,7 @@ On ARM64 Linux, build [Preview 3](https://github.com/parasxos/rattle-arm64/relea
 once, then restore just the compiler and notices for each new application
 revision. This is a local cache for projects like [UVR](https://github.com/UnboundedViewstampedReplication/uvr-core/issues/251).
 UVR's existing pin is different. This recipe does not change it.
+[Try two UVR revisions](#try-two-uvr-revisions) with one restored compiler.
 
 Start at the repository root with the [Linux prerequisites](../../ARM64.md#build-the-compiler-and-run-hello),
 including the pinned Rust toolchain. Use a trusted cache outside the checkout.
@@ -41,6 +42,39 @@ Add your application to the restored checkout **after** the check. Keep its
 artifacts keyed by application commit and compiler digest. Before merging,
 build the proofs again from the exact application revision. No proof results
 are restored here, and a passing C ABI comparison is an execution test.
+
+## Try two UVR revisions
+
+On ARM64 Linux, all 17 of [UVR's Python tests](https://github.com/UnboundedViewstampedReplication/uvr-core/blob/bc4a19a4625fec41d90e47ee6267e62730a24bd3/rattle/examples/uvr-core/test_uvr_core.py)
+passed on each of two consecutive revisions of the `rattle` branch.
+We restored Preview 3 once and built the seven library crates once.
+The same tests exercised two different builds of the Rattle core through its C ABI.
+
+| UVR commit | SHA-256 of the shared library on this run |
+| --- | --- |
+| [9858967](https://github.com/UnboundedViewstampedReplication/uvr-core/commit/98589671d5661ccb28b065bcd847b5954f8e9209) | `6b2e12585c1d785a836abb419801c4a9a4b1bbac6b6055fda5e6fb0872adb5b2` |
+| [bc4a19a](https://github.com/UnboundedViewstampedReplication/uvr-core/commit/bc4a19a4625fec41d90e47ee6267e62730a24bd3) | `c5a77b22298620b89e90013542ffed5cc83a07a7de1c485bf2a3363a86e56880` |
+
+After the Preview 3 restore above, keep `$run` and use a C compiler and
+Python 3. We used GCC 13.3, GNU ld 2.42, glibc 2.39 and Python 3.12.3.
+The library digests can vary with the linker.
+
+```sh
+set -eu
+for rev in 98589671d5661ccb28b065bcd847b5954f8e9209 bc4a19a4625fec41d90e47ee6267e62730a24bd3; do
+    mkdir "$run/$rev"
+    curl -fsSL "https://codeload.github.com/UnboundedViewstampedReplication/uvr-core/tar.gz/$rev" \
+        -o "$run/$rev.tar.gz"
+    tar -xzf "$run/$rev.tar.gz" --strip-components=1 -C "$run/$rev" \
+        "uvr-core-$rev/rattle/examples/uvr-core"
+done
+bash community/reuse/uvr.sh "$run/source" "$run"
+```
+
+[uvr.sh](uvr.sh) checks the compiler, source and test digests before
+building. It links with `--unproved`, runs each suite in a separate Python
+process and removes its temporary builds. We did not run Bazel, check
+proofs or compare with the Rust core.
 
 ## Keep the Preview 1 pin
 

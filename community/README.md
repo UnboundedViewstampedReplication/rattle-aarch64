@@ -14,6 +14,8 @@ keeping their own implementations, release schedules and maintainers.
 
 [Compile Rattle by Example](by-example/README.md) · [Check Mac page sizes](page-size/README.md) · [Generate Open Rattle inputs](open-inputs/README.md)
 
+[Run a file from IntelliJ IDEA](idea/README.md) · [Disassemble two Rattle functions](explorer/README.md) · [Test two UVR revisions](reuse/README.md#try-two-uvr-revisions)
+
 ## Pick a question
 
 | Question | What we observed | What another implementation could add |
