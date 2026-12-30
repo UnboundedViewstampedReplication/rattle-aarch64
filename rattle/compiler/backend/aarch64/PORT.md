@@ -148,7 +148,7 @@ In the table, a label stands for `bazel test --define=a64_logic=on //compiler/ba
 | the code that the dev (`quick`) generator writes | proved | `proofs/flat:flat_test`, over `quick/encode:a64_encode_test`, `proofs/flat_join:flat_join_test`, `proofs/codegen/quick/rules:flat_rules_test`, `proofs/codegen/quick/emission:flat_emission_test` |
 | `build`, which the CLI calls: the bytes that it returns are built from the crates that it was given | proved | `proofs/build:backend_test` |
 
-`baseline_driver` and `o3_driver` check the whole program for uncovered calls before anything is pruned. So a program whose unused `std` code has such a call is refused there, while `cli/verified`, which prunes first, accepts it.
+`baseline_driver/verified` and `o3_driver/verified` build a program as it is if it has no uncovered call. If it has one, they build only what `main` and the statics reach, and refuse the program only if that has one. The file of MIR has the program's own crates whole and `std` cut to what they name, so this is about a call that some function of the program names and nothing reaches. `baseline_driver/tests/pruned:pruned_test` has one program of each kind.
 
 ## What is open
 

@@ -44,6 +44,12 @@ no static of the program points to one of the loader's (`IsVerified.loads`).
 ## Limits
 
 - **Linux only.** No process-level theorem covers a Mac run.
+- **System calls.** A program with a call that the theorem leaves out is built from what `main` and
+  the statics reach, and refused if that still has one. Then `Built` says `kept`, and the claim about
+  the file as compiled is still about the input (`Built.is_compiled`, `meets_when_run`). `is_built`
+  of the input asks that the input has no such call, so it says nothing here; `is_built_kept` speaks
+  of what was built. `tests/pruned:pruned_test` takes one such program and
+  refuses one whose `main` reaches the call.
 - **Memory order** is the processor model's: total store order, as on x86-64. AArch64 reorders more.
   The premises don't leave out a program that starts threads, and nothing is claimed about it
   ([`PORT.md`](../PORT.md), The order of memory).
