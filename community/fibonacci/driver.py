@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Modified to check the u32 result range before loading the library.
 """Drive the Rattle C ABI Fibonacci library from Python.
 
 The Rattle library exports `uint32_t fib(uint32_t n)` and performs no I/O.
@@ -30,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "n",
         type=int,
-        help="Fibonacci index (a non-negative 32-bit unsigned integer)",
+        help="Fibonacci index (0 through 47)",
     )
     parser.add_argument(
         "--library",
@@ -39,8 +41,8 @@ def main(argv: list[str] | None = None) -> int:
         help=f"path to the Rattle shared library (default: {DEFAULT_LIBRARY})",
     )
     arguments = parser.parse_args(argv)
-    if not 0 <= arguments.n <= 0xFFFFFFFF:
-        parser.error("n must be in the range 0..4294967295")
+    if not 0 <= arguments.n <= 47:
+        parser.error("n must be in the range 0..47")
 
     library = load_library(arguments.library)
     print(library.fib(arguments.n))
