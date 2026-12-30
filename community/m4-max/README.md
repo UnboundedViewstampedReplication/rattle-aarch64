@@ -25,6 +25,24 @@ directory as the argument. Only the bundled files have published digests.
 A different memory layout can cause a mismatch. The comparison covers the
 recorded states only.
 
+## What if the return skips one instruction?
+
+In row 23, `BL` (`0x94000003`) jumps to `PC+12` and saves `PC+4` in X30
+on both chips. [Move the return address in the diagram](https://parasxos.github.io/rattle-arm64/return.html)
+or run the same experiment here.
+
+```sh
+python3 -B community/m4-max/control.py
+```
+
+The script checks the original recordings, then changes only X30 to
+`PC+8` in a temporary copy of [M4 Max output row 23](after.txt#L23).
+It passes only if [replay.py](replay.py) rejects that exact change.
+
+```text
+PASS rejected changed copy, after row 23 bl x30 expected 4335903664, got 4335903668
+```
+
 ## Model checks
 
 [Lean 4.33.1](lean.txt) computed the successor states directly from the

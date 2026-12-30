@@ -1,0 +1,59 @@
+# Generate AArch64 hardware test inputs
+
+[inputs.rt](inputs.rt) writes the seven tab separated fields that Open Rattle's
+hardware recorder reads. Each row describes one instruction, initial registers
+and any memory it uses. The generator never executes those instructions.
+
+The default run matched all 162,000 rows of the
+[Open Rattle generator](https://github.com/openrattleorg/rattle/blob/3e4221258aa79774cf75fef1bacf8c07b4f97cb3/arm64-model/test/hardware/inputs.py)
+byte for byte on an ARM64 Mac. That is 38,485,922 bytes, with 1,000 cases for
+each of 162 forms. This port addresses the generator in
+[openrattleorg/rattle#2551](https://github.com/openrattleorg/rattle/issues/2551).
+Replacing the script and updating its callers belong in that repository.
+
+## Run on a Mac
+
+From this directory with [rattle-mac](../../macos/package/dev/README.md)
+installed, build once and generate one case per form.
+
+```sh
+out=$(mktemp -d)
+rattle-mac inputs.rt --unproved -o "$out/inputs"
+"$out/inputs" 1 > "$out/one.tsv"
+bash check.sh "$out/inputs"
+```
+
+The optional argument is a signed 64 bit decimal count. Zero and negative
+counts produce no rows. The executable needs no Python interpreter. The build
+uses Rattle's Rust dialect with proofs disabled. There is no proof of the
+generator or of any processor's behavior.
+
+[check.sh](check.sh) compares SHA256 digests of stdout against the pinned
+script's outputs for counts `-1`, `0`, `1`, `2`, `17` and the default. It runs
+offline with Bash and either `shasum` or `sha256sum`.
+
+## Repeat the byte comparison
+
+We ran both programs with each of those arguments and compared their output
+files with `cmp`. To repeat the default run, set `reference` to a reviewed
+local copy of the linked Python file. Its SHA256 is
+`130a5c4c0eaec7d2fcc7cca00d84ec27ff47995933cf58fc023c8b02e88b557c`.
+
+```sh
+python3 -IB "$reference" > "$out/python.tsv"
+"$out/inputs" > "$out/rattle.tsv"
+cmp "$out/python.tsv" "$out/rattle.tsv"
+```
+
+## How the sequence stays reproducible
+
+Each form and case number starts a new random stream. The port reproduces
+Python's version 2 string seed using one SHA512 block and the MT19937
+initialization by Matsumoto and Nishimura. Even a choice from a list of one
+advances the stream. So does computing a default for a register that already
+has a value. Floating point operands are assembled from integer bits, including
+NaNs and signed zeros.
+
+The instruction table, operand rules and output format come from Open Rattle
+contributors under [Apache 2.0](../../LICENSE). This Rattle implementation
+keeps those rules independent of the processor model.
