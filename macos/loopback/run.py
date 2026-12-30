@@ -41,8 +41,8 @@ CASES = {
     "udp": [both(line) for line in (
         "broadcast_default false", "broadcast_set true", "ttl_default 64", "ttl_set 40",
         "read_timeout_set Some(200ms)", "sent 8", "peeked 8 true", "received_into_three 3",
-        "after_truncation Err(WouldBlock)", "sent_connected 0", "received_empty 0")] + [
-        differs("no_room_and_no_datagram", "Ok(0)", "Err(WouldBlock)")],
+        "after_truncation Err(WouldBlock)", "sent_connected 0", "received_empty 0",
+        "no_room_and_no_datagram Err(WouldBlock)")],
     "multicast": [both(line) for line in (
         "ttl_default 1", "loop_default true", "loop_set false", "join_twice Err(AddrInUse)",
         "leave_twice Err(AddrNotAvailable)", "ttl_set 0", "send_with_ttl_0 Ok(1)")] + [

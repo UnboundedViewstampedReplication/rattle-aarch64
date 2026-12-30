@@ -53,7 +53,8 @@ def wants_an_interface(*_):
     return False
 
 
-def empties_at_once(*_):
+def empties_at_once(kit, _):
+    """Kits after 0.3.2 wait or answer WouldBlock as on Linux."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
         receiver.bind(("127.0.0.1", 0))
         receiver.setblocking(False)
@@ -61,7 +62,7 @@ def empties_at_once(*_):
             receiver.recv(0)
         except BlockingIOError:
             return False
-    return darwin()
+    return kit_0_3_2(kit, _)
 
 
 def null_device():

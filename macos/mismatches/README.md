@@ -14,7 +14,7 @@ python3 -B macos/mismatches/run.py "$kit" --control
 | chown | [chown.rt](chown.rt) | `true true` | stops at Linux call 54 | the 0.3.2 kit |
 | name | [name.rt](name.rt) | `made` | error 84 | a name that isn't UTF-8 is refused |
 | multicast | [multicast.rt](multicast.rt) | `true` | `false` | a send from 127.0.0.1 to a group gives `EADDRNOTAVAIL` |
-| empty | [empty.rt](empty.rt) | `WouldBlock` | `received 0` | a receive of no bytes returns with nothing there |
+| empty | [empty.rt](empty.rt) | `WouldBlock` | `received 0` | the 0.3.2 kit, where the system returns a receive of no bytes with nothing there |
 | device | [device.rt](device.rt) | `259` | `770` | `/dev/null` is not device 1, 3 |
 | dense | [dense.rt](dense.rt) | `true` | `false` | a new mapping goes above the last one |
 | stubs | device.rt, `rattle-baseline` | builds | no room for the stubs after the code | the 0.3.2 kit |
