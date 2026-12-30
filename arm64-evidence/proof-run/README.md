@@ -119,6 +119,13 @@ passed in a second run with that added. No other file of the proofs differs betw
 workspace with no disk cache, both verdicts among them. Then the 72 other targets of `compiler/backend/aarch64` and of
 O3's tests that depend on it passed in the same workspace. The ten replays of `aarch64/proofs/cat` weren't run again.
 
+Three vector operations of O3, `pmaddwd`, `pmuludq` and `cvtdq2ps`, came the same evening, with no new trusted
+instruction. The same 256 targets pass, 252 of them in one run of 65 minutes, in an emptied workspace with no disk
+cache; the other four passed minutes earlier in that workspace. As controls, two planted errors in which the meaning
+and the code agree on the same wrong result (the low products added twice, and unsigned in place of signed numbers)
+pass the lowering's proof and are refused by O3's, which compares with the x86-64 operation. A third, a wrong lane in
+the meaning of the even product alone, is refused by the lowering's proof. The ten replays weren't run again.
+
 ## The version of 0.4.0
 
 Commit `bf062a81dfe4ea0f8c5108f9c29c287872e3704f`, 30 December 2026, on arm64 Linux. The later commits up to the
