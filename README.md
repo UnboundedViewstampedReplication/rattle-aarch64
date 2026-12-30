@@ -47,7 +47,7 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 [Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · Change one integer after a tie in C++. [Try the seven pairs in your compiler](community/maximum/TIES.md).
 
-[M2 Max and M4 Max](community/m4-max/README.md) · All 34 steps agreed after adjusting for addresses. Compare your Mac without building Rattle.
+[Where will it return?](https://parasxos.github.io/rattle-arm64/return.html) · Shift the saved return address in a copy of [cmdaniel’s M4 Max recording](community/m4-max/README.md). Does the jump change?
 
 [Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Compare 35 saved cases](community/README.md#try-it) · [Propose an experiment](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml)
 

@@ -6,9 +6,13 @@ keeping their own implementations, release schedules and maintainers.
 
 [Report a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml) · [Propose a collaboration](https://github.com/parasxos/rattle-arm64/issues/new?template=proposal.yml) · [Contributing and leadership](../CONTRIBUTING.md)
 
+[Compare results in your browser](https://parasxos.github.io/rattle-arm64/compare.html) · [Change a saved return address](https://parasxos.github.io/rattle-arm64/return.html)
+
 ## Use Rattle in another project
 
 [Reuse a Linux compiler](reuse/README.md) · [Run Maraca’s overflow test on a Mac](maraca/README.md) · [Call Rattle from Python](fibonacci/README.md)
+
+[Compile Rattle by Example](by-example/README.md) · [Check Mac page sizes](page-size/README.md) · [Generate Open Rattle inputs](open-inputs/README.md)
 
 ## Pick a question
 

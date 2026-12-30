@@ -89,6 +89,11 @@ opens just the two reference functions with ARM64 GCC 15.2 and
 `-std=c++17 -O2`. Change `>` to `>=` in `via_gt` to see `gt` become
 `ge`. The link needs an internet connection and includes no visitor input.
 
+[Where will it return?](https://parasxos.github.io/rattle-arm64/return.html)
+uses row 23 of the [two Mac recordings](../../community/m4-max/README.md).
+The button shifts X30 in a copy, keeping the destination fixed. The
+[comparison page](compare.html) links each experiment to its original data.
+
 The [experiment feed](https://parasxos.github.io/rattle-arm64/feed.xml)
 links to the standalone demonstrations. To add an entry, give it the
 canonical page URL as its permanent ID, include a short summary and
