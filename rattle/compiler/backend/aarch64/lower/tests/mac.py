@@ -18,12 +18,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-sys.path.insert(0, str(ROOT.parent / 'macos'))
-import unproved  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 A64 = HERE.parents[1]
 ROOT = A64.parents[2]  # rattle/
+sys.path.insert(0, str(ROOT.parent / 'macos'))
+import unproved  # noqa: E402
 EMIT = A64 / 'baseline/tests/lowering'
 # The name that a form has in the cases, where it isn't the variant's name in small letters.
 KINDS = {

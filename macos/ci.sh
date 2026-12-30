@@ -40,6 +40,7 @@ for script in \
     macos/page/test_keep.py \
     macos/pauses/test_measure.py \
     macos/package/test_package.py \
+    macos/test_unproved.py \
     macos/package/dev/test_release.py \
     macos/package/dev/test_default.py \
     macos/package/dev/test_proofs.py \
