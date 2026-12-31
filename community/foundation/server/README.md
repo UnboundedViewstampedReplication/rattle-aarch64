@@ -12,8 +12,13 @@ stopped on **both** targets before the tests. The pinned runtime calls
 absent from this Rattle standard library. For Rattle alone, [runtime.py](runtime.py)
 checks the source hash and stages the runtime in a temporary directory.
 Its Unix wait uses Rattle's own Linux `poll` and decodes the returned error
-directly. The server, its tests, both backends and the Rust reference are
-unchanged. Results apply to that adapted runtime.
+directly.
+
+The [next build](https://github.com/parasxos/rattle-arm64/actions/runs/52941857760)
+reached the server on both targets. Rattle lacks `Option::as_pin_mut`.
+In the staged server we pin the mutable borrow of the timer for each poll.
+The timer type implements `Unpin`. Both adaptations apply only to Rattle.
+The tests, both compiler backends and the Rust reference remain unchanged.
 
 The x86 runner builds the bootstrap compiler from the pin with the Foundation's
 checksum pinned Preview 4 seed. The same compiler builds both unproved test

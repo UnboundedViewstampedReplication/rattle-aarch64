@@ -79,7 +79,8 @@ def compile_server(target, out, work):
     for name in STACK_DEPS:
         parent = work if name == "runtime" else Path("stack")
         crate(name, parent / name / "src/lib.rs", BASE)
-    crate("server", "stack/server/src/lib.rs", BASE + STACK_DEPS, test=True)
+    runtime.prepare_server(work / "server")
+    crate("server", work / "server/src/lib.rs", BASE + STACK_DEPS, test=True)
 
     # The bootstrap compiler lacks test-list. Exported test symbols carry their
     # ID in decimal, whereas the harness accepts 16 lowercase hex digits.

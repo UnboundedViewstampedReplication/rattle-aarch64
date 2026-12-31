@@ -48,6 +48,29 @@ def prepare(destination):
     (staged / "reactor.rs").write_text(text[:start] + WAIT + text[end:], encoding="utf-8")
 
 
+def prepare_server(destination):
+    """Stage only Rattle's copy. Sleep is Unpin, so each poll can pin its mutable borrow."""
+    source = Path("stack/server/src")
+    data = (source / "asynch.rs").read_bytes()
+    if hashlib.sha256(data).hexdigest() != "9283c24ee836d51dafed3c21e8d40852d0fb1c957634f5d167276fc843f639ff":
+        raise ValueError("unexpected Foundation asynch.rs, review the timer adapter against this revision")
+    replacements = (
+        (b"let mut timer = std::pin::pin!(until.map(runtime::sleep_until));",
+         b"let mut timer = until.map(runtime::sleep_until);"),
+        (b"if let Some(timer) = timer.as_mut().as_pin_mut() {",
+         b"if let Some(timer) = timer.as_mut() {"),
+        (b"if timer.poll(cx).is_ready() {",
+         b"if std::pin::Pin::new(timer).poll(cx).is_ready() {"),
+    )
+    for original, replacement in replacements:
+        if data.count(original) != 1:
+            raise ValueError("unexpected Foundation timer projection")
+        data = data.replace(original, replacement)
+    staged = Path(destination) / "src"
+    shutil.copytree(source, staged)
+    (staged / "asynch.rs").write_bytes(data)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
