@@ -14,6 +14,30 @@ has 32 bytes. [The handler](https://github.com/UnboundedViewstampedReplication/u
 reads 40. [This patch](client-abi.patch) updates only the Rattle side of the Python
 driver. The Rust driver and all eight scenarios stay byte for byte the same.
 
+### From the Mac
+
+If [UVR's build](https://github.com/UnboundedViewstampedReplication/uvr-core/blob/bc4a19a4625fec41d90e47ee6267e62730a24bd3/rattle/comparison-arm64/run.sh)
+left both trusted libraries in `~/rattle-comparison-arm64` inside the running
+`rattle` Lima instance, run this from the root of this port on the Mac.
+
+```sh
+bash community/reuse/uvr/lima-trial.sh
+```
+
+The [script](lima-trial.sh) checks the UVR revision, dependency pin and
+original comparison driver. It sends the patch over standard input,
+copies both libraries into a temporary directory, prints their hashes
+and runs 8 comparisons and 17 tests there. No guest clone or rebuild
+is needed. The separate compiler checkout's HEAD cannot establish
+which compiler produced an existing library.
+
+On 31 December the guest code passed both suites in 0.437 s on ARM64
+Linux with Preview 3 and Rust 1.99.0 nightly. We used Docker in place
+of Lima for transport. This excludes the library builds. The actual
+Lima and Preview 1 run remains unverified.
+
+### Inside the guest
+
 For a quick trial in the [existing Lima checkout](https://github.com/UnboundedViewstampedReplication/uvr-core/blob/bc4a19a4625fec41d90e47ee6267e62730a24bd3/rattle/comparison-arm64/run.sh),
 use libraries built from that commit. Run inside the VM, with this port cloned
 at `$HOME/rattle-arm64`. This changes only a temporary file.

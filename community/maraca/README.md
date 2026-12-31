@@ -103,6 +103,19 @@ Maraca retains responsibility for toolchain selection, dependency resolution,
 lockfiles and proofs. [Discussion 19](https://github.com/apenugon/maraca/discussions/19)
 tracks the separate integration with `maraca shake`.
 
+## Proposed hook for `maraca shake`
+
+[Maraca at 708f0fb](https://github.com/apenugon/maraca/blob/708f0fb1f6f872e88032d44731f0019d542387f1/src/native.rs#L2502-L2519)
+has no external runner setting. Keep Maraca's compiler selection, build and
+proof checks. After they pass, offer an explicit opt-in at the call to
+`run_native_tests`. Keep the native runner as the default.
+
+For the Mac runner, record the compiler version separately and restrict
+the option to a supported standalone starter.
+Run `rattle-mac-test --list` from the project root. If it succeeds, run
+`rattle-mac-test` there. Pass arguments directly without a shell.
+Preserve the output and distinguish test failures (1) from runner errors (2).
+
 ## Check the app separately
 
 ```sh

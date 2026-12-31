@@ -38,6 +38,20 @@ errors stop the check. These rows describe Clang's targets only.
 
 ## Check the machine running Linux
 
+### Raspberry Pi 4 Model B without a compiler
+
+On the physical board with 64 bit Linux and userspace, review
+[pi4.sh](pi4.sh) and run `sh community/flags/pi4.sh` from the repository root.
+The script reads the model, page size and CPU features Linux reports.
+It stops if it cannot identify the board or Linux reports LSE.
+
+[Post the three lines in issue 84](https://github.com/parasxos/rattle-arm64/issues/84)
+and confirm you used a physical board. The script sends nothing. It cannot
+distinguish a real board from a guest that presents the same model.
+This only checks the hardware requirements for the joint experiment.
+
+### Other Linux boards
+
 On AArch64 Linux with recent kernel headers, [linux.c](linux.c) reads
 the [kernel's hardware capabilities](https://docs.kernel.org/arch/arm64/elf_hwcaps.html).
 It runs at the Armv8-A baseline.
