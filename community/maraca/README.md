@@ -31,6 +31,14 @@ rattle-mac test --list
 rattle-mac test
 ```
 
+## Run the starter in GitHub Actions
+
+Copy [mac-test.yml](mac-test.yml) to `.github/workflows/mac-test.yml` in
+a trusted starter project with `maraca.toml` at its root. The example runs
+on pushes to `main` on a fresh Apple Silicon runner, pins both formulas
+to the same tap commit and returns the exit status of `rattle-mac-test`.
+It runs the tests without checking proofs.
+
 ## Try it from a source checkout
 
 To try the launcher from this repository with the [0.4.1 kit](../../macos/package/dev/README.md)
