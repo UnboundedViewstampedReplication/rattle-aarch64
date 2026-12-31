@@ -42,7 +42,7 @@ def checked_elf(path, target):
     path.chmod(0o755)
 
 
-def compile_server(target, out, work):
+def compile_linux(target, out, work, thread_name=False):
     arm = target == "aarch64-linux"
     flags = ["--target", target]
     common = ["--library-crates", build_rattle.LIBRARY_CRATES]
@@ -71,9 +71,19 @@ def compile_server(target, out, work):
         invoke(step, *(flags if arm else ["--baseline"]), *args, "--output", path, source)
         objects.append(path)
 
+    def link_program(name, source, deps, executable):
+        crate(name, source, deps, program=True)
+        invoke("arm64-link" if arm else "link", "--unproved", *(flags if arm else []),
+               *common, "--crate-name", name, "--output", executable, *objects)
+        checked_elf(executable, target)
+
     for unit in generate_sources.all_crates("library/std"):
         deps = [build_rattle.crate_name(dep) for dep in generate_sources.deps_of(unit)]
         crate(build_rattle.crate_name(unit), generate_sources.crate_root(unit), deps, standard=True)
+    if thread_name:
+        link_program("thread_name", Path(__file__).with_name("thread-name.rt"), BASE, out / "thread-name")
+        return
+
     # Both targets must record the same file names in panic diagnostics.
     for name in STACK_DEPS:
         parent = STAGED if name == "runtime" else Path("stack")
@@ -87,11 +97,8 @@ def compile_server(target, out, work):
     if not ids or any(len(value) != 16 for value in ids):
         raise ValueError("no valid server test inventory in server.interface")
 
-    crate("server_tests", "rattle/bazel/harness/plain.rt", BASE + ("server",), program=True)
     executable = out / "server-tests"
-    invoke("arm64-link" if arm else "link", "--unproved", *(flags if arm else []),
-           *common, "--crate-name", "server_tests", "--output", executable, *objects)
-    checked_elf(executable, target)
+    link_program("server_tests", "rattle/bazel/harness/plain.rt", BASE + ("server",), executable)
     (out / "exported.json").write_text(json.dumps(ids, indent=2) + "\n", encoding="ascii")
     print(f"{target}: {len(ids)} exported server tests in {executable}")
 
@@ -100,6 +107,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=[*MACHINES, "stage"])
     parser.add_argument("out", type=Path, nargs="?")
+    parser.add_argument("--thread-name", action="store_true", help="build only the Linux thread name check")
     options = parser.parse_args()
     if options.target == "stage":
         if options.out is not None:
@@ -111,4 +119,4 @@ if __name__ == "__main__":
         parser.error("missing output path")
     options.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir="rattle/build", prefix="server-") as directory:
-        compile_server(options.target, options.out.resolve(), Path(directory).resolve())
+        compile_linux(options.target, options.out.resolve(), Path(directory).resolve(), options.thread_name)

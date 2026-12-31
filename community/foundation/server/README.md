@@ -82,3 +82,12 @@ to enter the test body directly. Both targets build from a shared staging
 directory so the panic messages include the same source paths. We keep
 the raw output. For each unsuccessful Rattle case, `controls.json` records
 the corresponding rustc run on the original source.
+
+## Can Linux see a thread name?
+
+Select **Check Linux thread naming alone** when dispatching the workflow.
+It builds [this small program](thread-name.rt) with the pinned compiler
+and its standard library, without the server adaptations. A child thread
+sets its own 15 byte name, reads it back and checks what Linux reports
+in `/proc/thread-self/comm`. This isolates the system call from
+`std::thread::Builder`, which also has to make the call.
