@@ -48,7 +48,7 @@ threads. Both sizes exit with 7 through macos.rt and through the native linker.
 Neither writer has a size limit for thread locals, so there is no fallback to
 report: the main thread's copy is part of the image's writable segment, and
 the runtime maps each other thread's with its stack. This is a run of unproved
-baseline builds, and no theorem covers either writer.
+baseline builds, and the theorem about the written file (below) says nothing of thread locals.
 
 ## A compiler's image
 
@@ -173,10 +173,39 @@ beforehand: it is an input, and the compiler starts no tool. The check links
 [hello.rt](../hello.rt) twice with an empty search path, wants equal bytes,
 equal to what `rattle-native` writes from the same image, verifies the file
 with `codesign`, runs it, and wants `codesign` to refuse it with one byte
-changed. A program with C functions is refused. The writer is proved never to
-panic, by `bazel test //compiler/backend/aarch64/macos/writer:macho_writer_test`.
-No theorem says what it writes, or covers the file. Measured on macOS 27.3,
+changed. A program with C functions is refused. Measured on macOS 27.3,
 M2 Max.
+
+## What is proved of the written file
+
+Before this writer returns a file, a reader in the same crate reads it back
+beside the image and refuses it unless it is right. It is proved that a file
+which the reader accepts carries the image:
+[`IsMacFile`](../../rattle/compiler/backend/aarch64/macos/writer/specs/MacFile.antt).
+
+- Our model of the Mac loader takes the file. It maps the program's three
+  segments one after another: read only, executable, writable.
+- Their bytes are the image's, and zero where the image has none. The
+  exceptions are the listed system calls and the rest of the executable segment
+  after the code, where stubs may be.
+- Each listed system call is a branch to a stub of ten given words, and that
+  stub is in a segment that may run.
+- No system call inside a function of the image's symbol table is missing from
+  the list. Words outside every function count as data.
+
+Not claimed: what macOS and dyld do with the file, that the address which every
+stub calls is the runtime's gate, the runtime's own code and data, the entry
+point, and the signature.
+
+`rattle-native` is a separate writer, in C, and nothing is proved of it. It
+runs the same reader, `rattle-mac-check`, on each file that it wrote from a
+user's program, and publishes nothing that the reader refuses. The reader's
+proof is about its source: the program in the kit is built from that source
+without a proof run. Kits up to 0.4.1 don't have it. A compiler's own image, a
+hosted compiler and a file that Apple's linker wrote are not checked, and the
+build says so.
+
+The proof is `bazel test //compiler/backend/aarch64/macos/writer:macho_writer_test`.
 
 ## Written on Linux, run on a Mac
 
@@ -287,7 +316,8 @@ can be at most 64 MiB, the initialized guest must fit in 64 MiB and the
 guest including static data must occupy less than 1 GiB. Unsupported image
 layouts and code that reaches into the writable segment fail before publication.
 The output filesystem must support hard links. For nearby modules or
-`.crates` projects use the project builder, which calls this linker. No theorem covers this translation, runtime or final executable.
+`.crates` projects use the project builder, which calls this linker. No theorem covers the runtime, or the program as macOS
+runs it. What is proved of the file is in [What is proved of the written file](#what-is-proved-of-the-written-file).
 
 ## Kit producer and replay
 

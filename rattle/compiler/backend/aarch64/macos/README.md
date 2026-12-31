@@ -15,7 +15,9 @@ on complete function symbols in address order from this linker. `gate.s` keeps t
 The stubs follow the code, or all of them go to the section `__TEXT,__rat_stubs` if they don't fit before the
 variables.
 
-**No theorem covers the Mac file.** The final theorem speaks of a Linux executable and a Linux process.
+**No theorem covers the Mac file that `link.sh` makes.** The final theorem speaks of a Linux executable and a Linux process.
+Of the file that the [writer](writer/src/lib.rt) makes, it is proved that it carries the linked image
+([what exactly](../../../../../macos/native/README.md#what-is-proved-of-the-written-file)).
 Trusted: `macos.rt`, `shim.c`, `gate.s`, Apple's assembler, linker and ad-hoc signature, dyld, `libSystem`, XNU,
 libpthread's layout of thread slots (`TPIDRRO_EL0`, which each thread checks), and that `x16` and `x17` hold
 nothing at any `svc`.

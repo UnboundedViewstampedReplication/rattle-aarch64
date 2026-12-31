@@ -43,5 +43,5 @@ The finite prefix theorem takes, of the source as written and of one build:
 
 ## Not claimed
 
-Nothing about a finite run's relation to the source as written. Nothing about the Mac file that a linker or
-`macos.rt` writes. No driver publishes a `HasQuickForm`: that its parts hold of a given build is taken.
+Nothing about a finite run's relation to the source as written. Nothing about the Mac file: what is proved of
+it is a separate theorem, `IsMacFile` in `../../../macos/writer`, for that writer's files only. No driver publishes a `HasQuickForm`: that its parts hold of a given build is taken.
