@@ -142,6 +142,23 @@ release change pages, records and Mac test scripts, and nothing that a proof rea
    kernels: all pass, none rests on an axiom, and each kernel refuses the false claim. What they say is as recorded in
    [fingerprints](../../rattle/compiler/backend/aarch64/proofs/fingerprints/README.md).
 
+## The version of 0.4.1
+
+Commit `579d2d49d28f9c0946e343bcca74045b042b314f`, 30 and 31 December 2026, on arm64 Linux.
+
+1. `./bootstrap.sh`, unchanged and from an empty folder, builds the compiler in 3 h 16: its stages 4 and 5 are equal,
+   112,053,024 bytes, SHA-256 `4ac2a97954a7cc4d20c343b8c646ac7ce94e8cc121a29d381a4b7f4854ef9ac7`. No theorem covers
+   that file.
+2. With that compiler, in an emptied workspace and with `--disk_cache=`, 12 of 12 tests pass in 2,672 s, the same
+   twelve as for 0.4.0. That time includes about three minutes in which the last step of the tests was paused for disk
+   space. The whole inventory of the first section was not run again.
+3. The ten theorems of [release-0.4.1.tsv](release-0.4.1.tsv), checked again from their terms by `antt-core` with each
+   of its two kernels: all pass, none rests on an axiom, and each kernel refuses the false claim. The first run of these
+   replays failed ten of ten with "No such file", because a disk cleaner of ours deleted `*.contracts.cache` folders
+   while they ran, and the results here are those of the second run. The nine theorems of 0.4.0 are printed the same
+   in this version. The fingerprints of what those statements unfold to weren't taken in this run, so this page
+   doesn't say that they are equal, and the trusted processor text did change, by `fmla`.
+
 ## By obligation
 
 The parts are those of [PORT.md](../../rattle/compiler/backend/aarch64/PORT.md#what-is-proved), which has the exact statements
