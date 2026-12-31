@@ -1,18 +1,40 @@
 # Run a Maraca test on Apple Silicon
 
-From a fresh `maraca new hello_rattle --bin` project, run `rattle-mac test`.
-The starter checks what happens when you add one to the largest signed 64 bit integer.
+The Maraca starter checks what happens when you add one to the largest signed
+64 bit integer. With [Maraca](https://github.com/apenugon/maraca) installed on
+Apple Silicon and macOS 26 or newer, run these commands in a new directory.
+
+```sh
+brew install parasxos/tap/rattle-mac-test
+maraca new hello_rattle --bin
+cd hello_rattle
+rattle-mac-test
+```
 
 ```text
 ok      hello_rattle::test_checked_add
 1 passed, 0 failed, 0 ignored
 ```
 
-## Try it with Homebrew 0.4.1
+The [Homebrew add-on](https://github.com/parasxos/homebrew-tap/blob/29a9f9f0bff2dd25d2529ec96d52e16d090d93ec/Formula/rattle-mac-test.rb)
+installs the compiler if needed. It leaves the 0.4.1 launcher alone.
+Tests run without proof checking. [Report a build or the first error](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml).
 
-The original 0.4.1 package predates the command. On Apple Silicon with macOS 26
-or newer, use the [Homebrew kit](../../macos/package/dev/README.md), [Maraca](https://github.com/apenugon/maraca)
-and this checkout. From the root of `rattle-arm64`, run the following in one shell.
+## Use `rattle-mac test`
+
+For a tool that invokes `rattle-mac test`, put the add-on first in the
+current shell. Ordinary builds still use the installed compiler.
+
+```sh
+export PATH="$(brew --prefix rattle-mac-test)/libexec/bin:$PATH"
+rattle-mac test --list
+rattle-mac test
+```
+
+## Try it from a source checkout
+
+To try the launcher from this repository with the [0.4.1 kit](../../macos/package/dev/README.md)
+without installing the add-on, start at the root of `rattle-arm64`.
 
 ```sh
 kit="$(brew --prefix rattle-arm64)/libexec"

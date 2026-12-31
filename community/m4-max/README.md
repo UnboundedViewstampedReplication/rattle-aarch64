@@ -43,6 +43,16 @@ It passes only if [replay.py](replay.py) rejects that exact change.
 PASS rejected changed copy, after row 23 bl x30 expected 4335903664, got 4335903668
 ```
 
+## Can an independent model predict both recordings?
+
+[Peter Marreck's Python model](https://github.com/parasxos/rattle-arm64/issues/83#issuecomment-8252522954)
+reproduced both output files byte for byte from the instruction words
+and starting states. This was an offline comparison.
+
+Peter pointed out the overflow in row 30. What happens when the
+subtraction also needs a borrow? [Try a new input on the M2 Max](subs/).
+This extra case is separate from the two original recordings.
+
 ## Model checks
 
 [Lean 4.33.1](lean.txt) computed the successor states directly from the
