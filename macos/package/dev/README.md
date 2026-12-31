@@ -17,6 +17,11 @@ Look for `Hello from ARM64`. Run `brew list --versions rattle-arm64` to see whic
 | 0.4.0 and 0.4.1 | It checks the MIR by default. Use `--unproved` to skip this check. |
 
 The MIR verdict covers neither the Mac executable nor the runtime.
+[Run a crate's tests on Apple Silicon](../../../community/maraca/README.md)
+with the source preview of `rattle-mac test`. It supports a single file, a
+`.crates` project or a standalone Maraca binary starter. Tests exercise the
+program without proof checking. The original 0.4.1 kit predates this command.
+
 The rest of this guide describes 0.4.1.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.

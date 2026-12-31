@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Which compiler the launcher starts, and when a plain build stops for want of proof records.
+"""Which command the launcher starts, and when a plain build stops for want of proof records.
 
 The compilers are stand-ins: it builds and proves nothing. The proof cache is the real one."""
+import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE / "host"), str(HERE.parents[1])]
+sys.path[:0] = [str(HERE), str(HERE / "host"), str(HERE.parents[1])]
 import build  # noqa: E402
-from proof_cache import Cache, NotProved  # noqa: E402
+import driver_files  # noqa: E402
+import test_runner  # noqa: E402
+from proof_cache import Cache, NotProved, environment  # noqa: E402
 
 
 class Default(unittest.TestCase):
@@ -63,6 +67,48 @@ class Default(unittest.TestCase):
     def test_a_kit_without_the_proof_driver_builds_as_before(self):
         (self.kit / "share/rattle/host/build.py").unlink()
         self.started(["a.rt", "-o", "a"], "rattle-native a.rt -o a", False)
+
+    def test_runner_gets_the_original_arguments_and_directory(self):
+        tests = self.kit / "share/rattle/host/tests"
+        tests.mkdir()
+        (tests / "test_runner.py").write_text(
+            "import json, os, sys\n"
+            "assert sys.flags.isolated and sys.flags.dont_write_bytecode\n"
+            "print(json.dumps([os.getcwd(), sys.argv[1:]]))\n"
+            "sys.exit(1)\n")
+        self.assertIn("rattle-mac test --help", self.run_it("--help").stdout)
+        for words in (["--help"], ["--unproved", "a b.crates", "--quick", "--", "--prove", ""]):
+            done = self.run_it("test", *words)
+            self.assertEqual((done.returncode, done.stderr), (1, ""))
+            self.assertEqual(json.loads(done.stdout), [str(Path.cwd()), words])
+
+    def test_missing_runner_stops_before_a_build(self):
+        done = self.run_it("test", "--unproved", "a.rt")
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("lacks the test runner", done.stderr)
+        self.assertNotIn("rattle-mac test", self.run_it("--help").stdout)
+
+
+class Protocol(unittest.TestCase):
+    def test_only_a_completed_assertion_is_a_pass(self):
+        self.assertIsNone(test_runner.failure(50, "", b""))
+        for status in (0, 1, 51, 52, 132, -signal.SIGILL):
+            self.assertIsNotNone(test_runner.failure(status, "", b""))
+
+    def test_expected_panic_needs_the_signal_and_its_own_message(self):
+        panic = "panics 666f6f"
+        self.assertIsNone(test_runner.failure(-signal.SIGILL, panic, b"panicked at file:1:\nfoo!\n"))
+        for errors in (b"foo", b"panicked: foo\npanicked: bar\n"):
+            self.assertIsNotNone(test_runner.failure(-signal.SIGILL, panic, errors))
+        for status in (132, 50, -signal.SIGTRAP):
+            self.assertIsNotNone(test_runner.failure(status, panic, b"panicked: foo"))
+
+    def test_corrupt_or_duplicate_discovery_fails(self):
+        row = "33c66eece1f91a72 x::test panics "
+        self.assertEqual(list(test_runner.parse_list(row)), [("33c66eece1f91a72", "x::test", "panics ")])
+        for invalid in (row + "f", "nothing", row + "\n" + row):
+            with self.assertRaises(ValueError):
+                list(test_runner.parse_list(invalid))
 
 
 class Records(unittest.TestCase):
@@ -114,6 +160,14 @@ class Records(unittest.TestCase):
         cache.recipe = lambda *words: "recipe"
         with self.assertRaises(NotProved):
             cache.dependency("core", self.top / "core.rt", [], [], None, self.fail)
+
+    def test_adding_the_runner_keeps_existing_proof_records_usable(self):
+        host = self.share / "host"
+        for name in driver_files.DRIVER:
+            shutil.copyfile(HERE / "host" / name, host / name)
+        before = environment(self.compiler, self.share)
+        driver_files.stage(HERE.parents[2], host)
+        self.assertEqual(environment(self.compiler, self.share), before)
 
     def test_the_message_names_three_ways(self):
         said = build.unproved_libraries(Path("/a kit"))

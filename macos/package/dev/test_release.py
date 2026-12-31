@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -25,6 +26,7 @@ import unittest
 
 import assemble
 import build_release
+import driver_files
 import first_hour
 import one_source
 import parts
@@ -86,17 +88,13 @@ class Parts(unittest.TestCase):
         self.refused("left out")
 
 
-class Formula(unittest.TestCase):
+class GitRepo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
         self.git("init", "-q")
-        self.files = {"rattle-tahoe-1.0.0.tar.gz": b"base", f"{NAME}.a": b"one", f"{NAME}.b": b"two",
-                      "rattle-driver-1.2.0.tar.gz": b"driver"}
-        self.commit = self.commit_of(self.files)
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def git(self, *words):
         return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
@@ -104,10 +102,19 @@ class Formula(unittest.TestCase):
 
     def commit_of(self, files):
         for name, data in files.items():
+            (self.repo / name).parent.mkdir(exist_ok=True, parents=True)
             (self.repo / name).write_bytes(data)
         self.git("add", "-A")
         self.git("commit", "-qm", "files")
         return self.git("rev-parse", "HEAD").strip()
+
+
+class Formula(GitRepo):
+    def setUp(self):
+        super().setUp()
+        self.files = {"rattle-tahoe-1.0.0.tar.gz": b"base", f"{NAME}.a": b"one", f"{NAME}.b": b"two",
+                      "rattle-driver-1.2.0.tar.gz": b"driver"}
+        self.commit = self.commit_of(self.files)
 
     def made(self, commit, host=NAME):
         return tap_formula.formula(self.repo, "1.2.0", f"{commit}:rattle-tahoe-1.0.0.tar.gz", f"{commit}:{host}",
@@ -171,36 +178,45 @@ class Pages(unittest.TestCase):
 
 
 class Driver(unittest.TestCase):
-    def test_build_lands_in_the_host_folder(self):
-        """Homebrew strips an archive's one top folder, so build.py has to be directly in it."""
+    def test_installed_driver(self):
+        """Homebrew strips the archive's top folder. Run the installed launcher outside the kit."""
+        self.assertEqual(tap_formula.DRIVER_FOLDER, "share/rattle/host")
+        self.assertIn('(libexec/"@DRIVER_FOLDER@").install Dir["*"]', tap_formula.TEMPLATE)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "rattle-driver-1.2.0.tar.gz"
             resources.driver(Path("/usr/bin/true"), target)
-            with tarfile.open(target) as tar:
-                names = tar.getnames()
-        self.assertIn("rattle/build.py", names)
-        self.assertEqual({name.split("/")[0] for name in names}, {"rattle"})
-        self.assertEqual(tap_formula.DRIVER_FOLDER, "share/rattle/host")
-        self.assertIn('(libexec/"@DRIVER_FOLDER@").install Dir["*"]', tap_formula.TEMPLATE)
+            kit = Path(tmp) / "a kit"
+            host = kit / tap_formula.DRIVER_FOLDER
+            assemble.unpack(target, host)
+            assemble.inventory(host)
+            self.assertTrue((host / "build.py").is_file())
+            self.assertFalse((host / "test_runner.py").exists())
+            for name in ("test_runner.py", "starter.py", "plain.rt", "protocol.rt", "with_io.rt"):
+                self.assertTrue((host / "tests" / name).is_file(), name)
+            (kit / "bin").mkdir()
+            launcher = shutil.copy(REPO / "macos/package/dev/rattle-mac", kit / "bin")
+            (host.parent / "macos").mkdir()
+            shutil.copy(REPO / "macos/cross.py", host.parent / "macos")
+            help_text = subprocess.check_output([launcher, "test", "--help"], cwd=tmp, text=True)
+            self.assertIn("usage: rattle-mac test", help_text)
+            empty = Path(tmp) / "empty.crates"
+            empty.touch()
+            result = subprocess.run([launcher, "test", "--list", empty], cwd=tmp, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("empty .crates manifest", result.stderr)
 
 
-class OneSource(unittest.TestCase):
+class OneSource(GitRepo):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        super().setUp()
         self.prefix = Path(self.tmp.name) / "prefix"
-        self.commit = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
+        self.commit = self.commit_of({path: (REPO / path).read_bytes() for path in driver_files.SOURCES})
         (self.prefix / "bin").mkdir(parents=True)
         (self.prefix / "share/rattle/host").mkdir(parents=True)
         for name in one_source.COMPILERS:
             self.compiler(name, "00ff")
-        for name in one_source.DRIVER:
-            data = subprocess.check_output(["git", "-C", str(REPO), "cat-file", "blob",
-                                            f"{self.commit}:macos/package/dev/host/{name}"])
-            (self.prefix / "share/rattle/host" / name).write_bytes(data)
+        driver_files.stage(self.repo, self.prefix / "share/rattle/host")
         self.records(self.commit)
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def compiler(self, name, identity):
         """A stand-in that writes a header as the compiler does."""
@@ -214,7 +230,7 @@ class OneSource(unittest.TestCase):
         (self.prefix / "BUILDINFO.json").write_text(json.dumps({"source": commit, "compiler_sha256": digest}))
 
     def faults(self):
-        return "; ".join(one_source.faults(self.prefix, self.commit, REPO))
+        return "; ".join(one_source.faults(self.prefix, self.commit, self.repo))
 
     def test_one_commit(self):
         self.assertEqual(self.faults(), "")
@@ -232,8 +248,12 @@ class OneSource(unittest.TestCase):
         self.assertIn("does not describe this rattle-bootstrap", self.faults())
 
     def test_driver_changed(self):
-        (self.prefix / "share/rattle/host/build.py").write_text("")
-        self.assertIn("build.py is not that of", self.faults())
+        changed = ("build.py", "tests/test_runner.py", "tests/protocol.rt")
+        for name in changed:
+            (self.prefix / "share/rattle/host" / name).write_text("")
+        faults = self.faults()
+        for name in changed:
+            self.assertIn(f"{name} is not that of", faults)
 
 
 class Assemble(unittest.TestCase):

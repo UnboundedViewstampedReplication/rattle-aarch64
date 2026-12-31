@@ -113,7 +113,8 @@ def build_emitter(chain, generation, report, host):
 def assemble(args):
     repo = args.repository.resolve(strict=True)
     generation = args.generation.resolve(strict=True)
-    sys.path.insert(0, str(repo / "macos/hosted"))
+    sys.path[:0] = [str(repo / "macos/hosted"), str(HERE.parent)]
+    import driver_files
     import generations as chain
     receipt = generation / "generation.json"
     required(chain.checksum(receipt) == args.receipt_sha256, "generation receipt hash differs")
@@ -125,8 +126,7 @@ def assemble(args):
     if not args.emitter_only:
         build_host(args, chain, repo, generation, report, prefix)
     build_emitter(chain, generation, report, host)
-    for file in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "install_proofs.py", "Lib.antt"):
-        shutil.copyfile(HERE / file, host / file)
+    driver_files.stage(repo, host)
 
 
 def build_host(args, chain, repo, generation, report, prefix):

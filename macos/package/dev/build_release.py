@@ -175,6 +175,7 @@ def steps(args, commit):
         ("17-one-source", [python, "-B", HERE / "one_source.py", prefix, commit, "--repo", REPO], {}),
         ("18-control", [*bare, host_dev / "control.py", prefix], {}),
         ("19-smoke", [*bare, HERE / "live/smoke.py", prefix], {}),
+        ("20-tests", [*bare, HERE / "check_tests.py", prefix], {}),
     ]
 
 

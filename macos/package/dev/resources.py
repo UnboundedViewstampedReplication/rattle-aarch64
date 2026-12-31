@@ -10,8 +10,7 @@ import subprocess
 import tempfile
 
 import bundle
-
-HERE = Path(__file__).resolve().parent
+import driver_files
 
 
 def driver(emitter, target):
@@ -19,9 +18,7 @@ def driver(emitter, target):
         folder = Path(tmp)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", emitter], check=True)
         shutil.copy(emitter, folder / "rattle-emit")
-        for name in ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "install_proofs.py",
-                     "Lib.antt"):
-            shutil.copyfile(HERE / "host" / name, folder / name)
+        driver_files.stage(bundle.REPO, folder)
         bundle.archive(folder, target)
 
 

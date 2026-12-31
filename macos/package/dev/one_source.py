@@ -13,10 +13,13 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import driver_files
+
 COMPILERS = ("rattle-host", "rattle-bootstrap")
-DRIVER = ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py", "install_proofs.py", "Lib.antt")
 
 
 def writer(compiler):
@@ -47,8 +50,8 @@ def faults(prefix, commit, repo):
     ids = {name: writer(prefix / "bin" / name) for name in COMPILERS}
     if len(set(ids.values())) != 1:
         found.append("compilers of different sources: " + ", ".join(f"{n} {i}" for n, i in ids.items()))
-    for name in DRIVER:
-        done = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{commit}:macos/package/dev/host/{name}"],
+    for path, name in driver_files.SOURCES.items():
+        done = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{commit}:{path}"],
                               capture_output=True)
         if done.returncode:
             raise ValueError(f"{commit}: {done.stderr.decode().strip()}")
