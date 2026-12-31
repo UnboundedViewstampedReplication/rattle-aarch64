@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reads the header and the load commands of the written file as the loader model does, by recursion, and checks
+//! what `specs.MacFile.HasCommands` says of them.
+
+use crate::elf::Program;
+use crate::{get, wide, Failure, PAGE};
+
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use drop };
+ghost { from native.List use length };
+ghost { from std.List use map };
+ghost { from std.Bool use true };
+ghost { from std.Option use some };
+ghost { from Rattle.macho_writer.specs.MachO use all_mappable };
+ghost { from Rattle.macho_writer.specs.MachO use with_header };
+ghost { from Rattle.macho_writer.specs.MacFile use HasCommands };
+ghost { from Rattle.macho_writer.specs.MacFile use pages };
+ghost { from Rattle.macho_writer.specs.Elf use loaded };
+ghost { from Rattle.macho_writer.specs.Elf use program_of };
+ghost { from Rattle.macho_writer.specs.Reader use described };
+ghost { from Rattle.macho_writer.specs.Reader use IsSegmentItem };
+ghost { from Rattle.macho_writer.specs.Reader use Walked };
+ghost { from Rattle.macho_writer.specs.Reader use Listed };
+ghost { from Rattle.macho_writer.specs.Reader use IsAmong };
+ghost { from Rattle.macho_writer.specs.Reader use Laid };
+
+const COMMANDS: Failure = "the written file's load commands are wrong";
+/// No segment of the image is larger.
+const LIMIT: u64 = 0x100_0000_0000;
+
+/// A segment as the file declares it.
+#[derive(Clone, Copy)]
+pub(crate) struct Segment {
+    pub(crate) address: u64,
+    pub(crate) size: u64,
+    pub(crate) offset: u64,
+    /// How many of its bytes the file has.
+    pub(crate) filled: u64,
+    pub(crate) most: u64,
+    pub(crate) rights: u64,
+    pub(crate) flags: u64,
+}
+
+/// The program's three segments, and the one that has the stubs.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    pub(crate) read: Segment,
+    pub(crate) execute: Segment,
+    pub(crate) write: Segment,
+    pub(crate) stubs: Segment,
+}
+
+fn add(one: u64, other: u64) -> Result<u64, Failure>
+    ensures value { IfOk result (λ total. total ≡ one + other) }
+{
+    one.checked_add(other).ok_or(COMMANDS)
+}
+
+fn segment(file: &[u8], at: u64, size: u64) -> Result<Segment, Failure>
+    ensures item {
+        IfOk result (λ it. IsSegmentItem 25 size (drop (at + 8) file.now) (described it.address it.size it.offset it.filled it.most it.rights it.flags))
+    }
+{
+    if size < 72 {
+        return Err(COMMANDS);
+    }
+    let sections = get(file, add(at, 64)?, 4)?;
+    if size != add(72, sections.checked_mul(80).ok_or(COMMANDS)?)? {
+        return Err(COMMANDS);
+    }
+    Ok(Segment {
+        address: get(file, add(at, 24)?, 8)?,
+        size: get(file, add(at, 32)?, 8)?,
+        offset: get(file, add(at, 40)?, 8)?,
+        filled: get(file, add(at, 48)?, 8)?,
+        most: get(file, add(at, 56)?, 4)?,
+        rights: get(file, add(at, 60)?, 4)?,
+        flags: get(file, add(at, 68)?, 4)?,
+    })
+}
+
+/// The `count` commands from `at` on, which fill `room` bytes: appends their segments and entries.
+fn walk(
+    file: &[u8],
+    at: u64,
+    count: u64,
+    room: u64,
+    segments: &mut Vec<Segment>,
+    entries: &mut Vec<u64>,
+) -> Result<(), Failure>
+    ensures items {
+        IfOk result (λ _. Walked file.now at count room
+            (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) segments.old)
+            (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) segments.new)
+            entries.old entries.new)
+    }
+{
+    if count == 0 {
+        if room != 0 {
+            return Err(COMMANDS);
+        }
+        return Ok(());
+    }
+    let kind = get(file, at, 4)?;
+    let size = get(file, add(at, 4)?, 4)?;
+    if size < 8 {
+        return Err(COMMANDS);
+    }
+    if size % 8 != 0 {
+        return Err(COMMANDS);
+    }
+    if size > room {
+        return Err(COMMANDS);
+    }
+    if kind == 0x19 {
+        segments.push(segment(file, at, size)?);
+    } else if kind == 0x8000_0028 {
+        if size != 24 {
+            return Err(COMMANDS);
+        }
+        let entry = get(file, add(at, 8)?, 8)?;
+        let _stack = get(file, add(at, 16)?, 8)?;
+        entries.push(entry);
+    } else {
+        if kind == 0x1 {
+            return Err(COMMANDS);
+        }
+        if kind == 0x4 {
+            return Err(COMMANDS);
+        }
+        if kind == 0x5 {
+            return Err(COMMANDS);
+        }
+        if kind == 0x21 {
+            return Err(COMMANDS);
+        }
+        if kind == 0x2C {
+            return Err(COMMANDS);
+        }
+    }
+    walk(file, add(at, size)?, count - 1, room - size, segments, entries)
+}
+
+/// The loader takes each segment, and they are in order from `low` up.
+fn mappable(file: &[u8], segments: &[Segment], low: u64) -> Result<(), Failure>
+    ensures fits {
+        IfOk result (λ _. all_mappable (length file.now) low (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) segments.now) ≡ true)
+    }
+{
+    let [first, rest @ ..] = segments else {
+        return Ok(());
+    };
+    if first.address % PAGE != 0 {
+        return Err(COMMANDS);
+    }
+    if first.offset % PAGE != 0 {
+        return Err(COMMANDS);
+    }
+    if first.filled > first.size {
+        return Err(COMMANDS);
+    }
+    if add(first.offset, first.filled)? > wide(file.len()) {
+        return Err(COMMANDS);
+    }
+    if first.rights / 2 % 2 == 1 && first.rights / 4 % 2 == 1 {
+        return Err(COMMANDS);
+    }
+    if first.flags / 8 % 2 != 0 {
+        return Err(COMMANDS);
+    }
+    if low > first.address {
+        return Err(COMMANDS);
+    }
+    mappable(file, rest, add(first.address, first.size)?)
+}
+
+/// The first segment that has the header.
+fn with_header(segments: &[Segment], header: u64) -> Result<Segment, Failure>
+    ensures first {
+        IfOk result (λ it. with_header header (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) segments.now) ≡ some (described it.address it.size it.offset it.filled it.most it.rights it.flags))
+    }
+{
+    let [first, rest @ ..] = segments else {
+        return Err(COMMANDS);
+    };
+    if first.offset == 0 && header <= first.filled {
+        Ok(*first)
+    } else {
+        with_header(rest, header)
+    }
+}
+
+/// Whole pages, at least one.
+fn pages(bytes: u64) -> Result<u64, Failure>
+    ensures size {
+        IfOk result (λ total. total ≡ pages bytes)
+    }
+{
+    if bytes > LIMIT {
+        return Err(COMMANDS);
+    }
+    let bytes = if bytes < 1 { 1 } else { bytes };
+    Ok((bytes + 16383) / 16384 * 16384)
+}
+
+/// The program's three segments: the first three in a row that have their rights, one after another at one base and
+/// with the image's sizes. The stubs are in the segment before them if `apart`, and else in the code's.
+fn program(segments: &[Segment], image: &Program, before: Option<Segment>, apart: bool) -> Result<Layout, Failure>
+    ensures listed {
+        IfOk result (λ it. Listed (program_of
+                (loaded image.now.read.flags image.now.read.offset image.now.read.address image.now.read.file image.now.read.memory)
+                (loaded image.now.execute.flags image.now.execute.offset image.now.execute.address image.now.execute.file image.now.execute.memory)
+                (loaded image.now.write.flags image.now.write.offset image.now.write.address image.now.write.file image.now.write.memory)
+                image.now.code)
+            it.read.address it.read.offset (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) segments.now))
+    }
+    ensures stubs {
+        IfOk result (λ it. IsAmong
+            (map (λ s. described s.address s.size s.offset s.filled s.most s.rights s.flags) (elim before [ Some first ↦ first ∷ segments.now | None ↦ segments.now ]))
+            (described it.stubs.address it.stubs.size it.stubs.offset it.stubs.filled it.stubs.most it.stubs.rights it.stubs.flags))
+    }
+    ensures laid {
+        IfOk result (λ it. Laid (program_of
+                (loaded image.now.read.flags image.now.read.offset image.now.read.address image.now.read.file image.now.read.memory)
+                (loaded image.now.execute.flags image.now.execute.offset image.now.execute.address image.now.execute.file image.now.execute.memory)
+                (loaded image.now.write.flags image.now.write.offset image.now.write.address image.now.write.file image.now.write.memory)
+                image.now.code)
+            (described it.read.address it.read.size it.read.offset it.read.filled it.read.most it.read.rights it.read.flags)
+            (described it.execute.address it.execute.size it.execute.offset it.execute.filled it.execute.most it.execute.rights it.execute.flags)
+            (described it.write.address it.write.size it.write.offset it.write.filled it.write.most it.write.rights it.write.flags))
+    }
+{
+    let [read, execute, write, ..] = segments else {
+        return Err(COMMANDS);
+    };
+    if read.rights == 1 && execute.rights == 5 && write.rights == 3 {
+        if image.execute.address >= image.write.address {
+            return Err(COMMANDS);
+        }
+        let span = image.write.address - image.execute.address;
+        if read.size != image.execute.address {
+            return Err(COMMANDS);
+        }
+        if read.filled != image.execute.address {
+            return Err(COMMANDS);
+        }
+        if execute.address != add(read.address, image.execute.address)? {
+            return Err(COMMANDS);
+        }
+        if execute.size != span {
+            return Err(COMMANDS);
+        }
+        if execute.offset != add(read.offset, image.execute.address)? {
+            return Err(COMMANDS);
+        }
+        if execute.filled != span {
+            return Err(COMMANDS);
+        }
+        if write.address != add(read.address, image.write.address)? {
+            return Err(COMMANDS);
+        }
+        if write.size != pages(image.write.memory)? {
+            return Err(COMMANDS);
+        }
+        if write.offset != add(read.offset, image.write.address)? {
+            return Err(COMMANDS);
+        }
+        if write.filled != pages(image.write.file)? {
+            return Err(COMMANDS);
+        }
+        let stubs = if apart { before.ok_or(COMMANDS)? } else { *execute };
+        if stubs.rights != 5 {
+            return Err(COMMANDS);
+        }
+        // The stubs are as far from the program in the file as in memory.
+        if add(read.address, stubs.offset)? != add(stubs.address, read.offset)? {
+            return Err(COMMANDS);
+        }
+        return Ok(Layout { read: *read, execute: *execute, write: *write, stubs });
+    }
+    let [first, rest @ ..] = segments else {
+        return Err(COMMANDS);
+    };
+    program(rest, image, Some(*first), apart)
+}
+
+pub(crate) fn commands(file: &[u8], image: &Program, apart: bool) -> Result<Layout, Failure>
+    ensures commands {
+        IfOk result (λ it. (commands : HasCommands (program_of
+                (loaded image.now.read.flags image.now.read.offset image.now.read.address image.now.read.file image.now.read.memory)
+                (loaded image.now.execute.flags image.now.execute.offset image.now.execute.address image.now.execute.file image.now.execute.memory)
+                (loaded image.now.write.flags image.now.write.offset image.now.write.address image.now.write.file image.now.write.memory)
+                image.now.code)
+            it.read.address it.read.offset file.now)
+            × IsAmong commands.plan.segments
+                (described it.stubs.address it.stubs.size it.stubs.offset it.stubs.filled it.stubs.most it.stubs.rights it.stubs.flags))
+    }
+    ensures laid {
+        IfOk result (λ it. Laid (program_of
+                (loaded image.now.read.flags image.now.read.offset image.now.read.address image.now.read.file image.now.read.memory)
+                (loaded image.now.execute.flags image.now.execute.offset image.now.execute.address image.now.execute.file image.now.execute.memory)
+                (loaded image.now.write.flags image.now.write.offset image.now.write.address image.now.write.file image.now.write.memory)
+                image.now.code)
+            (described it.read.address it.read.size it.read.offset it.read.filled it.read.most it.read.rights it.read.flags)
+            (described it.execute.address it.execute.size it.execute.offset it.execute.filled it.execute.most it.execute.rights it.execute.flags)
+            (described it.write.address it.write.size it.write.offset it.write.filled it.write.most it.write.rights it.write.flags))
+    }
+{
+    if get(file, 0, 4)? != 0xFEED_FACF {
+        return Err(COMMANDS);
+    }
+    if get(file, 4, 4)? != 0x0100_000C {
+        return Err(COMMANDS);
+    }
+    if get(file, 8, 4)? != 0 {
+        return Err(COMMANDS);
+    }
+    if get(file, 12, 4)? != 2 {
+        return Err(COMMANDS);
+    }
+    let count = get(file, 16, 4)?;
+    let room = get(file, 20, 4)?;
+    let _flags = get(file, 24, 4)?;
+    let _reserved = get(file, 28, 4)?;
+    let header = add(32, room)?;
+    if header > wide(file.len()) {
+        return Err(COMMANDS);
+    }
+    // The reader of the commands takes a level of the stack for each. Our files have 21 at most.
+    if count > 64 {
+        return Err(COMMANDS);
+    }
+    let mut segments = Vec::new();
+    let mut entries = Vec::new();
+    walk(file, 32, count, room, &mut segments, &mut entries)?;
+    let &[entry] = entries.as_slice() else {
+        return Err(COMMANDS);
+    };
+    let text = with_header(segments.as_slice(), header)?;
+    mappable(file, segments.as_slice(), 0)?;
+    if text.rights % 2 != 1 {
+        return Err(COMMANDS);
+    }
+    if text.rights / 4 % 2 != 1 {
+        return Err(COMMANDS);
+    }
+    if entry % 4 != 0 {
+        return Err(COMMANDS);
+    }
+    if header > entry {
+        return Err(COMMANDS);
+    }
+    if add(entry, 4)? > text.filled {
+        return Err(COMMANDS);
+    }
+    program(segments.as_slice(), image, None, apart)
+}

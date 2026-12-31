@@ -3,11 +3,19 @@
 //! linked, and the runtime template, which clang prelinked from the Mac runtime's C and assembly.
 //! It lays them out and signs as `macos/native/link.h` and `guest.h` do, and gives the same bytes.
 //!
-//! **No theorem covers this writer or the file that it writes.**
+//! Before it returns a file, `read::check` reads it back beside the image and refuses it unless it is
+//! right. That check's contract is `executable`'s: a returned file is `specs.MacFile.IsMacFile`.
+//! Nothing is claimed of the gate's address, the runtime's own segments, the signature, or macOS.
 
 #![targets("x86_64-linux", "aarch64-linux")]
 #![never_panics]
 
+mod bytes;
+mod commands;
+mod elf;
+mod left;
+mod read;
+mod runs;
 mod sha256;
 mod sign;
 
@@ -17,29 +25,47 @@ const STUB_BYTES: u64 = 40;
 /// The one instruction of the routine that stands for a C function (`cli::macos::IMPORT`).
 const IMPORT: u32 = 0x0000_C0DE;
 
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from Rattle.macho_writer.specs.MacFile use IsMacFile };
+ghost { from Rattle.macho_writer.specs.MacFile use Reaches };
+ghost { from Rattle.macho_writer.specs.MacFile use adrp_word };
+ghost { from Rattle.macho_writer.specs.MacFile use branch_word };
+ghost { from Rattle.macho_writer.specs.MacFile use stub_words };
+ghost { from Rattle.macho_writer.specs.MacFile use field };
+ghost { from native.List use take };
+ghost { from native.List use drop };
+ghost { from native.List use length };
+
 type Failure = &'static str;
 
 const SHORT: Failure = "a file is cut short";
 
-fn up(value: u64, to: u64) -> u64 {
-    value.wrapping_add(to.wrapping_sub(1)) & !to.wrapping_sub(1)
+/// The next multiple of `to`.
+fn up(value: u64, to: u64) -> u64
+    ensures next { 0 < to → value + to ≤ 2 ^ 64 → (result % to ≡ 0) × (value ≤ result) × (result < value + to) }
+{
+    let over = value.wrapping_add(to.wrapping_sub(1));
+    over.wrapping_sub(over.checked_rem(to).unwrap_or(0))
 }
 
-fn part(bytes: &[u8], at: u64, len: u64) -> Result<&[u8], Failure> {
+fn part(bytes: &[u8], at: u64, len: u64) -> Result<&[u8], Failure>
+    ensures bytes { IfOk result (λ found. (at + len ≤ length bytes.now) × (found.now ≡ take len (drop at bytes.now))) }
+{
     let end = at.checked_add(len).ok_or(SHORT)?;
     bytes.get(place(at)?..place(end)?).ok_or(SHORT)
 }
 
 /// A little-endian number of `width` bytes.
-fn get(bytes: &[u8], at: u64, width: u64) -> Result<u64, Failure> {
-    let digits = part(bytes, at, width)?;
-    let mut value = 0u64;
-    let mut index = digits.len();
-    while index > 0 {
-        index = index.wrapping_sub(1);
-        value = (value << 8) | u64::from(digits.get(index).copied().unwrap_or(0));
+fn get(bytes: &[u8], at: u64, width: u64) -> Result<u64, Failure>
+    ensures number {
+        IfOk result (λ value. (at + width ≤ length bytes.now)
+            × (value ≡ field bytes.now at width))
     }
-    Ok(value)
+{
+    let digits = part(bytes, at, width)?;
+    let mut eight = [0u8; 8];
+    eight.get_mut(..digits.len()).ok_or(SHORT)?.copy_from_slice(digits);
+    Ok(u64::from_le_bytes(eight))
 }
 
 fn set(bytes: &mut [u8], at: u64, width: u64, value: u64) -> Result<(), Failure> {
@@ -59,11 +85,15 @@ fn put(bytes: &mut [u8], at: u64, data: &[u8]) -> Result<(), Failure> {
 }
 
 /// An offset as a position in memory.
-fn place(at: u64) -> Result<usize, Failure> {
+fn place(at: u64) -> Result<usize, Failure>
+    ensures same { IfOk result (λ position. position ≡ at) }
+{
     usize::try_from(at).map_err(|_| SHORT)
 }
 
-fn wide(len: usize) -> u64 {
+fn wide(len: usize) -> u64
+    ensures same { result ≡ len }
+{
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
@@ -221,17 +251,24 @@ fn calls(guest: &Guest<'_>) -> Result<Vec<u64>, Failure> {
     Ok(found)
 }
 
-fn branch(from: u64, to: u64) -> Result<u32, Failure> {
-    let distance = to.wrapping_sub(from);
-    if distance % 4 != 0 || distance.wrapping_add(0x800_0000) >= 0x1000_0000 {
+fn branch(from: u64, to: u64) -> Result<u32, Failure>
+    ensures word { IfOk result (λ found. (found ≡ branch_word from to) × Reaches from to) }
+{
+    if from % 4 != to % 4 || (from <= to && to - from >= 0x800_0000) || (to < from && from - to > 0x800_0000) {
         return Err("a branch is out of range");
     }
-    Ok(0x1400_0000 | (low(distance / 4) & 0x03FF_FFFF))
+    let distance = to.wrapping_sub(from);
+    let words = u32::try_from(distance / 4 % 0x400_0000).map_err(|_| SHORT)?;
+    Ok(0x1400_0000 + words)
 }
 
-fn adrp(from: u64, target: u64) -> u32 {
-    let pages = low((target >> 12).wrapping_sub(from >> 12));
-    0x9000_0011 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5)
+/// `adrp x17` at `from` for the page of `target`.
+fn adrp(from: u64, target: u64) -> Result<u32, Failure>
+    ensures word { IfOk result (λ found. found ≡ adrp_word from target) }
+{
+    let pages = (target / 4096).wrapping_sub(from / 4096) % 0x20_0000;
+    let pages = u32::try_from(pages).map_err(|_| SHORT)?;
+    Ok(0x9000_0011 + pages % 4 * 0x2000_0000 + pages / 4 * 32)
 }
 
 /// Where the guest and its stubs go: in the file, and as addresses.
@@ -243,6 +280,32 @@ struct Places {
     stubs_address: u64,
     gate: u64,
     key: u64,
+}
+
+/// The ten words of the stub at `at` of the system call that returns to `back`.
+fn words(at: u64, back: u64, gate: u64, key: u64) -> Result<[u32; 10], Failure>
+    ensures ten { IfOk result (λ found. (found ≡ stub_words at back gate key) × Reaches (at + 36) gate) }
+{
+    let first = at.checked_add(8).ok_or(SHORT)?;
+    let second = at.checked_add(24).ok_or(SHORT)?;
+    let last = at.checked_add(36).ok_or(SHORT)?;
+    let slot = u32::try_from(key % 4096 / 8).map_err(|_| SHORT)?;
+    let within = u32::try_from(back % 4096).map_err(|_| SHORT)?;
+    Ok([
+        // The thread pointer, without its low bits.
+        0xD53B_D070,
+        0x927D_F210,
+        // The frame at the runtime's key, where `x0` is saved.
+        adrp(first, key)?,
+        0xF940_0231 + slot * 1024,
+        0xF871_6A10,
+        0xF900_0200,
+        // The return address at +152, then the gate.
+        adrp(second, back)?,
+        0x9100_0231 + within * 1024,
+        0xF900_4E11,
+        branch(last, gate)?,
+    ])
 }
 
 /// Copies the guest and, for each system call, puts a branch to a stub in its place.
@@ -259,21 +322,7 @@ fn emit(out: &mut [u8], guest: &Guest<'_>, sites: &[u64], places: &Places) -> Re
         let stub = wide(index).wrapping_mul(STUB_BYTES);
         let at = stubs_address.wrapping_add(stub);
         let back = base.wrapping_add(site).wrapping_add(4);
-        let words: [u32; 10] = [
-            // The thread pointer, without its low bits.
-            0xD53B_D070,
-            0x927D_F210,
-            // The frame at the runtime's key, where `x0` is saved.
-            adrp(at.wrapping_add(8), key),
-            0xF940_0231 | (low((key & 4095) >> 3) << 10),
-            0xF871_6A10,
-            0xF900_0200,
-            // The return address at +152, then the gate.
-            adrp(at.wrapping_add(24), back),
-            0x9100_0231 | (low(back & 4095) << 10),
-            0xF900_4E11,
-            branch(at.wrapping_add(36), gate)?,
-        ];
+        let words = words(at, back, gate, key)?;
         let mut word = 0;
         while word < words.len() {
             let value = words.get(word).copied().ok_or(SHORT)?;
@@ -488,7 +537,9 @@ fn relative(from: u64, distance: u64) -> u64 {
 }
 
 /// The signed executable of `image`, run by the runtime of `template`.
-pub fn executable(template: &[u8], image: &[u8]) -> Result<Vec<u8>, Failure> {
+pub fn executable(template: &[u8], image: &[u8]) -> Result<Vec<u8>, Failure>
+    ensures sound { IfOk result (λ file. IsMacFile file image.now) }
+{
     let guest = parse(image)?;
     let sites = calls(&guest)?;
     let found = commands(template)?;
@@ -589,5 +640,30 @@ pub fn executable(template: &[u8], image: &[u8]) -> Result<Vec<u8>, Failure> {
     let variant = (get(&out, eighth, 1)? & 63) | 0x80;
     set(&mut out, eighth, 1, variant)?;
     sign::sign(&mut out, signed, text_bytes)?;
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index < sites.len() {
+        offsets.push(sites.get(index).copied().ok_or(SHORT)?.wrapping_sub(guest.execute.address));
+        index = index.wrapping_add(1);
+    }
+    let first = if apart { 0 } else { guest.code };
+    read::check(&out, image, &read::Hint { sites: &offsets, apart, first, gate, key })?;
     Ok(out)
+}
+
+/// Whether `file` is a Mac executable of `image`. The four numbers say where the reader looks and
+/// can't make a wrong file of the image pass. That the gate and the key are the runtime's is not
+/// claimed.
+pub fn accepts(file: &[u8], image: &[u8], apart: bool, first: u64, gate: u64, key: u64) -> Result<(), Failure>
+    ensures sound { IfOk result (λ _. IsMacFile file.now image.now) }
+{
+    let guest = parse(image)?;
+    let sites = calls(&guest)?;
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index < sites.len() {
+        offsets.push(sites.get(index).copied().ok_or(SHORT)?.wrapping_sub(guest.execute.address));
+        index = index.wrapping_add(1);
+    }
+    read::check(file, image, &read::Hint { sites: &offsets, apart, first, gate, key })
 }
