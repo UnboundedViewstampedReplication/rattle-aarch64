@@ -6,6 +6,15 @@ and that project's compiler. The question comes from [issue 31](https://github.c
 This is an external compatibility experiment. None of its compiler or library
 files enter our distribution.
 
+The [first build](https://github.com/parasxos/rattle-arm64/actions/runs/52941063428)
+stopped on **both** targets before the tests. The pinned runtime calls
+`io::Error::last_os_error()` after the C library's `poll`. That method is
+absent from this Rattle standard library. For Rattle alone, [runtime.py](runtime.py)
+checks the source hash and stages the runtime in a temporary directory.
+Its Unix wait uses Rattle's own Linux `poll` and decodes the returned error
+directly. The server, its tests, both backends and the Rust reference are
+unchanged. Results apply to that adapted runtime.
+
 The x86 runner builds the bootstrap compiler from the pin with the Foundation's
 checksum pinned Preview 4 seed. The same compiler builds both unproved test
 executables. This follows [BackendCat's Linux comparison](https://github.com/BackendCat/rattle/tree/94e913b2da9c1130c83fcadffdaeb7ad9977ce75/tools/linux-arm64-2).

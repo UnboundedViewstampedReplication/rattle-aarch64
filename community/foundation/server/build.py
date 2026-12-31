@@ -17,6 +17,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime
+
 sys.path.insert(0, str(Path("rattle/bootstrap/macos").resolve()))
 import build_rattle
 import generate_sources
@@ -70,8 +73,12 @@ def compile_server(target, out, work):
     for unit in generate_sources.all_crates("library/std"):
         deps = [build_rattle.crate_name(dep) for dep in generate_sources.deps_of(unit)]
         crate(build_rattle.crate_name(unit), generate_sources.crate_root(unit), deps, standard=True)
+    # Use the same staged reactor on both Linux targets. The original source
+    # requires a libc symbol and Error::last_os_error, absent in this std.
+    runtime.prepare(work / "runtime")
     for name in STACK_DEPS:
-        crate(name, Path("stack") / name / "src/lib.rs", BASE)
+        parent = work if name == "runtime" else Path("stack")
+        crate(name, parent / name / "src/lib.rs", BASE)
     crate("server", "stack/server/src/lib.rs", BASE + STACK_DEPS, test=True)
 
     # The bootstrap compiler lacks test-list. Exported test symbols carry their
