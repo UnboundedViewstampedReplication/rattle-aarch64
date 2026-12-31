@@ -48,6 +48,8 @@ Use trusted code only. Rattle has not been security audited. [Proofs for specifi
 
 ## Bring a result
 
+[Have a Raspberry Pi 4?](https://parasxos.github.io/rattle-arm64/compare.html#hardware) · Help Morten and Paris compare memory ordering on one board. The first check needs 64 bit Linux and a C compiler.
+
 [Eight bytes too far](https://parasxos.github.io/rattle-arm64/slots.html) · Move one ARM64 store from −256 to −264 bytes. Compare the instructions with [Christopher Owen’s compiler](https://github.com/parasxos/rattle-arm64/issues/33).
 
 [Which 7 wins?](https://parasxos.github.io/rattle-arm64/seven.html) · [Run seven comparisons with Rattle](https://parasxos.github.io/rattle-arm64/seven.html#rattle) and change one operator to make the first test fail.

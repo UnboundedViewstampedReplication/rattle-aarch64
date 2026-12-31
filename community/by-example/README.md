@@ -1,5 +1,36 @@
 # Which Rattle by Example lessons compile on Apple Silicon?
 
+## One guest and no chairs
+
+In the [Functions lesson](https://rattlebyexample.com/functions.html),
+`smaller` promises the smaller of two numbers. The program tries 12 guests
+and 8 chairs and prints `Limit: 8`. What happens if you reverse the comparison
+and leave the promise alone?
+
+On an M2 Max with macOS 27.3 and Homebrew 0.4.1, the original built with
+`Program MIR checked` and printed the expected line. Changing only `<` to
+`>` stopped the build. Rattle found a different input on its own. With
+one guest and zero chairs, the edited function offered one seat. The
+contract requires zero. No executable was produced for that version.
+
+To repeat this one lesson from the Rattle ARM64 repository root, use Git,
+Python 3.8 or later and `rattle-mac` 0.4.1 on your path.
+
+```sh
+work=$(mktemp -d)
+git init -q "$work/guide"
+git -C "$work/guide" fetch --depth=1 https://github.com/drpaneas/rattlebyexample.git \
+  9134a74ce0c38f2eff424023d7138f126b6b898f
+python3 -B community/by-example/functions.py "$work/guide"
+```
+
+[functions.py](functions.py) checks the source digest before building.
+It expects the specific counterexample from 0.4.1. A different diagnostic
+will stop the script for inspection. The proof covers the program’s
+intermediate representation. We tested the Mac executable separately.
+
+## The full guide on 0.4.0
+
 All 46 programs in Panagiotis Georgiadis’s [Rattle by Example](https://rattlebyexample.com/)
 linked as ARM64 Mac executables. All 18 libraries compiled to MIR, the compiler’s
 intermediate representation. The other 14 lessons are excerpts from larger
@@ -31,6 +62,6 @@ the Mach-O header. For libraries it calls `rattle-bootstrap mir` and checks
 for nonempty output. It includes the test functions in `testing` and
 `missed-by-tests` with `--tests`.
 
-No programs or tests ran. We checked no proofs and did not apply the guide’s
+In this earlier run no programs or tests ran. We checked no proofs and did not apply the guide’s
 deliberate edits. For example, compiling [Tests and contracts](https://rattlebyexample.com/testing.html)
 here tells us nothing about whether a call to `half(7)` would be rejected.

@@ -57,3 +57,27 @@ NaNs and signed zeros.
 The instruction table, operand rules and output format come from Open Rattle
 contributors under [Apache 2.0](../../LICENSE). This Rattle implementation
 keeps those rules independent of the processor model.
+
+## What happens four bytes before a page boundary?
+
+The instruction `ADRP` uses the 4 KiB page containing the instruction,
+even on a Mac with 16 KiB system pages. At offset `0xffc`, adding one
+page gives an address just four bytes past the instruction.
+
+To try the boundary cases behind [Open Rattle’s ADRP proposal](https://github.com/openrattleorg/rattle/pull/8963)
+on Apple Silicon with the Xcode Command Line Tools, run from this directory:
+
+```sh
+python3 -IB adrp.py
+```
+
+[adrp.py](adrp.py) asks the Mac assembler to encode each instruction and
+executes it in a temporary library. It checks the location of the instruction,
+the word and the returned value. No computed address is dereferenced.
+[The M2 Max recording](adrp.tsv) reports the returned address in bytes
+relative to the instruction’s 4 KiB page. For a destination of XZR we
+instead checked that X0 kept its input. X5 results are copied to X0.
+
+The signed page counts include both extremes. The three offsets put the
+instruction at the start, middle and last word of the page. These 21 cases
+run independently of the generator above. We did not run the proposed model.

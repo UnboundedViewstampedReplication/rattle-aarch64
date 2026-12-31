@@ -50,14 +50,24 @@ cc -march=armv8-a community/flags/linux.c -o "$out/flags" && "$out/flags"
 A 1 means Linux advertises the feature to this process. In a VM, run
 the check inside the guest.
 
-On a Pi 4, Pi 5 or Graviton2, [share your model, the output of
-`getconf PAGESIZE` and the feature line](https://github.com/parasxos/rattle-arm64/issues/84).
-For comparison, our M2 Max Linux guest reported `4096` and
-`LSE=1 FlagM=1 FlagM2=1`. We also [built and ran Hello World](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8226369157)
-with [Punnerud’s experimental Linux release](https://github.com/punnerud/rattle-mpe/releases/tag/linux-arm64-2026-12-30)
-in that guest. This optional step checks the compiler and a small program.
-It does not test thread ordering. Our own [Linux bootstrap](../../rattle/compiler/backend/aarch64/BUILDING.md)
-requires LSE, which a Pi 4 lacks.
+On a Pi 4 or Pi 5 with 64 bit Linux, this prints the model, page size and
+feature line. It sends nothing. For other machines, supply a label such as
+`sh community/flags/collect.sh "Graviton2"`.
+
+```sh
+sh community/flags/collect.sh
+```
+
+[Share those three lines](https://github.com/parasxos/rattle-arm64/issues/84).
+In our M2 Max Linux guest we got `4096` and `LSE=1 FlagM=1 FlagM2=1`.
+Our [Linux bootstrap](../../rattle/compiler/backend/aarch64/BUILDING.md)
+requires LSE, which a Pi 4 lacks. The feature and ordering checks need no Rattle installation.
+
+We [ran Hello World](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8226369157)
+in that guest with Morten’s first experimental build. It could silently
+change a constant in other programs. For any new trial use his
+[replacement build](https://github.com/punnerud/rattle-mpe/releases/tag/linux-arm64-2026-12-30-2).
+It does not check proofs. Running Hello World tells us nothing about thread ordering.
 
 | Instruction | Feature | Linux flag |
 | --- | --- | --- |
@@ -67,3 +77,36 @@ requires LSE, which a Pi 4 lacks.
 
 If a required bit is missing, choose baseline code or stop at startup
 before reaching that instruction. Keep the check itself on the baseline.
+
+## Can both threads read zero?
+
+Start two locations at zero. Each thread writes 1 to its own location,
+then reads the other one. With plain stores and loads both can read zero.
+The ordered pair here forbids that outcome on ARM64.
+
+On AArch64 Linux with Python 3.7 or newer and GCC supporting
+`-mno-outline-atomics`, run this from a checkout:
+
+```sh
+python3 -B community/flags/pair.py
+```
+
+[pair.py](pair.py) generates just those two variants from our
+[store buffering tests](../../rattle/compiler/backend/aarch64/model/tests/litmus).
+It leaves out the separate atomicity tests that require LSE. It builds
+temporary assembly and a C harness for Armv8-A. It does not build a compiler.
+
+One run on 31 December 2026 in an ARM64 Linux guest on an Apple M2 Max,
+using GCC 13 and the harness at `72e96ddac`:
+
+```text
+seed=1 layouts=3 runs_per_variant=300000
+sb.stlr+ldar both_zero=0/300000
+sb.str+ldr both_zero=2227/300000
+```
+
+The counts will vary. Zero in the plain control makes the run inconclusive.
+A nonzero count in the ordered test needs investigation. A finite sample
+cannot prove a property of the processor. This is our half of a proposed
+[joint run](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8237088800)
+on the same physical board.

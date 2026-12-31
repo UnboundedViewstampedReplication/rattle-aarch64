@@ -14,9 +14,11 @@ keeping their own implementations, release schedules and maintainers.
 
 [Try Mimesis on a Mac](mimesis/README.md) · [Reuse a Linux compiler](reuse/README.md) · [Run Maraca’s overflow test on a Mac](maraca/README.md) · [Call Rattle from Python](fibonacci/README.md)
 
-[Compile Rattle by Example](by-example/README.md) · [Check Mac page sizes](page-size/README.md) · [Generate Open Rattle inputs](open-inputs/README.md)
+[Try a checked Rattle by Example lesson](by-example/README.md) · [Check Mac page sizes](page-size/README.md) · [Generate Open Rattle inputs](open-inputs/README.md)
 
 [Run a file from IntelliJ IDEA](idea/README.md) · [Disassemble two Rattle functions](explorer/README.md) · [Test two UVR revisions](reuse/README.md#try-two-uvr-revisions)
+
+[Compare Foundation outputs](foundation/README.md) · [Run two memory ordering tests](flags/README.md#can-both-threads-read-zero) · [Reproduce a stalled Mac socket read in C](../macos/repeat/README.md#what-it-found)
 
 ## Pick a question
 

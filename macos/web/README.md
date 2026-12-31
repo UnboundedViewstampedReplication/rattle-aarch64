@@ -99,7 +99,10 @@ integer would miss the difference.
 uses row 23 of the [two Mac recordings](../../community/m4-max/README.md).
 The button shifts X30 in a copy, keeping the destination fixed. The
 [comparison page](compare.html) links each experiment to its original data.
-The [hardware table](compare.html#hardware) and [CSV](cpu-results.csv)
+The [Pi check](compare.html#hardware) reads kernel flags with a pinned copy of
+[linux.c](../../community/flags/linux.c). The [two thread counts](compare.html#ordering)
+come from a single [M2 Max guest run](../../community/flags/README.md#can-both-threads-read-zero).
+The CPU table and [CSV](cpu-results.csv)
 show [Punnerud’s original trial](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8222165707).
 Keep the counts for each CPU separate from later compiler revisions.
 
