@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Record the native server test processes, preserving both output streams verbatim."""
 import argparse
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections import Counter
 import json
 import os
@@ -16,6 +16,9 @@ import tempfile
 
 MACHINES = {"x86_64-linux": 62, "aarch64-linux": 183}
 PASSED, MISSING = 50, 52  # rattle/bazel/harness/protocol.rt
+WIDE_ID = "f385d552b8f687a7"
+WIDE_NAME = ("server::tests::asynch::two_thousand_idle_connections_and_active_requests"
+             "_are_served_by_a_fixed_number_of_threads")
 
 
 def inventory(out):
@@ -76,15 +79,33 @@ def record(out, case, *, reference=False):
                 stdout=b64encode(stdout).decode("ascii"), stderr=b64encode(stderr).decode("ascii"))
 
 
+def check_workers(row):
+    # The test skips its name assertion when /proc cannot be read.
+    output = b64decode(row["stdout"])
+    print(output.decode(errors="replace"), end="")
+    print(b64decode(row["stderr"]).decode(errors="replace"), end="")
+    if (row["engine"] != "rattle" or row["status"] != PASSED
+            or b"2000 connections served and kept open in " not in output
+            or b"threads named wide-*: 6" not in output.splitlines()
+            or b"800 requests on new connections beside 2000 idle ones:" not in output):
+        raise SystemExit("missing six named threads or an incomplete server run")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=MACHINES)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--named-workers", action="store_true",
+                        help="run only the experiment with Linux thread names")
     args = parser.parse_args()
     out = args.out.resolve(strict=True)
     if platform.system() != "Linux" or platform.machine() != args.target.split("-")[0]:
         parser.error(f"need a native {args.target} runner")
     cases = inventory(out)
+    if args.named_workers:
+        cases = [case for case in cases if case["id"] == WIDE_ID and case["name"] == WIDE_NAME]
+        if len(cases) != 1 or cases[0]["kind"] != "ordinary":
+            raise ValueError("missing the pinned 2000 connection test")
     for name in ("server-tests", "server-rust"):
         check_binary(out / name, args.target)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -111,6 +132,8 @@ def main():
     missing = [row["name"] for row in results + controls if row["missing"]]
     if missing:
         raise SystemExit(f"tests not selected: {missing}")
+    if args.named_workers:
+        check_workers(results[0])
 
 
 if __name__ == "__main__":
