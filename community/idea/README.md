@@ -8,23 +8,26 @@ no [download support in the plugin](https://github.com/jonnyzzz/ij-rattle/issues
 
 ## Try the command first
 
-With `rattle-arm64` 0.4.0 installed, run this from the repository root.
+With `rattle-arm64` 0.4.1 installed, run this from the repository root.
 
 ```sh
 tool="$PWD/community/idea/run.sh"
 compiler="$(brew --prefix rattle-arm64)/bin/rattle-mac"
-printf '%s\n' "$tool" "$compiler"
-"$tool" "$compiler" "$PWD/macos/hello.rt"
+sample="$(mktemp -d)/hello.rt"
+cp macos/hello.rt "$sample"
+printf '%s\n' "$tool" "$compiler" "$sample"
+"$tool" "$compiler" "$sample"
 ```
 
-Look for `Program MIR checked` and `Hello from ARM64`. The check covers
+The copy keeps the example separate from the unrelated proof files in
+`macos/proofs`. Look for `Program MIR checked` and `Hello from ARM64`. The check covers
 the program’s intermediate representation. The Mac executable and runtime
 remain unproved. Run only trusted programs.
 
 ## Add the action
 
 In Settings, open Tools > External Tools and add a local tool.
-Use the two paths printed above. Replace the example compiler path if yours differs.
+Use the first two paths printed above. Replace the example compiler path if yours differs.
 
 | Field | Value |
 | --- | --- |
@@ -33,7 +36,7 @@ Use the two paths printed above. Replace the example compiler path if yours diff
 | Arguments | `"/opt/homebrew/opt/rattle-arm64/bin/rattle-mac" "$FilePath$"` |
 | Working directory | `$FileDir$` |
 
-Open [hello.rt](../../macos/hello.rt), save any edits and choose
+Open the copy of `hello.rt` at the third path, save any edits and choose
 Tools > External Tools > Run Rattle on Mac. The [macros](https://www.jetbrains.com/help/idea/built-in-macros.html)
 supply the current file and its directory. Choose a standalone `.rt` program
 with a main function. The [script](run.sh) builds in a temporary directory

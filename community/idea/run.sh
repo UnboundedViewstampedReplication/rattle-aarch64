@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# A local External Tool. Keep the 0.4.0 proof check and the program's exit status.
+# A local External Tool. Keep the default proof check and the program's exit status.
 set -eu
 
 if [ "$#" -ne 2 ] || [ ! -x "$1" ] || [ ! -f "$2" ]; then

@@ -17,7 +17,7 @@ sample="$(brew --prefix rattle-arm64)/libexec/examples/hello.rt"
 rattle-mac "$sample" -o "$(mktemp -d)/hello" --run
 ```
 
-Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.0](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.0) checks the program’s intermediate representation by default. On [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md), add `--prove`.
+Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.1](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.1) checks the program’s intermediate representation by default. On [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md), add `--prove`.
 
 [Try it on a live app](https://parasxos.github.io/rattle-arm64/scorekeeper.html#play). Change a win from 10 points to 20, rebuild, then undo. Your score survives both changes.
 
