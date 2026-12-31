@@ -1,14 +1,15 @@
 # Run a Maraca test on Apple Silicon
 
-The Maraca starter checks what happens when you add one to the largest signed
-64 bit integer. With [Maraca](https://github.com/apenugon/maraca) installed on
-Apple Silicon and macOS 26 or newer, run these commands in a new directory.
+What happens when you add one to the largest signed 64 bit integer?
+The [Maraca](https://github.com/apenugon/maraca) starter expects `None`.
+On Apple Silicon with macOS 26 or newer, Homebrew, the Xcode Command Line
+Tools and Maraca installed, try it in a new directory.
 
 ```sh
-brew install parasxos/tap/rattle-mac-test
+brew install parasxos/tap/rattle-arm64
 maraca new hello_rattle --bin
 cd hello_rattle
-rattle-mac-test
+rattle-mac test
 ```
 
 ```text
@@ -16,56 +17,35 @@ ok      hello_rattle::test_checked_add
 1 passed, 0 failed, 0 ignored
 ```
 
-The [Homebrew add-on](https://github.com/parasxos/homebrew-tap/blob/29a9f9f0bff2dd25d2529ec96d52e16d090d93ec/Formula/rattle-mac-test.rb)
-installs the compiler if needed. It leaves the 0.4.1 launcher alone.
-Tests run without proof checking. [Report a build or the first error](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml).
+Already have Rattle? Run `brew upgrade parasxos/tap/rattle-arm64` if you
+have an older version. [0.4.2](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.2)
+includes the test runner. Tests run without proof checking.
+[Report a build or the first error](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml).
 
 ## Use `rattle-mac test`
 
-For a tool that invokes `rattle-mac test`, put the add-on first in the
-current shell. Ordinary builds still use the installed compiler.
+From a standalone Maraca binary starter you trust, list the tests or run
+just the overflow check.
 
 ```sh
-export PATH="$(brew --prefix rattle-mac-test)/libexec/bin:$PATH"
 rattle-mac test --list
-rattle-mac test
+rattle-mac test --filter checked_add
 ```
 
 ## Run the starter in GitHub Actions
 
 Copy [mac-test.yml](mac-test.yml) to `.github/workflows/mac-test.yml` in
-a trusted starter project with `maraca.toml` at its root. The example runs
-on pushes to `main` on a fresh Apple Silicon runner, pins both formulas
-to the same tap commit and returns the exit status of `rattle-mac-test`.
-It runs the tests without checking proofs.
+a trusted starter project with `maraca.toml` at its root. On pushes to
+`main`, an Apple Silicon runner installs the pinned 0.4.2 formula and runs
+`rattle-mac test`. A failing test fails the job.
 
-## Try it from a source checkout
+## See a test fail
 
-To try the launcher from this repository with the [0.4.1 kit](../../macos/package/dev/README.md)
-without installing the add-on, start at the root of `rattle-arm64`.
-
-```sh
-kit="$(brew --prefix rattle-arm64)/libexec"
-here="$PWD"
-work="$(mktemp -d)"
-"$kit/tools/python3" -IB macos/package/dev/preview-tests.py "$kit" "$work/preview"
-export PATH="$work/preview/bin:$kit/tools:$PATH"
-cd "$work"
-maraca new hello_rattle --bin
-cd hello_rattle
-rattle-mac test --list
-rattle-mac test
-```
-
-The [preview](../../macos/package/dev/preview-tests.py) reuses the installed
-compilers, libraries and linker. It leaves Homebrew untouched. Open a new
-terminal to go back to your usual command. With a kit that already lists
-`rattle-mac test` in its help, skip the preview setup.
-
-To see a real failure, run this from the same shell.
+From the root of a [Rattle ARM64 checkout](https://github.com/parasxos/rattle-arm64),
+pass the path to the fresh starter you created above.
 
 ```sh
-bash "$here/community/maraca/run-seed.sh" "$PWD"
+bash community/maraca/run-seed.sh /path/to/hello_rattle
 ```
 
 The [check](run-seed.sh) runs the original, checks the directory for changes,
@@ -120,19 +100,20 @@ proof checks. After they pass, offer an explicit opt-in at the call to
 
 For the Mac runner, record the compiler version separately and restrict
 the option to a supported standalone starter.
-Run `rattle-mac-test --list` from the project root. If it succeeds, run
-`rattle-mac-test` there. Pass arguments directly without a shell.
+Run `rattle-mac test --list` from the project root. If it succeeds, run
+`rattle-mac test` there. Pass arguments directly without a shell.
 Preserve the output and distinguish test failures (1) from runner errors (2).
 
 ## Check the app separately
 
+From the root of a Rattle ARM64 checkout, run the [app adapter](run-app.py).
+
 ```sh
-python3 -IB "$here/community/maraca/run-app.py" "$PWD"
+python3 -IB community/maraca/run-app.py /path/to/hello_rattle
 ```
 
-The [app adapter](run-app.py) builds and runs the program. With the 0.4.1 kit
-it checked the program's intermediate representation (MIR), reused seven
-library proof records and printed `hello from hello_rattle — verified checked_add(2, 3) = 5`.
-The verdict excludes the Mac executable and runtime. Without cached records
-the library checks can take an hour. Pass `--unproved` before the project
-path to skip proofs. The word `verified` in the output comes from the template.
+This checks the program’s intermediate representation (MIR), then builds
+and runs the app. The MIR verdict excludes the Mac executable and runtime.
+Without cached records the library checks can take an hour. Pass
+`--unproved` before the project path to skip proofs. The word `verified`
+in the output comes from Maraca’s template.

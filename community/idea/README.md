@@ -8,7 +8,7 @@ no [download support in the plugin](https://github.com/jonnyzzz/ij-rattle/issues
 
 ## Try the command first
 
-With `rattle-arm64` 0.4.1 installed, run this from the repository root.
+With `rattle-arm64` 0.4.2 installed, run this from the repository root.
 
 ```sh
 tool="$PWD/community/idea/run.sh"

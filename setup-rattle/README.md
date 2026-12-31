@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: parasxos/rattle-arm64/setup-rattle@fcf34ae725862c24854d8ec249a95b7a66ba57cb
+      - uses: parasxos/rattle-arm64/setup-rattle@3a4376408e886a56e1c2a1c802042c3772c49455
         id: rattle
       - name: Compile the example project
         env:
@@ -27,7 +27,7 @@ jobs:
 The `prefix` output contains `bin/rattle` and `bin/rattle-mac`. The `kit`
 output points to `libexec`. The `version` output is the package version.
 
-The action installs [0.4.1](https://github.com/parasxos/homebrew-tap/blob/4e67040971a326c1611e0be476a2607f33e5ef61/Formula/rattle-arm64.rb)
+The action installs [0.4.2](https://github.com/parasxos/homebrew-tap/blob/0e910d7d09197437dfda7b296394e79f55ab779c/Formula/rattle-arm64.rb)
 with `brew install --skip-link` and leaves `PATH` alone. Homebrew supplies
 Bash and Python. A matching installation is reused. If a different version
 or an incompatible tap is present, use a fresh runner. The action leaves
@@ -39,14 +39,13 @@ is experimental. The verdict checks the program’s intermediate representation
 The [workflow](../.github/workflows/setup-rattle.yml) checks the compiler
 digest and rejects an altered copy.
 
-## Checking 0.4.1
+## Checking 0.4.2
 
 On 31 December 2026, we ran the action’s shell commands and the workflow’s
-two checks on an M2 Max with macOS 27.3. The action reused the Homebrew
-[package](https://github.com/parasxos/rattle-arm64/tree/8c164f5f131ac1e30a01f71ec8bc34d6f4a13fd6)
-already installed on the Mac. A separate [macOS 26 run](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669)
-installed 0.4.0, upgraded to [0.4.1](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.1)
-and checked a build using the installed proof records.
+two checks on an M2 Max with macOS 27.3. The action reused the installed
+[Homebrew package](https://github.com/parasxos/rattle-arm64/tree/e6af3f25c846ddf4e9f119f27f555d14c67e5c03).
+Both outputs matched the linked records. The separate [Homebrew upgrade job](https://github.com/parasxos/rattle-arm64/actions/runs/53023321959)
+covers installation and upgrade from 0.4.1.
 
 | Input | Program verdict | Observed output |
 | --- | --- | --- |
@@ -64,7 +63,7 @@ To compare a local installation with those inputs, run this inside its
 
 ```sh
 shasum -a 256 -c <<'CHECKSUMS'
-aa2572327966eed16bc3017d73c783e21d249483008ec280c6d6ba24f9444eac  bin/rattle-host
+6021289df967dd6fa3c72d20e9d9232014cf8805835367e63a300f18463784d8  bin/rattle-host
 2e20a3e6a2aeadd7e5e56c46564926ed122d1180cd8b3f802d3906e27924e664  examples/hello.rt
 a1f988451bc5d0b2705923ed5cbbb5e021a9d9ae3cb50dc0ee5f63615f31d862  examples/hello.crates
 CHECKSUMS
