@@ -16,6 +16,11 @@ from pathlib import Path
 UNPROVED = ("the accepted MIR to the AArch64 image that the code generator wrote",
             "that image to the Mac file that the linker wrote",
             "that file running under the Mac runtime and macOS")
+# Said only of a build whose file rattle-mac-check accepted.
+CHECKED = ("checked: rattle-mac-check accepted this file beside that image before it was published; "
+           "no theorem is named here for the file",
+           "checker: its reader is proved in Bazel from the same source; the shipped binary is built "
+           "without a proof run")
 # By level, what a report says of the theorem about a Mac run of its kind of build. It names
 # the theorem with the condition that no driver proves, and never as established.
 THEOREMS = {"quick": (
@@ -89,6 +94,8 @@ def report(record, executable, objects=(), mir=None):
     lines.extend("retry: " + note for note in record["retries"])
     lines.extend(f"excluded: {caller} starts a thread" for caller in record["thread_starts"])
     lines.extend("unproved: " + step for step in UNPROVED)
+    if record.get("file_check"):
+        lines.extend(CHECKED)
     if record["level"] not in THEOREMS:
         return lines + [record["coverage"]]
     lines.append(f"MIR check: passed for MIR {inputs['verdict.mir']}, under the ARM64 Linux model")

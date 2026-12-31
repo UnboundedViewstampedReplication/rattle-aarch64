@@ -184,12 +184,15 @@ class Driver(unittest.TestCase):
         self.assertIn('(libexec/"@DRIVER_FOLDER@").install Dir["*"]', tap_formula.TEMPLATE)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "rattle-driver-1.2.0.tar.gz"
-            resources.driver(Path("/usr/bin/true"), target)
+            for name in ("rattle-emit", "rattle-mac-check"):
+                shutil.copy("/usr/bin/true", Path(tmp) / name)
+            resources.driver(Path(tmp) / "rattle-emit", target)
             kit = Path(tmp) / "a kit"
             host = kit / tap_formula.DRIVER_FOLDER
             assemble.unpack(target, host)
             assemble.inventory(host)
             self.assertTrue((host / "build.py").is_file())
+            self.assertTrue((host / "rattle-mac-check").is_file())
             self.assertFalse((host / "test_runner.py").exists())
             for name in ("test_runner.py", "starter.py", "plain.rt", "protocol.rt", "with_io.rt"):
                 self.assertTrue((host / "tests" / name).is_file(), name)

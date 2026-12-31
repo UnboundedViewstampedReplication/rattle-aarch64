@@ -18,6 +18,9 @@ def driver(emitter, target):
         folder = Path(tmp)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", emitter], check=True)
         shutil.copy(emitter, folder / "rattle-emit")
+        checker = Path(emitter).parent / "rattle-mac-check"
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", checker], check=True)
+        shutil.copy(checker, folder / "rattle-mac-check")
         driver_files.stage(bundle.REPO, folder)
         bundle.archive(folder, target)
 

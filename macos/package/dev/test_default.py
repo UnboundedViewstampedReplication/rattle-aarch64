@@ -11,11 +11,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE / "host"), str(HERE.parents[1])]
+sys.path[:0] = [str(HERE), str(HERE / "host"), str(HERE.parents[1]),
+                str(HERE.parents[1] / "native")]
 import build  # noqa: E402
 import driver_files  # noqa: E402
+import report  # noqa: E402
 import test_runner  # noqa: E402
 from proof_cache import Cache, NotProved, environment  # noqa: E402
 
@@ -32,6 +35,8 @@ class Default(unittest.TestCase):
             (kit / "bin" / name).chmod(0o755)
         (kit / "share/rattle/host").mkdir(parents=True)
         (kit / "share/rattle/host/build.py").write_text("import sys\nprint('build.py', *sys.argv[1:])\n")
+        (kit / "share/rattle/host/rattle-mac-check").write_text("#!/bin/sh\n")
+        (kit / "share/rattle/host/rattle-mac-check").chmod(0o755)
         self.kit = kit
 
     def run_it(self, *words):
@@ -63,6 +68,18 @@ class Default(unittest.TestCase):
             done = self.run_it(*words)
             self.assertEqual((done.returncode, done.stdout), (2, ""), words)
             self.assertIn(why, done.stderr)
+
+    def test_a_kit_without_its_checker_is_refused(self):
+        (self.kit / "share/rattle/host/rattle-mac-check").unlink()
+        # The linker of 0.4.1 asks for no checker, and that kit works with a newer launcher.
+        self.started(["a.rt", "-o", "a"], "build.py --prove --default a.rt -o a", False)
+        with (self.kit / "bin/rattle-native").open("a") as linker:
+            linker.write("# runs rattle-mac-check\n")
+        for words in (["a.rt", "-o", "a"], ["a.rt", "-o", "a", "--unproved"], ["p.crates", "-o", "a", "--unproved"]):
+            done = self.run_it(*words)
+            self.assertEqual((done.returncode, done.stdout), (2, ""), words)
+            self.assertIn("missing " + str(self.kit.resolve() / "bin/../share/rattle/host/rattle-mac-check"),
+                          done.stderr)
 
     def test_a_kit_without_the_proof_driver_builds_as_before(self):
         (self.kit / "share/rattle/host/build.py").unlink()
@@ -109,6 +126,38 @@ class Protocol(unittest.TestCase):
         for invalid in (row + "f", "nothing", row + "\n" + row):
             with self.assertRaises(ValueError):
                 list(test_runner.parse_list(invalid))
+
+
+class FileCheck(unittest.TestCase):
+    """What a record says of the Mac file, with stand-ins for the verdict and the linker."""
+
+    def said(self, has_checker):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            for name in ("compiler", "native", "checker" if has_checker else "compiler"):
+                (work / name).write_text(name)
+            program, started = work / "program", []
+
+            def verify(*unused, **also):
+                (work / "program.mir").write_bytes(b"MIR")
+                (work / "image.elf").write_bytes(b"image")
+                return b"MIR"
+
+            def link(command, **unused):
+                started.append(command[5:])
+                program.write_bytes(b"file")
+
+            with mock.patch.multiple(build, COMPILER=work / "compiler", NATIVE=work / "native",
+                                     CHECKER=work / "checker", PREFIX=work), \
+                    mock.patch("proof.verify", verify), mock.patch("elf.thread_starts", lambda _: []), \
+                    mock.patch.object(build.subprocess, "run", link):
+                entry = build.link_verdict(work, program, [], {}, False, None, None, "baseline", False)
+            text = "\n".join(report.report(entry, program))
+            return started[0], "rattle-mac-check accepted" in text, "without a proof run" in text
+
+    def test_only_an_accepted_file_is_said_to_be_checked(self):
+        self.assertEqual(self.said(True), (["--checked"], True, True))
+        self.assertEqual(self.said(False), ([], False, False))
 
 
 class Records(unittest.TestCase):

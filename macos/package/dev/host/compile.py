@@ -92,7 +92,7 @@ def check_paths(path, work, repo, vendor):
              f"local path in {path.name}")
 
 
-def build_emitter(chain, generation, report, host):
+def build_emitter(chain, generation, report, repo, host):
     """Reuse the pinned CLI's interfaces and baseline objects, without the prover."""
     compiler, objects = generation / "rattle", generation / "objects"
     deps = ("core", "std", "cli", "backend", "codegen", "encoding", "limits", "pool")
@@ -106,6 +106,26 @@ def build_emitter(chain, generation, report, host):
         binary = show.link(compiler, [*shared, extra], "emit", work)
         chain.executable(binary, {chain.SYSTEM})
         required(chain.read(generation) == report, "generation changed during emitter build")
+        os.link(binary, target)
+    print(target.name, chain.checksum(target))
+    build_checker(chain, generation, report, repo, host)
+
+
+def build_checker(chain, generation, report, repo, host):
+    """rattle-mac-check: the reader of the Mac file theorem, which rattle-native runs."""
+    compiler, objects = generation / "rattle", generation / "objects"
+    deps = ("core", "std", "macho_writer")
+    units = chain.capture.closure(report["units"], deps)
+    shared = sorted(objects / (unit["name"] + ".object") for unit in units)
+    target = host / "rattle-mac-check"
+    source = repo / "rattle/compiler/backend/aarch64/macos/writer/check/main.rt"
+    with tempfile.TemporaryDirectory(dir=host) as tmp:
+        work = Path(tmp).resolve()
+        show = chain.native.show
+        extra = show.compile_one(compiler, objects, "rattle_mac_check", source, deps, work)
+        binary = show.link(compiler, [*shared, extra], "rattle_mac_check", work)
+        chain.executable(binary, {chain.SYSTEM})
+        required(chain.read(generation) == report, "generation changed during checker build")
         os.link(binary, target)
     print(target.name, chain.checksum(target))
 
@@ -125,7 +145,7 @@ def assemble(args):
     host.mkdir(parents=True, exist_ok=False)
     if not args.emitter_only:
         build_host(args, chain, repo, generation, report, prefix)
-    build_emitter(chain, generation, report, host)
+    build_emitter(chain, generation, report, repo, host)
     driver_files.stage(repo, host)
 
 

@@ -18,6 +18,10 @@ typedef struct segment_command_64 Segment;
 typedef struct section_64 MachSection;
 typedef struct linkedit_data_command DataCommand;
 typedef struct { uint64_t entry; int32_t gate, key; } Metadata;
+// What the last link says to the checker: whether the stubs have their own segment, the offset of
+// the first one, and the addresses of the gate and the key. They can't make a wrong file of the
+// image pass. That the gate and the key are the runtime's is not claimed.
+static uint64_t hint[4];
 
 static void put32(byte *p, uint32_t v) {
     v = htonl(v);
@@ -203,7 +207,11 @@ static byte *link_image(Guest g, size_t *length, const byte *fixed, size_t fixed
     byte *guest = out + start + front;
     byte *stubs = apart ? out + start : guest + g.rx.addr + g.code_size;
     uint64_t place = apart ? base : moved + g.rx.addr + g.code_size;
-    emit(g, guest, moved, stubs, place, meta->addr + m->gate, meta->addr + m->key);
+    hint[0] = apart;
+    hint[1] = apart ? 0 : g.code_size;
+    hint[2] = meta->addr + m->gate;
+    hint[3] = meta->addr + m->key;
+    emit(g, guest, moved, stubs, place, hint[2], hint[3]);
     size_t code = g.code_size + (apart ? 0 : need);
     map_segment(ro, moved, start + front, g.rx.addr, g.rx.addr, g.ro.file);
     map_segment(rx, moved + g.rx.addr, start + front + g.rx.addr, span, span, code);

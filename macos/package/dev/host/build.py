@@ -22,6 +22,7 @@ COMPILER = PREFIX / "bin/rattle-host"
 LIBRARY = SHARE / "library"
 EMITTER = HERE / "rattle-emit"
 NATIVE = PREFIX / "bin/rattle-native"
+CHECKER = HERE / "rattle-mac-check"
 # What a proved build claims of its machine code, by the kind of code. Each line claims only
 # what a theorem on this branch says, and changes when one lands.
 COVERAGE = {
@@ -98,8 +99,10 @@ def link_verdict(work, program, crates, checked, fixture, projects, cache, level
     threads = thread_starts(work / "image.elf")
     for caller in threads:
         print(f"excluded from any process claim: {caller} starts a thread", file=sys.stderr)
-    subprocess.run([NATIVE, "--image", work / "image.elf", "-o", program], cwd=work, check=True,
-                   stdin=subprocess.DEVNULL)
+    # With --checked the linker fails unless the checker ran and accepted, so the record can say so.
+    file_check = ["--checked"] if CHECKER.is_file() else []
+    subprocess.run([NATIVE, "--image", work / "image.elf", "-o", program, *file_check], cwd=work,
+                   check=True, stdin=subprocess.DEVNULL)
     require_unchanged(checked, "during linking")
     files = {"compiler": COMPILER, "linker": NATIVE, "verdict.mir": work / "program.mir",
              "image": work / "image.elf"}
@@ -107,12 +110,14 @@ def link_verdict(work, program, crates, checked, fixture, projects, cache, level
         files[TRANSFORMED] = work / TRANSFORMED
     files.update({"source/" + name: path for name, path, _ in crates if name not in cross.LIBRARY})
     files["output"] = program
+    if file_check:
+        files["checker"] = CHECKER
     # Only the try that succeeded wrote the image, so the record is that try's.
     retries = [note for note in notes if note.startswith(RETRIES)]
     # A kit names the revision that its compiler was built from in SOURCE.
     revision = PREFIX / "SOURCE"
     return {"compiler_revision": revision.read_text().strip() if revision.is_file() else None,
-            "writer": "rattle-native", "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
+            "writer": "rattle-native", "file_check": bool(file_check), "compiled_by": " ".join(["rattle-host verdict", *LEVELS[level]]),
             "verified": "the program's MIR, under the ARM64 Linux model",
             "coverage": COVERAGE[level], "fallbacks": notes,
             "level": level, "settings": [str(f) for f in settings],

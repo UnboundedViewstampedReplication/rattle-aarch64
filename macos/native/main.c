@@ -111,7 +111,48 @@ static void begin(const char *out) {
     }
 }
 
-static void finish(const char *image_path, const char *out, bool hosted) {
+// The folder of this driver.
+static const char *home(void) {
+    static char bin[PATH_MAX];
+    char path[PATH_MAX];
+    uint32_t n = sizeof(path);
+    if (_NSGetExecutablePath(path, &n) || !realpath(path, bin))
+        errx(1, "cannot locate installed driver");
+    *strrchr(bin, '/') = 0;
+    return bin;
+}
+
+// Set by --checked: the caller records that the file was checked, so a missing checker refuses.
+static bool must_check;
+
+// Run the reader of the Mac file theorem on the file that this writer made. It refuses: nothing
+// is published.
+static void check(const char *image_path, const char *program) {
+    char *checker = join(home(), "../share/rattle/host/rattle-mac-check");
+    if (access(checker, F_OK)) {
+        if (errno != ENOENT || must_check) err(1, "%s", checker);
+        warnx("not checked: there is no %s", checker);
+        free(checker);
+        return;
+    }
+    char word[4][24];
+    for (int i = 0; i < 4; i++) snprintf(word[i], sizeof(word[i]), "%llu", (unsigned long long)hint[i]);
+    pid_t pid = fork();
+    if (pid < 0) err(1, "fork");
+    if (pid == 0) {
+        execv(checker, (char *[]){checker, (char *)image_path, (char *)program,
+                                  word[0], word[1], word[2], word[3], NULL});
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) err(1, "waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+        errx(1, "the checker did not accept the file, so nothing is published");
+    free(checker);
+}
+
+static void finish(const char *image_path, const char *out, bool hosted, bool compiler) {
     size_t size;
     byte *elf = read_file(image_path, &size);
     const byte *fixed = NULL, *guest_elf = elf;
@@ -129,6 +170,8 @@ static void finish(const char *image_path, const char *out, bool hosted) {
     char *program = join(work, names[2]);
     write_file(program, image, size, 0755);
     free(image);
+    if (hosted || compiler) warnx("not checked: the checker takes a user's program, not a compiler");
+    else check(image_path, program);
     // Publish a finished executable on the same filesystem without overwriting.
     if (link(program, out)) err(1, "publish %s", out);
     cleanup();
@@ -138,11 +181,7 @@ static void build(const char *src, const char *out) {
     const char *ext = strrchr(src, '.');
     if (!ext || strcmp(ext, ".rt")) errx(1, "expected one standalone .rt input");
     fresh(out);
-    char path[PATH_MAX], bin[PATH_MAX];
-    uint32_t n = sizeof(path);
-    if (_NSGetExecutablePath(path, &n) || !realpath(path, bin))
-        errx(1, "cannot locate installed driver");
-    *strrchr(bin, '/') = 0;
+    const char *bin = home();
     char *compiler = join(bin, "rattle-bootstrap");
     char *lib = join(bin, "../lib");
     if (access(compiler, X_OK)) err(1, "%s", compiler);
@@ -175,12 +214,12 @@ static void build(const char *src, const char *out) {
         join(lib, "std.object"), "app.object", NULL
     });
 
-    finish(join(work, names[1]), out, false);
+    finish(join(work, names[1]), out, false, false);
 }
 
 int main(int argc, char **argv) {
     const char *usage = "usage: rattle-native INPUT.rt -o OUTPUT [--run [-- ARG...]]\n"
-        "       rattle-native --image IMAGE.elf -o OUTPUT\n"
+        "       rattle-native --image IMAGE.elf -o OUTPUT [--checked]\n"
         "       rattle-native --compiler-image IMAGE.elf -o OUTPUT\n"
         "       rattle-native --hosted IMAGE.elf --runtime RUNTIME -o OUTPUT";
     template_at = runtime_start;
@@ -190,10 +229,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     // Link an image that a compiler's `link --unproved` or `build --unproved` wrote.
-    if (argc == 5 && !strcmp(argv[1], "--image") && !strcmp(argv[3], "-o")) {
+    must_check = argc == 6 && !strcmp(argv[5], "--checked");
+    if ((argc == 5 || must_check) && !strcmp(argv[1], "--image") && !strcmp(argv[3], "-o")) {
         fresh(argv[4]);
         begin(argv[4]);
-        finish(argv[2], argv[4], false);
+        finish(argv[2], argv[4], false, false);
         return 0;
     }
     // The same for a compiler's image, which may be larger than a user's program.
@@ -201,7 +241,7 @@ int main(int argc, char **argv) {
         max_file = 4 * (size_t)MAX_FILE;
         fresh(argv[4]);
         begin(argv[4]);
-        finish(argv[2], argv[4], false);
+        finish(argv[2], argv[4], false, true);
         return 0;
     }
     // The same for a hosted compiler's image, around its runtime, which binds the bridge.
@@ -211,7 +251,7 @@ int main(int argc, char **argv) {
         template_at = read_file(argv[4], &template_size);
         fresh(argv[6]);
         begin(argv[6]);
-        finish(argv[2], argv[6], true);
+        finish(argv[2], argv[6], true, false);
         return 0;
     }
     if (argc < 4 || strcmp(argv[2], "-o") ||

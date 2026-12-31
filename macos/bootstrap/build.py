@@ -240,6 +240,8 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
                 if not apple_link:
                     print(C_FUNCTIONS if declared else FALLBACK, file=sys.stderr, flush=True)
                 link(image, artifact)
+                print("note: not checked: Apple's linker wrote this file, and the checker takes "
+                      "rattle-native's", file=sys.stderr, flush=True)
         if cache:
             cache.check()
         publish(artifact, output)
