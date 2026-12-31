@@ -17,8 +17,14 @@ directly.
 The [next build](https://github.com/parasxos/rattle-arm64/actions/runs/52941857760)
 reached the server on both targets. Rattle lacks `Option::as_pin_mut`.
 In the staged server we pin the mutable borrow of the timer for each poll.
-The timer type implements `Unpin`. Both adaptations apply only to Rattle.
-The tests, both compiler backends and the Rust reference remain unchanged.
+The timer type implements `Unpin`.
+
+The [third build](https://github.com/parasxos/rattle-arm64/actions/runs/52942596902)
+reported a lifetime error on ARM64 in the `accept_all` test helper.
+Its thread callback captures nothing, so the staged helper uses a local
+function with the same body. All three adaptations apply only to Rattle.
+They leave the 157 test bodies, both compiler backends and the Rust reference
+unchanged.
 
 The x86 runner builds the bootstrap compiler from the pin with the Foundation's
 checksum pinned Preview 4 seed. The same compiler builds both unproved test

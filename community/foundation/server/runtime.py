@@ -66,9 +66,23 @@ def prepare_server(destination):
         if data.count(original) != 1:
             raise ValueError("unexpected Foundation timer projection")
         data = data.replace(original, replacement)
+    drain = (source / "tests/drain.rs").read_bytes()
+    if hashlib.sha256(drain).hexdigest() != "9f6046cbdd7aae1a359b4a467e97b1054fe19db72121523ed0ddc68831465e14":
+        raise ValueError("unexpected Foundation drain.rs, review the spawn adapter against this revision")
+    closure = b"""    let spawn = |job: Box<dyn FnOnce() + Send>| {
+        std::thread::spawn(job);
+        Ok(())
+    };"""
+    function = b"""    fn spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        std::thread::spawn(job);
+        Ok(())
+    }"""
+    if drain.count(closure) != 1:
+        raise ValueError("unexpected Foundation spawn closure")
     staged = Path(destination) / "src"
     shutil.copytree(source, staged)
     (staged / "asynch.rs").write_bytes(data)
+    (staged / "tests/drain.rs").write_bytes(drain.replace(closure, function))
 
 
 if __name__ == "__main__":
