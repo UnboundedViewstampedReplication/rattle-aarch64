@@ -25,6 +25,7 @@ import build_rattle
 import generate_sources
 
 BOOTSTRAP = Path("rattle/build/stage1/bootstrap").resolve()
+STAGED = Path("rattle/build/server-inputs")
 MACHINES = {"x86_64-linux": 62, "aarch64-linux": 183}
 STACK_DEPS = ("http", "http2", "runtime")
 BASE = ("core", "alloc", "std")
@@ -73,14 +74,11 @@ def compile_server(target, out, work):
     for unit in generate_sources.all_crates("library/std"):
         deps = [build_rattle.crate_name(dep) for dep in generate_sources.deps_of(unit)]
         crate(build_rattle.crate_name(unit), generate_sources.crate_root(unit), deps, standard=True)
-    # Use the same staged reactor on both Linux targets. The original source
-    # requires a libc symbol and Error::last_os_error, absent in this std.
-    runtime.prepare(work / "runtime")
+    # Both targets must record the same file names in panic diagnostics.
     for name in STACK_DEPS:
-        parent = work if name == "runtime" else Path("stack")
+        parent = STAGED if name == "runtime" else Path("stack")
         crate(name, parent / name / "src/lib.rs", BASE)
-    runtime.prepare_server(work / "server")
-    crate("server", work / "server/src/lib.rs", BASE + STACK_DEPS, test=True)
+    crate("server", STAGED / "server/src/lib.rs", BASE + STACK_DEPS, test=True)
 
     # The bootstrap compiler lacks test-list. Exported test symbols carry their
     # ID in decimal, whereas the harness accepts 16 lowercase hex digits.
@@ -100,9 +98,17 @@ def compile_server(target, out, work):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=MACHINES)
-    parser.add_argument("out", type=Path)
+    parser.add_argument("target", choices=[*MACHINES, "stage"])
+    parser.add_argument("out", type=Path, nargs="?")
     options = parser.parse_args()
+    if options.target == "stage":
+        if options.out is not None:
+            parser.error("stage takes no output path")
+        runtime.prepare(STAGED / "runtime")
+        runtime.prepare_server(STAGED / "server")
+        sys.exit(0)
+    if options.out is None:
+        parser.error("missing output path")
     options.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir="rattle/build", prefix="server-") as directory:
         compile_server(options.target, options.out.resolve(), Path(directory).resolve())

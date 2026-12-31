@@ -43,3 +43,13 @@ timeouts, and complete stdout and stderr in base64. Extract them into separate
 directories and run `python3 compare.py x86/results.json arm/results.json`.
 Raw byte differences are reported even for the Rust harness, which prints
 elapsed time. A timeout is a failure even if both targets time out.
+
+The [first execution](https://github.com/parasxos/rattle-arm64/actions/runs/52943174888)
+identified two issues with the harness. Three tests use `wide()` to raise
+the file limit and restart themselves with Rust's `--exact`. Rattle's
+harness takes a numeric ID. Each case already has its own process, so the
+runner now raises the limit and sets the helper's `STACK_SERVER_WIDE=1`
+to enter the test body directly. Both targets build from a shared staging
+directory so the panic messages include the same source paths. We keep
+the raw output. For each unsuccessful Rattle case, `controls.json` records
+the corresponding rustc run on the original source.

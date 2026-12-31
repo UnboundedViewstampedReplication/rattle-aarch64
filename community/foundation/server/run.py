@@ -45,7 +45,7 @@ def check_binary(path, target):
 
 def capture(command, seconds=60):
     with tempfile.TemporaryDirectory() as work:
-        with subprocess.Popen(command, cwd=work, env={"PATH": "/usr/bin:/bin", "TMPDIR": work},
+        with subprocess.Popen(command, cwd=work, env={"PATH": "/usr/bin:/bin", "TMPDIR": work, "STACK_SERVER_WIDE": "1"},
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as proc:
             try:
@@ -60,8 +60,8 @@ def capture(command, seconds=60):
                 return None, stdout, stderr
 
 
-def record(out, case):
-    rust = case["kind"] == "unwind"
+def record(out, case, *, reference=False):
+    rust = reference or case["kind"] == "unwind"
     if rust:
         command = [out / "server-rust", "--exact", case["name"].removeprefix("server::"),
                    "--format", "terse", "--test-threads=1"]
@@ -88,13 +88,27 @@ def main():
     for name in ("server-tests", "server-rust"):
         check_binary(out / name, args.target)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # wide() would relaunch the Rattle harness with rustc's --exact.
+    # We already run just one test per fresh process. Match its file limit.
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    soft = 20000 if hard == resource.RLIM_INFINITY else min(20000, hard)
+    if soft < 10000:
+        raise RuntimeError(f"file limit too low for the wide server tests: {soft}")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    print("file limit", soft)
     results = []
     for case in cases:
         row = record(out, case)
         results.append(row)
         print(args.target, row["engine"], row["name"], row["status"], flush=True)
     (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
-    missing = [row["name"] for row in results if row["missing"]]
+    # Check every unsuccessful Rattle case in the original Rust sources.
+    # Keep these controls separate. They never change the Rattle verdicts.
+    controls = [record(out, case, reference=True) for case, row in zip(cases, results)
+                if row["engine"] == "rattle" and not row["ok"]]
+    (out / "controls.json").write_text(json.dumps(controls, indent=2) + "\n")
+    print("Rust controls passed", sum(row["ok"] for row in controls), "of", len(controls))
+    missing = [row["name"] for row in results + controls if row["missing"]]
     if missing:
         raise SystemExit(f"tests not selected: {missing}")
 
