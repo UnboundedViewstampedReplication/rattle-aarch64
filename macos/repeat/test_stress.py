@@ -215,7 +215,8 @@ class Guest(unittest.TestCase):
         for name, (line, _, message) in FAULTS.items():
             with self.subTest(name):
                 self.assertEqual(SOURCE.count(line), 1)
-                self.assertRegex(jobs[name].result().get("first_failure", {}).get("why", "nothing"), message)
+                # Any failure counts, not the first alone: a hang of macOS can come before the planted fault.
+                self.assertRegex("\n".join(each["why"] for each in jobs[name].result().get("failures", [])), message)
 
 
 class Reference(unittest.TestCase):
