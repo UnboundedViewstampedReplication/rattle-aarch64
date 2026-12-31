@@ -1,5 +1,34 @@
 # Do the same server tests behave alike on Linux?
 
+[31 December 2026](https://github.com/parasxos/rattle-arm64/actions/runs/52943763855).
+All 157 process statuses matched on native ARM64 and x86 Linux.
+Rattle exported 156 cases. The last case ran only under Rust.
+The strict comparison failed on seven tests on both machines.
+
+| On each machine | Count | Result |
+| --- | ---: | --- |
+| Rattle passes | 143 | The harness returned 50. |
+| Panic recovery | 12 | Both processes died with SIGILL. The pinned script lists six of these. |
+| 2,000 connections | 1 | All opened. Linux reported zero of six expected thread names. Both processes died with SIGILL. |
+| Unwind only | 1 | The Rust memory test passed. Rattle did not export it. |
+
+We ran the 13 aborting cases again with rustc on the original sources.
+All 13 passed on both machines. The Foundation's
+[current list](https://github.com/rattle-foundation/rattle/blob/0e63c1c803b0008cf46310d50fdc7e5351096030/stack/rattle.sh#L67-L86)
+already describes all 13. Only the time printed by the
+[2,000 connection test](https://github.com/rattle-foundation/rattle/blob/3e22653e6810e6b75ae012f654f33dd083a10882/stack/server/src/tests/asynch.rs#L940-L968)
+differed in the primary records. There were no timeouts or missing test IDs.
+
+[ARM64](results/aarch64-linux.json) · [x86](results/x86_64-linux.json) ·
+[Rust controls on ARM64](results/aarch64-linux-controls.json) ·
+[Rust controls on x86](results/x86_64-linux-controls.json)
+
+Run `python3 compare.py results/x86_64-linux.json results/aarch64-linux.json`
+from this directory. It exits with failure for the six additional panic cases
+and the thread count assertion. The original expectations stay in place.
+
+## What ran
+
 [Run the comparison](https://github.com/parasxos/rattle-arm64/actions/workflows/foundation-server.yml)
 on the two native GitHub Linux runners. It uses the [Foundation source](https://github.com/rattle-foundation/rattle/tree/3e22653e6810e6b75ae012f654f33dd083a10882)
 and that project's compiler. The question comes from [issue 31](https://github.com/rattle-foundation/rattle/issues/31#issuecomment-8227049294).
