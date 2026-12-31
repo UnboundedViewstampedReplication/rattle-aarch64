@@ -14,24 +14,27 @@ Look for `Hello from ARM64`. Run `brew list --versions rattle-arm64` to see whic
 | Version | What the command above checks |
 | --- | --- |
 | [0.3.2](https://github.com/parasxos/rattle-arm64/blob/v0.3.2/macos/package/dev/README.md) | It builds and runs the example. Add `--prove` to check the program's intermediate representation (MIR). |
-| 0.4.0 and 0.4.1 | It checks the MIR by default. Use `--unproved` to skip this check. |
+| 0.4.0 to 0.4.2 | It checks the MIR by default. Use `--unproved` to skip this check. |
 
-The MIR verdict covers neither the Mac executable nor the runtime.
+The MIR verdict covers neither the Mac executable nor the runtime. Since 0.4.2 each Mac file that
+`rattle-native` writes from a program is also [checked against the linked image](../../native/README.md#what-is-proved-of-the-written-file).
+That is a separate statement, with its own limits.
 [Run a crate's tests on Apple Silicon](../../../community/maraca/README.md)
-with the source preview of `rattle-mac test`. It supports a single file, a
+with `rattle-mac test`, new in 0.4.2. It supports a single file, a
 `.crates` project or a standalone Maraca binary starter. Tests exercise the
-program without proof checking. The original 0.4.1 kit predates this command.
+program without proof checking.
 
-The rest of this guide describes 0.4.1.
+The rest of this guide describes 0.4.2.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.
 The aliases in this tap are `rattle` and `rattle-macos`. Prefer the full
 name when several taps provide Rattle. Run `brew test parasxos/tap/rattle-arm64`
 to try the examples or `brew uninstall parasxos/tap/rattle-arm64` to remove it.
 
-[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.4.1 on macOS 27.3.
-The deployment target is 26.0. GitHub's runner with macOS 26.7.3 passed the same install and upgrade for [0.4.0](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826)
-and [0.4.1](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669).
+[Install and upgrade results](INSTALL-TEST.md) cover upgrades through 0.4.2 on macOS 27.3.
+The deployment target is 26.0. GitHub's runner with macOS 26.7.3 passed the same install and upgrade for [0.4.0](https://github.com/parasxos/rattle-arm64/actions/runs/52718498826),
+[0.4.1](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669)
+and [0.4.2](https://github.com/parasxos/rattle-arm64/actions/runs/53023321959).
 
 The [0.2.0 base archive](https://github.com/parasxos/rattle-arm64/tree/413d91d2cd668ee17446b78d2d7be0aca1e7ccfa)
 contains a bootstrap compiler, its 21 library files and a
@@ -60,8 +63,8 @@ The one command that shows which compiler each form starts and when it stops, wi
 
 ## Hosted compiler
 
-[Formula 0.4.1](https://github.com/parasxos/homebrew-tap/blob/4e67040971a326c1611e0be476a2607f33e5ef61/Formula/rattle-arm64.rb)
-adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/8c164f5f131ac1e30a01f71ec8bc34d6f4a13fd6)
+[Formula 0.4.2](https://github.com/parasxos/homebrew-tap/blob/0e910d7d09197437dfda7b296394e79f55ab779c/Formula/rattle-arm64.rb)
+adds the [hosted resources](https://github.com/parasxos/rattle-arm64/tree/e6af3f25c846ddf4e9f119f27f555d14c67e5c03)
 in the same installation. It includes the full `rattle` CLI, matching
 library sources, 42 logic libraries and the proof driver. To try Quick
 with the installed project, use a fresh output name.
@@ -80,7 +83,7 @@ project="$(brew --prefix rattle-arm64)/libexec/examples/hello.crates"
 rattle-mac "$project" --prove -o "$(mktemp -d)/checked" --run
 ```
 
-It reports `Program MIR checked` and prints `Hello from ARM64`. Formula 0.4.1
+It reports `Program MIR checked` and prints `Hello from ARM64`. Formula 0.4.2
 installs the libraries' proof records, so only the program is checked. Without
 matching records, checking the libraries can take many minutes and several GB of
 memory. Since 0.3.2 the driver reads [project specifications and proof terms](host/README.md#project-specifications-and-proof-terms)

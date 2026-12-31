@@ -113,10 +113,18 @@ builds with an empty PATH too, since the formula gives it its own Python. The ki
 
 ## Upgrade to 0.4.1
 
-The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.4.0, upgrades it to 0.4.1 through
+The [workflow of 0.4.1](https://github.com/parasxos/rattle-arm64/blob/31e403e5be7f1a9bfc5718546f4c8c4d74a88e61/.github/workflows/mac-tap.yml) installs 0.4.0, upgrades it to 0.4.1 through
 the tap and makes the same checks. It [passed on GitHub's runner](https://github.com/parasxos/rattle-arm64/actions/runs/52887238669)
 with macOS 26.7.3.
 
 On macOS 27.3, `brew upgrade parasxos/tap/rattle-arm64` put 0.4.1 in place of 0.4.0 from the public tap, in
 47 seconds after the download: 8,245 files and 774.2 MB. The first checked build of hello took 29 seconds. It
 took all seven libraries from the installed records, reported `Program MIR checked` and printed `Hello from ARM64`.
+
+## Upgrade to 0.4.2
+
+The [workflow](../../../.github/workflows/mac-tap.yml) installs 0.4.1, upgrades it to 0.4.2 through
+the tap and makes the same checks. It [passed on GitHub's runner](https://github.com/parasxos/rattle-arm64/actions/runs/53023321959).
+
+On macOS 27.3, `brew upgrade parasxos/tap/rattle-arm64` put 0.4.2 in place of 0.4.1 from the public tap, on
+31 December 2026. The checked `hello.rt` printed `Hello from ARM64`, and `rattle-mac test` ran a file with one test.
