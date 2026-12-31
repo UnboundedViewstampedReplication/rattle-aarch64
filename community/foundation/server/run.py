@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Record the native server test processes, preserving both output streams verbatim."""
+import argparse
+from base64 import b64encode
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import signal
+import subprocess
+import tempfile
+
+MACHINES = {"x86_64-linux": 62, "aarch64-linux": 183}
+PASSED, MISSING = 50, 52  # rattle/bazel/harness/protocol.rt
+
+
+def inventory(out):
+    rows = json.loads((out / "inventory.json").read_text())
+    exports = json.loads((out / "exported.json").read_text())
+    if (Counter(r["kind"] for r in rows) != {"ordinary": 150, "abort": 6, "unwind": 1}
+            or len({r["name"] for r in rows}) != 157 or len({r["id"] for r in rows}) != 157
+            or any(not r["name"].startswith("server::") or not re.fullmatch("[0-9a-f]{16}", r["id"])
+                   for r in rows)):
+        raise ValueError("invalid or incomplete server inventory")
+    expected = sorted(r["id"] for r in rows if r["kind"] != "unwind")
+    if exports != expected:
+        raise ValueError(f"server export mismatch: expected 156 unique sorted IDs, got {len(exports)}, "
+                         f"missing {set(expected) - set(exports)}, extra {set(exports) - set(expected)}")
+    return rows
+
+
+def check_binary(path, target):
+    with path.open("rb") as f:
+        header = f.read(64)
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or int.from_bytes(header[16:18], "little") not in (2, 3)
+            or int.from_bytes(header[18:20], "little") != MACHINES[target]):
+        raise ValueError(f"{path} is not a {target} executable")
+    path.chmod(0o755)  # GitHub's artifact download loses execute permissions.
+
+
+def capture(command, seconds=60):
+    with tempfile.TemporaryDirectory() as work:
+        with subprocess.Popen(command, cwd=work, env={"PATH": "/usr/bin:/bin", "TMPDIR": work},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=seconds)
+                return proc.returncode, stdout, stderr
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+                return None, stdout, stderr
+
+
+def record(out, case):
+    rust = case["kind"] == "unwind"
+    if rust:
+        command = [out / "server-rust", "--exact", case["name"].removeprefix("server::"),
+                   "--format", "terse", "--test-threads=1"]
+    else:
+        command = [out / "server-tests", case["id"]]
+    status, stdout, stderr = capture(command)
+    # A rustc filter matching nothing also returns zero. Require a real selected test.
+    missing = (not re.search(rb"(?m)^running 1 test\s*$", stdout) if rust else status == MISSING)
+    return dict(case, engine="rustc" if rust else "rattle", status=status,
+                signal=-status if status is not None and status < 0 else None,
+                timeout=status is None, missing=missing, ok=not missing and status == (0 if rust else PASSED),
+                stdout=b64encode(stdout).decode("ascii"), stderr=b64encode(stderr).decode("ascii"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=MACHINES)
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    out = args.out.resolve(strict=True)
+    if platform.system() != "Linux" or platform.machine() != args.target.split("-")[0]:
+        parser.error(f"need a native {args.target} runner")
+    cases = inventory(out)
+    for name in ("server-tests", "server-rust"):
+        check_binary(out / name, args.target)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    results = []
+    for case in cases:
+        row = record(out, case)
+        results.append(row)
+        print(args.target, row["engine"], row["name"], row["status"], flush=True)
+    (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    missing = [row["name"] for row in results if row["missing"]]
+    if missing:
+        raise SystemExit(f"tests not selected: {missing}")
+
+
+if __name__ == "__main__":
+    main()
