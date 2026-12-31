@@ -85,9 +85,50 @@ the corresponding rustc run on the original source.
 
 ## Can Linux see a thread name?
 
-Select **Check Linux thread naming alone** when dispatching the workflow.
-It builds [this small program](thread-name.rt) with the pinned compiler
+The [direct check](https://github.com/parasxos/rattle-arm64/actions/runs/52945620922)
+passed on both architectures. Select **Check Linux thread naming alone** in
+the workflow. It builds [this small program](thread-name.rt) with the pinned compiler
 and its standard library, without the server adaptations. A child thread
 sets its own 15 byte name, reads it back and checks what Linux reports
 in `/proc/thread-self/comm`. This isolates the system call from
 `std::thread::Builder`, which also has to make the call.
+
+## What happened when the threads set their own names?
+
+The [same server test](https://github.com/rattle-foundation/rattle/blob/3e22653e6810e6b75ae012f654f33dd083a10882/stack/server/src/tests/asynch.rs#L940-L1027)
+passed on [ARM64](results/aarch64-linux-named-workers.json) and
+[x86](results/x86_64-linux-named-workers.json). Linux saw six names
+instead of zero. Both servers answered 800 new requests while holding
+2,000 connections open. Each of the 2,000 answered a second request.
+The test then checked that shutdown cut off no connections.
+
+To repeat [the experiment](https://github.com/parasxos/rattle-arm64/actions/runs/52960020477),
+select **Experiment with Linux names in the 2000 connection test only**
+in the workflow. It applies [one small change](publish-names.patch) to
+the pinned standard library in the build job. Each named child passes
+up to 15 bytes of its name to Linux before starting work. The three
+server build adaptations stay the same. The runner requires six names
+in the test output because the test can skip its count if `/proc` is unavailable.
+
+Only this one case ran with the change. The original 157 results above
+stand. The Foundation 0.1.0 release still needs a separate run.
+
+## Which tests survive a source update?
+
+Run this from the directory containing this README. Use a checkout of
+the new source and a second one at `3e22653e6`.
+
+```sh
+python3 -B check_inventory.py /path/to/new --original /path/to/3e22653e6
+```
+
+The check uses the two recorded inventories. Missing names and duplicate
+names or IDs fail the check. It lists new names separately. With
+`--original`, it also compares the text from each `#[test]` through the
+function's closing brace. It assumes the server's current indentation.
+Changes to shared helpers or the code under test are outside this check.
+
+At [09e7f7b7d](https://github.com/rattle-foundation/rattle/tree/09e7f7b7d18295a697bc5628347ae2eb118cc8cc/stack/server/src)
+the source retains all 157 identities and adds 34. Nineteen of the 157
+test functions changed. The 2,000 connection test is unchanged. These
+are source counts. A run still needs to check which IDs the compiler exports.

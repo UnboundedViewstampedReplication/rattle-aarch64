@@ -17,25 +17,31 @@ def item_id(name):
     return format(fingerprint, "016x")
 
 
-def names(root):
-    # At this revision only shutdown, shortage and h2::memory are inline
-    # modules. Each starts and ends at column zero and none is nested.
+def locations(root):
+    # The server's inline test modules start and end at column zero.
+    # Refuse a new structure rather than silently computing a different ID.
     for source in sorted(root.rglob("*.rs")):
         path = source.relative_to(root).with_suffix("").parts
         parts = ("server",) if path == ("lib",) else ("server", *path)
         lines = source.read_text(encoding="utf-8").splitlines()
         nested = ()
         for index, line in enumerate(lines):
-            module = re.fullmatch(r"mod (\w+) \{", line)
+            module = re.fullmatch(r"(\s*)mod (\w+) \{", line)
             if module:
-                nested = (module[1],)
+                if module[1] or nested:
+                    raise ValueError(f"nested inline module at {source}:{index + 1}")
+                nested = (module[2],)
             elif line == "}":
                 nested = ()
             elif line.strip() == "#[test]":
-                signature = re.match(r"\s*fn ([a-zA-Z0-9_]+)\(", lines[index + 1])
+                signature = index + 1 < len(lines) and re.match(r"\s*fn ([a-zA-Z0-9_]+)\(", lines[index + 1])
                 if not signature or line.startswith(" ") != bool(nested):
                     raise ValueError(f"unrecognized test at {source}:{index + 1}")
-                yield "::".join((*parts, *nested, signature[1]))
+                yield "::".join((*parts, *nested, signature[1])), lines, index
+
+
+def names(root):
+    return (name for name, _, _ in locations(root))
 
 
 def inventory():

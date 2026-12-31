@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the server comparison with synthetic process recordings."""
+from base64 import b64decode, b64encode
 from contextlib import redirect_stdout
 import io
 import json
@@ -9,6 +10,24 @@ import tempfile
 import unittest
 
 import compare
+import run
+
+
+class Workers(unittest.TestCase):
+    def test_require_the_linux_count_and_completion(self):
+        results = Path(__file__).with_name("results")
+        for target in run.MACHINES:
+            row, = json.loads((results / f"{target}-named-workers.json").read_text())
+            self.assertEqual((row["id"], row["name"]), (run.WIDE_ID, run.WIDE_NAME))
+            with self.subTest(target=target), redirect_stdout(io.StringIO()):
+                run.check_workers(row)
+                output = b64decode(row["stdout"])
+                for replacement in (b"", b"threads named wide-*: 0\n"):
+                    changed = output.replace(b"threads named wide-*: 6\n", replacement)
+                    with self.assertRaises(SystemExit):
+                        run.check_workers(dict(row, stdout=b64encode(changed)))
+                with self.assertRaises(SystemExit):
+                    run.check_workers(dict(row, status=-signal.SIGILL))
 
 
 class Comparison(unittest.TestCase):
