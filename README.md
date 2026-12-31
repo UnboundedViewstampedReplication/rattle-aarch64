@@ -23,6 +23,8 @@ Look for `Program MIR checked` and `Hello from ARM64`. [Version 0.4.1](https://g
 
 **On ARM64 Linux**, [build and run hello](ARM64.md#build-the-compiler-and-run-hello) or [reuse a pinned compiler](community/reuse/README.md).
 
+[What did you build?](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml) A working command or the first error helps us reproduce your result.
+
 [Run it in GitHub Actions](setup-rattle/README.md) · [Test a Maraca project](community/maraca/README.md) · [Call Rattle from Python on Linux](community/fibonacci/README.md)
 
 | Platform | Start here | Try next |

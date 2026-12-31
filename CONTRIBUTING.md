@@ -6,6 +6,10 @@ code in your own repository if you prefer.
 
 ## Choose a first contribution
 
+[Share a build or a blocker](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml).
+Tell us which command worked on your project or where you got stuck.
+If you try another commit, add the second result in the same issue.
+
 [Two builds chose the second input on a tie](https://github.com/parasxos/rattle-arm64/issues/82).
 Can [your compiler](community/maximum/README.md#try-another-compiler) choose the first?
 One command runs all seven cases. You can contribute the output without
