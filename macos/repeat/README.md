@@ -66,9 +66,16 @@ failures of two runs of 12,200 before, with seed 25.
 
 With 0.4.1 (commit 579d2d49d) on the same Mac and seed 25, 12,198 of 12,200 runs passed. One run of
 `guest.rs` built by the baseline generator and one built by O3 didn't end after 300 seconds. Each then
-passed 20 of 20 times alone. Neither was sampled, so we don't know what they waited for. `guest.rs`
-built with 0.4.0 has the same machine code and data in every section. Only the source path, UUID,
-build ID and signature differ.
+passed 20 of 20 times alone. `results` doesn't keep this run, but its report has a sample of both: in
+each, one thread slept in the system's `read`. `guest.rs` built with 0.4.0 has the same machine code
+and data in every section. Only the source path, UUID, build ID and signature differ.
+
+On 31 December we ran only these two programs with the released 0.4.1, four at once, until a run
+passed 60 seconds. 6 of 1,205 runs hung. We looked at one of each generator before it was stopped. Its
+output ended before the Unix sockets, one thread slept in `read`, both ends of the pair were still
+open and connected, and no byte was waiting. That matches the macOS fault below. The same two-way
+exchange in C, [two-way.c](two-way.c), stopped in each of 9 tries, after 145 to 7,229 rounds, with
+every byte read and another `recv` seeing the end at once.
 
 ## What it found
 
@@ -89,9 +96,9 @@ every byte arrived and another `recv` sees the end at once.
 cc macos/repeat/lost-end.c -o lost-end && ./lost-end 45
 ```
 
-In C it came about once in 2,800 to 24,000 rounds. It needs only one reader and one
+In C it came after 2,800 to 830,000 rounds. It needs only one reader and one
 `shutdown`. It wasn't seen when the reader called `poll` before each `read`
-(227,141 rounds), or with `close` in place of `shutdown` (471,996 rounds). In the
+(227,141 rounds, and 599,238 of the two-way form), or with `close` in place of `shutdown` (471,996 rounds). In the
 hung runs of `guest.rs` neither writer reported an error, and one thread slept in the
 system's `read`. In the two that we looked at while they hung, no byte was waiting.
 That fits this fault and nothing else that we know of, but we didn't watch the
