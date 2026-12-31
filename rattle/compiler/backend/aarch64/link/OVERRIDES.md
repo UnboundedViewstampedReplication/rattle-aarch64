@@ -19,5 +19,7 @@ The files of this package that are real files beside the x86-64 crate's, with th
 - `specs/Loading.antt`, further: `IsStaticPie` also says that there are segments, each readable and not empty, the first at address 0; `FitsIn` also bounds the largest `p_align`.
 - `specs/Internal/Elf.antt`, `lemmas/Program.antt`: `CanWrite.is_modest` (the alignment is within the image's size), proved in `can_write` from the items' room; `fits_in_reach` turns `link`'s size into `FitsIn (2 ^ 32)`.
 - `lemmas/Program.antt`, further: `reaches_of`, the converse of `can_link`'s reach. `proofs/Answers/Reaching.antt` (new) answers with it the one goal of `write` that the tactic leaves on AArch64, and `proofs/Answers.antt` lists it.
+- `src/relink.rt`: a whole link is `link_far`'s, so that a program past 4 GiB relinks as it links. No theorem covers a relink on x86-64 either.
+- `large/` (only here): a program with statics past 4 GiB through `rattle build`, and `//tests/config:large_code` in the sizes that AArch64 needs.
 - `tests/`: the twin of `link/tests`. `programs.rt`, `errors.rt`, `stubs.rt` and `relink.rt` give the tests AArch64's fields, where a branch names a function: a `b` or `bl` as a `Branch26`, an address as an `adrp` and an `add`. `file.rt` has the addresses of the 64 KiB segments. The other files are links.
 - `tests/page_sizes.sh`, `tests/stacks.rt`, `tests/remap.rt` (only here): run programs on kernels with 4, 16 and 64 KiB pages in QEMU.

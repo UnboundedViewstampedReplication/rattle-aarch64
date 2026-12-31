@@ -15,7 +15,7 @@ The crate is `machine_constants`, and not `machine`, because [`x86/machine`](../
 | `PAGE_BYTES`, where sections and segments start | 4096 | 4096 (a kernel with larger pages needs another value) |
 | `PADDING`, what fills the rest of a section and of a slot of code | `0xcc`, which is `int3` | `0x00`, so four of it are `udf #0` |
 | `DIRECT_REACH` | `MAX_OFFSET`, 2 GiB less 1 | 128 MiB |
-| `ADDRESS_REACH` | `u64::MAX`, no limit | 2 GiB |
+| `ADDRESS_REACH` | `u64::MAX`, no limit | 4 GiB less 1 |
 | `trap()`, an instruction that ends with `SIGILL` | `ud2` (`0f 0b`) | `udf #0` (four zero bytes) |
 | `jump(from, to)`, how a relinked function leaves a jump behind | `e9` and a 32-bit distance, 5 bytes | `b`, 4 bytes, `0x14000000` and the distance in words |
 
@@ -35,11 +35,11 @@ A `bl` reaches 128 MiB. The compiler is about a million lines, and a stage-1 `bo
 
 - `Code::with_stubs` in `object/src/stubs.rt` gives each `Branch26` a veneer after the function: `adrp x16, target`, `add x16, x16, target`, `br x16`. The `b` or `bl` keeps its opcode and gets the distance to its veneer, and the veneer has a `Page21` and a `Low12` relocation to the target. `x16` is a scratch register, as `PORT.md` says. The veneer works for a jump as well as a call, since it leaves `x30` alone.
 - Code stays as it is if it has no `Branch26`, if its veneers would be out of the branch's own reach (`DIRECT_REACH`), or if a branch isn't at a word. The link then fails with `TooFar` and the item's name, since `reach::check_batch` counts a `Branch26` that is left as one that doesn't reach.
-- An executable of more than 2 GiB fails with `TooLarge`: an `adrp` reaches 4 GiB, but the proofs take half of that.
+- An executable of more than 4 GiB, what an `adrp` reaches, fails with `TooLarge` in `link`, the function with the theorem. `link_far`, which has none, adds far stubs (`object/src/far_stubs.rt`), up to 5459 GiB. A build with `--unproved` uses it then.
 - Below 128 MiB of code nothing changes: no veneers, and no extra jump.
-- Above it, each batch of definitions that has a `Branch26` gets veneers for all its code, so each call costs one more jump. Relinking after an edit takes a whole link, as it does for x86-64 past 2 GiB.
+- Above it, each batch of definitions that has a `Branch26` gets veneers for all its code, so each call costs one more jump. Relinking after an edit takes a whole link, as it does for x86-64 past 2 GiB, and past 4 GiB that is `link_far`'s.
 
-The veneer code is not proved, and the link test `on_aarch64_a_call_goes_through_a_veneer` runs only on AArch64.
+The linker's theorem covers images with veneers (`aarch64/PORT.md`, What the linker's proof owes), and the link test `on_aarch64_a_call_goes_through_a_veneer` runs only on AArch64.
 
 ## Build levels on AArch64
 

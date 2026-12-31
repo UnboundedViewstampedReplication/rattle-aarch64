@@ -81,7 +81,7 @@ Every register keeps the role that its x86-64 counterpart has in `codegen/baseli
 - A frame starts with `stp x29, x30, [sp, #-16]!` and `mov x29, sp`, so the old frame is at `[x29]`, the return address at `[x29 + 8]`, and the seventh word on at `[x29 + 16]`, as on x86-64 after `push rbp`. It ends with `mov sp, x29`, `ldp x29, x30, [sp], #16` and `ret`.
 - A call to a symbol is `bl`, which the linker fills in (`Field::Branch26`). An address of a symbol is `adrp` and `add` (`Field::Page21`, `Field::Low12`), from `Assembler::refer(RelativeOp::LoadAddress(r), symbol)`.
 - Code that isn't compiled, and a stack that overflows, stop with `brk #0` (SIGTRAP, exit 133). A panic is `udf #0` (SIGILL, exit 132).
-- **Programs over 4 GiB:** an `adrp` reaches 4 GiB, so `link::link` refuses a larger executable (`TooLarge`). The linker's proof covers what `link` writes: images up to 4 GiB, with veneers where there is more than 128 MiB of code. Builds that claim no theorem go through `link::link_far`. When `link` says `TooLarge`, it sends each `b`, `bl` and `adrp` through a stub of 32 bytes that holds a 64-bit offset and stands after the function's own code. The link tests check where each stub leads in a file with statics past 4 GiB, and that `link_far` writes the same bytes as `link` when everything is in reach. The manual tests `//tests/config:large_code` (about 7.2 GB of code) and `:large_data` (6.6 GB of statics) haven't run.
+- **Programs over 4 GiB:** an `adrp` reaches 4 GiB, so `link::link` refuses a larger executable (`TooLarge`). The linker's proof covers what `link` writes: images up to 4 GiB, with veneers where there is more than 128 MiB of code. Every build with `--unproved` goes through `link::link_far`, at each level and after an edit too. At O3 the builder links with `link` first, and a program past 4 GiB is compiled again as one object for `link_far` (`write_far` in `cli/rattle/src/build/whole.rt`). A build with a proof stops there: `TooLarge` says so. Past 4 GiB `link_far` sends each `b`, `bl` and `adrp` through a stub of 32 bytes that holds a 64-bit offset and stands after the function's own code. The link tests check where each stub leads in a file with statics past 4 GiB, and that `link_far` writes the same bytes as `link` when everything is in reach. What was built and run past 2 GiB is in [Large programs](#large-programs).
 - A function's code may be at most 128 MiB. The linker refuses a larger one by name. x86-64's limit is 2 GiB.
 - Code of 128 MiB or more has veneers (`DIRECT_REACH` is one byte under 128 MiB): a `bl` reaches 4 bytes less ahead than back.
 - Atomics are single LSE instructions (`ldaddal`, `swpal`, `casal`, `ldar`); ARMv8.1 is required. A MIR fence is `dmb ish` and then a locked add of 0 to a byte of the frame's own (`ldaddalb`): the barrier orders the thread's other accesses, and the add is the atomic update by which the proof's model performs a fence. It costs one atomic more than `dmb ish`.
@@ -113,6 +113,24 @@ What the compiler knows of the arm64 runtime object is x86-64's `IsRuntime`, fie
 ## The linker's memory
 
 Linking a large executable takes memory in proportion to its objects. Where code is over 128 MiB the linker holds a second copy of every object, with veneers. x86-64 makes the same second copy from 2 GiB on (read from the source, not measured).
+
+## Large programs
+
+Built with `--unproved` and run on native arm64 Linux, 31 December 2026, by one compiler of these sources. Each exits with 42, except where the table says otherwise. The first four targets are upstream's, unchanged. The two rows of `large_code` at O3 were run with `rattle build -O3 --whole-program` on all cores, and the others as Bazel targets. The memory is all that the machine had in use at the peak, with swap.
+
+| Target | Level | Code or statics | File | Peak memory |
+|---|---|---:|---:|---:|
+| `//tests/config:large_data` | baseline, Quick and O3 | 4.40 GB of statics | 4.4 GB, sparse | under 0.2 GB |
+| `//tests/config:large_code.baseline` | baseline | 6.5 GB of code | 6.5 GB | 28 GB |
+| `//tests/config:large_code_optimized` | O3 | 1.77 GB of code | 1.8 GB | 34 GB |
+| `//tests/config:large_code` | Quick | not built | | |
+| `link/large:code_optimized` | O3 | 2.21 GB of code | 2.2 GB | 42 GB |
+| `link/large:code` | Quick | 5.1 GB of code | 5.1 GB | 19 GB |
+| `link/large:far_test` | every level, and after an edit | 4.4 GB of statics | sparse | small |
+
+- **`large_code_optimized` exits with 1, as its program does with less than 2 GiB of code.** O3 writes about 22 KB for one of its 80,000 functions, less than on x86-64. `link/large:code_optimized` is the same program with 100,000.
+- **`large_code` at Quick needs more memory than the 47 GB that were there.** Quick orders every load and store (`LOWERING.md`), so one function takes 250 KB, all of them about 20 GB, and the build about 67 GB (both reckoned from 1,000 and 4,000 functions). `link/large:code` is the same program with 20,000.
+- **Limits that x86-64 doesn't have:** no theorem covers an executable of over 4 GiB, where x86-64's covers one of up to 5459 GiB. A function takes less than 128 MiB with its stubs.
 
 ## Page sizes
 
@@ -190,7 +208,7 @@ The specializer compiles a version directly only if `plain`'s `covers` holds of 
 - **One thread** needs no assumption: a thread sees its own accesses in program order. "One thread" means that the program spawns none and shares no memory with anything that runs beside it: no shared mapping with another process, and none that the kernel writes behind the program, as with `io_uring`.
 - **Several threads** are covered only for a processor that reorders no more than the model does, which is not true of AArch64 in general. **That includes threads that share only through locks.** They are expected to run right, since a verified program has no data race and locks are built on `casal`, `swpal` and `stlr`, but that is an argument about the machine code, the runtime's included, and no proof here makes it. The theorem doesn't check that an ordered access is an ordered instruction: the model treats `ldar` and `stlr` as `ldr` and `str`, and only tests check the choice. It also takes Linux to order memory where a thread starts, wakes another or ends.
 
-The generator emits `ldr` and `str` for plain accesses. Atomics and fences are emitted for the real, weaker order (`ldar`, `stlr`, the acquire and release forms of LSE, `dmb ish`), and the start code has a `dmb ish` before `main`, but no proof here speaks of that order.
+The baseline and O3 generators emit `ldr` and `str` for plain accesses, and Quick orders each one (`LOWERING.md`, Quick scalar ordering). Atomics and fences are emitted for the real, weaker order (`ldar`, `stlr`, the acquire and release forms of LSE, `dmb ish`), and the start code has a `dmb ish` before `main`, but no proof here speaks of that order.
 
 **The litmus tests** (`model/tests/litmus`) run the lowerings of atomics and fences on the processor. All passed (the command is in [`model/tests`](model/tests/README.md)), with the three tests of atomicity, on an Apple processor in a Linux virtual machine. That is weak evidence for message passing, load buffering and independent reads: their controls, which have a barrier missing, never showed the reordering either, so the test could not have seen it. Only store buffering's controls did. They say nothing of plain accesses in a compiled program.
 
