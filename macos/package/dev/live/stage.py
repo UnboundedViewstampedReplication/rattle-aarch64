@@ -14,6 +14,7 @@ FILES = (
         "demo/app.crates", "demo/main.rt", "demo/widgets/lib.rt", "demo/page/lib.rt")),
     "macos/trace/rat_trace.py", "macos/trace/sources.py", "macos/trace/score.c",
     "macos/trace/observe.h", "macos/validate.py", "macos/macho.py", "macos/cross.py",
+    "macos/dialect/differential.py",
     "macos/library/build.py", "macos/library/staticlib.py",
     "macos/manifest/manifest_build.py", "macos/manifest/crates.py", "macos/manifest/foreign.py",
     "macos/hosted/native.py", "macos/hosted/hosted.c", "macos/hosted/layout.py", "macos/hosted/mixed.py",

@@ -32,8 +32,10 @@ fn main() {
 )
 
 
-def check(prefix):
+def check(prefix, installed=False):
     tool = Path(__file__).resolve().parent / "differential.py"
+    cmd = ([prefix / "bin/rattle-mac", "compare-rust", "--unproved"] if installed
+           else [sys.executable, "-B", tool, prefix])
     failed = []
     for label, program, status, said, printed in CASES:
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,9 +43,18 @@ def check(prefix):
             (work / "main.rs").write_text(program)
             (work / "shared.rs").write_text(SHARED)
             result = subprocess.run(
-                [sys.executable, "-B", tool, prefix, work / "main.rs", "--", "ab", "cde"],
+                [*cmd, work / "main.rs", "--", "ab", "cde"],
                 input=b"input", capture_output=True)
             report = result.stderr.decode("utf-8", "replace")
+            if installed:
+                required = ["Rattle ARM64 ", "baseline, unproved", "rustc ", "edition 2024"]
+                if status == 1:
+                    required.append("stdout differs at byte ")
+                if status == 3:
+                    required.extend(["unsupported construct", "union"])
+                for text in required:
+                    if text not in report:
+                        raise AssertionError((label, text, report))
             left = sorted(path.name for path in work.iterdir())
         if (result.returncode, result.stdout) != (status, printed) or said not in report \
                 or left != ["main.rs", "shared.rs"]:
@@ -58,4 +69,6 @@ def check(prefix):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path, help="an installed native kit")
-    sys.exit(check(parser.parse_args().prefix.resolve(strict=True)))
+    parser.add_argument("--installed", action="store_true", help="use the kit launcher")
+    opts = parser.parse_args()
+    sys.exit(check(opts.prefix.resolve(strict=True), opts.installed))

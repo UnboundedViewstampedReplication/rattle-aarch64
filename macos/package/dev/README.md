@@ -25,6 +25,9 @@ with `rattle-mac test`, new in 0.4.2. It supports a single file, a
 program without proof checking. Newer development kits also support
 [local workspaces and dependency tests](WORKSPACE.md).
 
+[Compare a Rust program with rustc](../../dialect/README.md) using
+`rattle-mac compare-rust --unproved main.rs` in a development kit.
+
 ### Identify a development kit
 
 Kits built from this checkout add `--version` to `rattle`, `rattle-mac`,
