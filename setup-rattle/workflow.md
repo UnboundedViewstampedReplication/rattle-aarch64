@@ -54,3 +54,29 @@ checkout. Never use a persistent Mac for untrusted code.
 Run `python3 -B setup-rattle/test_report.py` from this repository to check
 the reporter offline. The replay tests cover diagnostics and JUnit output.
 A GitHub runner is needed to exercise scheduling and artifact upload.
+
+## Check a release candidate
+
+In a caller pinned to a workflow revision that has the `release_check`
+input, set `release_check: true` next to `project`. This job publishes
+no release. Budget up to five hours. The setup step checks the kit's
+bundled example as usual. The project step uses `RATTLE_PROOF_CACHE=off`
+with `--prove`, including for library dependencies. A reported proof cache
+hit fails the check. The separate runtime tests still run without proofs.
+
+The job also requires the existing empty-prelude control to reject a
+function promising zero and returning eight. A missing compiler, unrelated
+error or output executable fails that control.
+
+Open the `rattle-mac-release-check` artifact for JUnit and
+`rattle-receipt.json`. The receipt names the checkout revision and records
+SHA256 digests of the entry file, compiler and JUnit report. A successful
+checked build adds the executable digest. The entry digest covers just the
+named file. Use the checkout revision to recover the rest of the sources.
+The receipt identifies proof limits and JUnit explains failures and ignored
+tests. Neither file establishes execution correctness on macOS. A timeout,
+cancelled job or invalid project may leave no report.
+
+Run `python3.13 -B setup-rattle/test_release_check.py` for fixture tests of
+the receipt. [The cache tests](test_cache.py) also remove and alter records
+using the driver's own validation code.
