@@ -54,3 +54,5 @@ Remove the private installation by moving the new Rattle 0.4.2 folder
 to the Trash. Keep any existing Homebrew installation.
 
 [Preview your own project](import.md) or [read the comparison](comparison.md).
+
+[Try both kits in your assigned order](choice.md) and keep the result locally.
