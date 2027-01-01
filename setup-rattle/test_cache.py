@@ -84,6 +84,14 @@ class Transport(unittest.TestCase):
             self.assertEqual(trial(1, 'a'), (['helper', 'sibling', 'caller'], []))
             self.assertEqual(trial(2, 'a'), ([], ['caller', 'helper', 'sibling']))
             self.assertEqual(trial(3, 'b'), (['helper', 'caller'], ['sibling']))
+            # Each independent store contains a damaged sibling. A valid
+            # copy of the other dependencies should still be used.
+            def sibling(job):
+                return next((self.root / f'proofs{job}').glob('*/sibling.theorem'))
+            sibling(3).write_bytes(b'changed')
+            self.assertEqual(trial(4, 'b'), (['sibling'], ['caller', 'helper']))
+            sibling(4).unlink()
+            self.assertEqual(trial(5, 'b'), (['sibling'], ['caller', 'helper']))
 
 
 if __name__ == '__main__':
