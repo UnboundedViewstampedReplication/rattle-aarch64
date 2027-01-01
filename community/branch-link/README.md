@@ -15,6 +15,10 @@ PASS BL 0x94000003 target=PC+12 X30=PC+4 NZCV=16/16
 PASS BL 0x94000004 target=PC+16 X30=PC+4 NZCV=16/16
 ```
 
+William Arnold (Aphoh) [reported the same two lines on NVIDIA Grace (Neoverse V2)](https://github.com/openrattleorg/rattle/issues/7#issuecomment-8260455212).
+His report covers both BL instructions. It gives no OS or compiler details
+and does not say whether the run was native or in a VM.
+
 PC here means the address of the call. Before each call we set the four flags to
 each of their 16 possible combinations in turn. At the destination we read
 the instruction address, X30 and the flags before returning. A mismatch

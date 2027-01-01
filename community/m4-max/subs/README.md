@@ -16,6 +16,11 @@ at `8fd514dabe4fe4755df4115114be32d0b5e32df6` checked all 26 linked
 words and executed this single case. The two original recordings still
 have 34 rows each. No M4 Max measurement is included for this extra case.
 
+[Peter Marreck](https://github.com/parasxos/rattle-arm64/issues/83#issuecomment-8259802670)
+independently predicted this M2 Max row offline using his unchanged Python
+model. He hashed the prediction before fetching `after.txt`. All 13 state
+fields matched byte for byte.
+
 From the repository root, check both rows offline with Python 3.
 
 ```sh
