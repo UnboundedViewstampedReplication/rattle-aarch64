@@ -20,6 +20,10 @@ For C, C++ and Swift, [generate a header and a Clang module map](bindings/README
 from the compiler's scalar signatures and check the exported names against
 the archive. The generator runs from this checkout.
 
+For Rust, [use the Cargo build dependency](rattle-mac-build/README.md).
+The versioned crate asks the installed driver to build and link a library
+from your project's sources. It also works from an offline package.
+
 ### Load a library from C++
 
 Add [named.cpp](tests/named.cpp) to the same example directory. In a kit with
