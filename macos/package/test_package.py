@@ -63,8 +63,10 @@ class ArchiveTests(unittest.TestCase):
             if name not in found | {"contain.h", "library.h"}:
                 found.add(name)
                 waiting += re.findall('(?m)^#include "(.*)"$', (folder / name).read_text())
-        for files in install.SUPPORT, runpy.run_path(str(pack.HERE / "dev/live/stage.py"))["FILES"]:
-            self.assertEqual({Path(f).name for f in files if f.startswith(install.RUNTIME)}, found)
+        live = runpy.run_path(str(pack.HERE / "dev/live/stage.py"))["FILES"]
+        for files, extra in ((install.SUPPORT, set()), (live, {"library.s", "library.h"})):
+            sources = {Path(f).name for f in files if f.startswith(install.RUNTIME)}
+            self.assertEqual(sources, found | extra)
         # What a published package can lack must still be known to the installer.
         self.assertFalse(install.OPTIONAL & install.REQUIRED)
         self.assertLessEqual(install.OPTIONAL, {"libexec/" + name for name in install.SUPPORT})

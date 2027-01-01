@@ -54,6 +54,10 @@ class Default(unittest.TestCase):
         self.started(["a.rt", "--prove", "--o3", "-o", "a"], "build.py --prove a.rt --prove --o3 -o a", False)
         self.started(["a.rt", "--prove", "--quick", "-o", "a"], "build.py --prove a.rt --prove --quick -o a", False)
 
+    def test_library_proof_still_runs_without_output(self):
+        self.started(["p.crates", "--prove", "--library"],
+                     "build.py --prove p.crates --prove --library", False)
+
     def test_unproved_is_said(self):
         self.started(["a.rt", "-o", "a", "--unproved"], "rattle-native a.rt -o a", True)
         self.started(["--unproved", "p.crates", "-o", "a"], "rattle-baseline p.crates -o a", True)

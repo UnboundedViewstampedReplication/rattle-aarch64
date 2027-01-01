@@ -14,10 +14,11 @@ FILES = (
         "demo/app.crates", "demo/main.rt", "demo/widgets/lib.rt", "demo/page/lib.rt")),
     "macos/trace/rat_trace.py", "macos/trace/sources.py", "macos/trace/score.c",
     "macos/trace/observe.h", "macos/validate.py", "macos/macho.py", "macos/cross.py",
+    "macos/library/build.py", "macos/library/staticlib.py",
     "macos/bootstrap/build.py", "macos/bootstrap/cache.py",
     *("rattle/compiler/backend/aarch64/macos/" + name for name in (
         "gate.s", "link.sh", "shim.c", "linux-error.h", "placed.h", "fs.h", "epoll.h", "io.h", "signals.h",
-        "net.h", "process.h")),
+        "net.h", "process.h", "library.s", "library.h")),
 )
 
 
