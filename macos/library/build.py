@@ -180,7 +180,7 @@ def declarations(sources):
     if not raw:
         raise ValueError('the crates export no `#[unsafe(no_mangle)] pub extern "C" fn`')
     rust += ["mod raw {", "    #[allow(unused_imports)]", "    use super::*;",
-             "    #[allow(improper_ctypes)]", '    extern "C" {',
+             "    #[allow(improper_ctypes)]", '    unsafe extern "C" {',
              *raw, "    }", "}", *wrappers]
     return header, "\n".join(rust) + "\n", names
 
@@ -340,7 +340,7 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
                       f"void {name}_start(void);"]
             ours += ["void rat_start(void);", f"void {name}_start(void) {{ rat_start(); }}"]
             names = [*names, f"{name}_start"]
-            bindings += (f'pub fn {name}_start() {{\n    extern "C" {{ fn {name}_start(); }}\n'
+            bindings += (f'pub fn {name}_start() {{\n    unsafe extern "C" {{ fn {name}_start(); }}\n'
                          f"    unsafe {{ {name}_start() }}\n}}\n")
             shim.append("-DRAT_EXPLICIT_START")
         if ours:
