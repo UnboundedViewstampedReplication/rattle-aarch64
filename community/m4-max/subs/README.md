@@ -21,6 +21,25 @@ independently predicted this M2 Max row offline using his unchanged Python
 model. He hashed the prediction before fetching `after.txt`. All 13 state
 fields matched byte for byte.
 
+## Compare a prediction
+
+Give your model [before.txt](before.txt). Save its output as one line in
+the same format, including the instruction name and word. To record a
+prediction before looking up the result, save its digest first.
+
+```sh
+shasum -a 256 predicted.txt
+python3 -IB community/m4-max/subs/check.py --prediction predicted.txt
+```
+
+The check prints the file digest and compares the instruction and 13 numeric
+fields. A mismatch names the first differing field. A matching digest alone
+cannot establish when the prediction was made.
+[Share a result](https://github.com/parasxos/rattle-arm64/issues/new?template=result.yml)
+with the model version and command you used.
+
+## Replay the recordings
+
 From the repository root, check both rows offline with Python 3.
 
 ```sh

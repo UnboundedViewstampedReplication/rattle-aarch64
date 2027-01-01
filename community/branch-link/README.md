@@ -17,8 +17,9 @@ PASS BL 0x94000004 target=PC+16 X30=PC+4 NZCV=16/16
 
 William Arnold (Aphoh) [reported the same two lines on NVIDIA Grace (Neoverse V2)](https://github.com/openrattleorg/rattle/issues/7#issuecomment-8260455212).
 The report leaves the operating system, compiler and virtualization unspecified.
-Our [ARM64 Linux job](../../.github/workflows/github-hardware.yml) compares
-the probe output with [those two lines](grace.stdout). To compare your run
+The [Neoverse N2 run](https://github.com/parasxos/rattle-arm64/actions/runs/53124310807/job/164506411095)
+matched [both lines](grace.stdout) on Linux. Our [ARM64 job](../../.github/workflows/github-hardware.yml)
+repeats that comparison whenever the probe changes. To compare your run
 locally, save both files in the same directory and run
 
 ```sh
