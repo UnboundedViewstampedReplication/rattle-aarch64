@@ -29,6 +29,32 @@ It expects the specific counterexample from 0.4.1. A different diagnostic
 will stop the script for inspection. The proof covers the program’s
 intermediate representation. We tested the Mac executable separately.
 
+## Three characters, eight bytes
+
+[Bahram Joharshamshiri](https://github.com/drpaneas/rattlebyexample/issues/13#issuecomment-8257570734)
+pointed out that the Reading files example needs a file in its working
+directory. What does it count when the text contains more than ASCII?
+
+On an M2 Max with Homebrew 0.4.2, the unchanged lesson printed `6 bytes`
+for `hello` followed by a newline and `8 bytes` for `éπ🌍` without a newline.
+Those three characters take 2, 2 and 4 bytes in UTF-8. An empty file gave
+`0 bytes`. A missing file and invalid UTF-8 returned 1. Omitting the path
+returned 2 and printed the usage message.
+
+From this repository’s root with `rattle-mac` on your path, run
+
+```sh
+work=$(mktemp -d)
+git init -q "$work/guide"
+git -C "$work/guide" fetch --depth=1 https://github.com/drpaneas/rattlebyexample.git \
+  9134a74ce0c38f2eff424023d7138f126b6b898f
+python3 -B community/by-example/reading_files.py "$work/guide"
+```
+
+The [check](reading_files.py) verifies the lesson source against its digest,
+builds it once with `--unproved`, then checks both output streams and the exit
+code for each input. It runs the executable in a temporary directory.
+
 ## The full guide on 0.4.0
 
 All 46 programs in Panagiotis Georgiadis’s [Rattle by Example](https://rattlebyexample.com/)
