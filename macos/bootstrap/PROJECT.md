@@ -32,3 +32,24 @@ mode proves the Mac process.
 Run `python3 -IB macos/bootstrap/check_project.py KIT` with the kit directory
 that contains `bin/rattle-mac`. It tries each row above and checks that
 unsupported combinations leave no output.
+
+## What is reused after an edit?
+
+Run `python3 -IB macos/bootstrap/check_invalidation.py KIT` with the kit
+directory that contains `bin/rattle-mac`. It creates a private project.
+Its app prints text from `include_str!` and a value from a dependency.
+A second dependency passes that value through.
+
+| Edit | Expected result | New baseline records |
+| --- | --- | ---: |
+| Initial build | first 4 | 3 |
+| Point the crate directory at another local implementation | first 7 | 2 |
+| Change the included text | other 7 | 1 |
+| Change the dependency body | other 8 | 2 |
+
+The example compares each edit with a fresh unproved build. It also checks
+the two libraries using `--prove --library`. A separate edit breaks the
+helper's proof import. Both fresh and warm project stores must refuse that
+proof. The warm store rejects the stale helper record and reuses the
+sibling. Both checks can use the kit's packed library records. The library
+checks give no verdict about the executable.
