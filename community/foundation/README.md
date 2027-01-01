@@ -29,3 +29,7 @@ Keep the toolchain versions and build commands with the report.
 
 To test the comparison with synthetic data use
 `python3 -B community/foundation/test_compare_stdout.py`.
+
+## More Foundation comparisons
+
+[Time shuffled frees on ARM64 Linux](heap/README.md) · [Compare the server on ARM64 and x86](server/README.md)
