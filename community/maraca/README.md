@@ -117,18 +117,33 @@ Maraca retains responsibility for toolchain selection, dependency resolution,
 lockfiles and proofs. [Discussion 19](https://github.com/apenugon/maraca/discussions/19)
 tracks the separate integration with `maraca shake`.
 
-## Proposed hook for `maraca shake`
+## Add a Mac check after Maraca’s certificate
 
-[Maraca at 708f0fb](https://github.com/apenugon/maraca/blob/708f0fb1f6f872e88032d44731f0019d542387f1/src/native.rs#L2502-L2519)
-has no external runner setting. Keep Maraca's compiler selection, build and
-proof checks. After they pass, offer an explicit opt-in at the call to
-`run_native_tests`. Keep the native runner as the default.
+From a Rattle ARM64 checkout, use the [adapter](shake.sh) on a trusted
+standalone binary starter.
 
-For an additional Mac run, record the compiler version separately and restrict
-the option to a supported standalone starter.
-Run `rattle-mac test --list` from the project root. If it succeeds, run
-`rattle-mac test` there. Pass arguments directly without a shell.
-Preserve the output and distinguish test failures (1) from runner errors (2).
+```sh
+bash community/maraca/shake.sh --also-rattle-mac /path/to/hello_rattle
+```
+
+Without the flag the adapter only runs `maraca shake`. It keeps your
+selected compiler and passes through Maraca’s output and exit status.
+If Maraca succeeds and you opted in, it runs `rattle-mac test --list` and
+then `rattle-mac test` in the same directory. These tests are separate
+from the certificate. A failed Mac test exits 1. Discovery and build
+errors exit 2. This flag belongs to the adapter. No Maraca patch is needed.
+
+To repeat the [recorded comparison](same-starter.txt), use the Maraca
+0.1.36 build and native toolchain above with Rattle ARM64 0.4.2.
+
+```sh
+python3 -IB community/maraca/check-shake.py
+```
+
+The [check](check-shake.py) verifies the seven starter hashes and the
+compiler hash on each certificate. It changes the overflow expectation
+only in a temporary copy. Maraca rejects that copy, so the adapter stops
+and the check runs the Mac test independently to confirm the same failure.
 
 ## Check the app separately
 
