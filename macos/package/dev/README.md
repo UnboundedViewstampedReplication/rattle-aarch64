@@ -22,7 +22,8 @@ That is a separate statement, with its own limits.
 [Run a crate's tests on Apple Silicon](../../../community/maraca/README.md)
 with `rattle-mac test`, new in 0.4.2. It supports a single file, a
 `.crates` project or a standalone Maraca binary starter. Tests exercise the
-program without proof checking.
+program without proof checking. Newer development kits also support
+[local workspaces and dependency tests](WORKSPACE.md).
 
 ### Identify a development kit
 

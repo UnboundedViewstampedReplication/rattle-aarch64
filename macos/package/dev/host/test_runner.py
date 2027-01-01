@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Discover and run a trusted crate's #[test] functions on Apple Silicon.
 
-Runs without proof checking. For a project, test the last crate only.
+Runs without proof checking. A .crates file tests the last crate unless --workspace is set.
+A Maraca workspace tests every member with its local dependencies.
 """
 import argparse
 from pathlib import Path
@@ -71,9 +72,11 @@ class Suite:
         subprocess.run([KIT / "bin" / tool, *args], cwd=self.source.parent,
                        stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
 
-    def discover(self, crate_name, listing, selection):
+    def discover(self, crate_name, listing, selection, units=None):
         import cross
-        units = cross.project(self.source)
+        many = units is not None
+        if not many:
+            units = cross.project(self.source)
         if crate_name is not None:
             if (self.source.suffix != ".rt" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", crate_name)
                     or crate_name in cross.RESERVED or crate_name in self.files):
@@ -89,11 +92,15 @@ class Suite:
                 self.compile("rattle-host", "test-list", *args, "--output", tests, root)
                 rows = list(parse_list(tests.read_text(encoding="utf-8")))
                 if not rows:
+                    if many:
+                        return []
                     raise ValueError(f"{name} has no tests")
                 if selection is not None:
                     exact = [row for row in rows if row[0] == selection]
                     rows = exact or [row for row in rows if selection in row[1]]
                     if not rows:
+                        if many:
+                            return []
                         raise ValueError(f"no tests match {selection!r}")
                 if listing:
                     return rows
@@ -142,7 +149,7 @@ class Suite:
 
 def run(args, work):
     source = args.source.resolve(strict=True)
-    crate, cwd = args.crate_name, None
+    crate, cwd, plans = args.crate_name, None, None
     if source.is_dir() or source.name == "maraca.toml":
         if crate is not None:
             raise ValueError("a Maraca starter takes its crate name from maraca.toml")
@@ -152,15 +159,33 @@ def run(args, work):
         cwd = source if source.is_dir() else source.parent
         if not (cwd / "maraca.toml").is_file():
             raise ValueError(f"no maraca.toml in {cwd}, specify a .rt file or .crates project")
-        source, crate = starter.prepare(cwd, work / "starter")
+        import workspace
+        source = cwd / "maraca.toml"
+        plans = workspace.workspace(cwd)
+        if plans is None:
+            source, crate = starter.prepare(cwd, work / "starter")
+    elif source.suffix == ".crates" and args.workspace:
+        import workspace
+        plans = workspace.crates(source)
     elif source.suffix not in (".rt", ".crates"):
         raise ValueError("expected a .rt file, .crates project or Maraca binary starter")
-    suite = Suite(source, work, cwd)
-    tests = suite.discover(crate, args.list, args.filter)
+    if args.workspace and not plans:
+        raise ValueError("--workspace needs a .crates file or a Maraca workspace")
+    tests = []
+    for index, (units, directory) in enumerate(plans or [(None, cwd)]):
+        folder = work / str(index)
+        folder.mkdir()
+        suite = Suite(source, folder, directory)
+        for row in suite.discover(crate, args.list, args.filter, units):
+            tests.append((suite, *row))
+    if args.filter:
+        tests = [row for row in tests if row[1] == args.filter] or tests
+    if not tests:
+        raise ValueError(f"no tests match {args.filter!r}" if args.filter else "workspace has no tests")
     if not args.list:
         print("rattle-mac test: running tests without proof checking", file=sys.stderr)
     passed = failed = ignored = 0
-    for ident, name, expected in tests:
+    for suite, ident, name, expected in tests:
         if args.list:
             print(f"{ident} {name}" + (f" {expected}" if expected else ""))
         elif expected == "ignored":
@@ -182,8 +207,9 @@ def run(args, work):
 def main():
     parser = argparse.ArgumentParser(prog="rattle-mac test", description=__doc__, allow_abbrev=False)
     parser.add_argument("source", type=Path, nargs="?", default=Path("."), metavar="INPUT",
-                        help=".rt, .crates or standalone Maraca binary starter (default: current directory)")
+                        help=".rt, .crates or Maraca workspace or binary starter (default: current directory)")
     parser.add_argument("--crate-name", help="name for a single file (default: app)")
+    parser.add_argument("--workspace", action="store_true", help="test all .crates entries or Maraca members")
     parser.add_argument("--list", action="store_true", help="print the compiler's test list without running it")
     parser.add_argument("--filter", metavar="TEXT", help="run names containing TEXT or one exact test ID")
     parser.add_argument("--timeout", type=int, default=60, help="seconds per test (default: 60)")
