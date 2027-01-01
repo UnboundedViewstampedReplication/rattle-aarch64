@@ -46,12 +46,23 @@ def parse(project):
             if name in {"host", "target"}:
                 raise ValueError(f"{where}: reserved Rust crate name {name!r}")
             if root.endswith("Cargo.toml"):
-                if args:
-                    raise ValueError(f"{where}: use project.toml to select Cargo features")
                 path = source(root[5:], ".toml")
                 if path.name != "Cargo.toml":
                     raise ValueError(f"{where}: expected Cargo.toml")
-                cargo[name] = {"path": path.parent}
+                entry = {"path": path.parent}
+                for arg in args:
+                    key, _, value = arg.partition("=")
+                    if key in entry:
+                        raise ValueError(f"{where}: repeated Cargo option {key!r}")
+                    if key == "features" and all(value.split(",")):
+                        entry[key] = value.split(",")
+                    elif key == "default-features" and value in ("true", "false"):
+                        entry[key] = value == "true"
+                    elif key == "version" and value:
+                        entry[key] = value
+                    else:
+                        raise ValueError(f"{where}: invalid Cargo option {arg!r}")
+                cargo[name] = entry
             else:
                 deps, edition = [], None
                 for arg in args:

@@ -29,7 +29,7 @@ the entry point.
 | Row | Meaning |
 | --- | --- |
 | `helper c:helper.c cflag=-DSCALE=4` | One or more C sources followed by individual Clang flags. Clang runs in each source directory. |
-| `greeting rust:greeting/Cargo.toml` | Local package with default features. Use TOML for feature selection. |
+| `greeting rust:greeting/Cargo.toml` | Local package with its default features. |
 | `local rust:local.rs edition=2021 greeting` | Standalone Rust file. Name earlier Rust dependencies after the edition. Omitted editions default to 2024. |
 | `app app.rt std helper local greeting` | Rattle root with named dependencies. Only Rattle crates supply interfaces. Foreign symbols are resolved at link time. |
 
@@ -37,6 +37,39 @@ From the checkout, `python3 -IB macos/manifest/test_installed.py "$KIT"`
 exercises a separate project, a C macro, Rust 2021, a Cargo dependency and
 a second Rattle crate. It also checks that missing consent for unchecked
 code and an unknown Rust edition both leave no output.
+
+## Pin Cargo features and reuse unchanged dependencies
+
+Replace the greeting row in the example with the following line.
+
+```text
+greeting rust:greeting/Cargo.toml version=0.1.0 default-features=false features=loud
+```
+
+```sh
+rattle-mac manifest app.crates --unproved --cargo-cache ../cargo-work -o loud-app
+./loud-app
+```
+
+This prints `volume 11` instead of `volume 3`. The optional version is an
+exact local package version. Cargo still resolves paths locally, and a
+version pin does not freeze their contents. List multiple features with
+commas. Each direct Rust dependency on this package gets the same request.
+Cargo can still unify features requested by transitive dependencies.
+
+Use a private cache directory outside the package sources. For each
+project path, the driver keeps Cargo's generated workspace, its own lock
+and build artifacts there and reports what Cargo built or reused. It
+runs Cargo offline. Dependencies must already be available. The project
+and its dependencies retain their own lockfiles. Build scripts run with
+your permissions. Rattle compilation, C compilation and final linking
+still run for each invocation. Omitting `--cargo-cache` uses temporary
+files as before.
+
+Run `python3 -IB macos/manifest/test_features.py "$KIT"` from the checkout
+with an updated kit. The trial compares file bytes and modification times,
+tests an exact version refusal and checks the reuse of an unchanged path
+dependency with default features enabled, disabled and a named feature.
 
 ## From a checkout
 
@@ -52,7 +85,7 @@ one object. They need a kit with the hosted compiler.
 | `[[crate]]` | `name`, `root` and the `deps` above it. The last one has `main` |
 | `c` | C files, compiled with Clang |
 | `[rust]` | `name = "file.rs"`, a crate of one file that `#[rust_path = "name"]` reaches |
-| `[cargo.name]` | A local package: `path`, and optionally `features` and `default-features` |
+| `[cargo.name]` | A local package with `path` and optional `version`, `features` and `default-features` |
 
 ## Checks
 

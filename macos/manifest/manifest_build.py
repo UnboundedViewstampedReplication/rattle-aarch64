@@ -7,6 +7,8 @@
 No theorem covers the program. Trusted code only: Cargo runs build scripts.
 """
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,45 +136,78 @@ def objects(kit, level, crates, work):
     return compiler, result, shims
 
 
-def rust_library(rust, cargo, shims, work):
-    """One static library with the shims, the Rust files and the Cargo dependencies."""
+def dependency(name, entry):
+    """Use the same feature request on every edge, including standalone Rust files."""
+    fields = [f'path = {json.dumps(str(entry["path"]))}']
+    if "version" in entry:
+        version = entry["version"]
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version):
+            raise ValueError(f"{name}: pin version as major.minor.patch")
+        fields.append(f'version = "={version}"')
+    for key in ("features", "default-features"):
+        if key in entry:
+            fields.append(f'{key} = {json.dumps(entry[key])}')
+    return f'{name} = {{ {", ".join(fields)} }}'
+
+
+def rust_library(rust, cargo, shims, work, cache=None):
+    """Keep generated files and Cargo's lock outside user packages."""
     if not (rust or cargo or shims):
         return None
-    top = work / "cargo"
-    (top / "host").mkdir(parents=True)
+    for name in (*rust, *cargo):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name) or name in {"host", "target"}:
+            raise ValueError(f"invalid or reserved Rust name {name!r}")
+    top = cache or work / "cargo"
+    top.mkdir(parents=True, exist_ok=True)
+    with (top / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        library = build_cargo(rust, cargo, shims, top, cache is not None)
+        if cache is None:
+            return library
+        # The next caller may replace Cargo's final archive as soon as we unlock.
+        return shutil.copyfile(library, work / "librattle_foreign.a")
+
+
+def build_cargo(rust, cargo, shims, top, report):
+    def write(path, data):
+        if not path.exists() or path.read_text() != data:
+            path.write_text(data)
+
+    (top / "host").mkdir(exist_ok=True)
     deps = []
     for name, (source, edition, requires) in rust.items():
         package = top / name
-        package.mkdir()
+        package.mkdir(exist_ok=True)
         edges = []
         for dep in requires:
-            target = cargo[dep]["path"] if dep in cargo else top / dep
-            edges.append(f'{dep} = {{ path = {json.dumps(str(target))} }}')
-        (package / "Cargo.toml").write_text(
+            edges.append(dependency(dep, cargo.get(dep, {"path": top / dep})))
+        write(package / "Cargo.toml",
             f'[package]\nname = "{name}"\nedition = "{edition}"\n[lib]\npath = {json.dumps(str(source))}\n'
             '[dependencies]\n' + "\n".join(edges) + "\n")
         deps.append(f'{name} = {{ path = {json.dumps(str(package))} }}')
-    for name, entry in cargo.items():
-        fields = [f'path = {json.dumps(str(entry["path"]))}']
-        if "features" in entry:
-            fields.append(f'features = {json.dumps(entry["features"])}')
-        if "default-features" in entry:
-            fields.append(f'default-features = {json.dumps(entry["default-features"])}')
-        deps.append(f'{name} = {{ {", ".join(fields)} }}')
-    (top / "host/Cargo.toml").write_text(
+    deps.extend(dependency(name, entry) for name, entry in cargo.items())
+    write(top / "host/Cargo.toml",
         '[package]\nname = "rattle-foreign"\nedition = "2024"\n[lib]\npath = "lib.rs"\n'
         'crate-type = ["staticlib"]\n[dependencies]\n' + "\n".join(deps) +
         '\n[profile.release]\noverflow-checks = true\n[workspace]\n')
     lines = []
     for name, path in shims.items():
-        shutil.copyfile(path, top / "host" / (name + ".shims"))
+        write(top / "host" / (name + ".shims"), path.read_text())
         lines.append(f'#[path = "{name}.shims"]\nmod {name}_shims;\n')
-    (top / "host/lib.rs").write_text("".join(lines))
+    write(top / "host/lib.rs", "".join(lines))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTFLAGS", "CARGO_BUILD_"))}
     env.update(CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(top / "target"),
                MACOSX_DEPLOYMENT_TARGET="26.0")
-    run("cargo", "build", "--release", "--offline", "--manifest-path", top / "host/Cargo.toml",
-        cwd=top, env=env)
+    flags = ["--message-format=json-render-diagnostics"] if report else []
+    output = run("cargo", "build", "--release", "--offline", *flags,
+                 "--manifest-path", top / "host/Cargo.toml", cwd=top, env=env)
+    if report:
+        for line in output.splitlines():
+            if line.startswith("{"):
+                artifact = json.loads(line)
+                if artifact.get("reason") == "compiler-artifact":
+                    state = "reused" if artifact["fresh"] else "built"
+                    print(f'cargo {state} {artifact["target"]["name"]}', file=sys.stderr)
     return top / "target/release/librattle_foreign.a"
 
 
@@ -186,12 +221,17 @@ def runtime_imports(work, sdk):
     return {name.removeprefix("_") for name in macho.runtime_imports(objects)}
 
 
-def link(kit, project, output, level="baseline"):
+def link(kit, project, output, level="baseline", cargo_cache=None):
     bootstrap.require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError("choose a new output file")
     os.environ["RATTLE_MACOS_MIN"] = "26.0"
     crates, c_sources, rust, cargo = manifest(project)
+    if cargo_cache is not None:
+        key = hashlib.sha256(os.fsencode(project)).hexdigest()
+        cargo_cache = cargo_cache.resolve() / ("rattle-" + key)
+        if any(cargo_cache.is_relative_to(entry["path"]) for entry in cargo.values()):
+            raise ValueError("place the Cargo cache outside dependency packages")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp).resolve()
         compiler, compiled, shims = objects(kit, level, crates, work)
@@ -247,7 +287,7 @@ def link(kit, project, output, level="baseline"):
             run("xcrun", "clang", "-c", "-arch", "arm64", "-isysroot", sdk, "-mmacosx-version-min=26.0",
                 "-O2", "-Wall", *flags, source, "-o", out, cwd=source.parent)
             objects_c.append(out)
-        library = rust_library(rust, cargo, shims, work)
+        library = rust_library(rust, cargo, shims, work, cargo_cache)
         method = "apple"
         program = native.link(work, assembly, table, library, method, objects_c)
         # C and Rust can define such a name too. The runtime's own are the ones that start with rat_.
@@ -272,10 +312,11 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--level", choices=("baseline", "o3", "o3-whole"), default="baseline")
+    parser.add_argument("--cargo-cache", type=Path, help="reuse Cargo artifacts in this private directory")
     args = parser.parse_args()
     try:
         link(args.kit.resolve(strict=True), args.manifest.resolve(strict=True), args.output.absolute(),
-             args.level)
+             args.level, args.cargo_cache)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"manifest build: {error}\n")
 
