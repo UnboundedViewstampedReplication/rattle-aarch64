@@ -15,6 +15,11 @@ FILES = (
     "macos/trace/rat_trace.py", "macos/trace/sources.py", "macos/trace/score.c",
     "macos/trace/observe.h", "macos/validate.py", "macos/macho.py", "macos/cross.py",
     "macos/library/build.py", "macos/library/staticlib.py",
+    "macos/manifest/manifest_build.py", "macos/manifest/crates.py", "macos/manifest/foreign.py",
+    "macos/hosted/native.py", "macos/hosted/hosted.c", "macos/hosted/layout.py", "macos/hosted/mixed.py",
+    "macos/inspect/show.py", "macos/optimizer/mir_replay.py", "macos/optimizer/capture.py",
+    "macos/rebuild/inputs.py", "macos/llvm/run.py", "macos/bootstrap/handoff.py",
+    "rattle/compiler/cli/src/macos.rt",
     "macos/bootstrap/build.py", "macos/bootstrap/cache.py",
     *("rattle/compiler/backend/aarch64/macos/" + name for name in (
         "gate.s", "link.sh", "shim.c", "linux-error.h", "placed.h", "fs.h", "epoll.h", "io.h", "signals.h",
