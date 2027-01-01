@@ -19,7 +19,7 @@ sys.path.insert(0, str(HERE / "live"))
 import stage as live_stage
 
 
-def build(bootstrap, source, root):
+def build(bootstrap, source, root, version="development", host_stage=None):
     pack.stage(bootstrap, source, root)
     launcher = root / "bin/rattle-mac"
     launcher.rename(root / "bin/rattle-baseline")
@@ -27,9 +27,30 @@ def build(bootstrap, source, root):
     launcher.chmod(0o755)
     subprocess.run(["/bin/sh", REPO / "macos/native/build.sh", root], check=True)
     live_stage.stage(REPO, root)
+    identity(root, version, host_stage)
+
+
+def identity(root, version, host_stage):
+    """Bind the base to the companion compiler and driver from the same release."""
     data = root / "BUILDINFO.json"
     info = json.loads(data.read_text())
-    info.update(format=2, minimum="26.0", commands=["rattle-mac", "rattle-live", "rattle-trace"])
+    commands = ["rattle-mac", "rattle-live", "rattle-trace"]
+    pinned = {"bin/" + name: root / "bin" / name
+              for name in (*commands, "rattle-bootstrap", "rattle-native", "rattle-baseline")}
+    helper = root / "share/rattle/identity.py"
+    shutil.copyfile(HERE / "identity.py", helper)
+    pinned["share/rattle/identity.py"] = helper
+    if host_stage:
+        commands.insert(0, "rattle")
+        shutil.copyfile(HERE / "rattle", root / "bin/rattle")
+        (root / "bin/rattle").chmod(0o755)
+        pinned["bin/rattle"] = root / "bin/rattle"
+        for name in ("bin/rattle-host", "bin/antt-core", "share/rattle/host/build.py",
+                     "share/rattle/host/rattle-emit", "share/rattle/host/rattle-mac-check",
+                     "share/rattle/host/tests/test_runner.py"):
+            pinned[name] = host_stage / name
+    info.update(format=2, minimum="26.0", commands=commands, version=version,
+                command_sha256={name: pack.install.digest(path) for name, path in pinned.items()})
     data.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
 
 
@@ -59,8 +80,10 @@ if __name__ == "__main__":
     parser.add_argument("bootstrap", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--version", default="development")
+    parser.add_argument("--host-stage", type=Path, help="host and driver staged for this release")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
-        build(args.bootstrap.resolve(), args.source.resolve(), folder)
+        build(args.bootstrap.resolve(), args.source.resolve(), folder, args.version, args.host_stage)
         archive(folder, args.output)

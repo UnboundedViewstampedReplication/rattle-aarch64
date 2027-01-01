@@ -81,7 +81,7 @@ class RattleArm64 < Formula
       system "/usr/bin/codesign", "--verify", "--strict", "@EMITTER@"
       (libexec/"@DRIVER_FOLDER@").install Dir["*"]
     end
-    bin.install_symlink libexec/"bin/rattle-host" => "rattle"
+@COMPILER_INSTALL@
     bin.install_symlink libexec/"bin/rattle-bootstrap"
     (libexec/"tools").install_symlink Formula["python@3.13"].opt_bin/"python3.13" => "python3"
     (libexec/"tools").install_symlink Formula["bash"].opt_bin/"bash"
@@ -210,7 +210,11 @@ def formula(repo, version, base, host, driver, proofs=None):
         # A plain build in the test is a checked one, which is what a user gets.
         records = {"PROOFS_RESOURCE": fill(PROOFS_RESOURCE, value), "PROOFS_INSTALL": fill(PROOFS_INSTALL, value),
                    "PLAIN": ""}
+    compiler = '    bin.install_symlink libexec/"bin/rattle-host" => "rattle"'
+    if tuple(map(int, number(base_name).split("."))) > (0, 4, 2):
+        compiler = '    (bin/"rattle").write_env_script libexec/"bin/rattle", "PATH" => "#{libexec}/tools:$PATH"'
     return fill(TEMPLATE, {
+        "COMPILER_INSTALL": compiler,
         **records,
         "UNPROVED": unproved,
         "VERSION": version, "BASE_COMMIT": base_commit, "BASE_NAME": base_name,

@@ -87,7 +87,8 @@ class User:
             folder.mkdir()
         for command in ("rattle-mac", "rattle-live", "rattle-trace", "rattle-bootstrap"):
             (work / "bin" / command).symlink_to(kit / "bin" / command)
-        (work / "bin/rattle").symlink_to(kit / "bin/rattle-host")
+        compiler = kit / "bin/rattle"
+        (work / "bin/rattle").symlink_to(compiler if compiler.exists() else kit / "bin/rattle-host")
         # The formula puts its own Python and Bash before the system's.
         (work / "tools/python3").symlink_to(sys.executable)
         tools = kit / "tools" if (kit / "tools/python3").exists() else work / "tools"
@@ -124,6 +125,8 @@ def first_hour(kit, work, prove):
         lines = block.replace(SAMPLE, str(kit)).splitlines(keepends=True)
         return "".join(line for line in lines if not line.startswith("brew "))
 
+    if (kit / "bin/rattle").exists():
+        user.run("identity", "rattle --version --json")
     _, said, _ = user.run("doctor", "rattle-mac --doctor")
     require('"runtime_probe": "passed"' in said, f"doctor: {said}")
     _, said, _ = user.run("first-program", documented(INSTALL))

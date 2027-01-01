@@ -24,6 +24,20 @@ with `rattle-mac test`, new in 0.4.2. It supports a single file, a
 `.crates` project or a standalone Maraca binary starter. Tests exercise the
 program without proof checking.
 
+### Identify a development kit
+
+Kits built from this checkout add `--version` to `rattle`, `rattle-mac`,
+`rattle-mac test`, `rattle-live` and `rattle-trace`. The published 0.4.2
+kit predates this option.
+
+Run `rattle-mac --version --json` for the release (`version`), source
+`commit`, `arch`, `minimum` macOS version, `sdk` selected by xcrun
+(`null` if unavailable), installation `prefix` and `compiler` path.
+A mismatch in the source record, packaged commands or the tools found
+on `PATH` sets `mixed` to true, lists the `problems` and exits with status 2.
+
+### Upgrade
+
 The rest of this guide describes 0.4.2.
 
 For an existing installation, use `brew upgrade parasxos/tap/rattle-arm64`.

@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ import unittest
 
 import assemble
 import build_release
+import bundle
 import driver_files
 import first_hour
 import one_source
@@ -127,6 +129,7 @@ class Formula(GitRepo):
             self.assertIn(f'sha256 "{hashlib.sha256(data).hexdigest()}"', text)
         self.assertIn(f'Checksum.new("{hashlib.sha256(b"onetwo").hexdigest()}")', text)
         self.assertIn("%w[host-a host-b].each", text)
+        self.assertIn('(bin/"rattle").write_env_script libexec/"bin/rattle"', text)
         self.assertNotRegex(text, "@[A-Z_]+@")
 
     def test_the_proofs_are_fetched_and_installed(self):
@@ -207,6 +210,63 @@ class Driver(unittest.TestCase):
             result = subprocess.run([launcher, "test", "--list", empty], cwd=tmp, text=True, capture_output=True)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("empty .crates manifest", result.stderr)
+
+
+class Identity(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="kit with spaces ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "libexec"
+        self.bin = self.root / "bin"
+        self.bin.mkdir(parents=True)
+        for name in ("rattle-mac", "live/rattle-live", "live/rattle-trace"):
+            shutil.copy(bundle.HERE / name, self.bin)
+        for name in ("rattle-host", "rattle-native", "rattle-bootstrap", "rattle-baseline", "antt-core"):
+            path = self.bin / name
+            path.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            path.chmod(0o755)
+        host = self.root / "share/rattle/host"
+        (host / "tests").mkdir(parents=True)
+        for name in ("rattle-emit", "rattle-mac-check", "build.py", "tests/test_runner.py"):
+            (host / name).write_text(name)
+        (self.root / "SOURCE").write_text("a" * 40 + "\n")
+        (self.root / "BUILDINFO.json").write_text(json.dumps({"source": "a" * 40, "arch": "arm64"}))
+        bundle.identity(self.root, "1.2.0", self.root)
+        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+
+    def report(self, *args, status=0):
+        proc = subprocess.run([self.bin / args[0], *args[1:], "--version", "--json"],
+                              env=self.env, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_commands_agree(self):
+        result = self.report("rattle")
+        self.assertEqual((result["version"], result["commit"], result["arch"], result["minimum"]),
+                         ("1.2.0", "a" * 40, "arm64", "26.0"))
+        self.assertEqual(result["compiler"], str(self.bin / "rattle-host"))
+        self.assertIn("sdk", result)
+        self.assertFalse(result["mixed"])
+        for args in (("rattle-mac",), ("rattle-mac", "test"), ("rattle-live",), ("rattle-trace",)):
+            self.assertEqual(self.report(*args), result)
+        out = subprocess.check_output([self.bin / "rattle", "--help", "x y"], env=self.env, text=True)
+        self.assertEqual(out, "--help\nx y\n")
+
+    def test_mixed_kit(self):
+        (self.root / "SOURCE").write_text("b" * 40)
+        (self.bin / "rattle-host").write_text("other compiler")
+        (self.root / "share/rattle/host/tests/test_runner.py").unlink()
+        result = self.report("rattle-live", status=2)
+        self.assertTrue(result["mixed"])
+        for name in ("SOURCE", "bin/rattle-host", "tests/test_runner.py"):
+            self.assertIn(name, " ".join(result["problems"]))
+
+    def test_another_compiler_first_on_path(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        shutil.copy(self.bin / "rattle", other)
+        self.env["PATH"] = str(other) + os.pathsep + self.env["PATH"]
+        self.assertIn("rattle on PATH", self.report("rattle-mac", "test", status=2)["problems"][0])
 
 
 class OneSource(GitRepo):
@@ -400,7 +460,7 @@ def main():
     words = [word for word in sys.argv[1:] if word != "--published"]
     if not published:
         print("not among these: the published 0.3.2 formula written again (test_release.py --published)", flush=True)
-    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver", "OneSource", "Assemble", "Steps"]
+    wanted = ["Published"] if published else ["Parts", "Formula", "Pages", "Driver", "Identity", "OneSource", "Assemble", "Steps"]
     unittest.main(argv=[sys.argv[0], *words], defaultTest=wanted)
 
 
