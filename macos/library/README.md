@@ -16,6 +16,32 @@ Archive output requires `--unproved`. To check a library project's proofs separa
 
 From this repository, `python3 -B macos/library/test_installed.py PREFIX` runs the example using `PREFIX/bin/rattle-mac` in a temporary directory.
 
+### Load a library from C++
+
+Add [named.cpp](tests/named.cpp) to the same example directory. In a kit with
+`--dylib` in `rattle-mac staticlib --help`, build the two crates and their C++ client.
+
+```sh
+rattle-mac staticlib app.crates --name arithmetic --unproved --dylib -o arithmetic
+clang++ -std=c++17 named.cpp -Iarithmetic arithmetic/libarithmetic.dylib \
+  -Wl,-rpath,@executable_path/arithmetic -o linked
+./linked
+```
+
+The client prints `42`. The library's install name is `@rpath/libarithmetic.dylib`.
+Move the executable and the `arithmetic` folder together. The loader looks beside
+the executable even if your shell is in another directory.
+
+With `--dylib`, choose a different `--name` for each library. Both its archive
+and its dylib require an explicit call to `<name>_start()` before any other
+function. An early call can terminate the host. A second start preserves state.
+The generated header declares the C linkage. No proof covers this build.
+
+For a separate app that loads a second library by path, run
+`python3 -B macos/library/test_installed_dylib.py PREFIX` from the repository.
+It checks both install names and both startup symbols, moves the apps and
+libraries, and runs each client from two directories.
+
 ## With a checkout
 
 ```console

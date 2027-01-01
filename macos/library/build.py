@@ -334,6 +334,8 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
             shim.append("-DRAT_CONTAIN")
             more.append((RUNTIME / "contain.s", []))
         if explicit_start:
+            if f"{name}_start" in names:
+                raise ValueError(f"{name}_start is already exported, choose a different library name")
             header = [*header, "/* Call this before any other. Only the first call does anything. */",
                       f"void {name}_start(void);"]
             ours += ["void rat_start(void);", f"void {name}_start(void) {{ rat_start(); }}"]
@@ -347,7 +349,8 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         guard = f"RATTLE_{name.upper()}_H"
         declared = "\n".join(
             [f"#ifndef {guard}", f"#define {guard}", "#include <stdbool.h>", "#include <stddef.h>",
-             "#include <stdint.h>", *header, "#endif", ""])
+             "#include <stdint.h>", "#ifdef __cplusplus", 'extern "C" {', "#endif", *header,
+             "#ifdef __cplusplus", "}", "#endif", "#endif", ""])
         (work / f"{name}.h").write_text(declared)
         objects = [macho.assemble(assembly, work, None, lambda source, output, _: subprocess.run(
             [*clang, "-Wa,-L", "-x", "assembler", source, "-o", output], check=True))]
