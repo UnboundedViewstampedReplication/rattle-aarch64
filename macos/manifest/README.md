@@ -7,6 +7,39 @@ the Xcode command line tools, Python 3.11 or later, Cargo and macOS 26. No
 theorem covers the program. Use trusted code only, since Cargo runs build
 scripts.
 
+## Installed preview
+
+A kit built from this tree accepts a mixed [app.crates](example/app.crates)
+or the existing [project.toml](example/project.toml). Copy the example
+directory anywhere. In that directory use Rust with Cargo, the Xcode
+command line tools and the following command.
+
+```sh
+rattle-mac manifest app.crates --unproved -o app
+./app
+```
+
+The released 0.4.2 launcher predates this command. Mixed programs require
+`--unproved`. The usual checked route for Rattle alone stays separate.
+
+Paths in a crates file are relative to its directory. Quote spaces. Give
+dependencies before the crate that uses them. The last Rattle row supplies
+the entry point.
+
+| Row | Meaning |
+| --- | --- |
+| `helper c:helper.c cflag=-DSCALE=4` | One or more C sources followed by individual Clang flags. Clang runs in each source directory. |
+| `greeting rust:greeting/Cargo.toml` | Local package with default features. Use TOML for feature selection. |
+| `local rust:local.rs edition=2021 greeting` | Standalone Rust file. Name earlier Rust dependencies after the edition. Omitted editions default to 2024. |
+| `app app.rt std helper local greeting` | Rattle root with named dependencies. Only Rattle crates supply interfaces. Foreign symbols are resolved at link time. |
+
+From the checkout, `python3 -IB macos/manifest/test_installed.py "$KIT"`
+exercises a separate project, a C macro, Rust 2021, a Cargo dependency and
+a second Rattle crate. It also checks that missing consent for unchecked
+code and an unknown Rust edition both leave no output.
+
+## From a checkout
+
 ```sh
 python3 -B macos/manifest/manifest_build.py "$KIT" macos/manifest/example/project.toml -o app
 ```

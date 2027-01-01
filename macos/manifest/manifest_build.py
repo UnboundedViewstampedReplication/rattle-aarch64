@@ -20,6 +20,7 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 MAC = HERE.parent
 sys.path[:0] = [str(MAC / "hosted"), str(MAC / "bootstrap"), str(MAC / "optimizer"), str(MAC)]
+sys.path.insert(0, str(HERE))
 import build as bootstrap
 import cross
 import foreign
@@ -44,6 +45,9 @@ def run(*args, **kwargs):
 
 def manifest(path):
     """The parsed manifest, with every path made absolute and checked."""
+    if path.suffix == ".crates":
+        from crates import parse
+        return parse(path)
     data = tomllib.loads(path.read_text())
     unknown = set(data) - {"crate", "c", "rust", "cargo"}
     if unknown or not data.get("crate"):
@@ -63,11 +67,11 @@ def manifest(path):
             raise ValueError(f"crate {name!r}: duplicate name, or a dependency that isn't above it")
         seen.add(name)
         crates.append((name, file(unit["root"]), ["core", *[d for d in deps if d != "core"]]))
-    rust = {name: file(entry) for name, entry in data.get("rust", {}).items()}
+    rust = {name: (file(entry), "2024", []) for name, entry in data.get("rust", {}).items()}
     cargo = {name: {**entry, "path": file(entry["path"])} for name, entry in data.get("cargo", {}).items()}
     if set(rust) & set(cargo):
         raise ValueError("a Rust file and a Cargo dependency share a name")
-    return crates, [file(f) for f in data.get("c", [])], rust, cargo
+    return crates, [(file(f), []) for f in data.get("c", [])], rust, cargo
 
 
 def sources(root):
@@ -137,11 +141,16 @@ def rust_library(rust, cargo, shims, work):
     top = work / "cargo"
     (top / "host").mkdir(parents=True)
     deps = []
-    for name, source in rust.items():
+    for name, (source, edition, requires) in rust.items():
         package = top / name
         package.mkdir()
+        edges = []
+        for dep in requires:
+            target = cargo[dep]["path"] if dep in cargo else top / dep
+            edges.append(f'{dep} = {{ path = {json.dumps(str(target))} }}')
         (package / "Cargo.toml").write_text(
-            f'[package]\nname = "{name}"\nedition = "2024"\n[lib]\npath = {json.dumps(str(source))}\n')
+            f'[package]\nname = "{name}"\nedition = "{edition}"\n[lib]\npath = {json.dumps(str(source))}\n'
+            '[dependencies]\n' + "\n".join(edges) + "\n")
         deps.append(f'{name} = {{ path = {json.dumps(str(package))} }}')
     for name, entry in cargo.items():
         fields = [f'path = {json.dumps(str(entry["path"]))}']
@@ -233,10 +242,10 @@ def link(kit, project, output, level="baseline"):
         table += "\n".join(veneers) + "\n"
 
         objects_c = []
-        for index, source in enumerate(c_sources):
+        for index, (source, flags) in enumerate(c_sources):
             out = work / f"c{index}.o"
             run("xcrun", "clang", "-c", "-arch", "arm64", "-isysroot", sdk, "-mmacosx-version-min=26.0",
-                "-O2", "-Wall", source, "-o", out, cwd=source.parent)
+                "-O2", "-Wall", *flags, source, "-o", out, cwd=source.parent)
             objects_c.append(out)
         library = rust_library(rust, cargo, shims, work)
         method = "apple"
@@ -251,8 +260,15 @@ def link(kit, project, output, level="baseline"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kit", type=Path, help="an installed Rattle kit")
+    installed = MAC.parent.name == "rattle" and MAC.parent.parent.name == "share"
+    parser = argparse.ArgumentParser(prog="rattle-mac manifest" if installed else None,
+                                     description=__doc__.splitlines()[0])
+    if installed:
+        parser.set_defaults(kit=MAC.parents[2])
+        parser.add_argument("--unproved", action="store_true", required=True,
+                            help="acknowledge that this route checks no proof")
+    else:
+        parser.add_argument("kit", type=Path, help="an installed Rattle kit")
     parser.add_argument("manifest", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--level", choices=("baseline", "o3", "o3-whole"), default="baseline")
