@@ -59,6 +59,9 @@ printf '%s  %s\n' "$digest" "$prefix/.brew/rattle-arm64.rb" | shasum -a 256 -c -
 kit="$prefix/libexec"
 work=$(mktemp -d "$RUNNER_TEMP/rattle.XXXXXXXX")
 mac="$prefix/bin/rattle-mac"
+if [[ -n ${RATTLE_SHARED_STORE:-} ]]; then
+  export RATTLE_PROOF_CACHE="$RATTLE_SHARED_STORE"
+fi
 "$mac" "${project:-$kit/examples/hello.rt}" "$mode" -o "$work/program" 2>&1 | tee "$work/build.log"
 if [[ $RATTLE_PROOF == checked ]]; then
   grep -Fxq 'Program MIR checked. No Mac process theorem covers the executable.' "$work/build.log" ||
@@ -77,3 +80,6 @@ if [[ $RATTLE_ADD_PATH == true ]]; then
   printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
 fi
 printf 'prefix=%s\nkit=%s\nversion=%s\nprogram=%s\n' "$prefix" "$kit" "$version" "$work/program" >> "$GITHUB_OUTPUT"
+if [[ -n ${RATTLE_SHARED_STORE:-} ]]; then
+  python3 -IB "$GITHUB_ACTION_PATH/cache.py" report "$work/build.log" >> "$GITHUB_OUTPUT"
+fi
