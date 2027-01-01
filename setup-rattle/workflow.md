@@ -14,7 +14,7 @@ permissions:
   contents: read
 jobs:
   mac:
-    uses: parasxos/rattle-arm64/.github/workflows/rattle-mac-project.yml@e4ab1047da0d9d4f0101dbecdf2b5b90172db94d
+    uses: parasxos/rattle-arm64/.github/workflows/rattle-mac-project.yml@7cdd02b9408d61f190027fe35eea58092bddceb6
     with:
       project: app.crates
 ```
@@ -57,9 +57,8 @@ A GitHub runner is needed to exercise scheduling and artifact upload.
 
 ## Check a release candidate
 
-In a caller pinned to a workflow revision that has the `release_check`
-input, set `release_check: true` next to `project`. This job publishes
-no release. Budget up to five hours. The setup step checks the kit's
+In the example above, set `release_check: true` next to `project`.
+This job publishes no release. Budget up to five hours. The setup step checks the kit's
 bundled example as usual. The project step uses `RATTLE_PROOF_CACHE=off`
 with `--prove`, including for library dependencies. A reported proof cache
 hit fails the check. The separate runtime tests still run without proofs.
@@ -80,3 +79,8 @@ cancelled job or invalid project may leave no report.
 Run `python3.13 -B setup-rattle/test_release_check.py` for fixture tests of
 the receipt. [The cache tests](test_cache.py) also remove and alter records
 using the driver's own validation code.
+
+On 1 January 2027 the pinned compiler on macOS 27.3 rejected the control
+with proof reuse off. The failed goal required zero and reported a result
+of eight. No executable was produced. This ran only the negative control.
+The full uncached project and hosted artifact upload remain unverified.
