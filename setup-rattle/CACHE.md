@@ -47,3 +47,28 @@ Run `python3.13 -IB setup-rattle/test_cache.py` from the repository root.
 Set `RATTLE_HOST_PY` to the kit's `libexec/share/rattle/host` directory to
 exercise the installed record code. The local test simulates three jobs with
 fixture outputs and input lists. It does not contact GitHub or run a compiler.
+
+## Three local jobs
+
+On 1 January 2027 the Homebrew 0.4.2 kit on an M2 Max with macOS 27.3
+checked the program MIR in each job. Each used a fresh Git repository at
+the same absolute path and a separate temporary directory. We copied the
+proof store locally between jobs. This exercises the compiler and action
+scripts. GitHub cache transport has not been tested.
+
+| Input | Output | Reused project records | Store bytes |
+| --- | --- | --- | --- |
+| First build | 25 | None | 17,623,374 |
+| Fresh checkout | 25 | helper, caller, sibling | 17,623,374 |
+| Edit helper | 26 | sibling | 17,623,374 |
+
+The program adds two values. The caller gets five from the helper.
+The sibling returns twenty. Changing five to six changed the exact key
+and preserved the fallback prefix. The driver rejected both the old
+helper input and the caller's dependency identity. Seven standard records
+shipped with the kit are excluded from the reuse column.
+
+Moving the repository to another absolute path caused a miss on the
+first dependency before the path was part of the key. We stopped that
+run and added the checkout path to the key. The first job's transport
+key was recalculated against its original sources for the comparison.
