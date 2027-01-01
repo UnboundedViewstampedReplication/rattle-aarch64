@@ -609,6 +609,29 @@ def load(source, **options):
     return _populate(types.ModuleType(Path(source).stem), source, **options)
 
 
+def load_native(directory, *, in_process=False):
+    """Call a trusted library/python package directly. A crash can terminate Python."""
+    if in_process is not True:
+        raise ValueError("pass in_process=True to accept that a guest crash can end Python")
+    folder = Path(directory).resolve(strict=True)
+    metadata = folder / "api.json"
+    if not metadata.is_file():
+        raise ValueError("expected a native package containing api.json")
+    # Use the bridge's binder. Never import __init__.py or calls.py from the supplied directory.
+    binder = Path(__file__).with_name("_native.py")
+    if not binder.is_file():
+        binder = Path(__file__).resolve().parents[2] / "library/python/calls.py"
+        if not binder.is_file() or not (binder.parent / "package.py").is_file():
+            raise ImportError("build the bridge wheel with macos/library/python present")
+    spec = importlib.util.spec_from_file_location("rattle_py._native", binder)
+    calls = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(calls)
+    module = types.ModuleType(folder.name)
+    module.__file__ = str(metadata)
+    calls.bind(module.__dict__)
+    return module
+
+
 class _RattleModules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def __init__(self, path, options):
         self.path, self.options = Path(path).resolve(strict=True), options

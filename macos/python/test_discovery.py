@@ -45,7 +45,7 @@ class Discovery(unittest.TestCase):
                 _kit.discover()
 
 
-def installed():
+def installed(native_package=None):
     """Only PATH from the user's shell is needed to locate the compiler."""
     with tempfile.TemporaryDirectory(prefix="rattle wheel ") as tmp:
         tmp = Path(tmp)
@@ -72,7 +72,37 @@ with rattle_py.imports(Path(rattle_py.__file__).parent / "examples"):
     result = scoreops.advance(7, 3)
     assert result == 10 and scoreops.accepted(result, True)
     print("advance(7, 3) =", result)
-""")
+    if len(sys.argv) > 1:
+        from unittest import TestCase
+        from unittest.mock import patch
+        from rattle_py import runtime
+        test = TestCase()
+        with test.assertRaises(rattle_py.RattlePanic):
+            scoreops.require_nonzero(0)
+        test.assertEqual(scoreops.require_nonzero(37), 37)
+        print("Isolated panic caught, next result 37")
+        repeated = rattle_py.Redundant(scoreops.advance, repeatable=True)
+        execute = runtime.execute
+        def changed(*args, **kwargs):
+            reply = execute(*args, **kwargs)
+            return reply.replace(b"10", b"11") if call.call_count == 2 else reply
+        with patch.object(runtime, "execute", side_effect=changed) as call:
+            with test.assertRaises(rattle_py.Disagreement):
+                repeated(7, 3)
+            test.assertEqual(call.call_count, 2)
+        test.assertEqual(repeated(7, 3), 10)
+        print("Injected mismatch caught, next result 10")
+        with test.assertRaisesRegex(ValueError, "in_process=True"):
+            rattle_py.load_native(sys.argv[1])
+        native = rattle_py.load_native(sys.argv[1], in_process=True)
+        test.assertIs(native.opposite(True), False)
+        with test.assertRaises(TypeError):
+            native.opposite(1)
+        with test.assertRaises(TypeError):
+            rattle_py.Redundant(native.opposite, repeatable=True)
+        test.assertEqual(native.halved(5.0), 2.5)
+        print("Direct dylib calls returned False and 2.5")
+""", *([native_package] if native_package else []))
 
 
 if __name__ == "__main__":
