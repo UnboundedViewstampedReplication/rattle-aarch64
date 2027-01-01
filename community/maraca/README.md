@@ -32,6 +32,26 @@ rattle-mac test --list
 rattle-mac test --filter checked_add
 ```
 
+## Run both on the same starter
+
+If you already use Maraca’s native Apple Silicon toolchain, keep that
+toolchain selected. From the same `hello_rattle` directory run
+
+```sh
+maraca shake && rattle-mac test
+```
+
+[Maraca 0.1.36](https://github.com/apenugon/maraca/tree/31f54f6a2fa019b13abf0b2255c8a213d66bbcb9)
+ran the overflow test with its standard `aarch64-darwin` toolchain 0.1.0.
+[Maraca’s registry](https://maraca.dev/api/v1/toolchains) credits
+[jiayaoqijia’s port](https://github.com/jiayaoqijia/rattle-arm) for that compiler.
+Maraca’s certificate reports partial functional proofs because `main` has no
+functional contract. Rattle ARM64 0.4.2 then ran the same test separately
+without proofs. It contributes no tests to Maraca’s certificate.
+
+[See the two runs and file hashes](same-starter.txt). All seven original files
+were unchanged after each command. Neither command needs a Maraca patch.
+
 ## Run the starter in GitHub Actions
 
 Copy [mac-test.yml](mac-test.yml) to `.github/workflows/mac-test.yml` in
@@ -98,7 +118,7 @@ has no external runner setting. Keep Maraca's compiler selection, build and
 proof checks. After they pass, offer an explicit opt-in at the call to
 `run_native_tests`. Keep the native runner as the default.
 
-For the Mac runner, record the compiler version separately and restrict
+For an additional Mac run, record the compiler version separately and restrict
 the option to a supported standalone starter.
 Run `rattle-mac test --list` from the project root. If it succeeds, run
 `rattle-mac test` there. Pass arguments directly without a shell.
