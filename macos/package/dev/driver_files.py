@@ -7,6 +7,7 @@ DRIVER = ("build.py", "proof.py", "proof_cache.py", "proof_inputs.py", "elf.py",
 SOURCES = {
     **{f"macos/package/dev/host/{name}": name for name in DRIVER},
     "community/maraca/starter.py": "tests/starter.py",
+    "macos/package/dev/host/check_and_test.py": "tests/report.py",
     "macos/package/dev/host/test_runner.py": "tests/test_runner.py",
     "macos/package/dev/host/workspace.py": "tests/workspace.py",
     "rattle/bazel/harness/plain.rt": "tests/plain.rt",
