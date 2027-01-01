@@ -41,6 +41,9 @@ digest and rejects an altered copy.
 
 ## Build and test a project
 
+[Use the reusable workflow](workflow.md) for a checked build, file
+annotations and JUnit results on GitHub or a dedicated Mac.
+
 Use these steps in the macOS 26 job above to build a project from your
 own repository. The example pins the action that accepts project inputs.
 
