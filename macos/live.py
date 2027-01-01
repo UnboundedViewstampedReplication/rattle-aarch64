@@ -405,7 +405,9 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     new = sub.add_parser("new", help="create a score keeper in a new directory")
     new.add_argument("directory", type=Path)
-    new.add_argument("--llvm", action="store_true", help="use the pure u32 step template")
+    template = new.add_mutually_exclusive_group()
+    template.add_argument("--llvm", action="store_true", help="use the pure u32 step template")
+    template.add_argument("--web", action="store_true", help="create a live page with source marks")
     sub.add_parser("load", help="activate a trusted native executable").add_argument("binary", type=Path)
     for mode in ("build", "watch"):
         cmd = sub.add_parser(mode, help="build once" if mode == "build" else "rebuild on source changes")
@@ -448,12 +450,18 @@ def main():
     try:
         if args.mode == "new":
             args.directory.mkdir(mode=0o700)
-            template = "step.rt" if args.llvm else "main.rt"
-            shutil.copyfile(HERE / "live" / template, args.directory / "main.rt")
-            if args.llvm:
-                (args.directory / "main.state.json").write_text(encode({"schema": "u32"}) + "\n")
+            if args.web:
+                for path in ("app.crates", "main.rt", "widgets/lib.rt", "page/lib.rt"):
+                    output = args.directory / path
+                    output.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(HERE / "page/demo" / path, output)
+            else:
+                source = "step.rt" if args.llvm else "main.rt"
+                shutil.copyfile(HERE / "live" / source, args.directory / "main.rt")
+                if args.llvm:
+                    (args.directory / "main.state.json").write_text(encode({"schema": "u32"}) + "\n")
             (args.directory / ".gitignore").write_text(".rattle-live.sqlite*\n")
-            event("created", path=str(args.directory / "main.rt"))
+            event("created", path=str(args.directory / ("app.crates" if args.web else "main.rt")))
         elif args.mode == "load":
             print(encode(install(args, args.binary)), flush=True)
         elif args.mode == "build":
