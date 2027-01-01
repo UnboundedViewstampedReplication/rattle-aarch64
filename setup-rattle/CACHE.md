@@ -1,15 +1,15 @@
 # Reuse dependency proof records in a Mac job
 
-After checkout, add these inputs to a pinned revision of [setup-rattle](action.yml)
-that includes the cache option. Choose a trusted project with a main crate.
+After checkout, use this step with a trusted project that has a main crate.
 Sharing between jobs is off by default.
 
 ```yaml
-with:
-  version: '0.4.2'
-  project: app.crates
-  proof: checked
-  cache: 'true'
+- uses: parasxos/rattle-arm64/setup-rattle@df48479d7a7fe0d281f0dc9894722e09f7ec686b
+  with:
+    version: '0.4.2'
+    project: app.crates
+    proof: checked
+    cache: 'true'
 ```
 
 Use a fresh Apple Silicon runner on macOS 26 or newer. Keep all project inputs
@@ -17,13 +17,17 @@ in the checkout without submodules. Enable sharing only for trusted writers
 and readers. Records can contain project data and the compiler trusts whoever
 created the original proofs. Keep secrets out of the store.
 
-The action keys a private job directory by project path, SDK version and build,
+The action keys a private job directory by checkout and project path, SDK version and build,
 arm64 target, package version and checked baseline flags. The exact key adds
 content hashes for tracked and nonignored files. This conservative key can
 change after an unrelated edit. A prefix match restores an older store with
 the same build settings. The installed driver's record checks decide which
 dependencies can be skipped. They check the toolchain, commands, input files,
 absent module alternatives, parent identities and output digests.
+
+Use a consistent absolute checkout path across jobs. The 0.4.2 driver
+identifies project records by absolute source path. Moving the checkout
+therefore starts a new store. The key hashes the path.
 
 Changing a dependency invalidates its callers. An independent sibling can still
 be reused. The program MIR check runs each time. It does not prove execution

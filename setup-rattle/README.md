@@ -86,6 +86,11 @@ The checked build reported a program MIR verdict and printed `25` when run.
 The separate test passed `app::sum_of_squares`. We also ran the workflow's
 PATH, executable and test log checks with `proof: unproved`. This reused
 an existing Mac installation. A clean hosted install is a separate check.
+A [second trial](records/project-0.4.2.txt) installed the kit in a private
+Homebrew prefix and repeated the checked build and test.
+
+For repeated builds see [the optional proof cache](CACHE.md). It requires
+a newer action pin than the example above. Sharing is off by default.
 
 ## Checking 0.4.2
 
