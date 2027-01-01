@@ -54,6 +54,21 @@ on all 35 does not prove that the models are equivalent or a compiler is correct
 Compare a model against the complete recording or read just the five
 predictions. The original 35 case commands below still use the same data.
 
+## Where the recorder runs
+
+The [Rattle Foundation](https://github.com/rattle-foundation/rattle/commit/9895cced5831a5d578891074f7c368b0c581acfe)
+replays the 35 observations in Lean and records the instructions twice on ARM64.
+See the runs on [12299f5](https://github.com/rattle-foundation/rattle/actions/runs/53084482055/job/164381573995)
+and [0c2692a](https://github.com/rattle-foundation/rattle/actions/runs/53123567690/job/164504078640).
+
+[Open Rattle](https://github.com/openrattleorg/rattle/blob/be65e8e9232bd0efb6a241f8e7074f545eaea30f/arm64-model/test/hardware/README.md#source-and-scope)
+also uses the recorder with fresh inputs from its Python generator.
+On [1a37b1d](https://github.com/openrattleorg/rattle/actions/runs/52980797009/job/164039507881)
+and [218cbf8](https://github.com/openrattleorg/rattle/actions/runs/53038485870/job/164231878482)
+it compared the Lean model with the processor across 162 instruction forms.
+The [Rattle implementation of the input generator](open-inputs/README.md)
+is a separate experiment. Neither project needed our compiler for these runs.
+
 ## Try it
 
 From the [repository](https://github.com/parasxos/rattle-arm64) root with
