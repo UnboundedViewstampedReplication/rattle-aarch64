@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 MAC = HERE.parent
@@ -221,12 +222,35 @@ def runtime_imports(work, sdk):
     return {name.removeprefix("_") for name in macho.runtime_imports(objects)}
 
 
-def link(kit, project, output, level="baseline", cargo_cache=None):
+TRUST = ("Unproved build. Foreign implementations and generated shims are trusted, "
+         "including their ABI, borrowing, ownership and drop behavior. "
+         "No proof covers the Mac executable.")
+
+
+def shim_archive(path, program, level, shims, shapes, imports, c_sources, rust, cargo):
+    """Keep the exact Rust source handed to Cargo and record the trust boundary."""
+    receipt = dict(proof="none", trust=TRUST, level=level,
+                   executable_sha256=hashlib.sha256(program.read_bytes()).hexdigest(),
+                   rust_files=sorted(rust), cargo_packages=sorted(cargo),
+                   c_files=[source.name for source, _ in c_sources],
+                   imports=sorted(imports), generated_symbols=sorted(shapes))
+    with zipfile.ZipFile(path, "x") as archive:
+        for name, source in shims.items():
+            archive.writestr(name + ".rs", source.read_text())
+        archive.writestr("trust.json", json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+
+
+def link(kit, project, output, level="baseline", cargo_cache=None, emit_shims=None):
     bootstrap.require_mac()
     if output.exists() or output.is_symlink():
         raise ValueError("choose a new output file")
+    if emit_shims is not None and (emit_shims.exists() or emit_shims.is_symlink()
+                                   or emit_shims.resolve() == output.resolve()):
+        raise ValueError("choose a new, distinct shim archive")
     os.environ["RATTLE_MACOS_MIN"] = "26.0"
     crates, c_sources, rust, cargo = manifest(project)
+    if c_sources or rust or cargo:
+        print(TRUST, file=sys.stderr)
     if cargo_cache is not None:
         key = hashlib.sha256(os.fsencode(project)).hexdigest()
         cargo_cache = cargo_cache.resolve() / ("rattle-" + key)
@@ -296,7 +320,19 @@ def link(kit, project, output, level="baseline", cargo_cache=None):
         taken = sorted(name for name in runtime & defined if not name.startswith("rat_"))
         if taken:
             raise ValueError(f"{', '.join(taken)}: {RUNTIME_FOREIGN}")
-        os.link(program, output)
+        if emit_shims is None:
+            os.link(program, output)
+            return
+        with tempfile.TemporaryDirectory(dir=emit_shims.parent) as scratch:
+            archive = Path(scratch) / "shims.zip"
+            shim_archive(archive, program, level, shims, shapes, imports, c_sources, rust, cargo)
+            os.link(archive, emit_shims)
+            try:
+                os.link(program, output)
+            except OSError:
+                if emit_shims.samefile(archive):
+                    emit_shims.unlink()
+                raise
 
 
 def main():
@@ -313,10 +349,12 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--level", choices=("baseline", "o3", "o3-whole"), default="baseline")
     parser.add_argument("--cargo-cache", type=Path, help="reuse Cargo artifacts in this private directory")
+    parser.add_argument("--emit-shims", type=Path, metavar="FILE.zip",
+                        help="save generated Rust shims and the foreign trust boundary")
     args = parser.parse_args()
     try:
         link(args.kit.resolve(strict=True), args.manifest.resolve(strict=True), args.output.absolute(),
-             args.level, args.cargo_cache)
+             args.level, args.cargo_cache, args.emit_shims)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"manifest build: {error}\n")
 

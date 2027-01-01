@@ -71,6 +71,33 @@ with an updated kit. The trial compares file bytes and modification times,
 tests an exact version refusal and checks the reuse of an unchanged path
 dependency with default features enabled, disabled and a named feature.
 
+## Inspect the Rust functions a program calls
+
+Copy the [buffer example](buffer) into a fresh directory. In that directory
+run these commands with a kit built from this tree.
+
+```sh
+rattle-mac manifest app.crates --unproved --emit-shims imports.zip -o app
+./app
+unzip -p imports.zip app.rs
+unzip -p imports.zip trust.json
+```
+
+Rust copies the two UTF-8 bytes of π and the slice `[0, 42, 255]` into one
+vector. Rattle owns an opaque handle, borrows it twice and releases it
+when the block ends. The output shows five bytes, the value 42, then
+drop counts of 0 inside the block and 1 outside.
+
+The archive contains the Rust shims generated for each importing Rattle
+crate. The receipt gives the executable digest, declared foreign inputs,
+import table and generated symbols. This is a record of what was linked.
+The implementation, ABI, borrows and destructors are trusted. A panic
+can abort the program. No proof covers this path.
+
+Run `python3 -IB macos/manifest/test_buffer.py "$KIT"` from the checkout
+to check the receipt, the refusal to replace an archive and the compiler
+diagnostic for trying to pass a Rust vector by value.
+
 ## From a checkout
 
 ```sh
