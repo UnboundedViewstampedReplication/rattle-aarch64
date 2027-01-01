@@ -30,8 +30,6 @@ import cross
 import macho
 
 sys.path.append(str(HERE.parent / "package/dev/host"))
-import proof
-from proof_cache import directory
 
 RUNTIME = HERE.parents[1] / "rattle/compiler/backend/aarch64/macos"
 SCALARS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
@@ -274,6 +272,9 @@ def shared(archive, flags, names, output):
 
 def check(manifest, prefix, work):
     """Check the contracts, theorems and typing of the manifest's crates with an installed kit."""
+    import proof
+    from proof_cache import directory
+
     share = prefix / "share/rattle"
     units = cross.project(manifest)
     need = {d for _, _, deps in units for d in deps}
@@ -294,7 +295,7 @@ def library(manifest, compile_command, assembly, name, output, dylib=False, cont
         raise ValueError(f"choose a new output directory, found {output}")
     units = cross.project(manifest)
     roots = [manifest.parent / root for _, root, _ in units]
-    sources = sorted({path for root in roots for path in root.parent.rglob("*.rt")})
+    sources = sorted({path for root in roots for path in root.parent.rglob("*.rt")} | set(roots))
     header, bindings, names = declarations(sources)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()

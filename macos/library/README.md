@@ -1,5 +1,23 @@
 # A static library for C and Rust
 
+## With the installed Mac kit
+
+Use a kit that lists `staticlib` in `rattle-mac --help`. The 0.4.2 release predates this command. All you need is the installed compiler and the Xcode command line tools.
+
+```sh
+rattle-mac staticlib app.crates --unproved -o out
+clang host.c -Iout out/librattle_exports.a $(cat out/link-flags) -o host
+./host
+```
+
+For an example, put [app.crates](tests/app.crates), [dep.rt](tests/dep.rt), [app.rt](tests/app.rt) and [host.c](tests/host.c) in one directory. The client prints `add 42` and ends with `6 28 294 1 2`. Choose a fresh output directory for each build. Use `--name parser` to get `libparser.a`, `parser.h` and `parser.rs` instead.
+
+Archive output requires `--unproved`. To check a library project's proofs separately, run `rattle-mac app.crates --prove --library`. That command produces no archive. No theorem covers the Mac library or its C client.
+
+From this repository, `python3 -B macos/library/test_installed.py PREFIX` runs the example using `PREFIX/bin/rattle-mac` in a temporary directory.
+
+## With a checkout
+
 ```console
 python3 macos/library/build.py --image MY_IMAGE parser.crates -o out
 clang host.c -Iout out/librattle_exports.a $(cat out/link-flags) -o host
