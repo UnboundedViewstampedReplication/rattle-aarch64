@@ -24,6 +24,44 @@ Use the extension alone for `.rs`. Keep `#![dialect(Rust)]` inside a
 | Bootstrap with `--unproved` | The same inputs | `--jobs` limits concurrent crate builds. `--store` selects the `baseline/` object cache. `--library DIR` replaces the kit's `lib` directory. Supply compatible precompiled files for all seven libraries. |
 | Mixed with `--unproved` | A [TOML manifest](../manifest/README.md) or `--manifest` with a mixed `.crates` | C and Rust builds require the corresponding developer tools. This mode refuses `--jobs`, `--store` and `--library`. |
 
+## What rebuilt?
+
+Add `--explain FILE` to a checked or bootstrap project with a private
+`--store`. To compare two builds, give the second one a new output and
+report path, plus `--since` pointing to the first report. For example,
+after setting `out` as above, from the checkout run:
+
+```sh
+project=macos/package/dev/test-example/app.crates
+rattle-mac project "$project" --unproved --store "$out/cache" --explain "$out/first.json" -o "$out/one"
+rattle-mac project "$project" --unproved --store "$out/cache" --explain "$out/next.json" --since "$out/first.json" -o "$out/two"
+```
+
+The version 1 JSON uses `crates.NAME.reuse` for the final object restore or
+the proof driver's hit or miss. Checked builds include proof events and
+the steps the driver announced. A program verdict always runs after the
+dependency proofs succeed. An unreported decision stays `unreported`.
+A successful build always links. Neither mode requests whole program
+optimization. A failed build leaves link completion unknown.
+
+`first_changed_input` names the first difference in sorted field order
+from the selected report. This comparison never decides cache reuse.
+A hit can still differ from the selected build. The baseline includes
+the compiler and libraries as one digest, options, dependency keys and
+files under the crate directory. For proofs, compare project roots,
+dependencies and adjacent specs and proofs for conventional src roots.
+This is a partial input list. The verifier checks its own full records
+and reports a rejection reason separately. A null difference can mean
+no prior row or no change in those fields. Keep reports private.
+
+Run `python3 -B macos/bootstrap/check_explain.py KIT` to change a comment,
+implementation and public signature in turn. The baseline caches by bytes,
+so even a comment changes the key of the helper and its caller. The
+independent sibling stays reusable. Add `--checked` to run a separate
+two-crate proof trial with a new project store.
+
+## Paths
+
 Use `--work DIR` with any mode for a temporary build directory under DIR.
 Place work and store outside the project and kit. Select a new output file.
 Use a private cache. The checked verdict covers the program's MIR. Neither

@@ -189,7 +189,7 @@ def describe(writer, files):
 
 
 def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None,
-          jobs=1, any_call=False, library_dir=None, work_dir=None):
+          jobs=1, any_call=False, library_dir=None, work_dir=None, cache_class=Cache):
     linux = on_linux()
     if not linux:
         require_mac()
@@ -212,7 +212,7 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         cache = None
         if directory:
             units = cross.project(source)
-            cache = Cache(directory, source, units, compiler, library, LIB_FILES, work)
+            cache = cache_class(directory, source, units, compiler, library, LIB_FILES, work)
             compiler, library = work / "bin/rattle-bootstrap", work / "lib"
             source = work / "src" / source.name
             if cross.project(source) != units:
