@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import assemble
 import build_release
@@ -32,6 +33,7 @@ import driver_files
 import first_hour
 import one_source
 import parts
+import preflight
 import resources
 import tap_formula
 
@@ -251,6 +253,40 @@ class Identity(unittest.TestCase):
             self.assertEqual(self.report(*args), result)
         out = subprocess.check_output([self.bin / "rattle", "--help", "x y"], env=self.env, text=True)
         self.assertEqual(out, "--help\nx y\n")
+
+    def test_doctor_repair(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        shutil.copy(self.bin / "rattle", other)
+        self.env["PATH"] = str(other) + os.pathsep + self.env["PATH"]
+        probe = subprocess.run([self.bin / "rattle-mac", "--doctor"], env=self.env,
+                               text=True, capture_output=True)
+        self.assertEqual(probe.returncode, 2, probe.stdout + probe.stderr)
+        report = json.loads(probe.stdout)
+        self.assertEqual(report["runtime_probe"], "skipped")
+        self.assertIn("rattle on PATH", report["conflicts"][0])
+        self.assertIn("export PATH=", probe.stderr)
+        self.assertIn("Missing library proof records", probe.stderr)
+        repair = next(line for line in probe.stderr.splitlines() if line.startswith("export PATH="))
+        found = subprocess.check_output(["/bin/sh", "-ec", repair + "\ncommand -v rattle"], env=self.env, text=True)
+        self.assertEqual(found.strip(), str(self.bin / "rattle"))
+
+    def test_doctor_platform_records_and_disk(self):
+        root = self.root / "share/rattle/proofs/v1"
+        (root / "one").mkdir(parents=True)
+        (root / "kit.json").write_text(json.dumps({"files": {"one/record.json": 12, "one/core": 30}}))
+        (root / "one/record.json").write_text("record")
+        info = dict(problems=[], version="1", sdk=None)
+        with mock.patch.object(preflight.identity, "identify", return_value=info):
+            issues = " ".join(preflight.preflight(self.root, "x86_64")["issues"])
+            for part in ("Rosetta", "xcode-select --install", "one/core.z"):
+                self.assertIn(part, issues)
+            (root / "one/core.z").write_text("packed")
+            with mock.patch.object(preflight.shutil, "disk_usage", return_value=mock.Mock(free=41)):
+                report = preflight.preflight(self.root, "arm64")
+            self.assertIn("TMPDIR", report["disk_warning"])
+            self.assertEqual(report["proof_bytes_unpacked"], 42)
+            self.assertEqual(report["proof_records"], "present")
 
     def test_mixed_kit(self):
         (self.root / "SOURCE").write_text("b" * 40)

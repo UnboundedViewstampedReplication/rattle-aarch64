@@ -36,6 +36,18 @@ Run `rattle-mac --version --json` for the release (`version`), source
 A mismatch in the source record, packaged commands or the tools found
 on `PATH` sets `mixed` to true, lists the `problems` and exits with status 2.
 
+Run `rattle-mac --doctor` before your first build. In a development kit
+it lists conflicting commands and prints one shell command to put this kit
+first. Run it in the current terminal and try the doctor again. No shell
+profile changes. Run the hello example above after `runtime_probe` passes.
+
+The doctor exits with status 2 when the installation, shell architecture,
+SDK or bundled library records need attention. It checks for missing
+files. The build checks their contents. Its disk warning compares free space
+in the temporary folder with the total unpacked size of the library records.
+This is an estimate. A project can need more space. The regular linker and
+runtime probe runs after these checks.
+
 ### Upgrade
 
 The rest of this guide describes 0.4.2.

@@ -37,9 +37,10 @@ def identity(root, version, host_stage):
     commands = ["rattle-mac", "rattle-live", "rattle-trace"]
     pinned = {"bin/" + name: root / "bin" / name
               for name in (*commands, "rattle-bootstrap", "rattle-native", "rattle-baseline")}
-    helper = root / "share/rattle/identity.py"
-    shutil.copyfile(HERE / "identity.py", helper)
-    pinned["share/rattle/identity.py"] = helper
+    for name in ("identity.py", "preflight.py"):
+        helper = root / "share/rattle" / name
+        shutil.copyfile(HERE / name, helper)
+        pinned[f"share/rattle/{name}"] = helper
     if host_stage:
         commands.insert(0, "rattle")
         shutil.copyfile(HERE / "rattle", root / "bin/rattle")
