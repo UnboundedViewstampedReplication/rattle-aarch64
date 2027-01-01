@@ -20,7 +20,27 @@ ok      hello_rattle::test_checked_add
 Already have Rattle? Run `brew upgrade parasxos/tap/rattle-arm64` if you
 have an older version. [0.4.2](https://github.com/parasxos/rattle-arm64/releases/tag/v0.4.2)
 includes the test runner. Tests run without proof checking.
-[Report a build or the first error](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml).
+
+## Try a pinned kit on your own starter
+
+Keep your current compiler selected. From the root of [this checkout](https://github.com/parasxos/rattle-arm64/tree/49de4cfef67190c4a682cd967d51cac4e65b70ec),
+point the last argument at a trusted standalone binary starter. You need
+Homebrew Bash, Python 3.13 and 2 GB free. Choose a new folder for the kit.
+
+```sh
+python3 -IB community/mac-comparison/try-kit.py "$HOME/Rattle-0.4.2" &&
+  "$HOME/Rattle-0.4.2/bin/rattle-mac" test /path/to/hello_rattle
+```
+
+The [installer](../mac-comparison/try-kit.py) checks the pinned 0.4.2
+downloads and leaves your Homebrew links alone. For the unmodified
+`hello_rattle` starter, look for `ok      hello_rattle::test_checked_add`
+and `1 passed, 0 failed, 0 ignored`. To test a later revision, repeat
+only the second line. Move the private kit folder to the Trash when done.
+
+Sharing a result is optional. [Report a build or the first error](https://github.com/parasxos/rattle-arm64/issues/new?template=build.yml)
+with the public starter commit, macOS version and test summary. Leave out
+private paths and source. A second commit can go in the same issue.
 
 ## Use `rattle-mac test`
 
