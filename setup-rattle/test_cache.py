@@ -33,6 +33,11 @@ class Transport(unittest.TestCase):
         self.assertNotEqual(old[1], key()[1])
         self.assertEqual(old[0], key()[0])
         self.assertNotEqual(old[0], key('27')[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp).resolve() / 'checkout'
+            shutil.copytree(self.root, other)
+            self.assertNotEqual(key()[0], cache.keys(
+                other, 'user.crates', '0.4.2', 'checked', '26', 'arm64')[0])
         for overrides in [dict(mode='unproved'), dict(version='0.4.1'), dict(arch='x86_64')]:
             with self.assertRaises(ValueError):
                 key(**overrides)

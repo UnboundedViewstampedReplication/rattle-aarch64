@@ -41,7 +41,9 @@ def keys(workspace, project, version, proof, sdk, arch):
             raise ValueError('Use a self-contained repository without submodules')
     if not any(row[0] == identity for row in files):
         raise ValueError('Manifest must be a tracked or non-ignored project input')
-    context = [identity, sdk, arch, version, proof, '--prove', 'baseline', 'macos26']
+    # The 0.4.2 driver keys its records on absolute project source paths.
+    # A moved checkout must not claim an exact hit for unusable records.
+    context = [str(workspace), identity, sdk, arch, version, proof, '--prove', 'baseline', 'macos26']
     prefix = 'rattle-proof-v1-' + digest(context) + '-'
     return prefix, prefix + digest(files)
 
