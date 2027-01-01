@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run the installed browser starter from a fresh directory, using headless Chrome."""
+"""Run the installed browser starter from a fresh directory, using Chrome or Safari."""
 import argparse
 import json
 import os
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "page"))
 from browser import Browser  # noqa: E402
 
 
-def test(prefix, work):
+def test(prefix, work, browser_class=Browser):
     cmd = prefix / "bin/rattle-live"
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
     result = subprocess.run([cmd, "new", "--web", "web project"], cwd=work, env=env,
@@ -24,7 +24,7 @@ def test(prefix, work):
     if project / "app.crates" != work / json.loads(result.stdout)["path"]:
         raise ValueError("the web starter did not name its manifest")
     source = project / "main.rt"
-    browser = Browser()
+    browser = browser_class()
     try:
         with subprocess.Popen([cmd, "web", "--confine"], cwd=project, env=env,
                               stdout=subprocess.PIPE, text=True) as server:
@@ -72,5 +72,12 @@ def test(prefix, work):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("prefix", type=Path)
+    cli.add_argument("--safari", action="store_true", help="use a Safari automation window")
+    args = cli.parse_args()
+    browser = Browser
+    if args.safari:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from safari import Safari
+        browser = Safari
     with tempfile.TemporaryDirectory() as tmp:
-        test(cli.parse_args().prefix.resolve(strict=True), Path(tmp).resolve())
+        test(args.prefix.resolve(strict=True), Path(tmp).resolve(), browser)

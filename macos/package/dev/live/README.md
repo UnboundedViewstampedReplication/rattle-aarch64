@@ -148,3 +148,12 @@ Chrome. Set `CHROME` to the browser executable if installed elsewhere.
 ```sh
 python3 -IB macos/package/dev/live/web_smoke.py "$PREFIX"
 ```
+
+On Macs configured for Safari automation, exercise the same source button,
+edit, reload and undo in a separate Safari window. The count should move
+from 0 to 10 to 17 to 27. The Safari test activates visible buttons through
+the DOM. Chrome checks mouse clicks. Neither changes Safari preferences.
+
+```sh
+python3 -IB macos/package/dev/live/web_smoke.py --safari "$PREFIX"
+```
