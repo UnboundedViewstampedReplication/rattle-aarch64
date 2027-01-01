@@ -52,6 +52,12 @@ without proofs. It contributes no tests to Maraca’s certificate.
 [See the two runs and file hashes](same-starter.txt). All seven original files
 were unchanged after each command. Neither command needs a Maraca patch.
 
+For a failure you can reproduce, change only the expected result of
+`checked_add(i64::MAX, 1)` from `None` to `Some(0)` in a fresh copy.
+Run each command separately so the first failure cannot skip the second.
+Both exited 1. Maraca printed `NOT VERIFIED` even though the arithmetic
+function still satisfied its contract. The test expected the wrong answer.
+
 ## Run the starter in GitHub Actions
 
 Copy [mac-test.yml](mac-test.yml) to `.github/workflows/mac-test.yml` in

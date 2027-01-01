@@ -49,6 +49,15 @@ python3 -IB "$reference" > "$out/python.tsv"
 cmp "$out/python.tsv" "$out/rattle.tsv"
 ```
 
+To check that the comparison catches a single changed bit, flip the low
+bit of the instruction in row 2 in a copy. Run this after a successful
+comparison. Expect `cmp` to exit 1 at byte 159, line 2 (`addImm-1`).
+
+```sh
+LC_ALL=C sed '2s/9120028d/9120028c/' "$out/rattle.tsv" > "$out/changed.tsv"
+cmp "$out/python.tsv" "$out/changed.tsv"
+```
+
 ## How the sequence stays reproducible
 
 Each form and case number starts a new random stream. The port reproduces
