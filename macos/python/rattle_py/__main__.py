@@ -7,6 +7,7 @@ from . import RattleError, live, load, wheel, wrapper
 
 parser = argparse.ArgumentParser(description="Check a module, generate a scalar wrapper or native wheel, or run a project live.")
 sub = parser.add_subparsers(dest="command", required=True)
+sub.add_parser("doctor", help="probe the Mac kit selected on PATH")
 for command in ("wrapper", "wheel", "check"):
     cmd = sub.add_parser(command)
     cmd.add_argument("source", help="single .rt module")
@@ -32,6 +33,10 @@ for command, text in (("live", "serve a project's page until Ctrl-C"),
 args = vars(parser.parse_args())
 try:
     command = args.pop("command")
+    if command == "doctor":
+        from ._kit import doctor
+        print(json.dumps(doctor(), indent=2))
+        parser.exit(0)
     if command in ("live", "trace"):
         sent, action = args.pop("send", []), args.pop("action", None)
         with live.start(args.pop("project"), **args) as app:

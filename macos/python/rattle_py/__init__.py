@@ -551,14 +551,8 @@ def _build(raw, api, work, prefix, driver):
     if api.get("backend") == "llvm-u32":
         from . import _llvm
         return _llvm.build(raw, api, work)
-    prefix = prefix or os.getenv("RATTLE_PY_NATIVE")
-    if not prefix:
-        raise ValueError("supply prefix or set RATTLE_PY_NATIVE to a native bootstrap installation")
-    driver = driver or os.getenv("RATTLE_PY_DRIVER")
-    if not driver:
-        driver = Path(__file__).resolve().parents[2] / "bootstrap/build.py"
-    if not Path(driver).is_file():
-        raise ValueError("supply driver or set RATTLE_PY_DRIVER to this checkout's macos/bootstrap/build.py")
+    from ._kit import resolve
+    prefix, driver = resolve(prefix, driver)
     root = _write(raw, api, work / "sources")
     program = work / "module"
     env = dict(os.environ)

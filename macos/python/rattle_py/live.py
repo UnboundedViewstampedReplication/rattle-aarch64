@@ -13,13 +13,13 @@ the project when a file is saved. Trusted projects only.
 """
 import http.client
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 
+from ._kit import resolve
 from .runtime import RattleError
 
 HERE = Path(__file__).resolve().parent
@@ -30,31 +30,18 @@ class LiveError(RattleError):
     """The project did not build, or the program refused an action."""
 
 
-def _driver(prefix, driver):
-    """The build driver: the one given, the installation's own, or this checkout's."""
-    given = driver or os.getenv("RATTLE_PY_DRIVER")
-    candidates = [Path(given)] if given else [Path(prefix) / "libexec/macos/bootstrap/build.py",
-                                              HERE.parents[1] / "bootstrap/build.py"]
-    for path in candidates:
-        if path.is_file():
-            return path.resolve()
-    raise ValueError("supply driver or set RATTLE_PY_DRIVER to a macos/bootstrap/build.py")
-
-
 class Live:
     """A running project. `url` is its page, with this run's owner token."""
 
     def __init__(self, project, prefix, driver, database, timeout):
-        prefix = prefix or os.getenv("RATTLE_PY_NATIVE")
-        if not prefix:
-            raise ValueError("supply prefix or set RATTLE_PY_NATIVE to a native bootstrap installation")
+        prefix, driver = resolve(prefix, driver)
         project = Path(project).resolve(strict=True)
         self._work = tempfile.TemporaryDirectory(prefix="rattle-live-")
         database = Path(database) if database else Path(self._work.name) / "state.sqlite"
         # The server stops at the end of its input, so also when this process dies.
         self._server = subprocess.Popen(
             [sys.executable, "-I", "-B", str(HERE / "_serve.py"), str(project), str(database.resolve()),
-             str(Path(prefix).resolve()), str(_driver(prefix, driver))],
+             str(prefix), str(driver)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             self.url = self._server.stdout.readline().strip()

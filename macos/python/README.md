@@ -8,23 +8,48 @@ survive a panic or a crash. It does not sandbox file access or other effects.
 
 ## Install the bridge
 
-Use Apple Silicon macOS, Python 3.9 or later and pip with PEP 517 support.
-The bridge and its wheel backend use the Python standard library. Run from
-the checkout root.
+Use macOS 26 or newer on Apple Silicon with native arm64 Python 3.9 or later
+and Apple's command line tools. The wheel is called `rattle-arm64-py`.
+It still imports as `rattle_py`, so use a fresh environment if you have the
+older `rattle-py` package. No Python dependencies are required.
+
+With a local wheel in your current directory, try a function from the
+included [example](scoreops.rt). Only the first command needs Homebrew.
 
 ```sh
+brew install parasxos/tap/rattle-arm64
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install --no-index --no-deps --no-build-isolation ./macos/python
+python3 -m pip install --no-index --no-deps ./rattle_arm64_py-*.whl
+python3 -m rattle_py doctor
+python3 - <<'PYTHON'
+from pathlib import Path
+import rattle_py
+
+with rattle_py.imports(Path(rattle_py.__file__).parent / "examples"):
+    import scoreops
+    print(scoreops.advance(7, 3))  # 10
+PYTHON
 ```
 
-For the default compiler path, install [this checkout's native bootstrap](../bootstrap/README.md)
-and Apple's command line tools. Set the paths before starting Python.
+The bridge finds `rattle-mac` on PATH and uses its bundled bootstrap driver.
+The doctor runs the kit's runtime probe. For 0.4.2 it reads the Homebrew keg
+version and build metadata. Newer kits report their own identity and refuse
+mixed installations. The example runs without proof checking. Checked modules
+still need the checkout and an explicit kit as described below.
+
+To build that wheel yourself, run from the checkout root. The second command
+also builds a wheel, installs it in a temporary environment and tries the
+example outside the checkout with no Python or Rattle path overrides.
 
 ```sh
-export RATTLE_PY_NATIVE="$HOME/rattle-native"
-export RATTLE_PY_DRIVER="$PWD/macos/bootstrap/build.py"
+python3 -m pip wheel --no-index --no-deps --no-build-isolation ./macos/python
+python3 -B macos/python/test_discovery.py --installed
 ```
+
+To select a [local bootstrap](../bootstrap/README.md) instead, set
+`RATTLE_PY_NATIVE` to its prefix and `RATTLE_PY_DRIVER` to the absolute path
+of `macos/bootstrap/build.py`. Unset both to return to automatic discovery.
 
 ## Run a project live and ask where an action was made
 
