@@ -62,3 +62,39 @@ build dependency is distributed as source and has no Rust dependencies.
 From a checkout, `python3 -IB macos/library/test_build_dependency.py KIT`
 packages the crate, extracts it into a new Rust application in a path
 with spaces and checks the output using `KIT/bin/rattle-mac`.
+
+## Make a broken promise fail Cargo
+
+For a project with source contracts, change the call in `build.rs` to
+
+```rust
+fn main() {
+    rattle_mac_build::check_then_compile("rattle/app.crates");
+}
+```
+
+This needs a kit whose `rattle-mac staticlib --help` lists
+`--check-contracts`. Keep the library in its own directory, outside
+Cargo's build outputs. The driver snapshots that directory without
+following links. Both the library proof check and the unproved archive
+build use that copy. The build script clears its previous archive and
+generated Rust declarations before checking the new sources. A failed
+check stops Cargo before it links the application.
+
+Use explicit `#[unsafe(no_mangle)] pub extern "C"` exports with
+`bool`, `f32`, `f64` or signed or unsigned 8, 16, 32 or 64 bit integers.
+A function can also omit its return type. The checked path refuses
+pointers, slices, records, unsafe exports and exports with `requires`.
+The binding generator reads declarations from source. Avoid macro
+generated interfaces and type aliases.
+
+The proof applies to the Rattle library's source contracts. Calls to
+declared foreign functions rely on their declared behavior. Rust must
+pass valid values with the agreed layout. The wrappers, ABI, runtime,
+archive and Rust application have no theorem here. `compile_unproved`
+continues to skip the source proof entirely.
+
+From a checkout, run `python3 -IB macos/library/test_checked_cargo.py KIT`
+with Rust 2024 support. The test changes a promise from 42 to 43 while
+keeping the function and caller unchanged. It checks Cargo's failure and
+absence of both generated files, restores 42 and runs `cargo test` again.

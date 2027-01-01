@@ -7,7 +7,18 @@ use std::{env, fs, path::Path, process::Command};
 /// of the Cargo package. Call this once from build.rs. Archive generation
 /// skips proof checking. Panics on failure so Cargo cannot link old output.
 pub fn compile_unproved(manifest: impl AsRef<Path>) {
-    let output = env::var_os("OUT_DIR").expect("call compile_unproved from build.rs");
+    build(manifest.as_ref(), false);
+}
+
+/// Check the source contracts before emitting an unproved archive. The
+/// supported exports accept and return only simple scalars. Rust's calls,
+/// the ABI, runtime and machine code remain outside the proof.
+pub fn check_then_compile(manifest: impl AsRef<Path>) {
+    build(manifest.as_ref(), true);
+}
+
+fn build(manifest: &Path, check: bool) {
+    let output = env::var_os("OUT_DIR").expect("call the Rattle helper from build.rs");
     let output = Path::new(&output).join("rattle");
     if output.exists() {
         fs::remove_dir_all(&output).expect("clear previous Rattle outputs");
@@ -17,10 +28,7 @@ pub fn compile_unproved(manifest: impl AsRef<Path>) {
         Ok("aarch64-apple-darwin"),
         "rattle-mac-build needs an Apple Silicon Mac target"
     );
-    let manifest = manifest
-        .as_ref()
-        .canonicalize()
-        .expect("locate .crates file");
+    let manifest = manifest.canonicalize().expect("locate .crates file");
     let project = manifest.parent().unwrap();
     assert!(
         manifest.is_file() && manifest.extension().is_some_and(|s| s == "crates"),
@@ -34,8 +42,12 @@ pub fn compile_unproved(manifest: impl AsRef<Path>) {
         .find(|file| file.is_file())
         .expect("install the Mac kit with rattle-mac staticlib on PATH");
     println!("cargo::rerun-if-changed={}", driver.display());
-    let status = Command::new(driver)
-        .arg("staticlib")
+    let mut command = Command::new(driver);
+    command.arg("staticlib");
+    if check {
+        command.arg("--check-contracts");
+    }
+    let status = command
         .arg(manifest)
         .args(["--unproved", "--name", "host_rattle", "-o"])
         .arg(&output)
