@@ -402,15 +402,25 @@ def stop(server):
     server.server_close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("source", type=Path, help="main.rt or a .crates manifest")
-    parser.add_argument("--native", required=True, help="Rattle installation or bootstrap prefix")
+def main(prefix=None):
+    if prefix is None:
+        parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("source", type=Path, help="main.rt or a .crates manifest")
+        parser.add_argument("--native", required=True, help="Rattle installation or bootstrap prefix")
+    else:
+        parser = argparse.ArgumentParser(prog="rattle-live web", description=(
+            "Open the printed address in a browser. Keep it private. "
+            "Only use trusted programs. Saving a file can run it without proof checking."))
+        parser.set_defaults(native=prefix)
+        parser.add_argument("source", type=Path, nargs="?", default=Path("app.crates"),
+                            help="main.rt or a .crates manifest (default app.crates)")
     parser.add_argument("--db", type=Path, help="default .rattle-live.sqlite beside the source")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--tick", type=live.seconds, help='send the "tick" action every TICK seconds')
     parser.add_argument("--confine", action="store_true", help="run the program in a sandbox")
-    args = parser.parse_args()
+    args = parser.parse_args(None if prefix is None else sys.argv[2:])
+    if not args.source.is_file():
+        parser.error(f"missing source {args.source}")
     database = args.db or args.source.parent / ".rattle-live.sqlite"
     server = start(args.source, database, args.native, args.port, args.tick, args.confine)
     print(server.url, flush=True)

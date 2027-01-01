@@ -11,7 +11,10 @@ import tempfile
 
 sys.dont_write_bytecode = True
 MACOS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(MACOS / "package/dev/host"), str(MACOS)]
+HOST = MACOS / "package/dev/host"
+if not HOST.is_dir():
+    HOST = MACOS.parent / "host"  # Installed under share/rattle.
+sys.path[:0] = [str(HOST), str(MACOS)]
 import build  # noqa: E402
 import proof  # noqa: E402
 import proof_cache  # noqa: E402

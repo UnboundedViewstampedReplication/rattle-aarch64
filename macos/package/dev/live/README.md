@@ -43,6 +43,32 @@ window on an existing live session without starting a watcher. For a CLI
 only session, run `rattle-live watch --installed main.rt` and send actions
 from the same directory using `rattle-live send win`.
 
+## Try a live page
+
+This needs a kit built with the web host. The 0.4.2 release predates it.
+
+```sh
+rattle-live new --web count-page
+cd count-page
+rattle-live web --confine
+```
+
+Open the printed address in your browser. Keep it private. Anyone with
+that address on this Mac can control the session. Use trusted code only.
+A save can run the program without checking proofs.
+
+Click **source** beside **Add 10** to see where the button came from in
+`widgets/lib.rt`. Click **Add 10**. In `main.rt`, change `STEP` from 10 to
+7 and save. When the button says **Add 7**, reload the page. The count
+should still be 10. Click **Add 7** to reach 17. Click **Undo swap** and
+then **Add 10** to reach 27. Undo restores the previous program and
+keeps the count. The file on disk still says 7.
+
+Press Control+C in the terminal to stop the server. For your own project,
+pass the main file or crate manifest to `rattle-live web`. The default is
+`app.crates`. See [the page guide](../../../page/README.md) for source
+marks, timed actions and editor copies.
+
 ## Confine each version
 
 Add `--confine` to the first command on a database, as in
@@ -115,3 +141,10 @@ Score clicks change the test database. It also checks a failed edit,
 stale action refusal, an independent LLVM step, a C probe with Apple DWARF,
 an offline source page and a differing observation. The C probe only
 attributes its own marked events.
+
+To exercise the browser starter in a fresh directory, use headless Google
+Chrome. Set `CHROME` to the browser executable if installed elsewhere.
+
+```sh
+python3 -IB macos/package/dev/live/web_smoke.py "$PREFIX"
+```
