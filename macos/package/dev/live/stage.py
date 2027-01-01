@@ -20,7 +20,7 @@ FILES = (
     "macos/inspect/show.py", "macos/optimizer/mir_replay.py", "macos/optimizer/capture.py",
     "macos/rebuild/inputs.py", "macos/llvm/run.py", "macos/bootstrap/handoff.py",
     "rattle/compiler/cli/src/macos.rt",
-    "macos/bootstrap/build.py", "macos/bootstrap/cache.py",
+    "macos/bootstrap/build.py", "macos/bootstrap/cache.py", "macos/bootstrap/project.py",
     *("rattle/compiler/backend/aarch64/macos/" + name for name in (
         "gate.s", "link.sh", "shim.c", "linux-error.h", "placed.h", "fs.h", "epoll.h", "io.h", "signals.h",
         "net.h", "process.h", "library.s", "library.h")),

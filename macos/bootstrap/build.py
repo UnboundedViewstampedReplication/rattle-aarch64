@@ -177,7 +177,7 @@ def describe(writer, files):
 
 
 def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=False, record=None,
-          jobs=1, any_call=False):
+          jobs=1, any_call=False, library_dir=None, work_dir=None):
     linux = on_linux()
     if not linux:
         require_mac()
@@ -185,18 +185,18 @@ def build(prefix, source, output, emit_asm=False, cache_dir=None, apple_link=Fal
         raise ValueError("Mac output requires Apple Silicon")
     if output.exists() or output.is_symlink():
         raise ValueError(f"choose a new output file, found {output}")
-    if source.suffix not in (".rt", ".crates"):
-        raise ValueError("expected a .rt or .crates source")
+    if source.suffix not in (".rt", ".rs", ".crates"):
+        raise ValueError("expected a .rt, dialect .rs or .crates source")
     if host_table and not (linux or any_call):
         refused = host_table.refused(source)
         if refused:
             raise ValueError("no Mac file, by macos/host/table.tsv:\n" + "\n".join(refused)
                              + "\n--any-call builds it as it is; such a call ends the program")
     directory = location(cache_dir, source, prefix) if cache_dir else None
-    with tempfile.TemporaryDirectory(dir=directory or output.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=work_dir or directory or output.parent) as tmp:
         work = Path(tmp).resolve()
         image = work / "image.s"
-        compiler, library = prefix / "bin/rattle-bootstrap", prefix / "lib"
+        compiler, library = prefix / "bin/rattle-bootstrap", library_dir or prefix / "lib"
         cache = None
         if directory:
             units = cross.project(source)

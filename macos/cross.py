@@ -47,10 +47,10 @@ RESERVED = {"_", "crate", "self", "Self", "super", "extern"}
 
 
 def project(source):
-    if source.suffix == ".rt":
+    if source.suffix in (".rt", ".rs"):
         return [("app", Path(source.name), ["core", "std"])]
     if source.suffix != ".crates":
-        raise ValueError("expected .rt, .crates or .s")
+        raise ValueError("expected .rt, dialect .rs, .crates or .s")
     seen = set(LIBRARY)
     units = []
     for line_no, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):

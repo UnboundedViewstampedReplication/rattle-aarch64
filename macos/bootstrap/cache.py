@@ -132,10 +132,13 @@ class Cache:
         digest.update(header)
         for part in parts:
             digest.update(part)
-        with tempfile.NamedTemporaryFile(dir=outputs[0].parent, delete=False) as f:
-            f.write(digest.digest())
-            f.write(header)
-            f.writelines(parts)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(f.name, self.directory / key)
+        # The scratch folder may live on a different volume than the cache.
+        with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+            with tempfile.NamedTemporaryFile(dir=tmp, delete=False) as f:
+                f.write(digest.digest())
+                f.write(header)
+                for part in parts:
+                    f.write(part)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name, self.directory / key)
