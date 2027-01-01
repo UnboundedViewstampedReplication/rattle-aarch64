@@ -16,8 +16,14 @@ PASS BL 0x94000004 target=PC+16 X30=PC+4 NZCV=16/16
 ```
 
 William Arnold (Aphoh) [reported the same two lines on NVIDIA Grace (Neoverse V2)](https://github.com/openrattleorg/rattle/issues/7#issuecomment-8260455212).
-His report covers both BL instructions. It gives no OS or compiler details
-and does not say whether the run was native or in a VM.
+The report leaves the operating system, compiler and virtualization unspecified.
+Our [ARM64 Linux job](../../.github/workflows/github-hardware.yml) compares
+the probe output with [those two lines](grace.stdout). To compare your run
+locally, save both files in the same directory and run
+
+```sh
+./probe > probe.stdout && diff -u grace.stdout probe.stdout
+```
 
 PC here means the address of the call. Before each call we set the four flags to
 each of their 16 possible combinations in turn. At the destination we read
