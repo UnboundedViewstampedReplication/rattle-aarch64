@@ -41,16 +41,15 @@ digest and rejects an altered copy.
 
 ## Build and test a project
 
-Copy this `setup-rattle` directory into your repository and check it in
-alongside your sources. Use these steps in the job above instead of its
-two steps. The first example pins an older action that only runs hello.
+Use these steps in the macOS 26 job above to build a project from your
+own repository. The example pins the action that accepts project inputs.
 
 ```yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: ./setup-rattle
+      - uses: parasxos/rattle-arm64/setup-rattle@ffe866d71c112b15ebd5bbf70b2f7ab086423ec4
         id: rattle
         with:
           version: '0.4.2'
