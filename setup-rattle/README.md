@@ -39,6 +39,52 @@ is experimental. The verdict checks the program’s intermediate representation
 The [workflow](../.github/workflows/setup-rattle.yml) checks the compiler
 digest and rejects an altered copy.
 
+## Build and test a project
+
+Copy this `setup-rattle` directory into your repository and check it in
+alongside your sources. Use these steps in the job above instead of its
+two steps. The first example pins an older action that only runs hello.
+
+```yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./setup-rattle
+        id: rattle
+        with:
+          version: '0.4.2'
+          project: app.crates
+          proof: checked
+          run-tests: 'true'
+          add-to-path: 'true'
+      - name: Run the program
+        env:
+          PROGRAM: ${{ steps.rattle.outputs.program }}
+        run: '"$PROGRAM"'
+```
+
+| Input | Default | Other choices |
+| --- | --- | --- |
+| `version` | `0.4.2` | [0.4.1](https://github.com/parasxos/homebrew-tap/blob/4e67040971a326c1611e0be476a2607f33e5ef61/Formula/rattle-arm64.rb) for builds only. Each version has a pinned tap revision and formula digest. |
+| `project` | Bundle's hello | A trusted `.rt` or `.crates` file relative to the workspace or an absolute path. The action builds your program and leaves running it to you. |
+| `proof` | `checked` | `unproved` skips proof checking. A checked build fails if it lacks the MIR verdict. |
+| `run-tests` | `false` | `true` runs `rattle-mac test` on your project after the build. Tests execute code without checking proofs, even following a checked build. |
+| `add-to-path` | `false` | `true` adds this installation's `bin` to PATH for subsequent steps in the job. |
+
+The `program` and optional `test-log` outputs are file paths inside the
+runner's temporary directory. They last for the job. A failed build or
+test fails the action. An Actions job waiting for a Mac has no build
+result until a runner starts it.
+
+On 1 January 2027 the action's shell step ran in a new local Git
+repository on macOS 27.3 using the installed 0.4.2 package. We copied the
+[two-crate project](../macos/package/dev/test-example) into the repository.
+The checked build reported a program MIR verdict and printed `25` when run.
+The separate test passed `app::sum_of_squares`. We also ran the workflow's
+PATH, executable and test log checks with `proof: unproved`. This reused
+an existing Mac installation. A clean hosted install is a separate check.
+
 ## Checking 0.4.2
 
 On 31 December 2026, we ran the action’s shell commands and the workflow’s
