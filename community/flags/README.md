@@ -106,6 +106,21 @@ It does not check proofs. Running Hello World tells us nothing about thread orde
 If a required bit is missing, choose baseline code or stop at startup
 before reaching that instruction. Keep the check itself on the baseline.
 
+## Take the source to an offline board
+
+Download [the source archive](https://parasxos.github.io/rattle-arm64/pi4.tar.gz)
+and [checksum](https://parasxos.github.io/rattle-arm64/pi4.tar.gz.sha256).
+On the board, save both files in an empty directory, then run
+
+```sh
+sha256sum -c pi4.tar.gz.sha256 && tar -xzf pi4.tar.gz
+```
+
+This gives you the scripts above, the sources needed for the two tests below
+and their license notices. To make your own copy from a trusted checkout,
+run `python3 -B community/flags/pack.py pi4.tar.gz > pi4.tar.gz.sha256`
+in the repository root with fresh output filenames.
+
 ## Can both threads read zero?
 
 Start two locations at zero. Each thread writes 1 to its own location,
@@ -138,3 +153,13 @@ A nonzero count in the ordered test needs investigation. A finite sample
 cannot prove a property of the processor. This is our half of a proposed
 [joint run](https://github.com/punnerud/rattle-mpe/issues/12#issuecomment-8237088800)
 on the same physical board.
+
+
+## Comparing results with rattle-mpe
+
+On a Pi 4 without LSE, keep the two projects’ results separate. The
+[rattle-mpe wrapper](https://github.com/punnerud/rattle-mpe/blob/124fe1f0d1b252cead6dae6f158ed1eb4ba85ac3/rattle/tools/linux-arm64-trial/ordering/check.py#L38-L46)
+at this revision runs `lse` first and counts its failure. A comparison on
+this board needs the `loops` tests with their plain controls and an explicit
+skip for `lse`. Report any `weak-loops` results separately. The source
+archive contains only our half of the proposed experiment.
