@@ -76,6 +76,8 @@ def main():
             subprocess.run([KIT / "bin/rattle-mac", *flags, source, "-o", artifact],
                            env=env, check=True)
             build.publish(artifact, output)
+    except KeyboardInterrupt:
+        parser.exit(130, "rattle-mac project: cancelled\n")
     except subprocess.CalledProcessError as error:
         parser.exit(error.returncode if error.returncode > 0 else 1)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:

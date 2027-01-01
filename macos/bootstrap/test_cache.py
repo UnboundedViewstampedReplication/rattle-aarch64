@@ -173,7 +173,7 @@ class CacheTests(unittest.TestCase):
     def test_flags_compiler_library_and_corruption(self):
         first = self.invoke("one")
         self.calls()
-        entry, = self.directory.iterdir()
+        entry, = self.directory.glob("[0-9a-f]" * 64)
         entry.write_bytes(entry.read_bytes()[:-1])
         self.assertEqual(self.invoke("repaired"), first)
         self.assertEqual(len(self.calls()), 4)
@@ -195,7 +195,7 @@ class CacheTests(unittest.TestCase):
             self.invoke("crash")
         with patch.object(cache.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.invoke("interrupted")
-        self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertEqual(list(self.directory.glob("[0-9a-f]" * 64)), [])
         self.assertFalse((self.root / "crash").exists() or (self.root / "interrupted").exists())
         result = self.invoke("retry")
         self.calls()
@@ -204,19 +204,24 @@ class CacheTests(unittest.TestCase):
 
     def test_concurrent_publication(self):
         gate = threading.Barrier(2, timeout=30)
-        publish = cache.Cache.publish
+        restore = cache.Cache.restore
+        seen = threading.local()
 
         def simultaneous(*args):
-            gate.wait()
-            publish(*args)
+            result = restore(*args)
+            if not getattr(seen, "started", False):
+                seen.started = True
+                gate.wait()
+            return result
 
-        with patch.object(cache.Cache, "publish", simultaneous), ThreadPoolExecutor(2) as pool:
+        with patch.object(cache.Cache, "restore", simultaneous), ThreadPoolExecutor(2) as pool:
             left, right = list(pool.map(self.invoke, ("left", "right"), timeout=60))
         self.assertEqual(left, right)
-        self.assertEqual(len(self.calls()), 8)
+        self.assertEqual(sorted(self.calls()), sorted(
+            ["app " + step for step in build.KINDS] + ["app link", "app link"]))
         self.assertEqual(self.invoke("third"), left)
         self.assertEqual(self.calls(), ["app link"])
-        self.assertEqual(len(list(self.directory.iterdir())), 1)
+        self.assertEqual(len(list(self.directory.glob("[0-9a-f]" * 64))), 1)
 
     def test_change_during_build_withholds_output(self):
         publish = cache.Cache.publish
@@ -242,7 +247,7 @@ class CacheTests(unittest.TestCase):
             self.invoke("bad")
         alias.unlink()
         self.invoke("ok")
-        entry, = self.directory.iterdir()
+        entry, = self.directory.glob("[0-9a-f]" * 64)
         entry.unlink()
         entry.symlink_to(marker)
         with self.assertRaisesRegex(ValueError, "regular file"):

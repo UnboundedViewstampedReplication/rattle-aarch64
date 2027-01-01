@@ -48,7 +48,7 @@ def check(kit, base):
         raise RuntimeError("wrong dialect result")
     if invoke("program/app.crates", "app", *opts, "--unproved", "--library", "../other library") != "25\n":
         raise RuntimeError("wrong project result")
-    if (not (base / "store/proofs/v1").is_dir() or len(list((base / "store/baseline").iterdir())) != 2
+    if (not (base / "store/proofs/v1").is_dir() or len(list((base / "store/baseline").glob("[0-9a-f]" * 64))) != 2
             or list((base / "scratch space").iterdir())):
         raise RuntimeError("expected separate caches and an empty scratch parent")
     result = invoke("mixed/project.toml", "foreign", "--unproved", "--work", "../scratch space")

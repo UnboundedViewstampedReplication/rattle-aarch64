@@ -3,6 +3,7 @@
 """Build a .rt program or a .crates project using the native bootstrap CLI."""
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 import errno
 import hashlib
 import json
@@ -36,7 +37,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, timeout=1800, **kwargs)
 
 
-def schedule(units, compile_unit, jobs):
+def schedule(units, compile_unit, jobs, cancelled):
     """Run each crate after its dependencies, at most `jobs` at a time.
 
     After a failure nothing new starts. The crates that are running finish.
@@ -45,7 +46,9 @@ def schedule(units, compile_unit, jobs):
     done = set(LIBS.split(","))
     running = {}
     failure = None
-    with ThreadPoolExecutor(jobs) as pool:
+    with ThreadPoolExecutor(jobs) as pool, ExitStack() as cleanup:
+        # Interrupt any lock waits before joining worker threads on Ctrl+C.
+        cleanup.callback(cancelled.set)
         while running or (waiting and not failure):
             for unit in list(waiting):
                 if failure or len(running) == jobs:
@@ -81,10 +84,21 @@ def compile_project(compiler, library, source, work, image, *, linux=False, cach
     keys = {name: cache.key(name, root, deps, (common, stages))
             for name, root, deps in units} if cache else {}
     printing = threading.Lock()
+    cancelled = threading.Event()
 
     def compile_unit(name, root, deps):
-        if cache and cache.restore(keys[name], outputs[name]):
+        if not cache:
+            return compile_steps(name, root, deps)
+        key = keys[name]
+        if cache.restore(key, outputs[name]):
             return
+        with cache.lock(name, key, cancelled):
+            # Another process may have published while we waited.
+            if not cache.restore(key, outputs[name]):
+                compile_steps(name, root, deps)
+                cache.publish(key, outputs[name])
+
+    def compile_steps(name, root, deps):
         inputs = []
         for dep in deps:
             inputs += ["--interface", files[dep].with_suffix(".interface"),
@@ -107,14 +121,12 @@ def compile_project(compiler, library, source, work, image, *, linux=False, cach
                         sys.stderr.flush()
             if output.is_symlink() or not output.is_file() or output.stat().st_size == 0:
                 raise ValueError(f"{kind} did not write {output}")
-        if cache:
-            cache.publish(keys[name], outputs[name])
 
     if jobs == 1:
         for unit in units:
             compile_unit(*unit)
     else:
-        schedule(units, compile_unit, jobs)
+        schedule(units, compile_unit, jobs, cancelled)
     def link_to(output, target):
         try:
             return run(compiler, "link", *common, "--crate-name", units[-1][0], "--output", output,
@@ -291,6 +303,8 @@ def main():
         if "--crate-name" in words:
             step = f"crate {words[words.index('--crate-name') + 1]}, step {words[1]},"
         parser.exit(1, f"build: {step} failed with status {error.returncode}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "build: cancelled\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"build: {error}\n")
 

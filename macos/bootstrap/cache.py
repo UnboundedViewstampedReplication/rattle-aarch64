@@ -4,13 +4,17 @@
 Each entry contains one crate's complete intermediate files. SHA-256 detects
 damage and misplaced entries, not a malicious writer. The final link always runs.
 """
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
+import time
 
 
 def identity(value):
@@ -104,6 +108,41 @@ class Cache:
         self.keys[name] = key
         return key
 
+    @contextmanager
+    def lock(self, name, key, cancelled):
+        """Keep the inode between builds. Only the kernel lock denotes ownership."""
+        locks = self.directory / ".locks"
+        locks.mkdir(mode=0o700, exist_ok=True)
+        if locks.is_symlink():
+            raise ValueError(f"unexpected cache lock symlink: {locks}")
+        path = locks / key
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"expected a regular lock file: {path}")
+            start = report = time.monotonic()
+            while True:
+                if cancelled.is_set():
+                    raise KeyboardInterrupt
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    now = time.monotonic()
+                    if now >= report:
+                        pid = os.pread(fd, 24, 0)
+                        owner = int(pid) if pid.isdigit() else "unknown"
+                        print(f"cache: waiting for {name} lock {path} (pid {owner}, "
+                              f"{now - start:.1f}s elapsed, Ctrl+C to cancel)",
+                              file=sys.stderr, flush=True)
+                        report = now + 1
+                    cancelled.wait(0.05)
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+            yield
+        finally:
+            os.close(fd)
+
     def restore(self, key, outputs):
         try:
             entry = read(self.directory / key)
@@ -126,8 +165,7 @@ class Cache:
         return True
 
     def publish(self, key, outputs):
-        # One rename publishes the entire set. Concurrent writers may do
-        # duplicate work but a reader can only open a complete generation.
+        # One rename publishes the entire set, including for lock-free readers.
         parts = [read(path) for path in outputs]
         header = struct.pack(">" + "Q" * len(parts), *map(len, parts))
         digest = hashlib.sha256(key.encode())

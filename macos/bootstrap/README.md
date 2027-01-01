@@ -137,8 +137,9 @@ target's contents invalidates that crate. Links encountered while scanning
 the selected source directory are still rejected.
 
 The interface, codegen interface and baseline object share one cache entry.
-Its checksum is checked before reuse. Parallel builds can repeat work and
-publish each complete entry by atomic rename. Interrupted builds can leave
+Its checksum is checked before reuse. On a miss, the [per-crate lock](PROJECT.md#sharing-a-baseline-store)
+allows one writer at a time for that exact key. It checks again before
+compiling and publishes the complete set by atomic rename. Interrupted builds can leave
 unused work directories. The driver always links again and rejects changed
 inputs before publishing the requested output. The cache has no eviction.
 Remove it between builds to reclaim space. Use only a trusted cache because

@@ -36,7 +36,7 @@ def check(kit, base):
     entries = base / "store/baseline"
 
     def run(label, expected, additions):
-        before = set(entries.iterdir()) if entries.is_dir() else set()
+        before = set(entries.glob("[0-9a-f]" * 64)) if entries.is_dir() else set()
         for mode in (("warm", "clean") if before else ("warm",)):
             dst = base / f"{label}-{mode}"
             opts = ["--store", "../store"] if mode == "warm" else []
@@ -44,7 +44,7 @@ def check(kit, base):
                             "--jobs", "2", *opts, "-o", dst], check=True, timeout=300)
             if subprocess.check_output([dst], text=True, timeout=15) != expected + "\n":
                 raise ValueError(f"{label} {mode}: wrong output")
-        if len(set(entries.iterdir()) - before) != additions:
+        if len(set(entries.glob("[0-9a-f]" * 64)) - before) != additions:
             raise ValueError(f"{label}: unexpected object invalidation")
         print(f"{label}: {expected}, {additions} new records", flush=True)
 
