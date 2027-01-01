@@ -130,8 +130,11 @@ of each crate into private working storage. Each crate key includes its name,
 root path, compiler and library content, compilation options and dependency
 keys. Files under a crate root can be read by `include_str!`, so even changes
 to a neighboring text file invalidate that crate and its dependents. Place
-independent crates in separate directories for finer reuse. Source trees must
-contain regular files and directories. Symlinks are rejected.
+independent crates in separate directories for finer reuse. A manifest can
+select a crate through a directory symlink that resolves within the project.
+The cache copies the target files under the manifest's paths. Changing the
+target's contents invalidates that crate. Links encountered while scanning
+the selected source directory are still rejected.
 
 The interface, codegen interface and baseline object share one cache entry.
 Its checksum is checked before reuse. Parallel builds can repeat work and

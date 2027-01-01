@@ -143,6 +143,33 @@ class CacheTests(unittest.TestCase):
         self.invoke("added")
         self.assertEqual(self.calls(), [f"app {k}" for k in build.KINDS] + ["app link"])
 
+    def test_linked_crate_directory(self):
+        self.src.unlink()
+        self.src = self.project / "app.crates"
+        self.src.write_text("dep active/lib.rt std\nother other/lib.rt std\napp app/main.rt dep other std\n")
+        for name in ("before", "after", "other", "app"):
+            folder = self.project / name
+            folder.mkdir()
+            (folder / ("main.rt" if name == "app" else "lib.rt")).write_text(name)
+        link = self.project / "active"
+        link.symlink_to("before", target_is_directory=True)
+        first = self.invoke("initial")
+        self.calls()
+        link.unlink()
+        link.symlink_to("after", target_is_directory=True)
+        second = self.invoke("retargeted")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.calls(), [f"{n} {k}" for n in ("dep", "app")
+                                       for k in build.KINDS] + ["app link"])
+        self.assertEqual(second, self.invoke("clean", cached=False))
+        link.unlink()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "lib.rt").write_text("outside")
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.invoke("escape")
+
     def test_flags_compiler_library_and_corruption(self):
         first = self.invoke("one")
         self.calls()

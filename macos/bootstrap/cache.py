@@ -66,17 +66,19 @@ class Cache:
         The driver permits arbitrary include_str! files under each crate root.
         Hash whole root directories, even if an adjacent file isn't used.
         """
-        sources = {self.source}
-        for root in self.roots:
-            path = self.source.parent
-            for part in root.parts:
-                path /= part
-                if path.is_symlink():
-                    raise ValueError(f"unexpected symlink in crate root: {path}")
-            sources.update(tree(path))
+        # Resolve manifest-selected directories, keeping their logical paths in
+        # the snapshot. Never follow links encountered while scanning a crate.
+        base = self.source.parent
         files = self.tools.copy()
-        for path in sorted(sources):
-            files["src/" + str(path.relative_to(self.source.parent))] = path
+        sources = {Path(self.source.name): self.source}
+        for root in self.roots:
+            physical = (base / root).resolve(strict=True)
+            if not physical.is_relative_to(base):
+                raise ValueError(f"crate directory outside the project: {root}")
+            for path in tree(physical):
+                sources[root / path.relative_to(physical)] = path
+        for relative, path in sorted(sources.items()):
+            files["src/" + str(relative)] = path
         hashes = {}
         for name, path in files.items():
             data = read(path)
