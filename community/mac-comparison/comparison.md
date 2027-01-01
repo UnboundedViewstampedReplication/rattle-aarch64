@@ -43,3 +43,26 @@ With `--prove` it also requires both proof confirmations. Exit 1 means
 a mismatch or an incomplete trial. Exit 2 means invalid inputs.
 
 `python3 -B test_compare.py` runs the protocol tests with stand-in drivers.
+
+## One run on 1 January 2027
+
+On the [pinned M2 Max](pins.json) both programs printed `10` and exited
+zero. These were the default builds of the same two source files and
+manifest. Both used the documented baseline selection.
+
+| Kit | What the driver reported | Build time |
+| --- | --- | ---: |
+| Rattle ARM64 0.4.2 | Program MIR checked, seven library proofs reused | 67.24 s |
+| Rattle MPE 2026.12.30 | Plain route, no proof requested, zero new selfbuild steps | 6.29 s |
+
+The private ARM64 kit came from the pinned formula resources. The peer
+used its own pinned compiler, library bundle, source tree and formula
+launcher with its paths set to a temporary prefix. We ran a second build
+with MPE after switching back, then removed our temporary kit. The Rattle
+links, tap list and shell startup file hashes on the host were unchanged.
+
+The two cache states and proof settings differed. These times describe
+that run only. Neither result proves the running Mac process. In a separate
+attempt with MPE's explicit proof flag the staging step looked for
+`multiply/src/lib.rt` and exited before checking the contract. That is a
+layout problem in this trial. It says nothing about a false theorem.

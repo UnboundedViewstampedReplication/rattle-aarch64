@@ -29,3 +29,28 @@ capability `unsupported`. A supported mode deliberately left out is
 
 See the [independent choice protocol](cohort.md). This directory defines
 the comparison. It contains no claim of an outside trial or a faster kit.
+
+## Try 0.4.2 without changing your current rattle-mac
+
+Use a native Apple Silicon shell on macOS 26 or newer with the Xcode
+Command Line Tools, Homebrew, its Bash and Python 3.13 installed. From
+this directory, with MPE already on your PATH, run the following.
+
+```sh
+MPE="$(command -v rattle-mac)"
+trial="$(mktemp -d)"
+python3 -IB try-kit.py "$trial/Rattle 0.4.2"
+OUR="$trial/Rattle 0.4.2/bin/rattle-mac"
+python3 -B compare.py --ours "$OUR" --mpe "$MPE"
+"$MPE" --help
+```
+
+The installer reads the pinned Homebrew formula as data. It verifies
+the formula, downloads and inventories, checks the binary signatures and
+installs the proof records. It uses matching downloads from the Homebrew
+cache when available. Budget 2 GB of free space. It refuses to overwrite a
+destination and never adds a tap, changes PATH in the caller or links a keg.
+Remove the private installation by moving the new Rattle 0.4.2 folder
+to the Trash. Keep any existing Homebrew installation.
+
+[Preview your own project](import.md) or [read the comparison](comparison.md).
