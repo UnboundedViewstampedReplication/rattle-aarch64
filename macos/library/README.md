@@ -16,6 +16,10 @@ Archive output requires `--unproved`. To check a library project's proofs separa
 
 From this repository, `python3 -B macos/library/test_installed.py PREFIX` runs the example using `PREFIX/bin/rattle-mac` in a temporary directory.
 
+For C, C++ and Swift, [generate a header and a Clang module map](bindings/README.md)
+from the compiler's scalar signatures and check the exported names against
+the archive. The generator runs from this checkout.
+
 ### Load a library from C++
 
 Add [named.cpp](tests/named.cpp) to the same example directory. In a kit with
