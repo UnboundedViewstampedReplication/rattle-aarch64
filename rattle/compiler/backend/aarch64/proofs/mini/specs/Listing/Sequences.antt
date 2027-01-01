@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sequences of native instructions that the twin writes in more than one place: a constant, an add of a
+-- number, a comparison with one, and a load or a store at an offset that may be too large for one
+-- instruction. `aarch64/runtime/specs/Routines.antt` (`src/ops.rt`) and the baseline's routines
+-- (`aarch64/baseline/refinement/specs/Internal/Memory/Routines.antt`) use these, so that each is
+-- written once. `negsuc n` is -(n + 1).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.mini.specs.Listing.Listing use ForEach, Fragment, Is, When, ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Add, AddFlags, Address, Alu, AluImm, AluOp, Bits16, Bits32, Bits64, Bits8, Load, Mov, MovKeep,
+    MovNot, MovZero, Register, Sp, Store, Sub, SubFlags, Width, X16, X17, Zr
+from RattleIntegers.Integer use difference, negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
+
+-- ## What `src/ops.rt` writes
+
+-- The number plus a natural number.
+abbrev pub plus : ℤ → ℕ → ℤ
+plus (pos number) more = pos (number + more)
+plus (negsuc number) more = difference more (number + 1)
+
+abbrev pub Choose : Bool → Fragment → Fragment → Fragment
+Choose true first _ = first
+Choose false _ second = second
+
+-- The part of 16 bits at this index, from the lowest.
+abbrev pub part : (value index : ℕ) → ℕ
+part value index = value / 2 ^ (16 * index) % 65536
+
+-- How many of the four parts are this.
+abbrev pub parts_that_are : (value p : ℕ) → ℕ
+parts_that_are value p =
+    cond (eqb (part value 0) p) 1 0 + cond (eqb (part value 1) p) 1 0
+    + cond (eqb (part value 2) p) 1 0 + cond (eqb (part value 3) p) 1 0
+
+-- The parts that the first instruction leaves as they are: ones for a `movn`, which is when ones
+-- are more than zeros.
+abbrev pub background : ℕ → ℕ
+background value = cond (ltb (parts_that_are value 0) (parts_that_are value 65535)) 65535 0
+
+-- The lowest part that is not the background, or 0.
+abbrev pub first_part : ℕ → ℕ
+first_part value =
+    cond (not (eqb (part value 0) (background value))) 0
+      (cond (not (eqb (part value 1) (background value))) 1
+        (cond (not (eqb (part value 2) (background value))) 2
+          (cond (not (eqb (part value 3) (background value))) 3 0)))
+
+-- A `movz` or a `movn`, and a `movk` for each part above it that is not the background.
+abbrev pub Constant : Register → ℕ → Fragment
+Constant to value =
+    Is (cond (eqb (background value) 0)
+          (MovZero to (part value (first_part value)) (first_part value))
+          (MovNot to (65535 - part value (first_part value)) (first_part value)))
+    ▹ ForEach 4 (λ index.
+        When (leb (first_part value + 1) index && not (eqb (part value index) (background value)))
+          (Is (MovKeep to (part value index) index)))
+
+abbrev pub is_stack_pointer : Register → Bool
+is_stack_pointer Sp = true
+is_stack_pointer _ = false
+
+-- `to = from + number` or `to - number`, for a number that is not negative.
+abbrev pub AddsOrSubtracts : AluOp → Register → Register → ℕ → Fragment
+AddsOrSubtracts op to from number =
+    Choose (ltb number 4096)
+      (Is (AluImm op to from number false))
+      (Choose (ltb number 16777216)
+        (Is (AluImm op to from (number / 4096) true)
+          ▹ When (not (eqb (number % 4096) 0)) (Is (AluImm op to to (number % 4096) false)))
+        (When (is_stack_pointer from) (Is (Mov X16 from))
+          ▹ Constant X17 number
+          ▹ Is (Alu op X16 (cond (is_stack_pointer from) X16 from) X17)
+          ▹ Is (Mov to X16)))
+
+-- `to = from + number`. Either register may be the stack pointer.
+abbrev pub AddNumber : Register → Register → ℤ → Fragment
+AddNumber to from (pos number) = AddsOrSubtracts Add to from number
+AddNumber to from (negsuc number) = AddsOrSubtracts Sub to from (number + 1)
+
+-- The flags as `register - number` would set them, with a number that doesn't fit going through `scratch`.
+abbrev pub CompareNumberWith : (scratch : Register) → Register → ℤ → Fragment
+CompareNumberWith scratch register (pos number) =
+    Choose (ltb number 4096)
+      (Is (AluImm SubFlags Zr register number false))
+      (Choose (eqb (number % 4096) 0 && ltb number 16777216)
+        (Is (AluImm SubFlags Zr register (number / 4096) true))
+        (Constant scratch number ▹ Is (Alu SubFlags Zr register scratch)))
+CompareNumberWith scratch register (negsuc number) =
+    Choose (ltb (number + 1) 4096)
+      (Is (AluImm AddFlags Zr register (number + 1) false))
+      (Constant scratch (2 ^ 64 - (number + 1)) ▹ Is (Alu SubFlags Zr register scratch))
+
+-- What `src/ops.rt` writes, where `x17` is the scratch register.
+abbrev pub CompareNumber : Register → ℤ → Fragment
+CompareNumber register number = CompareNumberWith X17 register number
+
+abbrev pub offset_from : Register → ℤ → Address
+offset_from base offset = record { base = base; offset = offset }
+
+abbrev pub width_bytes : Width → ℕ
+width_bytes Bits8 = 1
+width_bytes Bits16 = 2
+width_bytes Bits32 = 4
+width_bytes Bits64 = 8
+
+-- Whether one instruction loads or stores at this offset, which is not negative.
+abbrev pub is_direct : Width → ℕ → Bool
+is_direct width offset =
+    (eqb (offset % width_bytes width) 0 && ltb (offset / width_bytes width) 4096) || ltb offset 256
+
+abbrev pub LoadsAt : Width → (to base : Register) → (offset : ℕ) → Fragment
+LoadsAt width to base offset =
+    Choose (is_direct width offset)
+      (Is (Load width to (offset_from base (pos offset))))
+      (AddNumber X17 base (pos offset) ▹ Is (Load width to (offset_from X17 (pos 0))))
+
+abbrev pub StoresAt : Width → (base : Register) → (offset : ℕ) → (from : Register) → Fragment
+StoresAt width base offset from =
+    Choose (is_direct width offset)
+      (Is (Store width (offset_from base (pos offset)) from))
+      (AddNumber X17 base (pos offset) ▹ Is (Store width (offset_from X17 (pos 0)) from))

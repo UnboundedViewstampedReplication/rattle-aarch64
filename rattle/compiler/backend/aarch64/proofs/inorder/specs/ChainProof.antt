@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stretch, by induction over the step for one instruction, and from an Arm run.
+
+from Prim.Native.Nat use ℕ
+use Rattle.a64_linux_chip.specs.Base.Bits
+use Rattle.a64_linux_chip.specs.Base.Bits.{Bits, Byte}
+use Rattle.a64_linux_chip.specs.Init.{eqBits, if◌then◌else◌, ◌==◌}
+use Rattle.a64_linux_chip.specs.Proofs.Basics.{beq_self}
+use Rattle.a64_linux_chip.specs.State.Mode.{Regs-inUserMode}
+use Rattle.a64_linux_chip.specs.State.Regs.{Regs}
+use Rattle.a64_linux_chip.specs.State.Translation.{Access, Translation}
+use Rattle.a64_linux_chip.specs.Std.BitVec
+from Rattle.a64_linux_chip.specs.Std.BitVec use ◌#◌
+use Rattle.a64_linux_chip.specs.Isa.{instruction}
+use Rattle.a64_linux_user.specs.Machine.AddressSpace
+use Rattle.a64_linux_user.specs.Machine.Entry.{NothingPending, syscallContext}
+use Rattle.a64_linux_user.specs.Machine.Interface.{Interface}
+use Rattle.a64_linux_user.specs.Machine.Kernel.{Kernel}
+use Rattle.a64_linux_user.specs.Machine.Step.{entryOf}
+use Rattle.a64_linux_user.specs.Machine.UserConfig.{UserConfig}
+use Rattle.a64_linux_user.specs.Machine.UserMachine
+use Rattle.a64_linux_user.specs.Machine.UserMachine.{Thread, Thread-entering, Threads-get, UserMachine}
+use Rattle.inorder.specs.Chain.{
+  ArmKeptCodeIsModel, ArmStepFromAxioms, ArmStretchIsModel, EveryArmStretchIsModel,
+  EveryStretchRuns, Pieces, Run, Stands, Stretch, pieces,
+}
+use Rattle.inorder.specs.Leaves.{instruction_keeps, walk_leaves}
+use Rattle.inorder.specs.Run.{arm_step_is_model}
+use Rattle.inorder.specs.Stated.{Drained, Kept, Reaches, after_stores, bytes_of, ended}
+use Rattle.served.specs.Arm
+use Rattle.served.specs.Arm.{
+  ArmRun, Ending, FilledCodeSeen, HardwareRun, InOrderMemory, NoStoreToCode, Tables, Touch, Walks, bytes_at,
+  level,
+}
+use Rattle.served.specs.ArmProof.{arm_run_is_in_order, kept_code_is_seen}
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Memory order along a list
+
+in_order_split : (ts us : List Touch) (m : ℕ → ℕ) → InOrderMemory m (ts ++ us)
+    → (InOrderMemory m ts) × (InOrderMemory (after_stores m ts) us)
+in_order_split [] us m h = (tt, h)
+in_order_split (Touch.fetched at v ∷ ts) us m h =
+    let rest = in_order_split ts us m h.1 in ((h.0, rest.0), rest.1)
+in_order_split (Touch.loaded at v ∷ ts) us m h =
+    let rest = in_order_split ts us m h.1 in ((h.0, rest.0), rest.1)
+in_order_split (Touch.stored at v ∷ ts) us m h = in_order_split ts us _ h
+in_order_split (Touch.fenced ∷ ts) us m h = in_order_split ts us m h
+
+after_append : (ts us : List Touch) (m : ℕ → ℕ)
+    → after_stores m (ts ++ us) ≡ after_stores (after_stores m ts) us
+after_append [] us m = refl
+after_append (Touch.fetched _ _ ∷ ts) us m = after_append ts us m
+after_append (Touch.loaded _ _ ∷ ts) us m = after_append ts us m
+after_append (Touch.stored at v ∷ ts) us m = after_append ts us _
+after_append (Touch.fenced ∷ ts) us m = after_append ts us m
+
+-- ## Levels
+
+level_zero : (r : Regs) → level r ≡ 0 → r.system.el ≡ 0 # 2
+unfolding BitVec.toNat BitVec.ofNat
+level_zero r h = BitVec.ext r.system.el (0 # 2) h
+
+in_user : (r : Regs) → level r ≡ 0 → Regs-inUserMode r ≡ true
+unfolding Regs-inUserMode
+in_user r h = ap (λ e. e == 0 # 2) (level_zero r h) ∙ beq_self (0 # 2)
+
+-- ## The chain
+
+reaches_join : {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
+    (s t u : UserMachine I κ) → Reaches h K s t → Reaches h K t u → Reaches h K s u
+reaches_join h K _ _ u (Reaches.here s) second = second
+reaches_join h K _ _ u (Reaches.onward s v t a first rest) second =
+    Reaches.onward s v u a first (reaches_join h K v t u rest second)
+
+kept_join : {I : Interface} {κ : Type 0} (s t u : UserMachine I κ) (i : ℕ) → Kept s t i → Kept t u i
+    → Kept s u i
+kept_join s t u i a b = record {
+  kernel = b.kernel ∙ a.kernel;
+  status = b.status ∙ a.status;
+  threads = λ j other. b.threads j other ∙ a.threads j other;
+  buffers = λ x other. b.buffers x other ∙ a.buffers x other;
+  copies = λ x other. b.copies x other ∙ a.copies x other;
+}
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (i : ℕ) (tr : Tables) where
+
+  one : (s : UserMachine I κ) (r r' : Regs) (ts : List Touch) → level r ≡ 0 → Stands K s i r tr
+      → InOrderMemory (bytes_of s.mem.contents) ts → Walks tr (instruction r) ts (Ending.next r')
+      → Run h K s i r r' (after_stores (bytes_of s.mem.contents) ts)
+  one s r r' ts user stands order walk =
+      arm_step_is_model _ _ h K s i r r' tr ts stands.ready
+        record { level = level_zero r user } stands.settled stands.drained stands.space order walk
+
+  chain : (s : UserMachine I κ) (r r' : Regs) (ts : List Touch) → Stretch tr r ts r'
+      → Stands K s i r tr → InOrderMemory (bytes_of s.mem.contents) ts
+      → Run h K s i r r' (after_stores (bytes_of s.mem.contents) ts)
+  unfolding ended syscallContext UserMachine.space UserMachine.seenBy
+  chain s _ _ _ (Stretch.last r r' ts user walk) stands order =
+      one s r r' ts user stands order walk
+  chain s _ _ _ (Stretch.more r r1 r' ts us user walk rest) stands order =
+      let split = in_order_split ts us (bytes_of s.mem.contents) order in
+      let (t, first, thread, drained, kept, bytes) = one s r r1 ts user stands split.0 walk in
+      let still : level r1 ≡ 0 = next_level rest in
+      let next : Stands K t i r1 tr =
+            record {
+              ready =
+                  thread
+                  ∙ ap
+                    (λ b. if b then Thread.ready r1.user
+                      else Thread-entering K i (syscallContext r r1) (entryOf r1.system.svc))
+                    (in_user r1 still);
+              settled = walk_leaves walk (instruction_keeps r) ∙ stands.settled;
+              drained = drained;
+              space = λ la acc. stands.space la acc
+                  ∙ ap (λ k. AddressSpace.translate (K.space (K.viewOf i k)) la acc)
+                    (sym kept.kernel);
+            }
+      in
+      let order_next : InOrderMemory (bytes_of t.mem.contents) us =
+            subst (λ m. InOrderMemory m us) (sym bytes) split.1
+      in
+      let (u, second, thread2, drained2, kept2, bytes2) = chain t r1 r' us rest next order_next in
+      (u, reaches_join h K s t u first second, thread2, drained2, kept_join s t u i kept kept2,
+        bytes2 ∙ ap (λ m. after_stores m us) bytes
+        ∙ sym (after_append ts us (bytes_of s.mem.contents)))
+    where
+    next_level : {r0 r9 : Regs} {vs : List Touch} → Stretch tr r0 vs r9 → level r0 ≡ 0
+    next_level (Stretch.last _ _ _ user _) = user
+    next_level (Stretch.more _ _ _ _ _ user _ _) = user
+
+-- ## From Arm
+
+pub arm_stretch_is_model : ArmStretchIsModel
+arm_stretch_is_model kernel start tr0 r0 all before ts later hw seen parts I κ h K s i r r' tr stands
+    memory stretch =
+    let whole = arm_run_is_in_order kernel start tr0 r0 all hw seen in
+    let at_stretch =
+          in_order_split before (ts ++ later) (bytes_at start)
+            (subst (λ l. InOrderMemory (bytes_at start) l) parts whole)
+    in
+    let here = (in_order_split ts later (after_stores (bytes_at start) before) at_stretch.1).0 in
+    let order : InOrderMemory (bytes_of s.mem.contents) ts =
+          subst (λ m. InOrderMemory m ts) (sym memory) here
+    in
+    subst (λ m. Run h K s i r r' (after_stores m ts)) memory
+      (chain h K i tr s r r' ts stretch stands order)
+
+pub arm_kept_code_is_model : ArmKeptCodeIsModel
+arm_kept_code_is_model kernel start tr0 r0 all before ts later hw keeps =
+    arm_stretch_is_model kernel start tr0 r0 all before ts later hw
+      (kept_code_is_seen all (bytes_at start) (λ _. false) (λ _ _ _. refl) keeps)
+
+pub arm_step_from_axioms : ArmStepFromAxioms
+arm_step_from_axioms kernel start tr0 r0 all before ts later hw seen parts I κ h K s i r r' tr stands
+    user memory walk =
+    subst (λ m. Run h K s i r r' (after_stores m ts)) (sym memory)
+      (arm_stretch_is_model kernel start tr0 r0 all before ts later hw seen parts I κ h K s i r r' tr
+        stands memory (Stretch.last r r' ts user walk))
+
+-- ## Every stretch of every run
+
+append_after : (a b c : List Touch) → a ++ (b ++ c) ≡ (a ++ b) ++ c
+append_after [] b c = refl
+append_after (x ∷ a) b c = ap (x ∷◌) (append_after a b c)
+
+module _ (kernel : Arm.Kernel) (start : ℕ → Byte) (tr0 : Tables) (r0 : Regs) (all : List Touch)
+    (hw : HardwareRun kernel start tr0 r0 all)
+    (seen : FilledCodeSeen (bytes_at start) (λ _. false) all) where
+
+  -- Any cutting of what is left of the run, after `before`.
+  each : (before : List Touch) {tr : Tables} {r : Regs} {us : List Touch}
+      (p : Pieces kernel tr r us) → all ≡ before ++ us → EveryStretchRuns start before p
+  each before (Pieces.done _ _) _ = tt
+  each before (Pieces.stretch tr r r' ts us _ cut here rest) at =
+      (λ I κ h K s i stands memory.
+          arm_stretch_is_model kernel start tr0 r0 all before ts us hw seen
+            (at ∙ ap (λ l. before ++ l) cut) I κ h K s i r r' tr stands memory here,
+        each (before ++ ts) rest
+          (at ∙ ap (λ l. before ++ l) cut ∙ append_after before ts us))
+  each before (Pieces.turn _ _ _ _ ts us _ rest) at =
+      each (before ++ ts) rest (at ∙ append_after before ts us)
+  each before (Pieces.trapped _ _ _ _ _ ts torn ks us _ _ _ _ rest) at =
+      each (before ++ (ts ++ (torn ++ ks))) rest
+        (at
+          ∙ ap (λ l. before ++ l)
+            (ap (λ l. ts ++ l) (append_after torn ks us) ∙ append_after ts (torn ++ ks) us)
+          ∙ append_after before (ts ++ (torn ++ ks)) us)
+  each before (Pieces.faults _ _ _ _ _ _ _ _) _ = tt
+
+pub every_arm_stretch_is_model : EveryArmStretchIsModel
+every_arm_stretch_is_model kernel start tr r all hw seen =
+    each kernel start tr r all hw seen [] (pieces hw.run) refl

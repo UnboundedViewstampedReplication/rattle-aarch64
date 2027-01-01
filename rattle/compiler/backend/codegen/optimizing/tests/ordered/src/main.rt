@@ -1,0 +1,271 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a function that lends a reference to its own atomics with the tree's quick and O3 generators
+//! for AArch64, and prints how it accesses their slots itself. Another thread may hold that reference, so
+//! each access has to be ordered, though the function knows that the slot is in its frame. The atomics
+//! are kept, as for a program that starts threads. It also prints the ordered accesses of the runtime that
+//! the image holds.
+
+use o3_sources::{Builder, Config, Scope};
+
+/// How much of a function's code the quick generator may leave out of line.
+const EXPOSED: u32 = 8;
+
+const PROGRAM: &str = r#"
+use core::hint::black_box;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[inline(never)]
+fn owner(n: u32) -> u32 {
+    let a = AtomicU32::new(n);
+    let b = AtomicU32::new(n);
+    black_box(&a);
+    black_box(&b);
+    a.store(1, Ordering::Release);
+    let first = a.load(Ordering::Acquire);
+    a.store(2, Ordering::SeqCst);
+    let second = b.load(Ordering::SeqCst);
+    let third = b.fetch_add(3, Ordering::SeqCst);
+    let fourth = match a.compare_exchange(2, 7, Ordering::SeqCst, Ordering::Relaxed) {
+        Ok(old) => old,
+        Err(old) => old,
+    };
+    first ^ second ^ third ^ fourth
+}
+
+/// Reads the same word on both sides of an acquiring load: another thread may have written it, so the
+/// second read may not be the first's word, nor come before the load.
+#[inline(never)]
+fn reader(flag: &AtomicU32, data: *const u32) -> u32 {
+    let before = unsafe { *data };
+    let ready = flag.load(Ordering::Acquire);
+    let after = unsafe { *data };
+    before.wrapping_mul(1000).wrapping_add(after).wrapping_add(ready)
+}
+
+fn main() -> u8 {
+    let flag = AtomicU32::new(black_box(1));
+    let data = black_box(2u32);
+    if owner(black_box(0)) == 3 && reader(black_box(&flag), black_box(&data)) == 2003 { 0 } else { 1 }
+}
+"#;
+
+fn main() {
+    let mut builder = Builder::new(2);
+    for (name, config) in [
+        ("quick", Config::dev(EXPOSED)),
+        ("o3", Config::o3(Scope::WholeProgram).keeping_atomics()),
+    ] {
+        let (bytes, notes) = builder.built(PROGRAM, config);
+        let code = function(&bytes, "app::owner");
+        let found = accesses(&code);
+        println!("{name}: {} notes, {found}", notes.len());
+
+        println!("{name}: {}", runtime(&bytes));
+
+        println!("{name}: reader: {}", around(&function(&bytes, "app::reader")));
+
+        // The same code with one ordered access made plain has to be told apart.
+        for (ordered, plain) in [(STLR, STR), (LDAR, LDR)] {
+            let mut altered = code.clone();
+            let at = altered.iter().position(|&it| it & 0xffff_fc00 == ordered).expect("there is one");
+            altered[at] = plain | (altered[at] & 0x3ff);
+            let is_told = accesses(&altered) != found;
+            println!("{name}: altered, told apart: {is_told}");
+        }
+    }
+}
+
+const LDAR: u32 = 0x88df_fc00;
+const STLR: u32 = 0x889f_fc00;
+const LDR: u32 = 0xb940_0000;
+const STR: u32 = 0xb900_0000;
+const DMB_ISH: u32 = 0xd503_3bbf;
+/// Without the bit that says whether an access is of 64 bits, as the runtime's are.
+const NARROW: u32 = 0xbfff_ffff;
+
+/// The name of an access to a word, and whether it is ordered.
+fn access(word: u32) -> Option<(&'static str, bool)> {
+    if word & 0xffff_fc00 == LDAR {
+        Some(("ldar", true))
+    } else if word & 0xffff_fc00 == STLR {
+        Some(("stlr", true))
+    } else if word & 0xffe0_fc00 == 0xb8e0_8000 {
+        Some(("swpal", true))
+    } else if word & 0xffe0_fc00 == 0xb8e0_0000 {
+        Some(("ldaddal", true))
+    } else if word & 0xffe0_fc00 == 0x88e0_fc00 {
+        Some(("casal", true))
+    } else if word & 0xffc0_0000 == LDR {
+        Some(("ldr", false))
+    } else if word & 0xffc0_0000 == STR {
+        Some(("str", false))
+    } else if word & 0xffe0_0c00 == 0xb840_0000 {
+        Some(("ldur", false))
+    } else if word & 0xffe0_0c00 == 0xb800_0000 {
+        Some(("stur", false))
+    } else {
+        None
+    }
+}
+
+/// The ordered words of the runtime that the image holds: the barrier before `main`, the slots of the
+/// stacks that threads leave each other, and the accesses of the routines on tables.
+fn runtime(bytes: &[u8]) -> String {
+    let fences = function(bytes, "_start").iter().filter(|&&it| it == DMB_ISH).count();
+    let mut slots = Vec::new();
+    for word in function(bytes, "_spawn") {
+        if let Some((name, true)) = access(word & NARROW) {
+            slots.push(name);
+        }
+    }
+    let (mut loads, mut swaps) = (0, 0);
+    let mut table = 0;
+    while table < TABLES {
+        for word in function(bytes, &format!("_table_{table}")) {
+            match access(word & NARROW) {
+                Some(("ldar", _)) => loads += 1,
+                Some(("casal", _)) => swaps += 1,
+                _ => {}
+            }
+        }
+        table += 1;
+    }
+    format!("start {fences} dmb; spawn {}; tables {loads} ldar {swaps} casal", slots.join(" "))
+}
+
+/// How many of the routines on tables are looked at.
+const TABLES: u32 = 120;
+
+/// The loads of a word of 32 bits from outside the frame, in the code's order.
+fn around(code: &[u32]) -> String {
+    let mut all = Vec::new();
+    for &word in code {
+        let base = (word >> 5) & 31;
+        if word & 0xffff_fc00 == LDAR {
+            all.push("ldar");
+        } else if base != 31 && base != 29 && (word & 0xffc0_0000 == LDR || word & 0xffe0_0c00 == 0xb840_0000) {
+            all.push("ldr");
+        }
+    }
+    all.join(" ")
+}
+
+/// The place in the frame that each access to a word uses, if it is known.
+fn places(code: &[u32]) -> Vec<(u32, &'static str, bool)> {
+    // What each register holds, as an offset from `sp`.
+    let mut held: [Option<u32>; 32] = [None; 32];
+    held[31] = Some(0);
+    let mut all = Vec::new();
+    for &word in code {
+        if word == DMB_ISH {
+            continue;
+        }
+        let (target, base) = ((word & 31) as usize, ((word >> 5) & 31) as usize);
+        if let Some((name, is_ordered)) = access(word) {
+            // Only `ldr` and `str` have an offset.
+            let offset = if name == "ldr" || name == "str" { ((word >> 10) & 0xfff) * 4 } else { 0 };
+            if let Some(at) = held[base] {
+                all.push((at + offset, name, is_ordered));
+            }
+            if name == "ldr" || name == "ldar" || name == "ldur" {
+                held[target] = None;
+            }
+        } else if word & 0xffc0_03e0 == 0x9100_03e0 {
+            // `add xN, sp, #offset`
+            if target != 31 {
+                held[target] = Some((word >> 10) & 0xfff);
+            }
+        } else if word & 0xfc00_0000 == 0x9400_0000 || word & 0xffff_fc1f == 0xd63f_0000 {
+            // A call.
+            for it in held.iter_mut().take(19) {
+                *it = None;
+            }
+        } else if target != 31 {
+            held[target] = None;
+        }
+    }
+    all
+}
+
+/// The ordered accesses to the atomics' slots, and how many plain ones follow the first of them. The
+/// slots are those that some ordered access uses.
+fn accesses(code: &[u32]) -> String {
+    let all = places(code);
+    let slots: Vec<u32> = all.iter().filter(|it| it.2).map(|it| it.0).collect();
+    let (mut ordered, mut plain) = (Vec::new(), 0);
+    let mut slot_names: Vec<u32> = Vec::new();
+    for &(at, name, is_ordered) in &all {
+        if !slots.contains(&at) {
+            continue;
+        }
+        if is_ordered {
+            if !slot_names.contains(&at) {
+                slot_names.push(at);
+            }
+            let slot = slot_names.iter().position(|&it| it == at).expect("it was put there");
+            ordered.push(format!("{name}@{slot}"));
+        } else if !ordered.is_empty() {
+            plain += 1;
+        }
+    }
+    let fences = code.iter().filter(|&&it| it == DMB_ISH).count();
+    format!("{}; {plain} plain, {fences} dmb", ordered.join(" "))
+}
+
+fn number(bytes: &[u8], at: usize, width: usize) -> u64 {
+    let mut value = 0;
+    for i in (0..width).rev() {
+        value = (value << 8) | bytes[at + i] as u64;
+    }
+    value
+}
+
+/// The words of the function with this name in an ELF file: up to the next symbol.
+fn function(bytes: &[u8], wanted: &str) -> Vec<u32> {
+    let sections = number(bytes, 40, 8) as usize;
+    let (size, count) = (number(bytes, 58, 2) as usize, number(bytes, 60, 2) as usize);
+    let mut symbols = Vec::new();
+    let mut start = None;
+    for i in 0..count {
+        let header = sections + i * size;
+        // A symbol table.
+        if number(bytes, header + 4, 4) != 2 {
+            continue;
+        }
+        let (table, length) = (number(bytes, header + 24, 8) as usize, number(bytes, header + 32, 8) as usize);
+        let strings = sections + number(bytes, header + 40, 4) as usize * size;
+        let names = number(bytes, strings + 24, 8) as usize;
+        for entry in 0..length / 24 {
+            let symbol = table + entry * 24;
+            let value = number(bytes, symbol + 8, 8);
+            symbols.push(value);
+            let from = names + number(bytes, symbol, 4) as usize;
+            let mut end = from;
+            while bytes[end] != 0 {
+                end += 1;
+            }
+            if &bytes[from..end] == wanted.as_bytes() {
+                start = Some(value);
+            }
+        }
+    }
+    let start = start.expect("the function is there");
+    let end = symbols.iter().copied().filter(|&it| it > start).min().expect("something follows");
+
+    // The segment that has it says where its bytes are.
+    let segments = number(bytes, 32, 8) as usize;
+    let (size, count) = (number(bytes, 54, 2) as usize, number(bytes, 56, 2) as usize);
+    for i in 0..count {
+        let header = segments + i * size;
+        let (offset, address) = (number(bytes, header + 8, 8), number(bytes, header + 16, 8));
+        let length = number(bytes, header + 32, 8);
+        if number(bytes, header, 4) == 1 && address <= start && end <= address + length {
+            let from = (start - address + offset) as usize;
+            let words = (end - start) as usize / 4;
+            return (0..words).map(|w| number(bytes, from + 4 * w, 4) as u32).collect();
+        }
+    }
+    panic!("no segment has the function")
+}

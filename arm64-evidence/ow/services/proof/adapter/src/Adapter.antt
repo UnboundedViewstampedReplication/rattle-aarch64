@@ -1,0 +1,168 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A local interpretation of three tagged calls at the Linux exchange boundary.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Event, Exchange, replied, requested
+from RattleIntegers.Integer use ℤ, negsuc, pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls, may_open
+from RattleLinux.Translation use is_path
+from RattleLinuxDescriptors.Table use
+    Progress, Runs, Table, acted_on, acts, numbers_in, replies, requests, steps,
+    stops, under_way, with_call, with_live
+from ServiceChecks.Translated use footprint, no_buffer, path_sent, pipe_buffer
+from native.List use length
+from native.Bool use eqb, eqb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Exchange the two adjacent pairs of open flags. The rest of the word is unchanged.
+abbrev pub swap : ℕ → ℕ
+swap word = word % 16384 + 65536 * (word / 16384 % 4)
+    + 16384 * (word / 65536 % 4) + 262144 * (word / 262144)
+
+pub inverse : (word : ℕ) → swap (swap word) ≡ word
+inverse word = omega
+
+pub fits : (word : ℕ) → word < 4294967296 → swap word < 4294967296
+fits word bound = omega
+
+abbrev pub trace : ℕ → Exchange → List Event
+trace t call = [ requested t call.request, replied t call ]
+
+pub own : (now : Table) (t : ℕ) (p : Progress) → (with_call now t p).calls t ≡ p
+own _ t _ = let same : eqb t t ≡ true = (eqb-eq-true_iff t t).1 refl in rw same
+
+pub no_action : (now : Table) (t : ℕ) (call : Exchange)
+    → acted_on call ≡ [] → Runs now (trace t call)
+no_action now t call empty =
+    steps (requests t call) (
+      steps (replies t call (own now t _ ∙ ap (under_way call) empty)) stops)
+
+abbrev pub returned : ℤ → ℤ
+returned (pos word) = pos (swap word)
+returned (negsuc err) = negsuc err
+
+abbrev pub event : String → List ℕ → List (List ℕ) → List (List ℕ) → ℤ → Exchange
+event name args sent received result = record {
+    request = record { name = name; arguments = args; sent = sent };
+    received = received;
+    result = result;
+}
+
+-- Scalar operands and sent buffers are already separated as in a MIR request.
+-- The service number and the svc label must both match.
+abbrev pub adapt : ℕ → ℕ → List ℕ → List (List ℕ) → List (List ℕ) → ℤ → Option Exchange
+adapt nr tag (dir ∷ flags ∷ mode ∷ []) (path ∷ []) chunks answer =
+    cond (eqb nr 56 && eqb tag 257)
+      (some (event "openat" [ dir, swap flags, mode ] [ path ] chunks answer)) none
+adapt nr tag (flags ∷ []) [] chunks answer =
+    cond (eqb nr 59 && eqb tag 293)
+      (some (event "pipe2" [ swap flags ] [] chunks answer)) none
+adapt nr tag (fd ∷ cmd ∷ []) [] chunks answer =
+    cond (eqb nr 25 && eqb tag 72 && eqb cmd 3)
+      (some (event "fcntl_getfl" [ fd, cmd ] [] chunks (returned answer))) none
+adapt _ _ _ _ _ _ = none
+
+abbrev pub admitted : Exchange → Option Bool
+admitted call = bind (linux_calls call.request.name) λ it.
+    some (it.accepts call.request.sent && it.allows [] call)
+
+abbrev pub Composes :
+    Table → ℕ → Option Exchange → Exchange → List Value → List Buffer → List Buffer → Type 0
+Composes now t adapted call operands sent filled =
+    (adapted ≡ some call) × (admitted call ≡ some true)
+    × (footprint call.request.name operands
+        ≡ some (record { arguments = call.request.arguments; sent = sent; filled = filled }))
+    × Runs now (trace t call)
+
+abbrev pub file : Table → ℕ → ℕ → ℕ → ℕ → Pointer → List ℕ → ℤ → Type 0
+file now t dir flags mode at path answer =
+    Composes now t (adapt 56 257 [ dir, swap flags, mode ] [ path ] [] answer)
+        (event "openat" [ dir, flags, mode ] [ path ] [] answer)
+        [ int u32 (pos dir), ptr at, int u32 (pos flags), int u32 (pos mode),
+          int u64 (pos (length path)) ]
+        [ record { start = at; size = length path } ] []
+
+pub opens : (now : Table) (t dir flags mode fd : ℕ) (at : Pointer) (path : List ℕ)
+    → 0 < length path → may_open flags mode ≡ true → is_path path ≡ true
+    → fd < 2147483648 → now.live fd ≡ false
+    → file now t dir flags mode at path (pos fd)
+unfolding call_table
+opens now t dir flags mode fd at path nonempty allowed valid bound fresh =
+    let call = event "openat" [ dir, flags, mode ] [ path ] [] (pos fd) in
+    let used = with_call now t (under_way call [ fd ]) in
+    let fits_fd = (ltb-eq-true_iff fd 2147483648).1 bound in
+    (rw (inverse flags) refl, rw (valid, fits_fd) refl,
+      path_sent dir flags mode (length path) at allowed nonempty,
+      steps (requests t call) (
+        steps (acts t fd call [] [] (own now t _) (λ _. fresh)) (
+          steps (replies t call (own (with_live used fd true) t _)) stops)))
+
+pub open_error : (now : Table) (t dir flags mode err : ℕ) (at : Pointer) (path : List ℕ)
+    → 0 < length path → may_open flags mode ≡ true → is_path path ≡ true
+    → err < 4095 → file now t dir flags mode at path (negsuc err)
+unfolding call_table
+open_error now t dir flags mode err at path nonempty allowed valid bound =
+    let call = event "openat" [ dir, flags, mode ] [ path ] [] (negsuc err) in
+    (rw (inverse flags) refl, rw (valid, (ltb-eq-true_iff err 4095).1 bound) refl,
+      path_sent dir flags mode (length path) at allowed nonempty, no_action now t call refl)
+
+abbrev pub control : Table → ℕ → ℕ → ℤ → ℤ → Type 0
+control now t fd raw own_result =
+    Composes now t (adapt 25 72 [ fd, 3 ] [] [] raw)
+        (event "fcntl_getfl" [ fd, 3 ] [] [] own_result)
+        [ int u32 (pos fd), int u32 (pos 3) ] [] []
+
+pub gets_flags : (now : Table) (t fd word : ℕ) → word < 4294967296
+    → control now t fd (pos word) (pos (swap word))
+unfolding call_table
+gets_flags now t fd word bound =
+    let call = event "fcntl_getfl" [ fd, 3 ] [] [] (pos (swap word)) in
+    (refl, rw ((ltb-eq-true_iff (swap word) 4294967296).1 (fits word bound)) refl,
+      no_buffer fd, no_action now t call refl)
+
+pub flags_error : (now : Table) (t fd err : ℕ) → err < 4095
+    → control now t fd (negsuc err) (negsuc err)
+unfolding call_table
+flags_error now t fd err bound =
+    let call = event "fcntl_getfl" [ fd, 3 ] [] [] (negsuc err) in
+    (refl, rw ((ltb-eq-true_iff err 4095).1 bound) refl,
+      no_buffer fd, no_action now t call refl)
+
+abbrev pub pipe : Table → ℕ → ℕ → Pointer → List (List ℕ) → ℤ → Type 0
+pipe now t flags at chunks answer =
+    Composes now t (adapt 59 293 [ swap flags ] [] chunks answer)
+        (event "pipe2" [ flags ] [] chunks answer) [ ptr at, int u32 (pos flags) ]
+        [] [ record { start = at; size = 8 } ]
+
+pub pipe_error : (now : Table) (t flags err : ℕ) (at : Pointer) (chunks : List (List ℕ))
+    → err < 4095 → pipe now t flags at chunks (negsuc err)
+unfolding call_table
+pipe_error now t flags err at chunks bound =
+    let call = event "pipe2" [ flags ] [] chunks (negsuc err) in
+    (rw (inverse flags) refl, rw ((ltb-eq-true_iff err 4095).1 bound) refl,
+      pipe_buffer at flags, no_action now t call refl)
+
+pub opens_pair : (now : Table) (t flags left right : ℕ) (at : Pointer) (bytes : List ℕ)
+    → length bytes ≡ 8 → numbers_in bytes ≡ [ left, right ]
+    → now.live left ≡ false → now.live right ≡ false → eqb left right ≡ false
+    → pipe now t flags at [ bytes ] (pos 0)
+unfolding call_table
+opens_pair now t flags left right at bytes full decoded free_l free_r apart =
+    let call = event "pipe2" [ flags ] [] [ bytes ] (pos 0) in
+    let used = with_call now t (under_way call (acted_on call)) in
+    let first = with_call (with_live used left true) t (under_way call [ right ]) in
+    let available : first.live right ≡ false = rw apart free_r in
+    (rw (inverse flags) refl, rw full refl, pipe_buffer at flags,
+      steps (requests t call) (
+        steps (acts t left call [] [ right ]
+            (own now t _ ∙ ap (under_way call) decoded) (λ _. free_l)) (
+          steps (acts t right call [] [] (own (with_live used left true) t _) (λ _. available)) (
+            steps (replies t call (own (with_live first right true) t _)) stops))))

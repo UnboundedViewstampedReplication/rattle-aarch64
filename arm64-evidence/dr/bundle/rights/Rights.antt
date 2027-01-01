@@ -1,0 +1,131 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rights of a short run of instructions. `audit` runs them one at a time from a process's first state, on the model of the
+-- processor that the theorems about Linux processes use, and stops at the first one that has no right to what it does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Instructions use Instruction
+from Rattle.a64_model.specs.State use Access, Outcome, State, Trap, blank
+from Rattle.a64_model.specs.Step use access_of, decode, exec
+from native.Bool use eqb, leb, ltb
+from native.List use drop
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Why an instruction may not run.
+pub data Refusal : Type 0 where
+  no_instruction : Refusal  -- `pc` is at none of the given instructions
+  no_word : Refusal  -- it has more than 32 bits
+  not_modeled : Refusal  -- the model has no such instruction, as with all that only a kernel may run
+  misaligned_stack : Refusal  -- the stack pointer is not a multiple of 16
+  too_deep : Refusal  -- the stack pointer is above its first value, or more than `room` below it
+  outside_stack : Refusal  -- an access to bytes that the run hasn't taken from the stack
+  not_written : Refusal  -- a read of bytes that the run hasn't written
+  other_call : Refusal  -- a system call that isn't `exit_group`
+  traps : Refusal
+  no_end : Refusal  -- no exit within the given number of steps
+
+pub data Verdict : Type 0 where
+  exits : (status : ℕ) → Verdict
+  refused : Refusal → Verdict
+
+-- The stack that a run may use. `Granted` asks the launch for this much.
+abbrev pub room : ℕ
+room = 65536
+
+-- `exit_group`, by which the compiler's programs end. `exit` is 93, and they use it to end a thread.
+abbrev pub exit_group : ℕ
+exit_group = 94
+
+-- ## What it looks at
+
+abbrev pub first : List ℕ → Option ℕ
+first [] = none
+first (word ∷ _) = some word
+
+-- The word at an address, if the instructions begin at `base`.
+abbrev pub word_at : (base : ℕ) (code : List ℕ) (address : ℕ) → Option ℕ
+word_at base code address =
+    cond (leb base address && eqb ((address - base) % 4) 0) (first (drop ((address - base) / 4) code)) none
+
+-- The address and the size of each store so far.
+abbrev pub Written : Type 0
+Written = List (ℕ × ℕ)
+
+-- One earlier store wrote all of it.
+abbrev pub has_written : Written → (address size : ℕ) → Bool
+has_written [] _ _ = false
+has_written ((from, count) ∷ more) address size =
+    leb from address && leb (address + size) (from + count) || has_written more address size
+
+-- An access may touch what lies from the stack pointer, `low`, up to its first value, `top`.
+abbrev pub in_stack : (low top address size : ℕ) → Bool
+in_stack low top address size = leb low address && leb (address + size) top && leb top (address + room)
+
+-- A store may take its room in the same step, so `low` is the pointer before or after it, whichever is lower.
+abbrev pub lower : (before after : ℕ) → ℕ
+lower before after = cond (leb before after) before after
+
+pub data Checked : Type 0 where
+  goes_on : Written → Checked
+  stops : Refusal → Checked
+
+abbrev pub check : (low top : ℕ) → Written → Option Access → Checked
+check _ _ written none = goes_on written
+check _ _ written (some Access.fence) = goes_on written
+check low top written (some (Access.reads _ address size)) =
+    cond (in_stack low top address size)
+      (cond (has_written written address size) (goes_on written) (stops not_written))
+      (stops outside_stack)
+check low top written (some (Access.writes _ address size)) =
+    cond (in_stack low top address size) (goes_on ((address, size) ∷ written)) (stops outside_stack)
+check low top written (some (Access.updates _ address size)) =
+    cond (in_stack low top address size)
+      (cond (has_written written address size) (goes_on written) (stops not_written))
+      (stops outside_stack)
+
+-- ## The audit
+
+mod _ (base top : ℕ) (code : List ℕ) where
+  -- One instruction, with what the audit says of the rest as `rest`.
+  mod _ (rest : Written → State → Verdict) (written : Written) (s : State) where
+    abbrev pub on_check : (after : State) → Checked → Verdict
+    on_check after (goes_on more) = rest more after
+    on_check _ (stops why) = refused why
+
+    abbrev pub on_call : Option Access → Verdict
+    on_call none = cond (eqb (s.x 8) exit_group) (exits (s.x 0 % 256)) (refused other_call)
+    on_call (some _) = refused traps
+
+    abbrev pub on_outcome : Instruction → Outcome → Verdict
+    on_outcome it (Outcome.stepped after) =
+        on_check after (check (lower s.sp after.sp) top written (access_of it s))
+    on_outcome it (Outcome.trapped Trap.syscall _) = on_call (access_of it s)
+    on_outcome _ _ = refused traps
+
+    abbrev pub on_decoded : Option Instruction → Verdict
+    on_decoded none = refused not_modeled
+    on_decoded (some it) = on_outcome it (exec it s)
+
+    abbrev pub on_word : Option ℕ → Verdict
+    on_word none = refused no_instruction
+    on_word (some word) = cond (ltb word (2 ^ 32)) (on_decoded (decode word)) (refused no_word)
+
+    abbrev pub one : Verdict
+    one =
+        cond (eqb (s.sp % 16) 0)
+          (cond (leb s.sp top && leb top (s.sp + room)) (on_word (word_at base code s.pc)) (refused too_deep))
+          (refused misaligned_stack)
+
+  abbrev pub audit : (steps : ℕ) → Written → State → Verdict
+  audit zero _ _ = refused no_end
+  audit (suc more) written s = one (λ written s. audit more written s) written s
+
+-- Linux gives a process zeros in its registers, but for the stack pointer and the entry point. `bytes` is its memory.
+abbrev pub initial : (base top : ℕ) (bytes : ℕ → ℕ) → State
+initial base top bytes = record blank { sp = top; pc = base; bytes = bytes }
+
+abbrev pub verdict : (base top : ℕ) (bytes : ℕ → ℕ) (code : List ℕ) → Verdict
+verdict base top bytes code = audit base top code 20 [] (initial base top bytes)

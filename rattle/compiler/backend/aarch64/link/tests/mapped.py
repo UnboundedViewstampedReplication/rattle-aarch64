@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests on a running program what aarch64's `Mapped` assumes about a loaded Rattle program.
 
 Usage, on aarch64 Linux: mapped.py RATTLE CORE [RUNS], where CORE is library/core/src/lib.rt.

@@ -1,0 +1,621 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Follows.antt`'s `Lowers` for `Bit`: `bt` and its kin on two registers. The bit goes to the top of
+-- `x15`, which is added to itself, so that the carry is the bit.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Flags64 as Fl
+use A64Small.Machine64 as N64
+from A64Small.Core64 use Core64, set_register, set_flags, read_zr
+from A64Small.Machine64 use execute64
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.assembler.specs.Encoding use InRange
+from Rattle.assembler.specs.Instructions use
+    Bit, BitChange, BitFlip, BitRead, BitSet, Register, Shl, Shr, Width
+from Rattle.assembler.specs.Lowering use is_sp, real, shifting
+from VirtualTheory.Addressing use keeps_set, keeps_trans, real_is_not_scratch, Keeps, Leaves, run_cons, run_nil, straight_move_zero, touch
+from VirtualTheory.Alu use alu_reg_step, field_of_real, read_zr_of
+from VirtualTheory.Flags use FlagsAgree, agree_added
+from VirtualTheory.Moves use Matches, Words, matches_after
+from VirtualTheory.MovesRuns use not_sp_of, touch_keeps_link
+from VirtualTheory.Runs use matches_of, run_nonempty, words_of
+from VirtualTheory.ArithmeticRuns use represents_new, untouched_link
+from VirtualTheory.Shifts use shift_imm_step, shift_step, shifted_same
+from VirtualTheory.Skeleton use Straight, run_append, run_code
+from VirtualTheory.Steps use cons, one, quiet, runs_nil, straight_shift, straight_shift_imm
+from VirtualTheory.Straight use straight_alu
+from VirtualTheory.Words32 use agree_added32, shift32_reg_step, shifted32_same, straight_shift32
+from VirtualTheory.Forms use alu32_step, shift32_step, straight_alu32, straight_shift_imm32
+from RattleFunction.Processor use plain
+from native.Bool use eqb
+from native.Nat use add-mul-div_left, div-le_self, mod-add-div, mod-eq_of_lt, mod-lt, pow-add, pow-le-pow_right, pow-suc
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+regroup : (p q k : ℕ) → p * (2 * (q * k)) ≡ 2 * (p * q * k)
+regroup p q k = grind
+
+-- A bit below the 32nd is that of the low 4 bytes.
+pub low_bit : (d i : ℕ) → i < 32 → d % 2 ^ 32 / 2 ^ i % 2 ≡ d / 2 ^ i % 2
+low_bit d i small =
+    let p = 2 ^ i in
+    let q = 2 ^ (31 - i) in
+    let low = d % 2 ^ 32 in
+    let k = d / 2 ^ 32 in
+    let sum : i + (31 - i) ≡ 31 = omega only small in
+    let halves : p * q ≡ 2147483648 =
+        sym (pow-add 2 i (31 - i)) ∙ ap (λ (e : ℕ). 2 ^ e) sum in
+    let whole : p * (2 * (q * k)) ≡ 2 ^ 32 * k =
+        regroup p q k ∙ ap (λ (h : ℕ). 2 * (h * k)) halves ∙ omega in
+    let split : d ≡ low + p * (2 * (q * k)) =
+        sym (mod-add-div d (2 ^ 32)) ∙ ap (λ (x : ℕ). low + x) (sym whole) in
+    let positive : 0 < p = grind in
+    let quotient : d / p ≡ low / p + 2 * (q * k) =
+        ap (λ (x : ℕ). x / p) split ∙ add-mul-div_left low (2 * (q * k)) positive in
+    sym (ap (λ (x : ℕ). x % 2) quotient ∙ omega)
+
+-- The word that `x15` is left with, and what its addition to itself gives.
+abbrev pub top_of : (bit top : ℕ) → ℕ
+top_of bit top = bit * 2 ^ top
+
+-- The addition of the word to itself gives the flags of `bt`.
+pub agree_bit64 : (b : ℕ) → b < 2
+    → FlagsAgree (V.carried (eqb b 1) true (eqb b 1) false) (Fl.added 64 (b * 2 ^ 63) (b * 2 ^ 63) 0)
+agree_bit64 zero small = agree_added 0 0 0 omega omega
+agree_bit64 (suc zero) small = agree_added (2 ^ 63) (2 ^ 63) 0 omega omega
+agree_bit64 (suc (suc b)) small = absurd (omega only small)
+
+pub agree_bit32 : (b : ℕ) → b < 2
+    → FlagsAgree (V.carried (eqb b 1) true (eqb b 1) false) (Fl.added 32 (b * 2 ^ 31) (b * 2 ^ 31) 0)
+agree_bit32 zero small = agree_added32 0 0 0 omega omega
+agree_bit32 (suc zero) small = agree_added32 (2 ^ 31) (2 ^ 31) 0 omega omega
+agree_bit32 (suc (suc b)) small = absurd (omega only small)
+
+real_is_not_left : (r : Register) → eqb (number (real r)) 15 ≡ false
+real_is_not_left r = grind_qf
+
+-- `x15` is no virtual register.
+matches_left : {s : V.Core} {n : Core64} (v : ℕ) → Matches s n → Matches s (set_register A.X15 v n)
+matches_left {s} {n} v m = record {
+  registers = λ q.
+      (keeps_set (λ k. eqb k 15) A.X15 v n refl).registers (real q) (real_is_not_left q) ∙ m.registers q;
+  bytes = m.bytes;
+}
+
+power_lt : (i k : ℕ) → i < k → 2 ^ i < 2 ^ k
+power_lt i k small =
+    let le : 2 ^ suc i ≤ 2 ^ k = pow-le-pow_right {n = 2} omega (omega only small) in
+    let step : 2 ^ suc i ≡ 2 ^ i * 2 = pow-suc 2 i in
+    let positive : 0 < 2 ^ i = grind in
+    omega only (le, step, positive)
+
+power_fits : (i : ℕ) → i < 64 → V.wrap (1 * 2 ^ i) ≡ 2 ^ i
+power_fits i small =
+    let fits : 2 ^ i < 2 ^ 64 = power_lt i 64 small in
+    let once : 1 * 2 ^ i ≡ 2 ^ i = omega in
+    ap (λ (x : ℕ). x % 2 ^ 64) once ∙ mod-eq_of_lt fits
+
+power_fits32 : (i : ℕ) → i < 32 → V.shifted32 Shl 1 i ≡ 2 ^ i
+power_fits32 i small =
+    let fits : 2 ^ i < 2 ^ 32 = power_lt i 32 small in
+    let once : 1 * 2 ^ i ≡ 2 ^ i = omega in
+    ap (λ (x : ℕ). x % 2 ^ 32) once ∙ mod-eq_of_lt fits
+
+cond_twice : (b : Bool) (u v x : ℕ) → cond b u (cond b v x) ≡ cond b u x
+cond_twice true u v x = refl
+cond_twice false u v x = refl
+
+-- `x15` is written twice: the first word is gone.
+twice : (u v : ℕ) (n : Core64) → set_register A.X15 u (set_register A.X15 v n) ≡ set_register A.X15 u n
+twice u v n = λ i. record (set_register A.X15 u n) {
+  register = λ o. cond_twice (eqb (number o) (number A.X15)) u v (n.register o) i;
+}
+
+-- A register that a virtual one names is as it was after `x15` and `x16` are written.
+apart_left : (q : Register) (u v : ℕ) (n : Core64)
+    → (set_register A.X16 v (set_register A.X15 u n)).register (real q) ≡ n.register (real q)
+apart_left q u v n =
+    (keeps_set (λ k. eqb k 16) A.X16 v (set_register A.X15 u n) refl).registers (real q) (real_is_not_scratch q)
+    ∙ (keeps_set (λ k. eqb k 15) A.X15 u n refl).registers (real q) (real_is_not_left q)
+
+-- What `n` comes to: the word `u` in `x15`, the flags `f`, and `value` in `r`.
+pub record Written (r : Register) (value : ℕ) (n : Core64) (f : Fl.Flags64) (u : ℕ) (after : Core64) : Type 0 where
+  pub final : Core64
+  pub ran : after ≡ set_flags f final
+  pub leaves : Leaves (real r) value (touch (real r)) (set_register A.X15 u n) final
+
+-- The three instructions that test the bit, of 8 bytes.
+pub tested64 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → run_code [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63,
+          A.Alu A.AddFlags A.Zr A.X15 A.X15 ] n
+      ≡ set_flags (Fl.added 64 (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63)
+            (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63) 0)
+          (set_register A.X15 (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63) n)
+tested64 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 64 in
+    let v1 = d / 2 ^ i in
+    let b = v1 % 2 in
+    let x : read_zr (real r) n ≡ d = read_zr_of (real r) n (field_of_real r er) ∙ m.registers r in
+    let y : read_zr (real at) n ≡ c = read_zr_of (real at) n (field_of_real at ea) ∙ m.registers at in
+    let small : d < 2 ^ 64 = rw (sym (m.registers r)) (ws (real r)) in
+    let inside : i < 64 = omega in
+    let below : v1 < 2 ^ 64 = omega only (div-le_self d (2 ^ i), small) in
+    let top : V.wrap (v1 * 2 ^ 63) ≡ b * 2 ^ 63 = omega in
+    let t1 = set_register A.X15 v1 n in
+    let t2 = set_register A.X15 (b * 2 ^ 63) n in
+    let moved : N64.shifted_word 64 A.Right (read_zr (real r) n) (read_zr (real at) n) ≡ v1 =
+        ap₂ (λ (p q : ℕ). N64.shifted_word 64 A.Right p q) x y ∙ shifted_same Shr d c small in
+    let first : execute64 (A.Shift A.Right A.X15 (real r) (real at)) 0 0 n ≡ t1 =
+        shift_step A.Right A.X15 (real r) (real at) n refl
+        ∙ ap (λ (v : ℕ). set_register A.X15 v n) moved in
+    let raised : N64.shifted_word 64 A.Left (read_zr A.X15 t1) 63 ≡ b * 2 ^ 63 =
+        ap (λ (p : ℕ). N64.shifted_word 64 A.Left p 63) (read_zr_of A.X15 t1 refl)
+        ∙ shifted_same Shl v1 63 below ∙ top in
+    let second : execute64 (A.ShiftImm A.Left A.X15 A.X15 63) 0 0 t1 ≡ t2 =
+        shift_imm_step A.Left A.X15 A.X15 63 t1 refl
+        ∙ ap (λ (v : ℕ). set_register A.X15 v t1) raised ∙ twice (b * 2 ^ 63) v1 n in
+    rw (run_cons _ _ n, first, run_cons _ _ t1, second, run_cons _ _ t2, run_nil) refl
+
+pub bit_set64 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → Written r (bit_or ((s.register r)) (2 ^ (s.register at % 64))) n
+        (Fl.added 64 (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63)
+          (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63) 0)
+        (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63)
+        (run_code [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63,
+          A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+          A.Alu A.Or (real r) (real r) A.X16 ] n)
+bit_set64 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 64 in
+    let p = 2 ^ i in
+    let u = s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63 in
+    let t3 = set_flags (Fl.added 64 u u 0) (set_register A.X15 u n) in
+    let t4 = set_register A.X16 1 t3 in
+    let t5 = set_register A.X16 p t4 in
+    let inside : i < 64 = omega in
+    let y4 : read_zr (real at) t4 ≡ c =
+        read_zr_of (real at) t4 (field_of_real at ea)
+        ∙ (apart_left at u 1 n) ∙ m.registers at in
+    let x5 : read_zr (real r) t5 ≡ d =
+        read_zr_of (real r) t5 (field_of_real r er)
+        ∙ (keeps_set (λ k. eqb k 16) A.X16 p t4 refl).registers (real r) (real_is_not_scratch r)
+        ∙ (apart_left r u 1 n) ∙ m.registers r in
+    let third : execute64 (A.MovZero A.X16 1 0) 0 0 t3 ≡ t4 = refl in
+    let fourth : execute64 (A.Shift A.Left A.X16 A.X16 (real at)) 0 0 t4 ≡ t5 =
+        shift_step A.Left A.X16 A.X16 (real at) t4 refl
+        ∙ rw (read_zr_of A.X16 t4 refl, y4, shifted_same Shl 1 c omega, power_fits i inside) refl in
+    let value = bit_or (d) p in
+    let fifth : execute64 (A.Alu A.Or (real r) (real r) A.X16) 0 0 t5 ≡ set_register (real r) value t5 =
+        alu_reg_step A.Or (real r) (real r) A.X16 t5 (field_of_real r er)
+        ∙ rw (x5, read_zr_of A.X16 t5 refl) refl in
+    let n1 = set_register A.X15 u n in
+    let done = set_register (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) in
+    let kept_others : Keeps (touch (real r)) n1 done =
+        keeps_trans (keeps_set (touch (real r)) A.X16 1 n1 grind_qf)
+          (keeps_trans (keeps_set (touch (real r)) A.X16 p (set_register A.X16 1 n1) grind_qf)
+            (keeps_set (touch (real r)) (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) grind_qf))
+    in
+    let steps : run_code [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+            A.Alu A.Or (real r) (real r) A.X16 ] t3 ≡ set_register (real r) value t5 =
+        rw (run_cons _ _ t3, third, run_cons _ _ t4, fourth, run_cons _ _ t5, fifth, run_nil) refl in
+    record {
+      final = done;
+      ran = run_append [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63,
+              A.Alu A.AddFlags A.Zr A.X15 A.X15 ]
+            [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] n
+          ∙ ap (λ (t : Core64). run_code [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+                  A.Alu A.Or (real r) (real r) A.X16 ] t) (tested64 r at s n m ws er ea)
+          ∙ steps;
+      leaves = record { has_value = grind_qf; keeps = kept_others };
+    }
+
+pub bit_flip64 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → Written r (bit_xor ((s.register r)) (2 ^ (s.register at % 64))) n
+        (Fl.added 64 (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63)
+          (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63) 0)
+        (s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63)
+        (run_code [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63,
+          A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+          A.Alu A.Xor (real r) (real r) A.X16 ] n)
+bit_flip64 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 64 in
+    let p = 2 ^ i in
+    let u = s.register r / 2 ^ (s.register at % 64) % 2 * 2 ^ 63 in
+    let t3 = set_flags (Fl.added 64 u u 0) (set_register A.X15 u n) in
+    let t4 = set_register A.X16 1 t3 in
+    let t5 = set_register A.X16 p t4 in
+    let inside : i < 64 = omega in
+    let y4 : read_zr (real at) t4 ≡ c =
+        read_zr_of (real at) t4 (field_of_real at ea)
+        ∙ (apart_left at u 1 n) ∙ m.registers at in
+    let x5 : read_zr (real r) t5 ≡ d =
+        read_zr_of (real r) t5 (field_of_real r er)
+        ∙ (keeps_set (λ k. eqb k 16) A.X16 p t4 refl).registers (real r) (real_is_not_scratch r)
+        ∙ (apart_left r u 1 n) ∙ m.registers r in
+    let third : execute64 (A.MovZero A.X16 1 0) 0 0 t3 ≡ t4 = refl in
+    let fourth : execute64 (A.Shift A.Left A.X16 A.X16 (real at)) 0 0 t4 ≡ t5 =
+        shift_step A.Left A.X16 A.X16 (real at) t4 refl
+        ∙ rw (read_zr_of A.X16 t4 refl, y4, shifted_same Shl 1 c omega, power_fits i inside) refl in
+    let value = bit_xor (d) p in
+    let fifth : execute64 (A.Alu A.Xor (real r) (real r) A.X16) 0 0 t5 ≡ set_register (real r) value t5 =
+        alu_reg_step A.Xor (real r) (real r) A.X16 t5 (field_of_real r er)
+        ∙ rw (x5, read_zr_of A.X16 t5 refl) refl in
+    let n1 = set_register A.X15 u n in
+    let done = set_register (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) in
+    let kept_others : Keeps (touch (real r)) n1 done =
+        keeps_trans (keeps_set (touch (real r)) A.X16 1 n1 grind_qf)
+          (keeps_trans (keeps_set (touch (real r)) A.X16 p (set_register A.X16 1 n1) grind_qf)
+            (keeps_set (touch (real r)) (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) grind_qf))
+    in
+    let steps : run_code [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+            A.Alu A.Xor (real r) (real r) A.X16 ] t3 ≡ set_register (real r) value t5 =
+        rw (run_cons _ _ t3, third, run_cons _ _ t4, fourth, run_cons _ _ t5, fifth, run_nil) refl in
+    record {
+      final = done;
+      ran = run_append [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63,
+              A.Alu A.AddFlags A.Zr A.X15 A.X15 ]
+            [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] n
+          ∙ ap (λ (t : Core64). run_code [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at),
+                  A.Alu A.Xor (real r) (real r) A.X16 ] t) (tested64 r at s n m ws er ea)
+          ∙ steps;
+      leaves = record { has_value = grind_qf; keeps = kept_others };
+    }
+
+-- The three instructions that test the bit, of 4 bytes.
+pub tested32 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → run_code [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31,
+          A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ] n
+      ≡ set_flags (Fl.added 32 (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31)
+            (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31) 0)
+          (set_register A.X15 (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31) n)
+tested32 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 32 in
+    let v1 = d % 2 ^ 32 / 2 ^ i in
+    let b = d / 2 ^ i % 2 in
+    let x : read_zr (real r) n ≡ d = read_zr_of (real r) n (field_of_real r er) ∙ m.registers r in
+    let y : read_zr (real at) n ≡ c = read_zr_of (real at) n (field_of_real at ea) ∙ m.registers at in
+    let small : d < 2 ^ 64 = rw (sym (m.registers r)) (ws (real r)) in
+    let inside : i < 32 = omega in
+    let same : v1 % 2 ≡ b = low_bit d i inside in
+    let below : v1 < 2 ^ 32 = omega only (div-le_self (d % 2 ^ 32) (2 ^ i)) in
+    let top : V.shifted32 Shl (v1 % 2 ^ 32) (31 % 32) ≡ b * 2 ^ 31 = omega in
+    let t1 = set_register A.X15 v1 n in
+    let t2 = set_register A.X15 (b * 2 ^ 31) n in
+    let moved : N64.shifted_word 32 A.Right (read_zr (real r) n % 2 ^ 32) (read_zr (real at) n) ≡ v1 =
+        ap₂ (λ (p q : ℕ). N64.shifted_word 32 A.Right (p % 2 ^ 32) q) x y
+        ∙ shifted32_same Shr (d % 2 ^ 32) c omega in
+    let first : execute64 (A.Shift32 A.Right A.X15 (real r) (real at)) 0 0 n ≡ t1 =
+        shift32_reg_step A.Right A.X15 (real r) (real at) n refl
+        ∙ ap (λ (v : ℕ). set_register A.X15 v n) moved in
+    let raised : N64.shifted_word 32 A.Left (read_zr A.X15 t1 % 2 ^ 32) 31 ≡ b * 2 ^ 31 =
+        ap (λ (p : ℕ). N64.shifted_word 32 A.Left (p % 2 ^ 32) 31) (read_zr_of A.X15 t1 refl)
+        ∙ shifted32_same Shl (v1 % 2 ^ 32) 31 omega ∙ top in
+    let second : execute64 (A.ShiftImm32 A.Left A.X15 A.X15 31) 0 0 t1 ≡ t2 =
+        shift32_step A.Left A.X15 A.X15 31 t1 refl
+        ∙ ap (λ (v : ℕ). set_register A.X15 v t1) raised ∙ twice (b * 2 ^ 31) v1 n in
+    let fits : b * 2 ^ 31 < 2 ^ 32 = omega in
+    let whole : b * 2 ^ 31 % 2 ^ 32 ≡ b * 2 ^ 31 = mod-eq_of_lt fits in
+    let third : execute64 (A.Alu32 A.AddFlags A.Zr A.X15 A.X15) 0 0 t2
+          ≡ set_flags (Fl.added 32 (b * 2 ^ 31) (b * 2 ^ 31) 0) t2 =
+        ap (λ (x : ℕ). set_flags (Fl.added 32 x x 0) t2) whole in
+    rw (run_cons _ _ n, first, run_cons _ _ t1, second, run_cons _ _ t2, third, run_nil) refl
+
+pub bit_set32 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → Written r (bit_or ((s.register r) % 2 ^ 32) (2 ^ (s.register at % 32))) n
+        (Fl.added 32 (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31)
+          (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31) 0)
+        (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31)
+        (run_code [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31,
+          A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+          A.Alu32 A.Or (real r) (real r) A.X16 ] n)
+bit_set32 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 32 in
+    let p = 2 ^ i in
+    let u = s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31 in
+    let t3 = set_flags (Fl.added 32 u u 0) (set_register A.X15 u n) in
+    let t4 = set_register A.X16 1 t3 in
+    let t5 = set_register A.X16 p t4 in
+    let inside : i < 32 = omega in
+    let y4 : read_zr (real at) t4 ≡ c =
+        read_zr_of (real at) t4 (field_of_real at ea)
+        ∙ (apart_left at u 1 n) ∙ m.registers at in
+    let x5 : read_zr (real r) t5 ≡ d =
+        read_zr_of (real r) t5 (field_of_real r er)
+        ∙ (keeps_set (λ k. eqb k 16) A.X16 p t4 refl).registers (real r) (real_is_not_scratch r)
+        ∙ (apart_left r u 1 n) ∙ m.registers r in
+    let power : p < 2 ^ 32 = power_lt i 32 inside in
+    let whole : p % 2 ^ 32 ≡ p = mod-eq_of_lt power in
+    let third : execute64 (A.MovZero A.X16 1 0) 0 0 t3 ≡ t4 = refl in
+    let fourth : execute64 (A.Shift32 A.Left A.X16 A.X16 (real at)) 0 0 t4 ≡ t5 =
+        shift32_reg_step A.Left A.X16 A.X16 (real at) t4 refl
+        ∙ rw (read_zr_of A.X16 t4 refl, y4, shifted32_same Shl 1 c omega, power_fits32 i inside) refl in
+    let value = bit_or (d % 2 ^ 32) p in
+    let fifth : execute64 (A.Alu32 A.Or (real r) (real r) A.X16) 0 0 t5 ≡ set_register (real r) value t5 =
+        alu32_step A.Or (real r) (real r) A.X16 t5 (field_of_real r er)
+        ∙ rw (x5, read_zr_of A.X16 t5 refl, whole) refl in
+    let n1 = set_register A.X15 u n in
+    let done = set_register (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) in
+    let kept_others : Keeps (touch (real r)) n1 done =
+        keeps_trans (keeps_set (touch (real r)) A.X16 1 n1 grind_qf)
+          (keeps_trans (keeps_set (touch (real r)) A.X16 p (set_register A.X16 1 n1) grind_qf)
+            (keeps_set (touch (real r)) (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) grind_qf))
+    in
+    let steps : run_code [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+            A.Alu32 A.Or (real r) (real r) A.X16 ] t3 ≡ set_register (real r) value t5 =
+        rw (run_cons _ _ t3, third, run_cons _ _ t4, fourth, run_cons _ _ t5, fifth, run_nil) refl in
+    record {
+      final = done;
+      ran = run_append [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31,
+              A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ]
+            [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] n
+          ∙ ap (λ (t : Core64). run_code [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+                  A.Alu32 A.Or (real r) (real r) A.X16 ] t) (tested32 r at s n m ws er ea)
+          ∙ steps;
+      leaves = record { has_value = grind_qf; keeps = kept_others };
+    }
+
+pub bit_flip32 : (r at : Register) (s : V.Core) (n : Core64) → Matches s n → Words n
+    → is_sp (real r) ≡ false → is_sp (real at) ≡ false
+    → Written r (bit_xor ((s.register r) % 2 ^ 32) (2 ^ (s.register at % 32))) n
+        (Fl.added 32 (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31)
+          (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31) 0)
+        (s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31)
+        (run_code [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31,
+          A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+          A.Alu32 A.Xor (real r) (real r) A.X16 ] n)
+bit_flip32 r at s n m ws er ea =
+    let d = s.register r in
+    let c = s.register at in
+    let i = c % 32 in
+    let p = 2 ^ i in
+    let u = s.register r / 2 ^ (s.register at % 32) % 2 * 2 ^ 31 in
+    let t3 = set_flags (Fl.added 32 u u 0) (set_register A.X15 u n) in
+    let t4 = set_register A.X16 1 t3 in
+    let t5 = set_register A.X16 p t4 in
+    let inside : i < 32 = omega in
+    let y4 : read_zr (real at) t4 ≡ c =
+        read_zr_of (real at) t4 (field_of_real at ea)
+        ∙ (apart_left at u 1 n) ∙ m.registers at in
+    let x5 : read_zr (real r) t5 ≡ d =
+        read_zr_of (real r) t5 (field_of_real r er)
+        ∙ (keeps_set (λ k. eqb k 16) A.X16 p t4 refl).registers (real r) (real_is_not_scratch r)
+        ∙ (apart_left r u 1 n) ∙ m.registers r in
+    let power : p < 2 ^ 32 = power_lt i 32 inside in
+    let whole : p % 2 ^ 32 ≡ p = mod-eq_of_lt power in
+    let third : execute64 (A.MovZero A.X16 1 0) 0 0 t3 ≡ t4 = refl in
+    let fourth : execute64 (A.Shift32 A.Left A.X16 A.X16 (real at)) 0 0 t4 ≡ t5 =
+        shift32_reg_step A.Left A.X16 A.X16 (real at) t4 refl
+        ∙ rw (read_zr_of A.X16 t4 refl, y4, shifted32_same Shl 1 c omega, power_fits32 i inside) refl in
+    let value = bit_xor (d % 2 ^ 32) p in
+    let fifth : execute64 (A.Alu32 A.Xor (real r) (real r) A.X16) 0 0 t5 ≡ set_register (real r) value t5 =
+        alu32_step A.Xor (real r) (real r) A.X16 t5 (field_of_real r er)
+        ∙ rw (x5, read_zr_of A.X16 t5 refl, whole) refl in
+    let n1 = set_register A.X15 u n in
+    let done = set_register (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) in
+    let kept_others : Keeps (touch (real r)) n1 done =
+        keeps_trans (keeps_set (touch (real r)) A.X16 1 n1 grind_qf)
+          (keeps_trans (keeps_set (touch (real r)) A.X16 p (set_register A.X16 1 n1) grind_qf)
+            (keeps_set (touch (real r)) (real r) value (set_register A.X16 p (set_register A.X16 1 n1)) grind_qf))
+    in
+    let steps : run_code [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+            A.Alu32 A.Xor (real r) (real r) A.X16 ] t3 ≡ set_register (real r) value t5 =
+        rw (run_cons _ _ t3, third, run_cons _ _ t4, fourth, run_cons _ _ t5, fifth, run_nil) refl in
+    record {
+      final = done;
+      ran = run_append [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31,
+              A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ]
+            [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] n
+          ∙ ap (λ (t : Core64). run_code [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at),
+                  A.Alu32 A.Xor (real r) (real r) A.X16 ] t) (tested32 r at s n m ws er ea)
+          ∙ steps;
+      leaves = record { has_value = grind_qf; keeps = kept_others };
+    }
+
+pub bit_runs : (change : BitChange) (w : Width) (r at : Register) (place : N.Placement) (start end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → InRange (Bit change w r at)
+    → F.Placed place (L.lower_spec (Bit change w r at)) start end → F.Starts s n
+    → F.Runs place (plain readable writable) (F.After (Bit change w r at) end s) true start n
+unfolding L.lower_spec
+bit_runs BitRead Width.Bits8 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitRead Width.Bits16 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitRead Width.Bits32 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 32) % 2 in
+    let u = b * 2 ^ 31 in
+    let fl = Fl.added 32 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 32)) omega in
+    let agree = agree_bit32 b below in
+    let code = [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ] in
+    let same : run_code code n ≡ set_flags fl (set_register A.X15 u n) = tested32 r at s n m ws er ea in
+    let low = matches_left u m in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) s) (set_flags fl (set_register A.X15 u n)) =
+        record { registers = low.registers; bytes = low.bytes } in
+    let done : F.Represents (V.execute (Bit BitRead Width.Bits32 r at) end end s) (set_flags fl (set_register A.X15 u n)) =
+        represents_new rep seen refl (λ x. refl) agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift32 _ _ _ _) (cons _ _ (straight_shift_imm32 _ _ _ _) (one _ (straight_alu32 _ _ _ _))))
+      (quiet rights (A.Shift32 A.Right A.X15 (real r) (real at)) [ A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm32 A.Left A.X15 A.X15 31) [ A.Alu32 A.AddFlags A.Zr A.X15 A.X15 ] _ (λ i. tt) refl refl (quiet rights (A.Alu32 A.AddFlags A.Zr A.X15 A.X15) [] _ (λ i. tt) refl refl (runs_nil rights _))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+bit_runs BitRead Width.Bits64 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 64) % 2 in
+    let u = b * 2 ^ 63 in
+    let fl = Fl.added 64 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 64)) omega in
+    let agree = agree_bit64 b below in
+    let code = [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15 ] in
+    let same : run_code code n ≡ set_flags fl (set_register A.X15 u n) = tested64 r at s n m ws er ea in
+    let low = matches_left u m in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) s) (set_flags fl (set_register A.X15 u n)) =
+        record { registers = low.registers; bytes = low.bytes } in
+    let done : F.Represents (V.execute (Bit BitRead Width.Bits64 r at) end end s) (set_flags fl (set_register A.X15 u n)) =
+        represents_new rep seen refl (λ x. refl) agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift _ _ _ _) (cons _ _ (straight_shift_imm _ _ _ _) (one _ (straight_alu _ _ _ _))))
+      (quiet rights (A.Shift A.Right A.X15 (real r) (real at)) [ A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm A.Left A.X15 A.X15 63) [ A.Alu A.AddFlags A.Zr A.X15 A.X15 ] _ (λ i. tt) refl refl (quiet rights (A.Alu A.AddFlags A.Zr A.X15 A.X15) [] _ (λ i. tt) refl refl (runs_nil rights _))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+bit_runs BitSet Width.Bits8 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitSet Width.Bits16 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitSet Width.Bits32 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 32) % 2 in
+    let u = b * 2 ^ 31 in
+    let fl = Fl.added 32 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 32)) omega in
+    let agree = agree_bit32 b below in
+    let code = [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] in
+    let value = bit_or (s.register r % 2 ^ 32) (2 ^ (s.register at % 32)) in
+    let w = bit_set32 r at s n m ws er ea in
+    let same : run_code code n ≡ set_flags fl w.final = w.ran in
+    let written = matches_after r value (matches_left u m) w.leaves in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) (V.set_register r value s)) (set_flags fl w.final) =
+        record { registers = written.registers; bytes = written.bytes } in
+    let done : F.Represents (V.execute (Bit BitSet Width.Bits32 r at) end end s) (set_flags fl w.final) =
+        represents_new rep seen
+          (w.leaves.keeps.registers A.X30 (untouched_link r))
+          (λ x. ap (λ it. (it.0 (L.float x), it.1 (L.float x))) w.leaves.keeps.vector)
+          agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift32 _ _ _ _) (cons _ _ (straight_shift_imm32 _ _ _ _) (cons _ _ (straight_alu32 _ _ _ _) (cons _ _ (straight_move_zero _ _ _) (cons _ _ (straight_shift32 _ _ _ _) (one _ (straight_alu32 _ _ _ _)))))))
+      (quiet rights (A.Shift32 A.Right A.X15 (real r) (real at)) [ A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm32 A.Left A.X15 A.X15 31) [ A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu32 A.AddFlags A.Zr A.X15 A.X15) [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.MovZero A.X16 1 0) [ A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Shift32 A.Left A.X16 A.X16 (real at)) [ A.Alu32 A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu32 A.Or (real r) (real r) A.X16) [] _ (λ i. tt) refl refl (runs_nil rights _)))))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+bit_runs BitSet Width.Bits64 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 64) % 2 in
+    let u = b * 2 ^ 63 in
+    let fl = Fl.added 64 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 64)) omega in
+    let agree = agree_bit64 b below in
+    let code = [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] in
+    let value = bit_or (s.register r) (2 ^ (s.register at % 64)) in
+    let w = bit_set64 r at s n m ws er ea in
+    let same : run_code code n ≡ set_flags fl w.final = w.ran in
+    let written = matches_after r value (matches_left u m) w.leaves in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) (V.set_register r value s)) (set_flags fl w.final) =
+        record { registers = written.registers; bytes = written.bytes } in
+    let done : F.Represents (V.execute (Bit BitSet Width.Bits64 r at) end end s) (set_flags fl w.final) =
+        represents_new rep seen
+          (w.leaves.keeps.registers A.X30 (untouched_link r))
+          (λ x. ap (λ it. (it.0 (L.float x), it.1 (L.float x))) w.leaves.keeps.vector)
+          agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift _ _ _ _) (cons _ _ (straight_shift_imm _ _ _ _) (cons _ _ (straight_alu _ _ _ _) (cons _ _ (straight_move_zero _ _ _) (cons _ _ (straight_shift _ _ _ _) (one _ (straight_alu _ _ _ _)))))))
+      (quiet rights (A.Shift A.Right A.X15 (real r) (real at)) [ A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm A.Left A.X15 A.X15 63) [ A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu A.AddFlags A.Zr A.X15 A.X15) [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.MovZero A.X16 1 0) [ A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Shift A.Left A.X16 A.X16 (real at)) [ A.Alu A.Or (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu A.Or (real r) (real r) A.X16) [] _ (λ i. tt) refl refl (runs_nil rights _)))))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+bit_runs BitFlip Width.Bits8 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitFlip Width.Bits16 r at place start end readable writable s n in_range placed starts =
+    absurd (false≢true (grind_qf only in_range.0))
+bit_runs BitFlip Width.Bits32 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 32) % 2 in
+    let u = b * 2 ^ 31 in
+    let fl = Fl.added 32 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 32)) omega in
+    let agree = agree_bit32 b below in
+    let code = [ A.Shift32 A.Right A.X15 (real r) (real at), A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] in
+    let value = bit_xor (s.register r % 2 ^ 32) (2 ^ (s.register at % 32)) in
+    let w = bit_flip32 r at s n m ws er ea in
+    let same : run_code code n ≡ set_flags fl w.final = w.ran in
+    let written = matches_after r value (matches_left u m) w.leaves in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) (V.set_register r value s)) (set_flags fl w.final) =
+        record { registers = written.registers; bytes = written.bytes } in
+    let done : F.Represents (V.execute (Bit BitFlip Width.Bits32 r at) end end s) (set_flags fl w.final) =
+        represents_new rep seen
+          (w.leaves.keeps.registers A.X30 (untouched_link r))
+          (λ x. ap (λ it. (it.0 (L.float x), it.1 (L.float x))) w.leaves.keeps.vector)
+          agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift32 _ _ _ _) (cons _ _ (straight_shift_imm32 _ _ _ _) (cons _ _ (straight_alu32 _ _ _ _) (cons _ _ (straight_move_zero _ _ _) (cons _ _ (straight_shift32 _ _ _ _) (one _ (straight_alu32 _ _ _ _)))))))
+      (quiet rights (A.Shift32 A.Right A.X15 (real r) (real at)) [ A.ShiftImm32 A.Left A.X15 A.X15 31, A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm32 A.Left A.X15 A.X15 31) [ A.Alu32 A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu32 A.AddFlags A.Zr A.X15 A.X15) [ A.MovZero A.X16 1 0, A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.MovZero A.X16 1 0) [ A.Shift32 A.Left A.X16 A.X16 (real at), A.Alu32 A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Shift32 A.Left A.X16 A.X16 (real at)) [ A.Alu32 A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu32 A.Xor (real r) (real r) A.X16) [] _ (λ i. tt) refl refl (runs_nil rights _)))))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+bit_runs BitFlip Width.Bits64 r at place start end readable writable s n in_range placed starts =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let er = not_sp_of r (grind_qf only in_range.0) in
+    let ea = not_sp_of at (grind_qf only in_range.0) in
+    let b = s.register r / 2 ^ (s.register at % 64) % 2 in
+    let u = b * 2 ^ 63 in
+    let fl = Fl.added 64 u u 0 in
+    let below : b < 2 = mod-lt (s.register r / 2 ^ (s.register at % 64)) omega in
+    let agree = agree_bit64 b below in
+    let code = [ A.Shift A.Right A.X15 (real r) (real at), A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] in
+    let value = bit_xor (s.register r) (2 ^ (s.register at % 64)) in
+    let w = bit_flip64 r at s n m ws er ea in
+    let same : run_code code n ≡ set_flags fl w.final = w.ran in
+    let written = matches_after r value (matches_left u m) w.leaves in
+    let seen : Matches (V.set_flags (V.carried (eqb b 1) true (eqb b 1) false) (V.set_register r value s)) (set_flags fl w.final) =
+        record { registers = written.registers; bytes = written.bytes } in
+    let done : F.Represents (V.execute (Bit BitFlip Width.Bits64 r at) end end s) (set_flags fl w.final) =
+        represents_new rep seen
+          (w.leaves.keeps.registers A.X30 (untouched_link r))
+          (λ x. ap (λ it. (it.0 (L.float x), it.1 (L.float x))) w.leaves.keeps.vector)
+          agree refl refl in
+    let rights = plain readable writable in
+    run_nonempty place readable writable code tt start end n placed
+      (cons _ _ (straight_shift _ _ _ _) (cons _ _ (straight_shift_imm _ _ _ _) (cons _ _ (straight_alu _ _ _ _) (cons _ _ (straight_move_zero _ _ _) (cons _ _ (straight_shift _ _ _ _) (one _ (straight_alu _ _ _ _)))))))
+      (quiet rights (A.Shift A.Right A.X15 (real r) (real at)) [ A.ShiftImm A.Left A.X15 A.X15 63, A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] n (λ i. tt) refl refl (quiet rights (A.ShiftImm A.Left A.X15 A.X15 63) [ A.Alu A.AddFlags A.Zr A.X15 A.X15, A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu A.AddFlags A.Zr A.X15 A.X15) [ A.MovZero A.X16 1 0, A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.MovZero A.X16 1 0) [ A.Shift A.Left A.X16 A.X16 (real at), A.Alu A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Shift A.Left A.X16 A.X16 (real at)) [ A.Alu A.Xor (real r) (real r) A.X16 ] _ (λ i. tt) refl refl (quiet rights (A.Alu A.Xor (real r) (real r) A.X16) [] _ (λ i. tt) refl refl (runs_nil rights _)))))) start)
+      (F.arrived (0, tt, refl, rw (same) done))
+
+pub bit_lowers : (change : BitChange) (w : Width) (r at : Register) → F.Lowers (Bit change w r at)
+bit_lowers change w r at = record {
+  runs = λ place start end readable writable s n in_range placed user starts can allows.
+      bit_runs change w r at place start end readable writable s n in_range placed starts;
+}

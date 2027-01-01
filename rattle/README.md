@@ -1,6 +1,6 @@
 # Rattle
 
-> Modified by parasxos for the independent [AArch64 Linux preview](../AARCH64.md). Use that guide for AArch64. The build commands and executable proof below describe the upstream x86-64 target.
+> Modified by parasxos for the independent [ARM64 Linux preview](../ARM64.md). Use that guide for ARM64. The build commands and executable proof below describe the upstream x86-64 target.
 
 This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, build the compiler below and then read [the guide](docs/GUIDE.md).
 
@@ -9,7 +9,7 @@ This folder contains the Rattle language: its compiler, program logic, standard 
 - **Contracts**: Functions declare `requires` and `ensures` contracts written in AnTT. The compiler turns each function into proof obligations, discharges the routine ones from the borrow checker, and leaves the rest to a tactic or [handwritten proof](docs/BY_HAND.md).
 - **Verified unsafe code**: `unsafe` blocks are verified along with everything else, so a verified program without foreign code has no undefined behavior.
 - **A Rust dialect**: Rattle supports a Rust dialect, similar to how Rust handles editions. You can start from [ordinary Rust](tests/dialect/README.md) without contracts and get memory safety proofs, often without manual proof effort.
-- **A verified backend**: Proofs are about MIR, the compiler's intermediate representation, and [the backend's theorem](compiler/backend/refinement/README.md) carries them down to the executable for programs without foreign code. The front end, which lowers source to MIR, is proven memory safe apart from its calls into AnTT, but we trust it to be correct.
+- **A verified backend**: Proofs are about MIR, the compiler's intermediate representation, and [the backend's theorem](compiler/backend/refinement/README.md) carries them down to the executable for programs without foreign code, on x86-64 (for AArch64 see [Limitations](#limitations)). The front end, which lowers source to MIR, is proven memory safe apart from its calls into AnTT, but we trust it to be correct.
 - **Self-hosting**: The compiler is written in Rattle and [bootstraps from AnTT](#bootstrapping).
 
 ## Bootstrapping
@@ -24,13 +24,17 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Upstream Rattle targets x86-64 Linux. This fork also has an experimental AArch64 Linux target. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle supports x86-64 Linux, and AArch64 Linux as an experimental port. On AArch64 a build checks the same contracts and proofs of your program, but **the theorem that the build checks is about the program's MIR**. The backend's own proof is apart from that check: `backend::build`, which the command line calls, is proved to return bytes that are built from the program, at every level, for programs whose system calls are plain. That claim is partial, the command line around those bytes and their writing to disk are not proved, and programs with several threads are not covered on real processors. The compiler says that no theorem covers the executable when the program reaches a system call that the theorem leaves out, or calls foreign code. [The port's page](compiler/backend/aarch64/PORT.md#what-is-proved) says which part is which, and [its claims](compiler/backend/aarch64/REPRODUCE.md) come each with a command.
+
+The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
 ## Getting started
 
-You will need x86-64 Linux with AVX2, 16 GiB of memory, about 10 GB of disk, network access, gcc, and [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`. [Build the compiler from source](#building-from-source), which takes four to six hours and also needs rustup and 32 GiB of memory, and then run the following from this folder.
+On AArch64 Linux, [build the compiler](compiler/backend/aarch64/BUILDING.md) first; the two commands below are the same there.
+
+On x86-64 you will need Linux with AVX2, 16 GiB of memory, about 10 GB of disk, network access, gcc, and [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`. [Build the compiler from source](#building-from-source), which takes four to six hours and also needs rustup and 32 GiB of memory, and then run the following from this folder.
 
 ```sh
 echo hello | bazel run //tests/programs/cat   # prove a program that copies its input, and run it
@@ -39,14 +43,7 @@ bazel test //tests/runner/stack:stack_test    # run a crate's #[test] functions
 
 The first build checks the logic and standard library, which takes about 5 minutes on 12 cores. See [`tests/outside`](tests/outside) for how to use Rattle from your own Bazel module.
 
-## C ABI Example
-
-An example of a sans-IO Rattle library exported over the C ABI can be found in [examples/fib-cdylib](examples/fib-cdylib). It implements a Fibonacci function that can be called from Python or C. To build it on AArch64 Linux, run  and verify it with .
-## C ABI Example
-
-An example of a sans-IO Rattle library exported over the C ABI can be found in [examples/fib-cdylib](examples/fib-cdylib). It implements a Fibonacci function that can be called from Python or C. To build it on AArch64 Linux, run `examples/fib-cdylib/build-lib.sh` and verify it with `python3 examples/fib-cdylib/test_fib.py`.
-
-
+## Building without proofs
 
 `rattle build --unproved` skips all proofs, which is the fastest way to iterate. Rattle makes no guarantees for these builds, and even safe code can corrupt memory.
 
@@ -70,6 +67,8 @@ Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of me
 
 This builds AnTT with Cargo, uses AnTT to build a first compiler, and then rebuilds the compiler with itself four times, checking that the last two builds match byte for byte. The result is in `build/rattle`. A healthy run can be silent for an hour, and it prints a harmless note that some functions aren't compiled. After editing the compiler or the logic, run `./bootstrap.sh build/rattle` to rebuild from your existing compiler in about 45 minutes.
 
+On AArch64 Linux, which needs ARMv8.1, follow [these steps](compiler/backend/aarch64/BUILDING.md) instead.
+
 ## Testing
 
 The tests run unverified programs, so we recommend running them in a sandbox. These take about 90 and 45 minutes on 12 cores, and you should allow 32 GiB of memory and 100 GB of disk.
@@ -77,7 +76,12 @@ The tests run unverified programs, so we recommend running them in a sandbox. Th
 ```sh
 bazel test --define checked=off //...              # tests, and proofs of the logic, library and examples
 bazel test //compiler:proved //compiler:verdicts   # the compiler's own proofs
+bazel test --define=a64_logic=on //compiler/backend/aarch64:proved   # the AArch64 backend's proofs
 ```
+
+On AArch64 the first two commands have not been run from a clean checkout.
+
+The AArch64 backend's theorem is narrower than x86-64's: [what it assumes and leaves out](compiler/backend/aarch64/PORT.md#what-the-theorem-assumes-of-the-processor).
 
 The `rattle` executable checks these proofs itself, and it is not verified since it links AnTT and musl. You can [recheck the backend's proofs](bootstrap/recheck/README.md) with AnTT alone.
 

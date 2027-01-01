@@ -1,0 +1,524 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each routine of the AArch64 twin. `theory/` shows that it does what the compiler's
+-- theorem needs.
+--
+-- This is `runtime/specs/Routines.antt` over the native instructions, with the code of the twin
+-- (`src/*.rt`) in it. Each fragment is what its function there emits, in the same order. `negsuc n`
+-- is -(n + 1).
+--
+-- Not checked yet: it needs the native Fragment language (`aarch64/assembler/specs`, N0a) in a mount.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mini.specs.Listing.Listing use
+    Binds, ForEach, Fragment, Is, Label, Nothing, RefersToLabel, RefersToSymbol, When, WithLabel,
+    ◌▹◌
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Add, AddFlags, Address, Alu, AluImm, AluOp, Atomic, Barrier, Below, Bits16, Bits32, 
+    Bits64, Bits8,
+    Branch, BranchIf, BranchIfNonzero, BranchIfZero, BranchLink, CallIndirect, CompareSwap, Condition,
+    Divide, Equal, GreaterOrEqual, Instruction, Left, Less, Load, LoadAddress, LoadPair, Mov, MovKeep,
+    MovNot, MovZero, Mul, MulSub, NotEqual, Offset, PostIndex, PreIndex, Register, Ret, Right, Select,
+    ShiftImm, Sp, Store, StorePair, Sub, SubFlags, Swap, Syscall, SyscallNamed, Width, X0, X1, X10, X16, X17, X19,
+    X2, X21, X27, X28, X29, X3, X4, X5, X6, X7, X8, X9, ZeroExtend, Zr
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
+    Settings, Table, symbol-Marker as Marker, symbol-Marker as Markers, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.mini.specs.Listing.Sequences use
+    AddNumber, CompareNumber, Constant, LoadsAt, StoresAt, offset_from, plus
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+
+-- ## What `src/ops.rt` writes
+
+-- `Constant`, `AddNumber`, `CompareNumber`, `LoadsAt` and `StoresAt` are in `Sequences.antt`, which the
+-- baseline's routines use too.
+
+abbrev pub CompareRegisters : Register → Register → Fragment
+CompareRegisters first second = Is (Alu SubFlags Zr first second)
+
+abbrev pub CompareStackPointer : Register → Fragment
+CompareStackPointer register = Is (Mov X17 Sp) ▹ Is (Alu SubFlags Zr register X17)
+
+-- ## Calling Linux
+
+-- The number is in `x8`, the arguments in `x0` to `x5`, and the answer in `x0`.
+abbrev pub RawCalls : (number : ℕ) → Fragment
+RawCalls number = Is (MovZero X8 number 0) ▹ Is Syscall
+
+-- The same, with the answer in `x9` too, where a function returns a word.
+abbrev pub Calls : (number : ℕ) → Fragment
+Calls number = RawCalls number ▹ Is (Mov X9 X0)
+
+-- The same for a translated routine, with the number of the program's call in the `svc`.
+abbrev pub CallsNamed : (number label : ℕ) → Fragment
+CallsNamed number label = Is (MovZero X8 number 0) ▹ Is (SyscallNamed label) ▹ Is (Mov X9 X0)
+
+abbrev pub JumpsIfFailed : Label → Fragment
+JumpsIfFailed label = CompareNumber X9 (pos 0) ▹ RefersToLabel (BranchIf Less) label
+
+abbrev pub ClearsIfOdd : ℕ → Register → Fragment
+ClearsIfOdd bits register = When (eqb (bits % 2) 1) (Is (ZeroExtend register register Bits32))
+
+-- A seccomp filter sees the upper half of a `u32`'s register, which a caller may leave dirty.
+abbrev pub ClearsNarrow : (narrow : ℕ) → Fragment
+ClearsNarrow narrow =
+    ClearsIfOdd narrow X0
+    ▹ ClearsIfOdd (narrow / 2) X1
+    ▹ ClearsIfOdd (narrow / 4) X2
+    ▹ ClearsIfOdd (narrow / 8) X3
+    ▹ ClearsIfOdd (narrow / 16) X4
+    ▹ ClearsIfOdd (narrow / 32) X5
+
+-- A call that Linux answers by the call of the same number, as it is (form 0). The other forms are in
+-- `Forms.antt`.
+abbrev pub SystemCallCode : (number narrow : ℕ) → Fragment
+SystemCallCode number narrow = ClearsNarrow narrow ▹ Calls number ▹ Is Ret
+
+-- ## Pages
+
+abbrev pub AtLeastOneByte : Fragment
+AtLeastOneByte = WithLabel λ done.
+    RefersToLabel (BranchIfNonzero X1) done ▹ Constant X1 1 ▹ Binds done
+
+abbrev pub CallsMmap : (flags : ℕ) → Fragment
+CallsMmap flags =
+    Constant X0 0
+    ▹ Constant X2 0x3
+    ▹ Constant X3 flags
+    ▹ Constant X4 (2 ^ 64 - 1)
+    ▹ Constant X5 0
+    ▹ Calls 222
+
+abbrev pub MapsStack : Fragment
+MapsStack = CallsMmap 0x2_0022
+
+-- The address stays in `x9`, since Linux gives its answer in `x0`.
+abbrev pub AdvisesOnHugePages : Fragment
+AdvisesOnHugePages = WithLabel λ done.
+    Is (Mov X2 X1)
+    ▹ Is (ShiftImm Left X2 X2 45)
+    ▹ Constant X10 0x20_0000
+    ▹ CompareRegisters X1 X10
+    ▹ Is (Select Equal X2 X1 X2)
+    ▹ RefersToLabel (BranchIfZero X2) done
+    ▹ Constant X2 15
+    ▹ Constant X4 14
+    ▹ CompareRegisters X1 X10
+    ▹ Is (Select Equal X2 X4 X2)
+    ▹ Is (Mov X0 X9)
+    ▹ RawCalls 233
+    ▹ Binds done
+
+-- Linux gives its answer in `x0`, so the start is kept in `x10` across the advice.
+abbrev pub UnmapCode : Fragment
+UnmapCode = WithLabel λ done. WithLabel λ small.
+    RefersToLabel (BranchIfZero X1) done
+    ▹ CompareNumber X1 (pos 0x4_0000)
+    ▹ RefersToLabel (BranchIf Below) small
+    ▹ Is (Mov X10 X0)
+    ▹ Constant X2 4
+    ▹ RawCalls 233
+    ▹ Is (Mov X0 X10)
+    ▹ Binds small
+    ▹ Calls 215
+    ▹ Binds done
+    ▹ Is Ret
+
+-- The pages have to end below 2^47, which is the language's number and not this Linux's, or below
+-- the stack pointer if that is higher.
+-- The start has to be below that: a pointer at `sp` is in the caller's own stack, so it is no
+-- block of the heap, and refusing it changes nothing for a real program. Without it the theorem
+-- would need the caller's `sp` to be below the stack's end.
+abbrev pub RemapCode : Fragment
+RemapCode = WithLabel λ failed.
+    RefersToLabel (BranchIfZero X1) failed
+    ▹ CompareRegisters X1 X2
+    ▹ RefersToLabel (BranchIf Above) failed
+    ▹ Constant X9 (2 ^ 47 - 8192)
+    ▹ CompareRegisters X2 X9
+    ▹ RefersToLabel (BranchIf Above) failed
+    ▹ Is (Alu Sub X9 X9 X2)
+    ▹ Is (Mov X10 Sp)
+    ▹ CompareRegisters X9 X10
+    ▹ Is (Select Below X9 X10 X9)
+    ▹ CompareRegisters X0 X9
+    ▹ RefersToLabel (BranchIf AboveOrEqual) failed
+    ▹ Constant X3 1
+    ▹ Calls 216
+    ▹ JumpsIfFailed failed
+    ▹ Is Ret
+    ▹ Binds failed
+    ▹ Constant X9 0
+    ▹ Is Ret
+
+-- ## Futexes
+
+-- The timeout lies in the 16 bytes at `sp`, which the routine has taken.
+abbrev pub StoresTimeout : Fragment
+StoresTimeout =
+    Constant X4 1_000_000_000
+    ▹ Is (Mul Divide X5 X3 X4)
+    ▹ Is (MulSub X7 X5 X4 X3)
+    ▹ Is (Mov X6 Sp)
+    ▹ Is (StorePair Offset X5 X7 (offset_from X6 (pos 0)))
+
+abbrev pub WaitCode : Fragment
+WaitCode = WithLabel λ sleep. WithLabel λ no_time.
+    AddNumber Sp Sp (negsuc 15)
+    ▹ Constant X6 0
+    ▹ Is (ZeroExtend X2 X2 Bits8)
+    ▹ RefersToLabel (BranchIfZero X2) sleep
+    ▹ RefersToLabel (BranchIfZero X3) no_time
+    ▹ StoresTimeout
+    ▹ Binds sleep
+    ▹ Is (ZeroExtend X2 X1 Bits32)
+    ▹ Constant X1 128
+    ▹ Is (Mov X3 X6)
+    ▹ Calls 98
+    ▹ AddNumber Sp Sp (pos 16)
+    ▹ Is Ret
+    ▹ Binds no_time
+    ▹ Calls 124
+    ▹ AddNumber Sp Sp (pos 16)
+    ▹ Is Ret
+
+abbrev pub WakeCode : Fragment
+WakeCode =
+    Is (ZeroExtend X2 X1 Bits32)
+    ▹ Constant X4 0x7fff_ffff
+    ▹ CompareRegisters X2 X4
+    ▹ Is (Select Above X2 X4 X2)
+    ▹ Constant X1 129
+    ▹ Calls 98
+    ▹ Is Ret
+
+-- ## A panic's message
+
+-- The vector of one buffer lies in 16 bytes of stack that the routine takes.
+abbrev pub ReportCode : Fragment
+ReportCode =
+    Is (StorePair PreIndex X0 X1 (offset_from Sp (negsuc 15)))
+    ▹ Is (Mov X1 Sp)
+    ▹ Constant X0 2
+    ▹ Constant X2 1
+    ▹ Constant X3 (2 ^ 64 - 1)
+    ▹ Constant X4 0
+    ▹ Constant X5 0
+    ▹ Calls 287
+    ▹ AddNumber Sp Sp (pos 16)
+    ▹ Is Ret
+
+-- ## Threads
+
+abbrev pub LoadsMarker : Register → Marker → Fragment
+LoadsMarker register marker = RefersToSymbol (LoadAddress register) (Symbols.Marker marker)
+
+abbrev pub LoadsSettings : Register → Fragment
+LoadsSettings register = RefersToSymbol (LoadAddress register) (Symbols.Runtime Settings)
+
+abbrev pub LoadsLocalsSize : Fragment
+LoadsLocalsSize = LoadsMarker X3 LocalsEnd ▹ LoadsMarker X9 LocalsStart ▹ Is (Alu Sub X3 X3 X9)
+
+abbrev pub RoundsDownToPages : Fragment
+RoundsDownToPages = Is (ShiftImm Right X1 X1 12) ▹ Is (ShiftImm Left X1 X1 12)
+
+abbrev pub RoundsUpToPages : Fragment
+RoundsUpToPages = Is (AluImm Add X1 X1 4095 false) ▹ RoundsDownToPages
+
+-- A size beyond the user space is lowered to it, so that the sum is beyond it and Linux refuses.
+abbrev pub FindsRegionSize : (reserve : ℤ) → Fragment
+FindsRegionSize reserve =
+    Constant X3 (2 ^ 48)
+    ▹ CompareRegisters X1 X3
+    ▹ Is (Select Above X1 X3 X1)
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add X1 X1 X3)
+    ▹ AddNumber X1 X1 reserve
+    ▹ AddNumber X1 X1 (pos 16)
+    ▹ RoundsUpToPages
+
+abbrev pub FindsStackEnd : Register → Fragment
+FindsStackEnd region = Is (Alu Add X1 X1 region) ▹ LoadsLocalsSize ▹ Is (Alu Sub X1 X1 X3)
+
+abbrev pub EntersStack : (reserve : ℤ) → Fragment
+EntersStack reserve = AddNumber X27 X19 reserve ▹ Is (Mov Sp X1) ▹ Constant X29 0
+
+abbrev pub FindsThreadPointer : Fragment
+FindsThreadPointer =
+    LoadsMarker X3 LocalsAlign
+    ▹ LoadsMarker X9 Markers.LoadAddress
+    ▹ Is (Alu Sub X3 X3 X9)
+    ▹ Is (AluImm Sub X9 X1 1 false)
+    ▹ Is (Alu Add X9 X9 X3)
+    ▹ Is (Mov X28 X9)
+    ▹ Is (Mul Divide X2 X9 X3)
+    ▹ Is (MulSub X2 X2 X3 X9)
+    ▹ Is (Alu Sub X28 X28 X2)
+    ▹ LoadsMarker X9 FirstLocal
+    ▹ Is (Alu Sub X28 X28 X9)
+
+abbrev pub EntersRegion : (reserve : ℤ) → Fragment
+EntersRegion reserve = EntersStack reserve ▹ FindsThreadPointer
+
+abbrev pub UnmapsRegion : Register → Fragment
+UnmapsRegion region =
+    Is (Mov X0 region)
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add X1 X1 X3)
+    ▹ Is (Alu Sub X1 X1 X0)
+    ▹ Calls 215
+
+-- ## Slots
+
+abbrev pub LoadsStackSize : Register → Fragment
+LoadsStackSize register =
+    LoadsSettings register ▹ Is (Load Bits64 register (offset_from register (pos 16)))
+
+abbrev pub FindsDefaultSize : (reserve : ℤ) → Fragment
+FindsDefaultSize reserve = LoadsStackSize X1 ▹ FindsRegionSize reserve
+
+-- `register` gets what the slot held, and the slot is empty.
+abbrev pub TakesFrom : (slot : ℤ) → Register → Fragment
+TakesFrom slot register =
+    LoadsSettings X6
+    ▹ AddNumber X6 X6 slot
+    ▹ Constant register 0
+    ▹ Is (Atomic Swap Bits64 register register (offset_from X6 (pos 0)))
+    ▹ CompareNumber register (pos 0)
+
+-- The slot gets `x19`, if it was empty.
+abbrev pub OffersTo : (slot : ℤ) (if_left : Label) → Fragment
+OffersTo slot if_left =
+    LoadsSettings X6
+    ▹ AddNumber X6 X6 slot
+    ▹ Constant X9 0
+    ▹ Is (Atomic CompareSwap Bits64 X9 X19 (offset_from X6 (pos 0)))
+    ▹ RefersToLabel (BranchIfZero X9) if_left
+
+-- Zeroes the locals of the region at `x4`, whose size is in `x1`. The zero register is `Sp` in a store.
+abbrev pub ClearsLocals : Fragment
+ClearsLocals = WithLabel λ done. WithLabel λ next.
+    LoadsLocalsSize
+    ▹ Is (Alu Add X5 X4 X1)
+    ▹ Is (Alu Sub X0 X5 X3)
+    ▹ Binds next
+    ▹ CompareRegisters X0 X5
+    ▹ RefersToLabel (BranchIf Equal) done
+    ▹ Is (Store Bits64 (offset_from X0 (pos 0)) Zr)
+    ▹ Is (AluImm Add X0 X0 8 false)
+    ▹ RefersToLabel Branch next
+    ▹ Binds done
+
+abbrev pub Releases : (slot reserve : ℤ) → Fragment
+Releases slot reserve = WithLabel λ done.
+    TakesFrom slot X0
+    ▹ RefersToLabel (BranchIf Equal) done
+    ▹ FindsDefaultSize reserve
+    ▹ Calls 215
+    ▹ Binds done
+
+abbrev pub MakesRoom : (reserve : ℤ) → Fragment
+MakesRoom reserve = Releases (pos 112) reserve ▹ Releases (pos 120) reserve
+
+abbrev pub MapCode : (reserve : ℤ) → Fragment
+MapCode reserve = WithLabel λ failed.
+    Is (Mov X1 X0)
+    ▹ AtLeastOneByte
+    ▹ Constant X9 (2 ^ 47 - 8192)
+    ▹ CompareRegisters X1 X9
+    ▹ RefersToLabel (BranchIf Above) failed
+    ▹ CallsMmap 0x22
+    ▹ JumpsIfFailed failed
+    ▹ AdvisesOnHugePages
+    ▹ Is Ret
+    ▹ Binds failed
+    ▹ MakesRoom reserve
+    ▹ Constant X9 0
+    ▹ Is Ret
+
+-- ## Starting
+
+-- `x19` has the load address, and `x1` points to the entry, which has three words.
+abbrev pub FillsInPointer : Fragment
+FillsInPointer =
+    Is (Load Bits64 X9 (offset_from X1 (pos 0)))
+    ▹ Is (Load Bits64 X3 (offset_from X1 (pos 16)))
+    ▹ Is (Alu Add X9 X9 X19)
+    ▹ Is (Alu Add X3 X3 X19)
+    ▹ Is (Store Bits64 (offset_from X9 (pos 0)) X3)
+
+abbrev pub FillsInPointers : Fragment
+FillsInPointers = WithLabel λ done. WithLabel λ next.
+    LoadsMarker X19 Markers.LoadAddress
+    ▹ LoadsMarker X1 PointersStart
+    ▹ LoadsMarker X0 PointersEnd
+    ▹ Binds next
+    ▹ CompareRegisters X1 X0
+    ▹ RefersToLabel (BranchIf Equal) done
+    ▹ FillsInPointer
+    ▹ Is (AluImm Add X1 X1 24 false)
+    ▹ RefersToLabel Branch next
+    ▹ Binds done
+
+abbrev pub CallsMain : (main : Symbol) → Fragment
+CallsMain main = RefersToSymbol BranchLink main ▹ Is (Mov X0 X9) ▹ RawCalls 94
+
+abbrev pub IgnoresBrokenPipes : Fragment
+IgnoresBrokenPipes =
+    Constant X0 13
+    ▹ RefersToSymbol (LoadAddress X1) (Symbols.Runtime IgnoreAction)
+    ▹ Constant X2 0
+    ▹ Constant X3 8
+    ▹ Calls 134
+
+-- A word of a static that gets a table's address, from a slot of the static's own globals.
+pub record Hole : Type 0 where
+  pub id : ℕ
+  pub offset : ℕ
+  pub slot : ℕ  -- in bytes
+
+abbrev pub StartsItem : (id : ℕ) → Fragment
+StartsItem id =
+    RefersToSymbol (LoadAddress X1) (Symbols.Shortcut id)
+    ▹ RefersToSymbol (LoadAddress X0) (Symbols.Recipe id)
+    ▹ RefersToSymbol BranchLink (Symbols.Runtime (Table 0))
+
+abbrev pub StartsItems : (ids : List ℕ) → Fragment
+StartsItems [] = Nothing
+StartsItems (id ∷ rest) = StartsItem id ▹ StartsItems rest
+
+abbrev pub FillsHoleCode : Hole → Fragment
+FillsHoleCode hole =
+    RefersToSymbol (LoadAddress X1) (Symbols.Shortcut hole.id)
+    ▹ LoadsAt Bits64 X3 X1 hole.slot
+    ▹ RefersToSymbol (LoadAddress X0) (Symbols.Static hole.id)
+    ▹ StoresAt Bits64 X0 hole.offset X3
+
+-- The bound is what `add` takes, for the large offsets. It stands beside the code, since only the
+-- compiler's `Hole` knows it (`fits`, `runtime/src/fills.rt`): an image may be larger.
+abbrev pub FillsHole : Hole → Fragment
+FillsHole hole = FillsHoleCode hole
+
+abbrev pub FillsHoles : List Hole → Fragment
+FillsHoles [] = Nothing
+FillsHoles (hole ∷ rest) = FillsHole hole ▹ FillsHoles rest
+
+abbrev pub FillsTables : (ids : List ℕ) → List Hole → Fragment
+FillsTables ids holes = StartsItems ids ▹ FillsHoles holes
+
+-- So their code isn't too long.
+abbrev pub AreFew : (ids : List ℕ) → List Hole → Type 0
+AreFew ids holes = (length ids ≤ 2 ^ 23) × (length holes ≤ 2 ^ 23)
+
+-- The last system call that the start code makes, which ignores `SIGPIPE`, empties the store buffer
+-- on x86-64. A `svc` is no barrier, so a `dmb ish` follows it, and the proofs of the start have the
+-- same footing before `main`.
+abbrev pub RunsMain : (main : Symbol) (reserve : ℤ) (Fills : Fragment) → Fragment
+RunsMain main reserve Fills =
+    FillsInPointers
+    ▹ Is (Mov X19 X21)
+    ▹ AddNumber X27 X19 reserve
+    ▹ Constant X29 0
+    ▹ Constant X28 0
+    ▹ Fills
+    ▹ IgnoresBrokenPipes
+    ▹ Is Barrier
+    ▹ CallsMain main
+
+abbrev pub EndsChild : (reserve : ℤ) → Fragment
+EndsChild reserve = WithLabel λ not_left. WithLabel λ gone.
+    FindsDefaultSize reserve
+    ▹ FindsStackEnd X19
+    ▹ CompareStackPointer X1
+    ▹ RefersToLabel (BranchIf NotEqual) not_left
+    ▹ OffersTo (pos 112) gone
+    ▹ OffersTo (pos 120) gone
+    ▹ Binds not_left
+    ▹ Is (Mov X1 Sp)
+    ▹ UnmapsRegion X19
+    ▹ Binds gone
+    ▹ Constant X0 0
+    ▹ RawCalls 93
+
+-- The child has its parent's registers but `x0`, with the region in `x2`, the argument in `x4` and
+-- the entry's descriptor in `x5`. A function pointer points just after its code's address, which
+-- the callee finds, with its generic arguments, through `x6`.
+abbrev pub RunsChild : (reserve : ℤ) → Fragment
+RunsChild reserve =
+    Is (Mov X19 X2)
+    ▹ EntersRegion reserve
+    ▹ Is (Mov X0 X4)
+    ▹ Is (Mov X6 X5)
+    ▹ Is (Load Bits64 X9 (offset_from X6 (negsuc 7)))
+    ▹ Is (CallIndirect X9)
+    ▹ EndsChild reserve
+
+abbrev pub SplitsThreads : (reserve : ℤ) (child clone_failed map_failed : Label) → Fragment
+SplitsThreads reserve child clone_failed map_failed =
+    JumpsIfFailed clone_failed
+    ▹ RefersToLabel (BranchIfZero X9) child
+    ▹ Constant X9 1
+    ▹ Is Ret
+    ▹ Binds clone_failed
+    ▹ UnmapsRegion X2
+    ▹ Binds map_failed
+    ▹ MakesRoom reserve
+    ▹ Constant X9 0
+    ▹ Is Ret
+    ▹ Binds child
+    ▹ RunsChild reserve
+
+abbrev pub Clones : (reserve : ℤ) (child clone_failed map_failed : Label) → Fragment
+Clones reserve child clone_failed map_failed =
+    JumpsIfFailed map_failed
+    ▹ Is (Mov X2 X9)
+    ▹ Constant X0 0x5_0f00
+    ▹ FindsStackEnd X2
+    ▹ Calls 220
+    ▹ SplitsThreads reserve child clone_failed map_failed
+
+-- The region comes from a slot of the same size, or from `mmap`. `x4` has a slot's region. A size
+-- above the language's number counts as zero there, so it is refused here without asking Linux, with
+-- `ENOMEM` as the error.
+abbrev pub FindsRegion : Fragment
+FindsRegion = WithLabel λ fresh. WithLabel λ taken. WithLabel λ found. WithLabel λ refused.
+    CompareRegisters X2 X5
+    ▹ RefersToLabel (BranchIf NotEqual) fresh
+    ▹ TakesFrom (pos 112) X4
+    ▹ RefersToLabel (BranchIf NotEqual) taken
+    ▹ TakesFrom (pos 120) X4
+    ▹ RefersToLabel (BranchIf Equal) fresh
+    ▹ Binds taken
+    ▹ ClearsLocals
+    ▹ Is (Mov X9 X4)
+    ▹ RefersToLabel Branch found
+    ▹ Binds fresh
+    ▹ Constant X3 (2 ^ 47 - 8192)
+    ▹ CompareRegisters X1 X3
+    ▹ RefersToLabel (BranchIf Above) refused
+    ▹ MapsStack
+    ▹ RefersToLabel Branch found
+    ▹ Binds refused
+    ▹ Constant X9 (2 ^ 64 - 12)
+    ▹ Binds found
+
+-- `mmap` takes all six registers, so the entry and the argument wait in 16 bytes of stack that the
+-- routine takes, and no byte below `sp` is used.
+abbrev pub SpawnCode : (reserve : ℤ) → Fragment
+SpawnCode reserve = WithLabel λ child. WithLabel λ clone_failed. WithLabel λ map_failed.
+    LoadsStackSize X9
+    ▹ CompareNumber X2 (pos 0)
+    ▹ Is (Select Equal X2 X9 X2)
+    ▹ Is (Mov X5 X9)
+    ▹ Is (StorePair PreIndex X0 X1 (offset_from Sp (negsuc 15)))
+    ▹ Is (Mov X1 X2)
+    ▹ FindsRegionSize reserve
+    ▹ FindsRegion
+    ▹ Is (LoadPair PostIndex X5 X4 (offset_from Sp (pos 16)))
+    ▹ Clones reserve child clone_failed map_failed

@@ -1,0 +1,280 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a symbolic state says of a state of the model, and that this is kept by a write of a register,
+-- a store in the piece of the stack and a jump.
+
+from A64.Base use load, stored, wrap
+from A64.Insn.IntOps use complement, sum_flags
+from A64.Conditions use holds
+from A64.Registers use read_sp, read_zr, write_zr
+from A64.State use Nzcv, State, set_nzcv, store_bytes
+from ARMCalls.Machine use code_end
+from ARMCalls.Symbolic use
+    Flags, Need, Sym, Val, any, at_most, below, byte, code, compared, keep, limit, look, look_sp, put, stack, unknown,
+    word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use reg_field
+from Rattle.a64_assembler.specs.Instructions use Below, GreaterOrEqual, NotEqual, Register
+from native.Bool use eqb, ltb
+from native.Nat use div-add-mod, div-div-eq-div-mul, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- Where the image, the piece of the stack and the stack's limit are.
+pub record Env : Type 0 where
+  pub base : ℕ
+  pub low : ℕ
+  pub limit : ℕ
+
+pub record Fits (e : Env) (room : ℕ) : Type 0 where
+  pub base_is_aligned : e.base % 4 ≡ 0
+  pub base_is_below : e.base + code_end < 2 ^ 64
+  pub low_is_aligned : e.low % 16 ≡ 0
+  pub high_is_below : e.low + room < 2 ^ 63
+  pub has_room : e.limit ≤ e.low
+
+abbrev pub Is : Env → Val → ℕ → Type 0
+Is e (word v) n = n ≡ v
+Is e (stack k) n = n ≡ e.low + k
+Is e (code k) n = n ≡ e.base + k
+Is e limit n = n ≡ e.limit
+Is e (byte b) n = n % 256 ≡ b
+Is e any n = Unit
+
+pub record Compared (e : Env) (a b : Val) (f : Nzcv) : Type 0 where
+  pub left : ℕ
+  pub right : ℕ
+  pub left_is : Is e a left
+  pub right_is : Is e b right
+  pub left_below : left < 2 ^ 64
+  pub right_below : right < 2 ^ 64
+  pub flags : f ≡ sum_flags 64 left (complement 64 right) 1
+
+abbrev pub AreFlags : Env → Flags → Nzcv → Type 0
+AreFlags e unknown f = Unit
+AreFlags e (compared a b) f = Compared e a b f
+
+-- What the code leaves as it was: memory outside the piece, and the registers that no integer code has.
+pub record Kept (low high : ℕ) (s t : State) : Type 0 where
+  pub bytes : (a : ℕ) → (a < low) ⊎ (high ≤ a) → t.bytes a ≡ s.bytes a
+  pub vec : t.vec ≡ s.vec
+  pub tpidr : t.tpidr ≡ s.tpidr
+  pub fpcr : t.fpcr ≡ s.fpcr
+  pub fpsr : t.fpsr ≡ s.fpsr
+
+-- All that a symbolic state says but where the program counter is. The run started at `s`.
+pub record Shows (e : Env) (room : ℕ) (s : State) (σ : Sym) (t : State) : Type 0 where
+  pub sp : t.sp ≡ e.low + σ.sp
+  pub sp_fits : σ.sp ≤ room
+  pub x : (r : ℕ) → r < 31 → Is e (σ.x r) (t.x r)
+  pub words : (r : ℕ) → t.x r < 2 ^ 64
+  pub slot : (n : ℕ) → 8 * n + 8 ≤ room → Is e (σ.slot n) (load 8 (e.low + 8 * n) t.bytes)
+  pub flags : AreFlags e σ.flags t.nzcv
+  pub kept : Kept e.low (e.low + room) s t
+
+abbrev pub Holds : Need → Type 0
+Holds (below a b c) = ltb a b ≡ c
+Holds (at_most a b) = a ≤ b
+
+abbrev pub Owed : List Need → Type 0
+Owed [] = Unit
+Owed (need ∷ needs) = Holds need × Owed needs
+
+-- ## Registers
+
+pub is_cond : (e : Env) (c : Bool) (v w : Val) (m n : ℕ) → Is e v m → Is e w n → Is e (cond c v w) (cond c m n)
+is_cond e true v w m n first second = first
+is_cond e false v w m n first second = second
+
+pub field_below : (r : Register) → reg_field r < 32
+field_below r = grind_qf
+
+pub reads : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (r : Register) → Shows e room s σ t → Is e (look r σ) (read_zr r t)
+reads {e} {t = t} {σ = σ} r shows = go (eqb (reg_field r) 31) refl
+  where
+    go : (c : Bool) → eqb (reg_field r) 31 ≡ c
+        → Is e (cond c (word 0) (σ.x (reg_field r))) (cond c 0 (t.x (reg_field r)))
+    go true _ = refl
+    go false other = shows.x (reg_field r) (grind (field_below r))
+
+pub reads_sp : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (r : Register) → Shows e room s σ t
+    → Is e (look_sp r σ) (read_sp r t)
+reads_sp {e} {t = t} {σ = σ} r shows = go (eqb (reg_field r) 31) refl
+  where
+    go : (c : Bool) → eqb (reg_field r) 31 ≡ c
+        → Is e (cond c (stack σ.sp) (σ.x (reg_field r))) (cond c t.sp (t.x (reg_field r)))
+    go true _ = shows.sp
+    go false other = shows.x (reg_field r) (grind (field_below r))
+
+pub zr_below : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (r : Register) → Shows e room s σ t → read_zr r t < 2 ^ 64
+zr_below r shows = grind (shows.words (reg_field r))
+
+pub sp_below : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (r : Register) → Fits e room → Shows e room s σ t
+    → read_sp r t < 2 ^ 64
+sp_below r fits shows = grind (shows.words (reg_field r), shows.sp, shows.sp_fits, fits.high_is_below)
+
+pub writes_zr : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (r : Register) (v : Val) (value : ℕ)
+    → Shows e room s σ t → Is e v (wrap value) → Shows e room s (put r v σ) (write_zr r value t)
+writes_zr {e} {t = t} {σ = σ} r v value shows is = record {
+  sp = grind shows.sp;
+  sp_fits = shows.sp_fits;
+  x = λ other less. rw (after other less) (
+    is_cond e (eqb other (reg_field r)) v (σ.x other) (wrap value) (t.x other) is (shows.x other less));
+  words = λ other. grind (shows.words other);
+  slot = λ n inside. rw same_bytes (shows.slot n inside);
+  flags = rw same_flags shows.flags;
+  kept = record {
+    bytes = λ a out. rw same_bytes (shows.kept.bytes a out);
+    vec = grind shows.kept.vec;
+    tpidr = grind shows.kept.tpidr;
+    fpcr = grind shows.kept.fpcr;
+    fpsr = grind shows.kept.fpsr;
+  };
+}
+  where
+    after : (other : ℕ) → other < 31
+        → (write_zr r value t).x other ≡ cond (eqb other (reg_field r)) (wrap value) (t.x other)
+    after other less = grind
+    same_bytes : (write_zr r value t).bytes ≡ t.bytes
+    same_bytes = grind
+    same_flags : (write_zr r value t).nzcv ≡ t.nzcv
+    same_flags = grind
+
+pub sets_sp : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (k value : ℕ)
+    → Shows e room s σ t → value ≡ e.low + k → k ≤ room
+    → Shows e room s (record σ { sp = k }) (record t { sp = value })
+sets_sp k value shows is fits = record {
+  sp = is;
+  sp_fits = fits;
+  x = shows.x;
+  words = shows.words;
+  slot = shows.slot;
+  flags = shows.flags;
+  kept = record {
+    bytes = shows.kept.bytes; vec = shows.kept.vec; tpidr = shows.kept.tpidr; fpcr = shows.kept.fpcr; fpsr = shows.kept.fpsr;
+  };
+}
+
+pub sets_flags : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (new : Flags) (f : Nzcv)
+    → Shows e room s σ t → AreFlags e new f
+    → Shows e room s (record σ { flags = new }) (set_nzcv f t)
+sets_flags new f shows are = record {
+  sp = shows.sp;
+  sp_fits = shows.sp_fits;
+  x = shows.x;
+  words = shows.words;
+  slot = shows.slot;
+  flags = are;
+  kept = record {
+    bytes = shows.kept.bytes; vec = shows.kept.vec; tpidr = shows.kept.tpidr; fpcr = shows.kept.fpcr; fpsr = shows.kept.fpsr;
+  };
+}
+
+pub sets_pc : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (k value : ℕ)
+    → Shows e room s σ t → Shows e room s (record σ { pc = k }) (record t { pc = value })
+sets_pc k value shows = record {
+  sp = shows.sp;
+  sp_fits = shows.sp_fits;
+  x = shows.x;
+  words = shows.words;
+  slot = shows.slot;
+  flags = shows.flags;
+  kept = record {
+    bytes = shows.kept.bytes; vec = shows.kept.vec; tpidr = shows.kept.tpidr; fpcr = shows.kept.fpcr; fpsr = shows.kept.fpsr;
+  };
+}
+
+-- ## Memory
+
+pub outside : (count address value : ℕ) (bytes : ℕ → ℕ) (a : ℕ) → (a < address) ⊎ (address + count ≤ a)
+    → stored count address value bytes a ≡ bytes a
+unfolding stored
+outside zero address value bytes a out = refl
+outside (suc count) address value bytes a out = grind (outside count (address + 1) (value / 256) bytes a)
+
+pub load_same : (count address : ℕ) (old new : ℕ → ℕ) → ((a : ℕ) → address ≤ a → a < address + count → new a ≡ old a)
+    → load count address new ≡ load count address old
+unfolding load
+load_same zero address old new same = refl
+load_same (suc count) address old new same =
+    grind (same address, load_same count (address + 1) old new (λ a from to. same a omega omega))
+
+-- The low bytes of a word, the first apart.
+low_bytes : (count value : ℕ) → value % 256 ^ suc count ≡ value % 256 + 256 * (value / 256 % 256 ^ count)
+low_bytes count value = rw (pow-succ' 256 count) (split (256 ^ count))
+  where
+    split : (m : ℕ) → value % (256 * m) ≡ value % 256 + 256 * (value / 256 % m)
+    split m =
+        let whole = rw (mul_assoc, ← div-div-eq-div-mul value 256 m) at (div-add-mod value (256 * m)) in
+        omega only (whole, div-add-mod (value / 256) m)
+
+load_of_stored : (count address value : ℕ) (bytes : ℕ → ℕ)
+    → load count address (stored count address value bytes) ≡ value % 256 ^ count
+unfolding load stored
+load_of_stored zero address value bytes = omega
+load_of_stored (suc count) address value bytes =
+    let high = stored count (address + 1) (value / 256) bytes in
+    let rest =
+      load_same count (address + 1) high (stored (suc count) address value bytes) λ a from to. grind only (from) in
+    grind_qf only (rest, load_of_stored count (address + 1) (value / 256) bytes, low_bytes count value)
+
+pub load_stored : (address value : ℕ) (bytes : ℕ → ℕ) → load 8 address (stored 8 address value bytes) ≡ value % 2 ^ 64
+load_stored address value bytes = load_of_stored 8 address value bytes
+
+pub load_below : (address : ℕ) (bytes : ℕ → ℕ) → load 8 address bytes < 2 ^ 64
+unfolding load
+load_below address bytes = omega
+
+pub stores : {e : Env} {room : ℕ} {s t : State} {σ : Sym} (at : ℕ) (v : Val) (value : ℕ)
+    → Shows e room s σ t → at % 8 ≡ 0 → at + 8 ≤ room → Is e v (value % 2 ^ 64)
+    → Shows e room s (keep at v σ) (store_bytes 8 (e.low + at) value t)
+stores {e} {room} {t = t} {σ = σ} at v value shows is_aligned is_inside is = record {
+  sp = shows.sp;
+  sp_fits = shows.sp_fits;
+  x = shows.x;
+  words = shows.words;
+  slot = λ n inside. slot n inside (eqb n (at / 8)) refl;
+  flags = shows.flags;
+  kept = record {
+    bytes = λ a out. outside 8 (e.low + at) value t.bytes a (omega only (out, is_inside)) ∙ shows.kept.bytes a out;
+    vec = shows.kept.vec;
+    tpidr = shows.kept.tpidr;
+    fpcr = shows.kept.fpcr;
+    fpsr = shows.kept.fpsr;
+  };
+}
+  where
+    slot : (n : ℕ) → 8 * n + 8 ≤ room → (c : Bool) → eqb n (at / 8) ≡ c
+        → Is e (cond c v (σ.slot n)) (load 8 (e.low + 8 * n) (stored 8 (e.low + at) value t.bytes))
+    slot n inside true same =
+        let here : 8 * n ≡ at = grind only (same, is_aligned) in
+        rw (here, load_stored (e.low + at) value t.bytes) is
+    slot n inside false other =
+        let apart : (8 * n + 8 ≤ at) ⊎ (at + 8 ≤ 8 * n) = grind only (other, is_aligned) in
+        rw (load_same 8 (e.low + 8 * n) t.bytes (stored 8 (e.low + at) value t.bytes)
+              (λ a from to. outside 8 (e.low + at) value t.bytes a (omega only (apart, from, to))))
+          (shows.slot n inside)
+
+-- ## Comparisons
+
+pub below_holds : (m n : ℕ) → m < 2 ^ 64 → n < 2 ^ 64
+    → holds Below (sum_flags 64 m (complement 64 n) 1) ≡ ltb m n
+below_holds m n first second = grind
+
+pub unequal_holds : (m n : ℕ) → m < 2 ^ 64 → n < 2 ^ 64
+    → holds NotEqual (sum_flags 64 m (complement 64 n) 1) ≡ not (eqb m n)
+unequal_holds m n first second = grind
+
+pub above_holds : (m n : ℕ) → m < 2 ^ 63 → n ≤ m
+    → holds GreaterOrEqual (sum_flags 64 m (complement 64 n) 1) ≡ true
+above_holds m n first second = grind
+
+-- A symbolic state shows a state, the program counter included.
+pub record At (e : Env) (room : ℕ) (s : State) (σ : Sym) (t : State) : Type 0 where
+  pub fits : Fits e room
+  pub pc_is : t.pc ≡ e.base + σ.pc
+  pub pc_fits : σ.pc < code_end
+  pub pc_is_aligned : σ.pc % 4 ≡ 0
+  pub shows : Shows e room s σ t

@@ -3,14 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # check.sh [chip] [ANTT-ARGS]: generates the two libraries with generate.py into CHECK_DIR/model and
-# checks them. With `chip`, only the chip library is checked. Run it in the container, in the tree that
-# `rattle-sync` has written. NO_CACHE=1 checks every declaration again. It exits with 1 if `antt check`
+# checks them. With `chip`, only the chip library is checked. Run it in a checkout on ARM64 Linux. NO_CACHE=1 checks every declaration again. It exits with 1 if `antt check`
 # fails or rejects any declaration.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-antt=${ANTT:-/work/rattle/rattle/build/cargo/release/antt}
-CHECK_DIR=${CHECK_DIR:-/home/dev/agents/${AGENT:-model}/a64-linux}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/proof-shared/cache}
+antt=${ANTT:-$here/../../../../../../antt/target/release/antt}
+CHECK_DIR=${CHECK_DIR:-$here/../../../../../build/check/a64-linux}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$here/../../../../../build/antt-cache}
 library=user
 if [ "${1:-}" = chip ]; then library=chip; shift; fi
 mkdir -p "$CHECK_DIR" "$ANTT_CACHE_DIR"

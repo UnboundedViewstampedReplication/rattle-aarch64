@@ -12,3 +12,7 @@ The checked-in file was made this way, with each compiler in a sandbox:
 2. That one built the copy with an empty profile, and `train.sh` wrote the lines of `calls`.
 3. It built the copy again with those lines as the profile, and `train.sh` wrote the lines of `functions`.
 4. The file is the first lines followed by the second.
+
+## On AArch64
+
+The patch has both backends. On AArch64 a mark is seven words that write `xzr`, and the link puts a counter of seven words in its place. `tests/check.sh` has a counting compiler build a small program, checks the counts, and builds it again with them as its profile.

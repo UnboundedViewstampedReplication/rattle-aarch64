@@ -4,13 +4,16 @@
 """The cases for `x64_lower`, from `run.sh`. Each section is one program that is built and run, and prints a
 line of what came of it. The first argument names the sections to run, if there is one."""
 import itertools
+import os
 import random
 import struct
 import sys
 
+import harness
 from harness import *
 
-random.seed(11)
+SEED = int(os.environ.get('SEED', '11'))
+random.seed(SEED)
 
 PTR, IDX = 6, 3      # rsi holds a base, rbx an index
 SRC, DST = 8, 0      # the registers that arithmetic reads and writes
@@ -411,7 +414,10 @@ def shifts():
         cs.append(Case(f'andn {s}', [('three', 'andn', s, DST, R(8), 3)], two(64, 8, 3), 'accept'))
         cs.append(Case(f'andn {s} mem', [('three', 'andn', s, DST, B(PTR, 8), 3)], with_ptrs(B(PTR, 8), [{3: b} for b in (0, 3, M64)]), 'accept'))
         for op in ('pdep', 'pext'):
-            cs.append(Case(f'{op} {s}', [('three', op, s, DST, R(8), 3)], [{}], 'refuse'))
+            cs.append(Case(f'{op} {s}', [('three', op, s, DST, R(8), 3)], two(64, 8, 3), 'accept'))
+            cs.append(Case(f'{op} {s} mem', [('three', op, s, DST, B(PTR, 8), 3)], with_ptrs(B(PTR, 8), [{3: b} for b in (0, 5, M64)]), 'accept'))
+            cs.append(Case(f'{op} {s} dst=mask', [('three', op, s, 8, R(8), 3)], two(64, 8, 3), 'accept'))
+            cs.append(Case(f'{op} {s} dst=value', [('three', op, s, 3, R(8), 3)], two(64, 8, 3), 'accept'))
     return cs
 
 
@@ -424,7 +430,9 @@ def counts():
             cs.append(Case(f'{op} {s}', [('bits', op, s, DST, R(8))], inits, 'accept'))
             cs.append(Case(f'{op} {s} dst=src', [('bits', op, s, 8, R(8))], inits, 'accept'))
             for c in (['e', 'ne'] + (['s', 'ns'] if op in ('popcnt', 'blsi', 'blsr') else [])):
-                cs.append(Case(f'{op} {s} ; set {c}', [('bits', op, s, DST, R(8)), ('set', c, R(9))], inits, 'accept'))
+                # `lzcnt` and `tzcnt` leave no flags behind, so a test of one is refused.
+                must = 'refuse' if op in ('lzcnt', 'tzcnt') else 'accept'
+                cs.append(Case(f'{op} {s} ; set {c}', [('bits', op, s, DST, R(8)), ('set', c, R(9))], inits, must))
             cs.append(Case(f'~{op} {s} ; set e', [('~bits', op, s, DST, R(8)), ('set', 'e', R(9))], inits, 'refuse'))
             if op in ('blsi', 'blsr', 'tzcnt', 'lzcnt'):
                 cs.append(Case(f'{op} {s} ; set b', [('bits', op, s, DST, R(8)), ('set', 'b', R(9))], inits, 'refuse'))
@@ -786,13 +794,115 @@ def vmix():
     return cs
 
 
+@section
+def scalars():
+    cs = []
+    edges = [-(1 << 63), (1 << 63) - 1, -(1 << 31), (1 << 31) - 1, 0, 1, -1, (1 << 24) + 1, (1 << 53) + 1,
+             (1 << 63) - (1 << 38), (1 << 63) - (1 << 9)]
+    def any_float(n):
+        if random.random() < 0.7:
+            return (f32 if n == 32 else f64)(random.choice(FLOATS))
+        return random.getrandbits(n)
+    def vectors(*vs, n=64, count=10):
+        return [{100 + v: (random.getrandbits(128 - n) << n) | any_float(n) for v in vs} for _ in range(count)]
+    for f, n in (('f32', 32), ('f64', 64)):
+        for m in few_mems():
+            cs.append(Case(f'fload {f} {m}', [('fload', f, 3, m)], with_ptrs(m, vectors(3, n=n, count=4)), 'accept'))
+            cs.append(Case(f'fstore {f} {m}', [('fstore', f, m, 9)], with_ptrs(m, vectors(9, n=n, count=4)), 'accept'))
+        for d, first, sr in TRIPLES:
+            for op in ('add', 'sub', 'mul', 'div', 'sqrt', 'trunc', 'floor', 'ceil', 'round', 'roundeven'):
+                cs.append(Case(f'farith {op} {f} v{d} v{first} v{sr}', [('farith', op, f, d, first, ('v', sr))], vectors(d, first, sr, n=n), 'accept'))
+            cs.append(Case(f'fma {f} v{d} v{first} v{sr}', [('fma', f, d, first, ('v', sr))], vectors(d, first, sr, n=n, count=16), 'accept'))
+            cs.append(Case(f'f2f {f} v{d} v{sr}', [('f2f', f, d, first, ('v', sr))], vectors(d, first, sr, n=96 - n, count=12), 'accept'))
+        for m in few_mems()[:5]:
+            for op in ('add', 'sub', 'mul', 'div', 'sqrt'):
+                cs.append(Case(f'farith {op} {f} mem {m}', [('farith', op, f, 0, 1, m)], with_ptrs(m, vectors(0, 1, n=n, count=6)), 'accept'))
+            cs.append(Case(f'fma {f} mem {m}', [('fma', f, 0, 1, m)], with_ptrs(m, vectors(0, 1, n=n, count=6)), 'accept'))
+            cs.append(Case(f'f2f {f} mem {m}', [('f2f', f, 0, 1, m)], with_ptrs(m, vectors(0, 1, count=6)), 'accept'))
+        for s in ('s32', 's64'):
+            ints = [{8: v & M64} for v in edges] + [{8: rnd()} for _ in range(12)]
+            cs.append(Case(f'i2f {f} {s} reg', [('i2f', f, s, 2, 2, R(8))], ints, 'accept'))
+            for d in (0, 9):
+                cs.append(Case(f'f2i {f} {s} v{d}', [('f2i', f, s, DST, ('v', d))], vectors(d, n=n, count=40), 'accept'))
+            for m in few_mems()[:5]:
+                cs.append(Case(f'i2f {f} {s} mem {m}', [('i2f', f, s, 1, 1, m)], with_ptrs(m, [{} for _ in range(6)]), 'accept'))
+                cs.append(Case(f'f2i {f} {s} mem {m}', [('f2i', f, s, DST, m)], with_ptrs(m, [{} for _ in range(6)]), 'accept'))
+    for s in ('s32', 's64'):
+        for v in (0, 7, 15):
+            cs.append(Case(f'fromxmm {s} v{v}', [('fromxmm', s, DST, v)], vectors(v), 'accept'))
+    for d, sr in ((0, 1), (9, 8), (15, 15)):
+        cs.append(Case(f'movaps v{d} v{sr}', [('movaps', d, sr)], vectors(d, sr), 'accept'))
+    for m in few_mems():
+        cs.append(Case(f'vload {m}', [('vload', 2, m)], with_ptrs(m, vectors(2, count=4)), 'accept'))
+        cs.append(Case(f'vstore {m}', [('vstore', m, 12)], with_ptrs(m, vectors(12, count=4)), 'accept'))
+    return cs
+
+
+def one_condition():
+    """One condition after two ways that set the flags differently."""
+    cs = []
+    cmp_ = lambda w, a, b: [('alu', 'cmp', w, a, R(b))]
+    op = lambda o, w, a, b: [('alu', o, w, a, R(b))]
+    # name, the first way, the second way, whether one test of AArch64's can stand after both
+    ways = [
+        ('cmp | cmp', cmp_('w64', DST, SRC), cmp_('w64', 10, 11), 'accept'),
+        ('cmp | sub', cmp_('w64', DST, SRC), op('sub', 'w64', 10, 11), 'accept'),
+        ('cmp | cmp32', cmp_('w64', DST, SRC), cmp_('w32', 10, 11), 'accept'),
+        ('cmp8 | cmp16', cmp_('w8', DST, SRC), cmp_('w16', 10, 11), 'accept'),
+        ('add | add32', op('add', 'w64', DST, SRC), op('add', 'w32', 10, 11), 'accept'),
+        ('and | test', op('and', 'w64', DST, SRC), [('test', 'w64', R(10), 11)], 'accept'),
+        ('or32 | xor', op('or', 'w32', DST, SRC), op('xor', 'w64', 10, 11), 'accept'),
+        ('mov | cmp after cmp', [('mov', 's64', 14, R(11))], cmp_('w64', 10, 11), 'accept'),
+        ('cmp | add', cmp_('w64', DST, SRC), op('add', 'w64', 10, 11), None),
+        ('add | and', op('add', 'w64', DST, SRC), op('and', 'w64', 10, 11), None),
+    ]
+    consumers = [('set', lambda c: [('set', c, R(9))]), ('cmov', lambda c: [('cmov', c, 's64', 9, R(15))]),
+                 ('jcc', lambda c: [('jcc', c), ('const', 9, 1234)])]
+    for name, first, second, must in ways:
+        inits = [{12: a, 13: b, DST: x, SRC: y, 10: z, 11: w, 9: rnd(), 15: rnd()}
+                 for (a, b), (x, y), (z, w) in zip(pairs(64, 40), pairs(32, 40), pairs(64, 40))]
+        for c in CONDS14:
+            for kind, after in consumers:
+                ops = cmp_('w64', 12, 13) + [('fork', 'b')] + first + [('else',)] + second + [('join',)] + after(c)
+                cs.append(Case(f'{name} ; {kind} {c}', ops, inits, must))
+    return cs
+
+
+SECTIONS['paths'] = one_condition
+
+
+def inverted(words):
+    """The words with the last condition turned into its opposite: a `b.cond`, or a `csel` or `cset`."""
+    words = list(words)
+    for i in reversed(range(len(words))):
+        if words[i] & 0xFF000010 == 0x54000000:
+            words[i] ^= 1
+            return words
+        if words[i] & 0x1FE00000 == 0x1A800000:
+            words[i] ^= 1 << 12
+            return words
+    raise ValueError('no condition to turn')
+
+
+def control(cases):
+    """A copy of the built code with one condition turned in each case has to be seen in each case."""
+    tally = harness.run_all(cases, 'paths_altered', alter=inverted)  # its differences are meant
+    accepted = len(cases) - sum(len(v) for v in tally.refused.values())
+    seen = len({name for name, _, _ in tally.failed})
+    print(f'control: one condition turned in each of {accepted} cases, {seen} of them differ')
+    return accepted > 0 and seen == accepted and not tally.errors
+
+
 def main():
     names = sys.argv[1:] or list(SECTIONS)
     ok = True
     for name in names:
+        random.seed(f'{SEED}:{name}')  # a section makes the same cases alone and with the others
         cases = SECTIONS[name]()
         tally = run_all(cases, name)
         ok &= report(name, tally, cases)
+        if name == 'paths':
+            ok &= control(cases)
     sys.exit(0 if ok else 1)
 
 

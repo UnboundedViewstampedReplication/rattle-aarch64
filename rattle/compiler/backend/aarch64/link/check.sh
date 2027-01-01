@@ -4,35 +4,33 @@
 
 # check.sh [PATH]: plain `antt check` of AArch64's `specs/` and `lemmas/` of the linker. No Bazel.
 #
-#   AGENT=<name> aarch64/link/check.sh [PATH]
+#   aarch64/link/check.sh [PATH]
 #
 # The project is `Rattle.link` as build/mounts-proofs (or build/mounts) has it, with the files of this
 # folder in place of x86-64's (`lemmas/` map to `specs/Lemmas/`), with `aarch64/machine`'s `Reach.antt`,
 # and with its numbers, read from `aarch64/machine/src/lib.rt`, in `Rattle.machine_constants` and in
 # `link`'s types. PATH is a file or folder of that project's `src/`; without it, all of `src`. `proofs/`
 # isn't checked: the mount has no goals for it. The kernel's model is `model/a64-linux`, generated in
-# the scratch folder under x86-64's names (`X86`, `X86User`). Run it in the container, in the tree that
-# `rattle-sync` has written.
+# the scratch folder under x86-64's names (`X86`, `X86User`). Run it in a checkout on ARM64 Linux.
 #
-# Environment: AGENT (needed), CHECK_DIR (default /home/dev/agents/$AGENT/link), MOUNTS, ANTT (default the
-# release build in /work/rattle, which is only read), ANTT_CACHE_DIR (default the shared cache), JOBS (4),
+# Environment: CHECK_DIR (default build/check/link in rattle/), MOUNTS, ANTT (default the release build
+# in antt/target), ANTT_CACHE_DIR (default build/antt-cache in rattle/), JOBS (4),
 # NO_CACHE=1 (reads and writes no cache). The exit status is 0 only if every declaration is admitted.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-: "${AGENT:?set AGENT=<your name>, which names the scratch folder /home/dev/agents/<name>/link}"
-scratch=${CHECK_DIR:-/home/dev/agents/$AGENT/link}
-antt=${ANTT:-/work/rattle/rattle/build/cargo/release/antt}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/proof-shared/cache}
+scratch=${CHECK_DIR:-$here/../../../../build/check/link}
+antt=${ANTT:-$here/../../../../../antt/target/release/antt}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$here/../../../../build/antt-cache}
 [ -x "$antt" ] || { echo "check.sh: no antt at $antt (set ANTT)" >&2; exit 2; }
 if [ -z "${MOUNTS:-}" ]; then
   if [ -d "$root/build/mounts-proofs/link" ]; then MOUNTS=build/mounts-proofs; else MOUNTS=build/mounts; fi
 fi
 [ -d "$root/$MOUNTS/link" ] || {
-  echo "check.sh: $root/$MOUNTS/link is missing: run rattle-sync, or bootstrap/mounts/generate.sh" >&2; exit 2; }
+  echo "check.sh: $root/$MOUNTS/link is missing: run bootstrap/mounts/generate.sh" >&2; exit 2; }
 mkdir -p "$scratch"
 exec 9> "$scratch/lock"
-flock -n 9 || { echo "check.sh: another run of AGENT=$AGENT has $scratch" >&2; exit 2; }
+flock -n 9 || { echo "check.sh: another run has $scratch" >&2; exit 2; }
 rm -rf "$scratch/mounts"
 python3 -B "$here/../model/a64-linux/generate.py" "$scratch/a64"
 

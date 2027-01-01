@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compares what the three segments of a finished executable hold with the linked image. `bytes`
+//! gives `specs.MacFile.HoldsImage` and `StubsRun` of what it accepts.
+//!
+//! Each range is taken in halves, so the stack stays small.
+
+use crate::elf::{self, Load};
+use crate::commands::{Layout, Segment};
+use crate::read::Hint;
+use crate::{branch, get, part, words, Failure, STUB_BYTES};
+
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use get_elem? };
+ghost { from native.List use take };
+ghost { from native.List use drop };
+ghost { from native.List use length };
+ghost { from RattleLemmas.Lists use flat_map };
+ghost { from RattleLemmas.Digits use to_le_bytes };
+ghost { from RattleLemmas.Widths use w32 };
+ghost { from Rattle.macho_writer.specs.MachO use Segment as Mapped };
+ghost { from Rattle.macho_writer.specs.Elf use loaded };
+ghost { from Rattle.macho_writer.specs.Elf use program_of };
+ghost { from Rattle.macho_writer.specs.MacFile use field };
+ghost { from Rattle.macho_writer.specs.MacFile use IsSvc };
+ghost { from Rattle.macho_writer.specs.MacFile use Reaches };
+ghost { from Rattle.macho_writer.specs.MacFile use branch_word };
+ghost { from Rattle.macho_writer.specs.MacFile use stub_words };
+ghost { from Rattle.macho_writer.specs.MacFile use HoldsImage };
+ghost { from Rattle.macho_writer.specs.MacFile use StubsRun };
+ghost { from Rattle.macho_writer.specs.Bytes use Kept };
+ghost { from Rattle.macho_writer.specs.Bytes use Equal };
+ghost { from Rattle.macho_writer.specs.Bytes use calls_from };
+ghost { from Rattle.macho_writer.specs.Bytes use Zero };
+ghost { from Rattle.macho_writer.specs.Bytes use end_of };
+ghost { from Rattle.macho_writer.specs.Bytes use Fits };
+ghost { from Rattle.macho_writer.specs.Bytes use SiteSeen };
+ghost { from Rattle.macho_writer.specs.Bytes use Seen };
+
+const CODE: Failure = "the written file's code is wrong";
+const BYTES: Failure = "the written file's segments differ from the image";
+const STUB: Failure = "a stub of the written file is wrong";
+
+fn add(one: u64, other: u64) -> Result<u64, Failure>
+    ensures { IfOk result (λ total. total ≡ one + other) }
+{
+    one.checked_add(other).ok_or(BYTES)
+}
+
+fn need(holds: bool, why: Failure) -> Result<(), Failure>
+    ensures { IfOk result (λ _. holds ≡ true) }
+{
+    if holds { Ok(()) } else { Err(why) }
+}
+
+/// The byte at `at`.
+fn octet(bytes: &[u8], at: u64) -> Result<u8, Failure>
+    ensures found { IfOk result (λ value. get_elem? bytes.now at ≡ Some value) }
+{
+    bytes.get(at as usize).copied().ok_or(BYTES)
+}
+
+/// Bytes `low` to `high` from `at` of the file are those from `from` of the image.
+fn copied(file: &[u8], at: u64, image: &[u8], from: u64, low: u64, high: u64) -> Result<(), Failure>
+    ensures same { IfOk result (λ _. Equal file.now image.now at from low high) }
+{
+    if low >= high {
+        return Ok(());
+    }
+    if high - low > 4096 {
+        let middle = low + (high - low) / 2;
+        copied(file, at, image, from, low, middle)?;
+        return copied(file, at, image, from, middle, high);
+    }
+    let ours = part(file, add(at, low)?, high - low)?;
+    let theirs = part(image, add(from, low)?, high - low)?;
+    need(ours == theirs, BYTES)
+}
+
+/// Bytes `low` to `high` from `at` of the file are zero.
+fn blank(file: &[u8], at: u64, low: u64, high: u64) -> Result<(), Failure>
+    ensures zero { IfOk result (λ _. Zero file.now at low high) }
+{
+    if low >= high {
+        return Ok(());
+    }
+    if high - low > 1 {
+        let middle = low + (high - low) / 2;
+        blank(file, at, low, middle)?;
+        return blank(file, at, middle, high);
+    }
+    let found = octet(file, add(at, low)?)?;
+    need(found == 0, BYTES)
+}
+
+/// Bytes `low` to `high` of a segment at `at` are the image's from `from`, and zero after the `have`
+/// bytes that the image has there.
+fn kept(file: &[u8], at: u64, image: &[u8], from: u64, have: u64, low: u64, high: u64) -> Result<(), Failure>
+    ensures held { IfOk result (λ _. Kept file.now image.now at from have low high) }
+{
+    let middle = if have < low { low } else if have < high { have } else { high };
+    copied(file, at, image, from, low, middle)?;
+    blank(file, at, middle, high)
+}
+
+/// The image has nothing from `from` to `to` of its code segment: zeros, or no bytes.
+fn unused(image: &[u8], code: &Load, from: u64, to: u64) -> Result<(), Failure> {
+    let start = if code.file < from { code.file } else { from };
+    let stop = if code.file < to { code.file } else { to };
+    blank(image, add(code.offset, start)?, 0, stop.wrapping_sub(start))
+}
+
+/// The word at `at` of the image is a system call.
+fn svc(image: &[u8], at: u64) -> Result<(), Failure>
+    ensures call { IfOk result (λ _. IsSvc (field image.now at 4)) }
+{
+    let word = get(image, at, 4)?;
+    need(word / 0x20_0000 == 0x6A0, CODE)?;
+    need(word % 32 == 1, CODE)
+}
+
+/// The word at `at` of the file is a branch from `from` to `to`.
+fn jump(file: &[u8], at: u64, from: u64, to: u64) -> Result<(), Failure>
+    ensures taken { IfOk result (λ _. (field file.now at 4 ≡ branch_word from to) × Reaches from to) }
+{
+    let word = u64::from(branch(from, to)?);
+    need(get(file, at, 4)? == word, CODE)
+}
+
+/// Byte `k` of the word at `at`.
+fn byte(file: &[u8], at: u64, expected: [u8; 4], k: usize) -> Result<(), Failure>
+    requires { k < 4 }
+    ensures same { IfOk result (λ _. get_elem? file.now (at + k) ≡ get_elem? expected k) }
+{
+    let found = get(file, add(at, crate::wide(k))?, 1)?;
+    need(found == u64::from(expected[k]), STUB)
+}
+
+/// The four bytes at `at` are those of `word`.
+fn spelled(file: &[u8], at: u64, word: u32) -> Result<(), Failure>
+    ensures bytes { IfOk result (λ _. take 4 (drop at file.now) ≡ to_le_bytes w32 word) }
+{
+    let expected = word.to_le_bytes();
+    byte(file, at, expected, 0)?;
+    byte(file, at, expected, 1)?;
+    byte(file, at, expected, 2)?;
+    byte(file, at, expected, 3)
+}
+
+/// The forty bytes at `at` are the ten words.
+fn stub(file: &[u8], at: u64, ten: [u32; 10]) -> Result<(), Failure>
+    ensures bytes { IfOk result (λ _. take 40 (drop at file.now) ≡ flat_map (to_le_bytes w32) ten) }
+{
+    let [a, b, c, d, e, f, g, h, i, j] = ten;
+    spelled(file, at, a)?;
+    spelled(file, add(at, 4)?, b)?;
+    spelled(file, add(at, 8)?, c)?;
+    spelled(file, add(at, 12)?, d)?;
+    spelled(file, add(at, 16)?, e)?;
+    spelled(file, add(at, 20)?, f)?;
+    spelled(file, add(at, 24)?, g)?;
+    spelled(file, add(at, 28)?, h)?;
+    spelled(file, add(at, 32)?, i)?;
+    spelled(file, add(at, 36)?, j)
+}
+
+/// Where the code after system call number `k - 1` starts, in the code segment.
+fn after(sites: &[u64], k: usize) -> Result<u64, Failure>
+    ensures at { IfOk result (λ end. end ≡ end_of sites.now k) }
+{
+    if k == 0 {
+        return Ok(0);
+    }
+    add(sites.get(k - 1).copied().ok_or(CODE)?, 4)
+}
+
+/// System call number `i`: the code before it, from the call before, its branch and its stub.
+fn answered(
+    file: &[u8],
+    layout: &Layout,
+    image: &[u8],
+    program: &elf::Program,
+    hint: &Hint<'_>,
+    i: usize,
+) -> Result<(), Failure>
+    ensures seen {
+        IfOk result (λ _. (base offset : ℕ) → (segments : List Mapped)
+            → Fits (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code)
+                base offset segments layout.now.read.address layout.now.read.offset layout.now.read.filled
+                layout.now.execute.address layout.now.execute.offset layout.now.write.offset
+                layout.now.write.filled layout.now.stubs.address layout.now.stubs.offset
+                layout.now.stubs.filled
+            → SiteSeen (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code)
+                file.now image.now hint.now.sites.now base offset segments hint.now.first hint.now.gate
+                hint.now.key layout.now.stubs.address i)
+    }
+{
+    let code = program.execute;
+    let site = hint.sites.get(i).copied().ok_or(CODE)?;
+    let at = add(hint.first, crate::wide(i).checked_mul(STUB_BYTES).ok_or(STUB)?)?;
+    kept(file, layout.execute.offset, image, code.offset, code.file, after(hint.sites, i)?, site)?;
+    need(site % 4 == 0, CODE)?;
+    need(add(site, 4)? <= program.code, CODE)?;
+    svc(image, add(code.offset, site)?)?;
+    let address = add(layout.execute.address, site)?;
+    let target = add(layout.stubs.address, at)?;
+    jump(file, add(layout.execute.offset, site)?, address, target)?;
+    need(add(at, STUB_BYTES)? <= layout.stubs.filled, STUB)?;
+    let ten = words(target, add(address, 4)?, hint.gate, hint.key)?;
+    stub(file, add(layout.stubs.offset, at)?, ten)
+}
+
+/// System calls `low` to `high`.
+fn every(
+    file: &[u8],
+    layout: &Layout,
+    image: &[u8],
+    program: &elf::Program,
+    hint: &Hint<'_>,
+    low: usize,
+    high: usize,
+) -> Result<(), Failure>
+    ensures seen {
+        IfOk result (λ _. (base offset : ℕ) → (segments : List Mapped)
+            → Fits (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code)
+                base offset segments layout.now.read.address layout.now.read.offset layout.now.read.filled
+                layout.now.execute.address layout.now.execute.offset layout.now.write.offset
+                layout.now.write.filled layout.now.stubs.address layout.now.stubs.offset
+                layout.now.stubs.filled
+            → Seen (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code)
+                file.now image.now hint.now.sites.now base offset segments hint.now.first hint.now.gate
+                hint.now.key layout.now.stubs.address low high)
+    }
+{
+    if low >= high {
+        return Ok(());
+    }
+    if high - low > 1 {
+        let middle = low + (high - low) / 2;
+        every(file, layout, image, program, hint, low, middle)?;
+        return every(file, layout, image, program, hint, middle, high);
+    }
+    answered(file, layout, image, program, hint, low)
+}
+
+/// The three segments hold the image's bytes, but for the system calls, and each call has its stub.
+/// The rest of the code segment after the code section is the image's or zero, except where the
+/// stubs are, and there the image has only zeros.
+pub(crate) fn bytes(
+    file: &[u8],
+    layout: &Layout,
+    image: &[u8],
+    program: &elf::Program,
+    hint: &Hint<'_>,
+) -> Result<(), Failure>
+    ensures holds {
+        IfOk result (λ _. (base offset : ℕ) → (segments : List Mapped)
+            → Fits (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code)
+                base offset segments layout.now.read.address layout.now.read.offset layout.now.read.filled
+                layout.now.execute.address layout.now.execute.offset layout.now.write.offset
+                layout.now.write.filled layout.now.stubs.address layout.now.stubs.offset
+                layout.now.stubs.filled
+            → (holds : HoldsImage (program_of
+                    (loaded program.now.read.flags program.now.read.offset program.now.read.address
+                        program.now.read.file program.now.read.memory)
+                    (loaded program.now.execute.flags program.now.execute.offset program.now.execute.address
+                        program.now.execute.file program.now.execute.memory)
+                    (loaded program.now.write.flags program.now.write.offset program.now.write.address
+                        program.now.write.file program.now.write.memory)
+                    program.now.code) base offset file.now image.now)
+                × StubsRun segments base offset holds.calls
+                × (holds.calls ≡ calls_from layout.now.stubs.address hint.now.first 0 hint.now.sites.now))
+    }
+{
+    let (read, code, data) = (program.read, program.execute, program.write);
+    kept(file, layout.read.offset, image, read.offset, read.file, 0, layout.read.filled)?;
+    need(data.file <= layout.write.filled, BYTES)?;
+    kept(file, layout.write.offset, image, data.offset, data.file, 0, layout.write.filled)?;
+    let count = hint.sites.len();
+    every(file, layout, image, program, hint, 0, count)?;
+    let done = after(hint.sites, count)?;
+    let (at, filled) = (layout.execute.offset, layout.execute.filled);
+    kept(file, at, image, code.offset, code.file, done, program.code)?;
+    let done = if done < program.code { program.code } else { done };
+    if hint.apart {
+        return kept(file, at, image, code.offset, code.file, done, filled);
+    }
+    let stubs = crate::wide(count).checked_mul(STUB_BYTES).ok_or(STUB)?;
+    let end = add(hint.first, stubs)?;
+    unused(image, &code, hint.first, end)?;
+    kept(file, at, image, code.offset, code.file, done, hint.first)?;
+    kept(file, at, image, code.offset, code.file, end, filled)
+}

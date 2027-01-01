@@ -1,0 +1,821 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `DivideLong`: what its code does, against what `Machine.antt` says, and that it lowers. At 32 bits
+-- the two halves make one word, which `udiv` divides. At 64 bits a loop takes a bit of the quotient
+-- at each of 64 turns.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Core64 as C
+use A64Small.Flags64 as Fl
+use A64Small.Machine64 as N64
+from A64Small.Core64 use Core64, set_register, set_flags, read_zr
+from A64Small.Machine64 use execute64, destination64, IsTarget
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.a64_assembler.specs.Loaded use displace
+from Rattle.assembler.specs.Encoding use InRange, SourceInRange
+from Rattle.assembler.specs.Instructions use
+    Bits8, Bits16, Bits32, Bits64, DivideLong, Imm, Indexed, Instruction, Mem, Rax, Rdx, Reg, Register,
+    Source, Width, Xmm
+from Rattle.assembler.specs.Lowering use is_sp, is_value, real, value_code, value_in, width_of
+from RattleFunction.Processor use Rights, plain
+from Rattle.assembler.specs.Follows use Allows
+from VirtualTheory.Addressing use on_bool, read_sp_is, mov_step, vectors, straight_append
+from VirtualTheory.Alu use alu_reg_step, field_of_real, read_zr_of
+from VirtualTheory.ArithmeticRuns use cancel, eight_on, placed_low, represents_new
+from VirtualTheory.AtomicRuns use split_placed
+from VirtualTheory.Atomics use zero_extend_step
+from VirtualTheory.Flags use agree_unknown
+from VirtualTheory.MovesRuns use not_sp_of
+from VirtualTheory.Moves use Matches, real_eq
+from VirtualTheory.PlaceForms use Fetched, fetched, fetch_runs, word_of_width
+from VirtualTheory.Runs use Nonempty, matches_of, run_nonempty, words_of
+from VirtualTheory.Shifts use shift_imm_step
+from VirtualTheory.Skeleton use AllStraight, Ready, run_code, run_append
+from VirtualTheory.Steps use runs_append, runs_cons, runs_nil, straight_shift, Runs, cons, one, quiet
+from VirtualTheory.Straight use straight_mov, straight_zero_extend
+from native.Bits use mul-two-pow-bit_or
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-add-mod, div-eq_of_lt-le, mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the code leaves alone
+
+-- The registers of the virtual machine but `rax` and `rdx`, the link, the vector registers and the
+-- memory are as they were.
+record Rest (n m : Core64) : Type 0 where
+  pub others : (x : Register) → eqb (number (real x)) 9 ≡ false → eqb (number (real x)) 2 ≡ false
+      → m.register (real x) ≡ n.register (real x)
+  pub link : m.register A.X30 ≡ n.register A.X30
+  pub vector : vectors m ≡ vectors n
+  pub bytes : m.bytes ≡ n.bytes
+
+real_not15 : (x : Register) → eqb (number (real x)) 15 ≡ false
+real_not15 x = grind_qf
+
+real_not16 : (x : Register) → eqb (number (real x)) 16 ≡ false
+real_not16 x = grind_qf
+
+rest9 : {n m : Core64} (v : ℕ) → Rest n m → Rest n (set_register A.X9 v m)
+rest9 v k = record {
+  others = λ x h9 h2. grind_qf (h9, k.others x h9 h2);
+  link = k.link;
+  vector = k.vector;
+  bytes = k.bytes;
+}
+
+rest2 : {n m : Core64} (v : ℕ) → Rest n m → Rest n (set_register A.X2 v m)
+rest2 v k = record {
+  others = λ x h9 h2. grind_qf (h2, k.others x h9 h2);
+  link = k.link;
+  vector = k.vector;
+  bytes = k.bytes;
+}
+
+rest15 : {n m : Core64} (v : ℕ) → Rest n m → Rest n (set_register A.X15 v m)
+rest15 v k = record {
+  others = λ x h9 h2. grind_qf (real_not15 x, k.others x h9 h2);
+  link = k.link;
+  vector = k.vector;
+  bytes = k.bytes;
+}
+
+rest16 : {n m : Core64} (v : ℕ) → Rest n m → Rest n (set_register A.X16 v m)
+rest16 v k = record {
+  others = λ x h9 h2. grind_qf (real_not16 x, k.others x h9 h2);
+  link = k.link;
+  vector = k.vector;
+  bytes = k.bytes;
+}
+
+rest_flags : {n m : Core64} (f : Fl.Flags64) → Rest n m → Rest n (set_flags f m)
+rest_flags f k = record {
+  others = k.others;
+  link = k.link;
+  vector = k.vector;
+  bytes = k.bytes;
+}
+
+-- The head of code that is placed, and the rest.
+here_first : (at : N.Placement) (j : A.Instruction) (rest : List A.Instruction) (from to : ℕ)
+    → F.Placed at (j ∷ rest) from to → N.Is j at from (from + 4)
+unfolding F.Placed
+here_first at j rest from to placed = placed.0
+
+here_rest : (at : N.Placement) (j : A.Instruction) (rest : List A.Instruction) (from to : ℕ)
+    → F.Placed at (j ∷ rest) from to → F.Placed at rest (from + 4) to
+unfolding F.Placed
+here_rest at j rest from to placed = placed.1
+
+-- ## The end
+
+finish : (w : Width) (from : Source) (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    (s : V.Core) (n m : Core64) (end q r : ℕ) → F.Represents s n → Rest n m
+    → m.register A.X9 ≡ q → m.register A.X2 ≡ r
+    → V.execute (DivideLong w from) end 0 s ≡ V.compute Rax q (V.set_register Rdx r s)
+    → F.Runs at (plain readable writable) (F.After (DivideLong w from) end s) false end m
+finish w from at readable writable s n m end q r rep k hq hr same =
+    let matches : Matches (V.compute Rax q (V.set_register Rdx r s)) m = record {
+          registers = λ x.
+              elim (on_bool (eqb (V.register_number x) (V.register_number Rax))) [
+                | inl e ↦ grind_qf (real_eq x Rax, hq)
+                | inr e ↦
+                    elim (on_bool (eqb (V.register_number x) (V.register_number Rdx))) [
+                      | inl f ↦ grind_qf (real_eq x Rax, real_eq x Rdx, hr)
+                      | inr f ↦
+                          let kept : m.register (real x) ≡ n.register (real x) =
+                              k.others x (grind_qf (real_eq x Rax)) (grind_qf (real_eq x Rdx)) in
+                          grind_qf (kept, rep.registers x)
+                    ]
+              ];
+          bytes = k.bytes ∙ rep.bytes;
+        }
+    in
+    let after = represents_new rep matches k.link
+                  (λ x. ap (λ it. (it.0 (L.float x), it.1 (L.float x))) k.vector)
+                  (agree_unknown _) refl refl in
+    F.arrived (0, tt, refl, rw (same) after)
+
+-- ## Numbers
+
+abbrev two : ℕ → ℕ
+two zero = 1
+two (suc k) = 2 * two k
+
+-- The long division after some turns: `p` is 2 to the number of turns, `size` 2 to the number of those
+-- that remain, `high` the bits of the dividend taken in, `low` those still in `rax`, and `qb` the
+-- quotient's bits, below them.
+record Long (whole d p size r q : ℕ) : Type 0 where
+  pub high : ℕ
+  pub low : ℕ
+  pub qb : ℕ
+  pub shape : p * size ≡ 2 ^ 64
+  pub word : q ≡ low * p + qb
+  pub qb_small : qb < p
+  pub low_small : low < size
+  pub divides : qb * d + r ≡ high
+  pub less : r < d
+  pub splits : high * size + low ≡ whole
+
+-- A turn's shift of `rax`, which gives its top bit `b`.
+record Shifted (whole d p h r q : ℕ) : Type 0 where
+  pub b : ℕ
+  pub rest : ℕ  -- what `rax` has after the shift
+  pub one_bit : (b ≡ 0) ⊎ (b ≡ 1)
+  pub doubled : q + q ≡ b * 2 ^ 64 + rest
+  pub rest_small : rest + 1 < 2 ^ 64
+  pub below : (r + r + b < d)
+      → Long whole d (2 * p) h (r + r + b) rest
+  pub above : (d ≤ r + r + b)
+      → Long whole d (2 * p) h (r + r + b - d) (rest + 1)
+
+shifted_with : (whole d p h r q : ℕ) (it : Long whole d p (2 * h) r q) (b low : ℕ)
+    → (b ≡ 0) ⊎ (b ≡ 1) → low < h → it.low ≡ b * h + low
+    → Shifted whole d p h r q
+shifted_with whole d p h r q it b low bit small split =
+    let shape : (2 * p) * h ≡ 2 ^ 64 = grind (it.shape) in
+    let bit_small : b < 2 = elim bit [ | inl e ↦ omega (e) | inr e ↦ omega (e) ] in
+    let rest = low * (2 * p) + 2 * it.qb in
+    let room : (low + 1) * (2 * p) ≤ h * (2 * p) = grind (small) in
+    let rest_small : rest + 1 < 2 ^ 64 = grind (room, shape, it.qb_small) in
+    let doubled : q + q ≡ b * 2 ^ 64 + rest = grind (it.word, split, shape) in
+    let splits : (2 * it.high + b) * h + low ≡ whole = grind (it.splits, split) in
+    record {
+      b = b;
+      rest = rest;
+      one_bit = bit;
+      doubled = doubled;
+      rest_small = rest_small;
+      below = λ less. record {
+        high = 2 * it.high + b;
+        low = low;
+        qb = 2 * it.qb;
+        shape = shape;
+        word = refl;
+        qb_small = omega (it.qb_small);
+        low_small = small;
+        divides = grind (it.divides);
+        less = less;
+        splits = splits;
+      };
+      above = λ more. record {
+        high = 2 * it.high + b;
+        low = low;
+        qb = 2 * it.qb + 1;
+        shape = shape;
+        word = omega;
+        qb_small = omega (it.qb_small);
+        low_small = small;
+        divides = grind (it.divides, more);
+        less = omega (it.less, bit_small);
+        splits = splits;
+      };
+    }
+
+shifted : (whole d p h r q : ℕ) → Long whole d p (2 * h) r q → Shifted whole d p h r q
+shifted whole d p h r q it =
+    elim (on_bool (ltb it.low h)) [
+      | inl e ↦ shifted_with whole d p h r q it 0 it.low (inl refl) (grind (e)) (omega)
+      | inr e ↦
+          shifted_with whole d p h r q it 1 (it.low - h) (inr refl) (grind (e, it.low_small))
+            (grind (e))
+    ]
+
+-- What is left when no turn remains.
+at_end : (whole d p r q : ℕ) → Long whole d p 1 r q → (q ≡ whole / d) × (r ≡ whole % d)
+at_end whole d p r q it =
+    let none : it.low ≡ 0 = omega (it.low_small) in
+    let exact : it.qb * d + r ≡ whole = grind (it.splits, it.divides, none) in
+    let value : q ≡ it.qb = grind (it.word, none) in
+    let quotient : whole / d ≡ it.qb =
+        div-eq_of_lt-le d (grind_qf (exact)) (grind (exact, it.less)) in
+    (value ∙ sym quotient, grind (exact, quotient, div-add-mod whole d))
+
+-- ## The loop
+
+abbrev turn : List A.Instruction
+turn = [
+  A.Alu A.AddFlags A.X9 A.X9 A.X9,
+  A.Alu A.AddCarryFlags A.X2 A.X2 A.X2,
+  A.Relative (A.BranchIf A.AboveOrEqual) 12,
+  A.Alu A.SubFlags A.Zr A.X2 A.X15,
+  A.Relative (A.BranchIf A.Below) 12,
+  A.Alu A.Sub A.X2 A.X2 A.X15,
+  A.AluImm A.Add A.X9 A.X9 1 false,
+  A.AluImm A.SubFlags A.X16 A.X16 1 false,
+  A.Relative (A.BranchIf A.NotEqual) 4294967264,
+]
+
+twelve_on : (a : ℕ) → a + 12 < 2 ^ 48 → displace a 12 ≡ a + 12
+unfolding displace Rattle.a64_assembler.specs.Loaded.sign_extend
+twelve_on a h = grind
+
+back32 : (a : ℕ) → a + 32 < 2 ^ 48 → displace (a + 32) 4294967264 ≡ a
+unfolding displace Rattle.a64_assembler.specs.Loaded.sign_extend
+back32 a h = grind
+
+carried : (x y c : ℕ) → x < 2 ^ 64 → y < 2 ^ 64
+    → Fl.test A.AboveOrEqual (Fl.Flags64.added 64 x y c) ≡ leb (2 ^ 64) (x + y + c)
+carried x y c hx hy = grind (mod-eq_of_lt hx, mod-eq_of_lt hy)
+
+add_sets : (d : A.Register) (x c : ℕ) (op : A.AluOp) (m : Core64) → Core64
+add_sets d x c op m = set_flags (Fl.Flags64.added 64 x x c) (set_register d ((x + x + c) % 2 ^ 64) m)
+
+-- The counter at the end of a turn, which starts at the next one.
+count : (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    {Then : (pc : ℕ) → Core64 → Type 0} (top end : ℕ) → F.Placed at turn top end
+    → (k : ℕ) → k < 64 → (n m : Core64) (q r d : ℕ) → Rest n m
+    → m.register A.X9 ≡ q → m.register A.X2 ≡ r → m.register A.X15 ≡ d → m.register A.X16 ≡ suc k
+    → ((after : Core64) → Rest n after → after.register A.X9 ≡ q → after.register A.X2 ≡ r
+        → after.register A.X15 ≡ d → after.register A.X16 ≡ k
+        → F.Runs at (plain readable writable) Then false (cond (eqb k 0) end top) after)
+    → F.Runs at (plain readable writable) Then false (top + 4 + 4 + 4 + 4 + 4 + 4 + 4) m
+unfolding F.Placed
+count at readable writable top end placed k hk n m q r d kept hq hr hd hc after =
+    let p7 = top + 4 + 4 + 4 + 4 + 4 + 4 + 4 in
+    let p8 = p7 + 4 in
+    let dec = placed.1.1.1.1.1.1.1.0 in
+    let branch = placed.1.1.1.1.1.1.1.1.0 in
+    let last : end ≡ p8 + 4 = placed.1.1.1.1.1.1.1.1.1 in
+    let low : p8 + 4 < 2 ^ 48 = placed_low _ at p8 branch in
+    let m1 = set_flags (Fl.Flags64.compared (suc k) 1) (set_register A.X16 k m) in
+    let down : (suc k + (2 ^ 64 - 1 % 2 ^ 64)) % 2 ^ 64 ≡ k = grind (hk) in
+    let step : execute64 (A.AluImm A.SubFlags A.X16 A.X16 1 false) p8 0 m ≡ m1 =
+        rw (read_sp_is A.X16 refl m, hc) (rw (down) refl) in
+    let back : displace p8 4294967264 ≡ top =
+        let placed_at : p8 ≡ top + 32 = omega in
+        ap (λ (x : ℕ). displace x 4294967264) placed_at ∙ back32 top (omega (low)) in
+    let user : IsTarget (displace (p8 + 4 - 4) 4294967264) =
+        rw (cancel p8, back) (omega (low), omega (placed.0.is_aligned)) in
+    F.step (A.AluImm A.SubFlags A.X16 A.X16 1 false) dec tt tt tt
+      (λ result given.
+        rw (step)
+          (F.step (A.Relative (A.BranchIf A.NotEqual) 4294967264) branch (user, refl) tt tt
+            (λ result2 given2.
+              let goes : destination64 (A.Relative (A.BranchIf A.NotEqual) 4294967264) (p8 + 4) m1
+                    ≡ cond (eqb k 0) end top =
+                  elim (on_bool (eqb k 0)) [
+                    | inl e ↦
+                        let none : k ≡ 0 = grind (e) in
+                        rw (none) (sym last)
+                    | inr e ↦
+                        let more : eqb (suc k) 1 ≡ false = grind (e) in
+                        rw (more, e, cancel p8, back) refl
+                  ]
+              in
+              rw (goes)
+                (after m1 (rest_flags _ (rest16 k kept)) hq hr hd refl))))
+
+-- One turn, of `suc k` that remain. `again` goes on from the counter's branch.
+turn_runs : (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    {Then : (pc : ℕ) → Core64 → Type 0} (top end : ℕ) → F.Placed at turn top end
+    → (whole d : ℕ) → d < 2 ^ 64 → (k : ℕ) → k < 64 → (p r q : ℕ) → Long whole d p (two (suc k)) r q
+    → (n m : Core64) → Rest n m
+    → m.register A.X9 ≡ q → m.register A.X2 ≡ r → m.register A.X15 ≡ d → m.register A.X16 ≡ suc k
+    → ((after : Core64) → Rest n after → (r' q' : ℕ) → Long whole d (2 * p) (two k) r' q'
+        → after.register A.X9 ≡ q' → after.register A.X2 ≡ r' → after.register A.X15 ≡ d
+        → after.register A.X16 ≡ k
+        → F.Runs at (plain readable writable) Then false (cond (eqb k 0) end top) after)
+    → F.Runs at (plain readable writable) Then false top m
+unfolding F.Placed
+turn_runs at readable writable {Then = Then} top end placed whole d hd k hk p r q it n m kept hq hr hby hc again =
+    let p1 = top + 4 in
+    let p2 = p1 + 4 in
+    let p3 = p2 + 4 in
+    let p4 = p3 + 4 in
+    let p5 = p4 + 4 in
+    let p6 = p5 + 4 in
+    let p7 = p6 + 4 in
+    let j0 = placed.0 in
+    let j1 = placed.1.0 in
+    let j2 = placed.1.1.0 in
+    let j3 = placed.1.1.1.0 in
+    let j4 = placed.1.1.1.1.0 in
+    let j5 = placed.1.1.1.1.1.0 in
+    let j6 = placed.1.1.1.1.1.1.0 in
+    let j7 = placed.1.1.1.1.1.1.1.0 in
+    let low : p7 + 4 < 2 ^ 48 = placed_low _ at p7 j7 in
+    let turned = shifted whole d p (two k) r q it in
+    let b = turned.b in
+    let q1 = turned.rest in
+    let q_word : q < 2 ^ 64 =
+        grind (it.word, it.qb_small, it.low_small, it.shape) in
+    let r_word : r < 2 ^ 64 = omega (it.less, hd) in
+    let b_small : b < 2 = elim turned.one_bit [ | inl e ↦ omega (e) | inr e ↦ omega (e) ] in
+    let top_bit : Fl.test A.AboveOrEqual (Fl.Flags64.added 64 q q 0) ≡ eqb b 1 =
+        carried q q 0 q_word q_word
+        ∙ elim turned.one_bit [
+            | inl e ↦ grind (e, turned.doubled, turned.rest_small)
+            | inr e ↦ grind (e, turned.doubled)
+          ]
+    in
+    let low_word : (q + q) % 2 ^ 64 ≡ q1 =
+        elim turned.one_bit [
+          | inl e ↦ grind (e, turned.doubled, turned.rest_small)
+          | inr e ↦ grind (e, turned.doubled, turned.rest_small)
+        ]
+    in
+    let m1 = set_flags (Fl.Flags64.added 64 q q 0) (set_register A.X9 q1 m) in
+    let first : execute64 (A.Alu A.AddFlags A.X9 A.X9 A.X9) p1 0 m ≡ m1 =
+        rw (read_zr_of A.X9 m refl ∙ hq, low_word) refl in
+    let carry : N64.carry_in m1 ≡ b =
+        rw (top_bit)
+          (elim turned.one_bit [ | inl e ↦ rw e refl | inr e ↦ rw e refl ]) in
+    let r2 = (r + r + b) % 2 ^ 64 in
+    let m2 = set_flags (Fl.Flags64.added 64 r r b) (set_register A.X2 r2 m1) in
+    let second : execute64 (A.Alu A.AddCarryFlags A.X2 A.X2 A.X2) p2 0 m1 ≡ m2 =
+        alu_reg_step A.AddCarryFlags A.X2 A.X2 A.X2 m1 refl
+        ∙ rw (read_zr_of A.X2 m1 refl ∙ hr, carry) refl in
+    let kept2 : Rest n m2 =
+        rest_flags (Fl.Flags64.added 64 r r b)
+          (rest2 r2 (rest_flags (Fl.Flags64.added 64 q q 0) (rest9 q1 kept))) in
+    let over : Fl.test A.AboveOrEqual m2.flags ≡ leb (2 ^ 64) (r + r + b) = carried r r b r_word r_word in
+    let to5 : displace p2 12 ≡ p5 = twelve_on p2 (omega (low)) ∙ omega in
+    let to7 : displace p4 12 ≡ p7 = twelve_on p4 (omega (low)) ∙ omega in
+    let user5 : IsTarget (displace (p2 + 4 - 4) 12) =
+        rw (cancel p2, to5) (omega (low), omega (j5.is_aligned)) in
+    let user7 : IsTarget (displace (p4 + 4 - 4) 12) =
+        rw (cancel p4, to7) (omega (low), omega (j7.is_aligned)) in
+    -- The counter, and then the next turn or the end.
+    let onward : (m' : Core64) (r' q' : ℕ) → Long whole d (2 * p) (two k) r' q' → Rest n m'
+          → m'.register A.X9 ≡ q' → m'.register A.X2 ≡ r' → m'.register A.X15 ≡ d
+          → m'.register A.X16 ≡ suc k
+          → F.Runs at (plain readable writable) Then false p7 m'
+        = λ m' r' q' next kept' h9 h2 h15 h16.
+            count at readable writable top end placed k hk n m' q' r' d kept' h9 h2 h15 h16
+              (λ after kept'' a9 a2 a15 a16.
+                again after kept'' r' q' next a9 a2 a15 a16)
+    in
+    -- `rdx - by`, and the quotient's bit.
+    let take : (m' : Core64) → d ≤ r + r + b → Rest n m' → m'.register A.X9 ≡ q1
+          → m'.register A.X2 ≡ r2 → m'.register A.X15 ≡ d → m'.register A.X16 ≡ suc k
+          → F.Runs at (plain readable writable) Then false p5 m'
+        = λ m' more kept' h9 h2 h15 h16.
+            let r' = r + r + b - d in
+            let less : r' < d = omega (it.less, b_small) in
+            let value : (r2 + (2 ^ 64 - d % 2 ^ 64)) % 2 ^ 64 ≡ r' =
+                grind (more, less, hd, mod-eq_of_lt hd) in
+            let n1 = set_register A.X2 r' m' in
+            let subtract : execute64 (A.Alu A.Sub A.X2 A.X2 A.X15) p6 0 m' ≡ n1 =
+                alu_reg_step A.Sub A.X2 A.X2 A.X15 m' refl
+                ∙ rw (read_zr_of A.X2 m' refl ∙ h2, read_zr_of A.X15 m' refl ∙ h15, value) refl in
+            let q2 = q1 + 1 in
+            let n2 = set_register A.X9 q2 n1 in
+            let one_more : (q1 + 1) % 2 ^ 64 ≡ q2 = mod-eq_of_lt turned.rest_small in
+            let add : execute64 (A.AluImm A.Add A.X9 A.X9 1 false) p7 0 n1 ≡ n2 =
+                let kept9 : n1.register A.X9 ≡ q1 = h9 in
+                rw (read_sp_is A.X9 refl n1, kept9, one_more) refl in
+            F.step (A.Alu A.Sub A.X2 A.X2 A.X15) j5 tt tt tt
+              (λ result given.
+                rw (subtract)
+                  (F.step (A.AluImm A.Add A.X9 A.X9 1 false) j6 tt tt tt
+                    (λ result2 given2.
+                      rw (add)
+                        (onward n2 r' q2 (turned.above more) (rest9 q2 (rest2 r' kept'))
+                          refl refl h15 h16))))
+    in
+    F.step (A.Alu A.AddFlags A.X9 A.X9 A.X9) j0 tt tt tt
+      (λ result given.
+        rw (first)
+          (F.step (A.Alu A.AddCarryFlags A.X2 A.X2 A.X2) j1 refl tt tt
+            (λ result2 given2.
+              rw (second)
+                (F.step (A.Relative (A.BranchIf A.AboveOrEqual) 12) j2 (user5, refl) tt tt
+                  (λ result3 given3.
+                    elim (on_bool (leb (2 ^ 64) (r + r + b))) [
+                      | inl full ↦
+                          let goes : destination64 (A.Relative (A.BranchIf A.AboveOrEqual) 12) p3 m2 ≡ p5 =
+                              rw (over, full, cancel p2, to5) refl
+                          in
+                          let more : d ≤ r + r + b = grind (full, hd) in
+                          rw (goes) (take m2 more kept2 refl refl hby hc)
+                      | inr fits ↦
+                          let goes : destination64 (A.Relative (A.BranchIf A.AboveOrEqual) 12) p3 m2 ≡ p3 =
+                              rw (over, fits) refl
+                          in
+                          let whole_r : r2 ≡ r + r + b = mod-eq_of_lt (grind (fits)) in
+                          let m3 = set_flags (Fl.Flags64.compared r2 d) m2 in
+                          let compare : execute64 (A.Alu A.SubFlags A.Zr A.X2 A.X15) p4 0 m2 ≡ m3 =
+                              let by2 : read_zr A.X15 m2 ≡ d = read_zr_of A.X15 m2 refl ∙ hby in
+              rw (by2) refl
+                          in
+                          rw (goes)
+                            (F.step (A.Alu A.SubFlags A.Zr A.X2 A.X15) j3 tt tt tt
+                              (λ result4 given4.
+                                rw (compare)
+                                  (F.step (A.Relative (A.BranchIf A.Below) 12) j4 (user7, refl) tt tt
+                                    (λ result5 given5.
+                                      elim (on_bool (ltb r2 d)) [
+                                        | inl under ↦
+                                            let jumps : destination64 (A.Relative (A.BranchIf A.Below) 12) p5 m3 ≡ p7 =
+                                                rw (under, cancel p4, to7) refl
+                                            in
+                                            let less : r + r + b < d = grind (under, whole_r) in
+                                            rw (jumps)
+                                              (onward m3 (r + r + b) q1 (turned.below less)
+                                                (rest_flags _ kept2) refl whole_r hby hc)
+                                        | inr over_d ↦
+                                            let passes : destination64 (A.Relative (A.BranchIf A.Below) 12) p5 m3 ≡ p5 =
+                                                rw (over_d) refl
+                                            in
+                                            let more : d ≤ r + r + b = grind (over_d, whole_r) in
+                                            rw (passes) (take m3 more (rest_flags _ kept2) refl refl hby hc)
+                                      ]))))
+                    ])))))
+
+-- The turns, `suc k` of which remain.
+loop : (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    {Then : (pc : ℕ) → Core64 → Type 0} (top end : ℕ) → F.Placed at turn top end
+    → (whole d : ℕ) → d < 2 ^ 64 → (k : ℕ) → k < 64 → (p r q : ℕ) → Long whole d p (two (suc k)) r q
+    → (n m : Core64) → Rest n m
+    → m.register A.X9 ≡ q → m.register A.X2 ≡ r → m.register A.X15 ≡ d → m.register A.X16 ≡ suc k
+    → ((after : Core64) → Rest n after → after.register A.X9 ≡ whole / d
+        → after.register A.X2 ≡ whole % d → F.Runs at (plain readable writable) Then false end after)
+    → F.Runs at (plain readable writable) Then false top m
+loop at readable writable top end placed whole d hd zero hk p r q it n m kept hq hr hby hc done =
+    turn_runs at readable writable top end placed whole d hd zero hk p r q it n m kept hq hr hby hc
+      (λ after kept' r' q' next a9 a2 a15 a16.
+        let result = at_end whole d (2 * p) r' q' next in
+        done after kept' (a9 ∙ result.0) (a2 ∙ result.1))
+loop at readable writable top end placed whole d hd (suc k) hk p r q it n m kept hq hr hby hc done =
+    turn_runs at readable writable top end placed whole d hd (suc k) hk p r q it n m kept hq hr hby hc
+      (λ after kept' r' q' next a9 a2 a15 a16.
+        let remains : eqb (suc k) 0 ≡ false = grind_qf only in
+        rw (remains)
+          (loop at readable writable top end placed whole d hd k (omega (hk)) (2 * p) r' q' next
+            n after kept' a9 a2 a15 a16 done))
+
+-- ## Before the two widths
+
+-- A `Runs` that has taken a step may stand where none need be.
+loosen : (at : N.Placement) (rights : Rights) {Then : (pc : ℕ) → Core64 → Type 0} (pc : ℕ) (n : Core64)
+    → F.Runs at rights Then true pc n → F.Runs at rights Then false pc n
+loosen at rights pc n (F.Runs.step j is can allows suits next) = F.step j is can allows suits next
+
+-- Straight code, which may be empty, before code that takes a step.
+lead : (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    {Then : (pc : ℕ) → Core64 → Type 0} (code : List A.Instruction) (from to : ℕ) (n : Core64)
+    → F.Placed at code from to → AllStraight code → Ready (plain readable writable) code from n
+    → F.Runs at (plain readable writable) Then true to (run_code code n)
+    → F.Runs at (plain readable writable) Then true from n
+unfolding F.Placed run_code
+lead at readable writable [] from to n placed straight ready finish = rw placed at finish
+lead at readable writable (j ∷ rest) from to n placed straight ready finish =
+    run_nonempty at readable writable (j ∷ rest) tt from to n placed straight ready
+      (loosen at _ _ _ finish)
+
+-- `value_code` leaves the divisor where `value_in` says, and changes `x14` and the scratch registers.
+record Divisor (w : Width) (from : Source) (s : V.Core) (n : Core64) : Type 0 where
+  pub held : read_zr (value_in from A.X14) (run_code (value_code (width_of w) from A.X14) n)
+      % 2 ^ V.bit_count w ≡ V.operand_word w from s
+  pub is_word : read_zr (value_in from A.X14) (run_code (value_code (width_of w) from A.X14) n) < 2 ^ 64
+  pub field : eqb (reg_field (value_in from A.X14)) 31 ≡ false
+  pub rest : Rest n (run_code (value_code (width_of w) from A.X14) n)
+  pub straight : AllStraight (value_code (width_of w) from A.X14)
+  pub ax : (run_code (value_code (width_of w) from A.X14) n).register A.X9 ≡ n.register A.X9
+  pub dx : (run_code (value_code (width_of w) from A.X14) n).register A.X2 ≡ n.register A.X2
+
+field_of_value : (from : Source) → is_value from ≡ true → eqb (reg_field (value_in from A.X14)) 31 ≡ false
+field_of_value (Reg r) value = field_of_real r (not_sp_of r value)
+field_of_value (Imm d) value = absurd (false≢true value)
+field_of_value (Mem a) value = refl
+field_of_value (Indexed ix) value = refl
+
+real_not14 : (x : Register) → eqb (number (real x)) 14 ≡ false
+real_not14 x = grind_qf
+
+divisor_of : (op32 : Bool) (w : Width) → w ≡ word_of_width op32 → (from : Source) (s : V.Core)
+    (n : Core64) → F.Starts s n → SourceInRange from → is_value from ≡ true → Divisor w from s n
+divisor_of op32 w which from s n starts small value =
+    rw which
+      (let got = fetched op32 from A.X14 s n (matches_of starts.represents) (words_of starts) small value refl in
+       record {
+         held = got.held;
+         is_word = got.is_word;
+         field = field_of_value from value;
+         rest = record {
+           others = λ x h9 h2. got.keeps.registers (real x) (grind_qf (real_not14 x, real_not16 x));
+           link = got.keeps.registers A.X30 refl;
+           vector = got.keeps.vector;
+           bytes = got.keeps.bytes;
+         };
+         straight = got.straight;
+         ax = got.keeps.registers A.X9 refl;
+         dx = got.keeps.registers A.X2 refl;
+       })
+
+-- ## 32 bits
+
+halves : (a d : ℕ) → a < 2 ^ 32 → d < 2 ^ 32 → bit_or (d * 2 ^ 32) a ≡ d * 2 ^ 32 + a
+halves a d ha hd = mul-two-pow-bit_or 32 d a ha
+
+less_product : (x q by : ℕ) → q * by ≤ x → x < 2 ^ 64
+    → (x + (2 ^ 64 - (q * by) % 2 ^ 64) % 2 ^ 64) % 2 ^ 64 ≡ x - q * by
+less_product x q by fits small = grind (fits, small)
+
+long32 : (from : Source) (at : N.Placement) (start end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n m : Core64)
+    → F.Represents s n → Rest n m → (d : ℕ) → d ≡ V.operand_word Bits32 from s
+    → (s.register Rax < 2 ^ 64) → (s.register Rdx < 2 ^ 64) → s.register Rdx % 2 ^ 32 < d → d < 2 ^ 32
+    → m.register A.X15 ≡ d
+    → m.register A.X2 ≡ s.register Rdx → m.register A.X9 ≡ s.register Rax
+    → F.Placed at
+        [ A.ZeroExtend A.X16 A.X2 A.Bits32,
+          A.Alu A.SubFlags A.Zr A.X16 A.X15,
+          A.Relative (A.BranchIf A.Below) 8,
+          A.Breakpoint,
+          A.ShiftImm A.Left A.X16 A.X16 32,
+          A.ZeroExtend A.X9 A.X9 A.Bits32,
+          A.Alu A.Or A.X16 A.X16 A.X9,
+          A.Mul A.Divide A.X9 A.X16 A.X15,
+          A.MulSub A.X2 A.X9 A.X15 A.X16 ] start end
+    → F.Runs at (plain readable writable) (F.After (DivideLong Bits32 from) end s) true start m
+unfolding F.Placed
+long32 from at start end readable writable s n m rep kept d same word_a word_d under small hby dx ax placed =
+    let p1 = start + 4 in
+    let p2 = p1 + 4 in
+    let p3 = p2 + 4 in
+    let p4 = p3 + 4 in
+    let p5 = p4 + 4 in
+    let p6 = p5 + 4 in
+    let p7 = p6 + 4 in
+    let p8 = p7 + 4 in
+    let j0 = placed.0 in
+    let j1 = placed.1.0 in
+    let j2 = placed.1.1.0 in
+    let j4 = placed.1.1.1.1.0 in
+    let j5 = placed.1.1.1.1.1.0 in
+    let j6 = placed.1.1.1.1.1.1.0 in
+    let j7 = placed.1.1.1.1.1.1.1.0 in
+    let j8 = placed.1.1.1.1.1.1.1.1.0 in
+    let last : end ≡ p8 + 4 = placed.1.1.1.1.1.1.1.1.1 in
+    let low : p8 + 4 < 2 ^ 48 = placed_low _ at p8 j8 in
+    let high = s.register Rdx % 2 ^ 32 in
+    let a = s.register Rax % 2 ^ 32 in
+    let m1 = set_register A.X16 high m in
+    let widen : execute64 (A.ZeroExtend A.X16 A.X2 A.Bits32) p1 0 m ≡ m1 =
+        zero_extend_step A.X16 A.X2 A.Bits32 m refl refl ∙ rw (dx) refl in
+    let m2 = set_flags (Fl.Flags64.compared high d) m1 in
+    let compare : execute64 (A.Alu A.SubFlags A.Zr A.X16 A.X15) p2 0 m1 ≡ m2 =
+        let by1 : read_zr A.X15 m1 ≡ d = read_zr_of A.X15 m1 refl ∙ hby in
+        rw (by1) refl in
+    let to4 : displace p2 8 ≡ p4 = eight_on p2 (omega (low)) ∙ omega in
+    let user : IsTarget (displace (p2 + 4 - 4) 8) =
+        rw (cancel p2, to4) (omega (low), omega (j4.is_aligned)) in
+    let jumps : destination64 (A.Relative (A.BranchIf A.Below) 8) p3 m2 ≡ p4 =
+        let fact1 : ltb high d ≡ true = grind (under) in
+        rw (fact1, cancel p2, to4) refl in
+    let top = high * 2 ^ 32 in
+    let m3 = set_register A.X16 top m2 in
+    let shift : execute64 (A.ShiftImm A.Left A.X16 A.X16 32) p5 0 m2 ≡ m3 =
+        shift_imm_step A.Left A.X16 A.X16 32 m2 refl
+        ∙ (let fits : (high * 2 ^ 32) % 2 ^ 64 ≡ top = grind (under, small) in
+           rw (fits) refl) in
+    let m4 = set_register A.X9 a m3 in
+    let narrow : execute64 (A.ZeroExtend A.X9 A.X9 A.Bits32) p6 0 m3 ≡ m4 =
+        zero_extend_step A.X9 A.X9 A.Bits32 m3 refl refl
+        ∙ (let ax3 : m3.register A.X9 ≡ s.register Rax = ax in rw (ax3) refl) in
+    let whole = top + a in
+    let m5 = set_register A.X16 whole m4 in
+    let joined : execute64 (A.Alu A.Or A.X16 A.X16 A.X9) p7 0 m4 ≡ m5 =
+        alu_reg_step A.Or A.X16 A.X16 A.X9 m4 refl
+        ∙ (let left4 : read_zr A.X16 m4 ≡ top = read_zr_of A.X16 m4 refl in
+           let right4 : read_zr A.X9 m4 ≡ a = read_zr_of A.X9 m4 refl in
+           rw (left4, right4, halves a high (omega) (omega)) refl) in
+    let q = whole / d in
+    let m6 = set_register A.X9 q m5 in
+    let divide : execute64 (A.Mul A.Divide A.X9 A.X16 A.X15) p8 0 m5 ≡ m6 =
+        let by5 : m5.register A.X15 ≡ d = hby in
+        rw (by5) refl in
+    let left = whole % d in
+    let m7 = set_register A.X2 left m6 in
+    let product : q * d ≤ whole = grind (div-add-mod whole d) in
+    let size : whole < 2 ^ 64 = grind (under, small) in
+    let value : (whole + (2 ^ 64 - (q * d) % 2 ^ 64) % 2 ^ 64) % 2 ^ 64 ≡ left =
+        less_product whole q d product size ∙ grind (div-add-mod whole d, product) in
+    let remain : execute64 (A.MulSub A.X2 A.X9 A.X15 A.X16) (p8 + 4) 0 m6 ≡ m7 =
+        let by6 : m6.register A.X15 ≡ d = hby in
+        let quot6 : m6.register A.X9 ≡ q = refl in
+        let whole6 : m6.register A.X16 ≡ whole = refl in
+        rw (by6, quot6, whole6, value) refl in
+    let done : Rest n m7 =
+        rest2 left (rest9 q (rest16 whole (rest9 a (rest16 top (rest_flags _ (rest16 high kept)))))) in
+    let means : V.execute (DivideLong Bits32 from) end 0 s ≡ V.compute Rax q (V.set_register Rdx left s) =
+        rw (← same) refl in
+    F.step (A.ZeroExtend A.X16 A.X2 A.Bits32) j0 tt tt tt
+      (λ result given.
+        rw (widen)
+          (F.step (A.Alu A.SubFlags A.Zr A.X16 A.X15) j1 tt tt tt
+            (λ result2 given2.
+              rw (compare)
+                (F.step (A.Relative (A.BranchIf A.Below) 8) j2 (user, refl) tt tt
+                  (λ result3 given3.
+                    rw (jumps)
+                      (F.step (A.ShiftImm A.Left A.X16 A.X16 32) j4 tt tt tt
+                        (λ result4 given4.
+                          rw (shift)
+                            (F.step (A.ZeroExtend A.X9 A.X9 A.Bits32) j5 tt tt tt
+                              (λ result5 given5.
+                                rw (narrow)
+                                  (F.step (A.Alu A.Or A.X16 A.X16 A.X9) j6 tt tt tt
+                                    (λ result6 given6.
+                                      rw (joined)
+                                        (F.step (A.Mul A.Divide A.X9 A.X16 A.X15) j7 tt tt tt
+                                          (λ result7 given7.
+                                            rw (divide)
+                                              (F.step (A.MulSub A.X2 A.X9 A.X15 A.X16) j8 tt tt tt
+                                                (λ result8 given8.
+                                                  rw (remain, ← last)
+                                                    (finish Bits32 from at readable writable s n m7 end q left
+                                                      rep done refl refl means))))))))))))))))
+
+-- ## 64 bits
+
+long64 : (from : Source) (at : N.Placement) (start end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n m : Core64)
+    → F.Represents s n → Rest n m → (d : ℕ) → d ≡ V.operand_word Bits64 from s
+    → (s.register Rax < 2 ^ 64) → s.register Rdx < d → d < 2 ^ 64
+    → m.register A.X15 ≡ d
+    → m.register A.X2 ≡ s.register Rdx → m.register A.X9 ≡ s.register Rax
+    → F.Placed at
+        (A.Alu A.SubFlags A.Zr A.X2 A.X15 ∷ A.Relative (A.BranchIf A.Below) 8 ∷ A.Breakpoint
+          ∷ A.MovZero A.X16 64 0 ∷ turn) start end
+    → F.Runs at (plain readable writable) (F.After (DivideLong Bits64 from) end s) true start m
+unfolding F.Placed
+long64 from at start end readable writable s n m rep kept d same word_a under word_by hby dx ax placed =
+    let p1 = start + 4 in
+    let p2 = p1 + 4 in
+    let p3 = p2 + 4 in
+    let top = p3 + 4 in
+    let j0 = placed.0 in
+    let j1 = placed.1.0 in
+    let j3 = placed.1.1.1.0 in
+    let rest : F.Placed at turn top end = placed.1.1.1.1 in
+    let first = placed.1.1.1.1.0 in
+    let low : top + 4 < 2 ^ 48 = placed_low _ at top first in
+    let high = s.register Rdx in
+    let a = s.register Rax in
+    let m1 = set_flags (Fl.Flags64.compared high d) m in
+    let compare : execute64 (A.Alu A.SubFlags A.Zr A.X2 A.X15) p1 0 m ≡ m1 =
+        let first_two : read_zr A.X2 m ≡ high = read_zr_of A.X2 m refl ∙ dx in
+        let second_two : read_zr A.X15 m ≡ d = read_zr_of A.X15 m refl ∙ hby in
+        rw (first_two, second_two) refl in
+    let to3 : displace p1 8 ≡ p3 = eight_on p1 (omega (low)) ∙ omega in
+    let user : IsTarget (displace (p1 + 4 - 4) 8) =
+        rw (cancel p1, to3) (omega (low), omega (j3.is_aligned)) in
+    let jumps : destination64 (A.Relative (A.BranchIf A.Below) 8) p2 m1 ≡ p3 =
+        let fact3 : ltb high d ≡ true = grind (under) in
+        rw (fact3, cancel p1, to3) refl in
+    let m2 = set_register A.X16 64 m1 in
+    let counter : execute64 (A.MovZero A.X16 64 0) top 0 m1 ≡ m2 = refl in
+    let whole = high * 2 ^ 64 + a in
+    let start_of : Long whole d 1 (two 64) high a = record {
+          high = high;
+          low = a;
+          qb = 0;
+          shape = refl;
+          word = omega;
+          qb_small = omega;
+          low_small = word_a;
+          divides = omega;
+          less = under;
+          splits = refl;
+        } in
+    let turns : F.Runs at (plain readable writable) (F.After (DivideLong Bits64 from) end s) false top m2 =
+        loop at readable writable top end rest whole d word_by 63 omega 1 high a start_of n m2
+          (rest16 64 (rest_flags _ kept)) ax dx hby refl
+          (λ after done a9 a2.
+            finish Bits64 from at readable writable s n after end (whole / d) (whole % d) rep done a9 a2
+              (rw (← same) refl))
+    in
+    F.step (A.Alu A.SubFlags A.Zr A.X2 A.X15) j0 tt tt tt
+      (λ result given.
+        rw (compare)
+          (F.step (A.Relative (A.BranchIf A.Below) 8) j1 (user, refl) tt tt
+            (λ result2 given2.
+              rw (jumps)
+                (F.step (A.MovZero A.X16 64 0) j3 tt tt tt
+                  (λ result3 given3. rw (counter) turns)))))
+
+-- ## `DivideLong`
+
+long_runs : (w : Width) (from : Source) (at : N.Placement) (start end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → SourceInRange from → L.is_wide w ≡ true → is_value from ≡ true
+    → F.Placed at (L.lower_spec (DivideLong w from)) start end → F.Starts s n
+    → V.CanExecute (DivideLong w from) end s → Allows (plain readable writable) (V.read_of w from s)
+    → F.Runs at (plain readable writable) (F.After (DivideLong w from) end s) true start n
+unfolding L.lower_spec L.divide_long L.long_as
+long_runs Bits32 from at start end readable writable s n small wide value placed starts can allows =
+    let code = value_code A.Bits32 from A.X14 in
+    let by = value_in from A.X14 in
+    let got = divisor_of true Bits32 refl from s n starts small value in
+    let cut = split_placed at code start end placed in
+    let mid = cut.0 in
+    let here = cut.2 in
+    let n1 = run_code code n in
+    let d = read_zr by n1 % 2 ^ 32 in
+    let same : d ≡ V.operand_word Bits32 from s = got.held in
+    let n2 = set_register A.X15 d n1 in
+    let move : execute64 (A.ZeroExtend A.X15 by A.Bits32) (mid + 4) 0 n1 ≡ n2 =
+        zero_extend_step A.X15 by A.Bits32 n1 refl got.field
+        ∙ ap (λ v. set_register A.X15 (v % 2 ^ 32) n1) (sym (read_zr_of by n1 got.field)) in
+    let word_a : s.register Rax < 2 ^ 64 =
+        rw (sym (starts.represents.registers Rax)) (starts.registers (real Rax)) in
+    let word_d : s.register Rdx < 2 ^ 64 =
+        rw (sym (starts.represents.registers Rdx)) (starts.registers (real Rdx)) in
+    lead at readable writable code start mid n cut.1 got.straight
+      (fetch_runs readable writable Bits32 from A.X14 s n starts small value allows start)
+      (F.step (A.ZeroExtend A.X15 by A.Bits32) (here_first at _ _ mid end here) tt tt tt
+        (λ result given.
+          rw (move)
+            (loosen at _ _ _
+              (long32 from at (mid + 4) end readable writable s n n2 starts.represents (rest15 d got.rest)
+                d same word_a word_d (grind (can, same)) omega refl
+                (got.dx ∙ starts.represents.registers Rdx) (got.ax ∙ starts.represents.registers Rax)
+                (here_rest at _ _ mid end here)))))
+long_runs Bits64 from at start end readable writable s n small wide value placed starts can allows =
+    let code = value_code A.Bits64 from A.X14 in
+    let by = value_in from A.X14 in
+    let got = divisor_of false Bits64 refl from s n starts small value in
+    let cut = split_placed at code start end placed in
+    let mid = cut.0 in
+    let here = cut.2 in
+    let n1 = run_code code n in
+    let d = read_zr by n1 in
+    let same : d ≡ V.operand_word Bits64 from s = sym (mod-eq_of_lt got.is_word) ∙ got.held in
+    let n2 = set_register A.X15 d n1 in
+    let move : execute64 (A.Mov A.X15 by) (mid + 4) 0 n1 ≡ n2 =
+        mov_step A.X15 by n1 refl
+        ∙ (let read : C.read_sp by n1 ≡ d = rw (got.field) refl in rw (read) refl) in
+    let word_a : s.register Rax < 2 ^ 64 =
+        rw (sym (starts.represents.registers Rax)) (starts.registers (real Rax)) in
+    lead at readable writable code start mid n cut.1 got.straight
+      (fetch_runs readable writable Bits64 from A.X14 s n starts small value allows start)
+      (F.step (A.Mov A.X15 by) (here_first at _ _ mid end here) tt tt tt
+        (λ result given.
+          rw (move)
+            (loosen at _ _ _
+              (long64 from at (mid + 4) end readable writable s n n2 starts.represents (rest15 d got.rest)
+                d same word_a (grind (can, same)) got.is_word refl
+                (got.dx ∙ starts.represents.registers Rdx) (got.ax ∙ starts.represents.registers Rax)
+                (here_rest at _ _ mid end here)))))
+long_runs Bits8 from at start end readable writable s n small wide value placed starts can allows =
+    absurd (false≢true wide)
+long_runs Bits16 from at start end readable writable s n small wide value placed starts can allows =
+    absurd (false≢true wide)
+
+pub lowers_divide_long : (w : Width) (from : Source) → F.Lowers (DivideLong w from)
+lowers_divide_long w from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      long_runs w from at start end readable writable s n in_range.1 (grind_qf only in_range.0)
+        (grind_qf only in_range.0) placed starts can allows;
+}

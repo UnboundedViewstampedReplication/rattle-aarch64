@@ -1,0 +1,456 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The code that is added to a program, which writes its trace. It writes what the x86-64 recorder
+//! writes, in the same layout.
+//!
+//! A thread finds its record by hashing `x27`, where Rattle's code keeps the stack's limit. While a
+//! probe runs, `x9` has the record and `x10` the place for the next entry. A probe saves every
+//! register that it changes, and the flags, below `sp`.
+
+#![dialect(Rust)]
+
+use super::super::probes::{Action, Source};
+use super::super::recorder::{
+    ANSWER, CURSOR, FILE, FIRST_RECORD, KEY, LIMIT, MAPPING, MAX_TRACE_BITS, NUMBER, OWN_FAULTS,
+    RECORD_BITS, RECORD_BYTES, RECORDS, RETURNS, RETURNS_BYTES, SLACK_BYTES, STATE_BYTES, THREAD_BITS,
+    THREADS, USED, ZEROS,
+};
+use super::code::{BELOW, Code, LESS, LINK, NOT_BELOW, NOT_EQUAL, SP, ZR};
+use crate::format::{
+    CHUNK_BYTES, CHUNK_ENTRIES, CHUNK_SECONDS, CHUNK_THREAD, CHUNK_TICKS, RETURN_TAG, Field, Kind,
+    MAX_TEXT_BYTES, USAGE_TAG,
+};
+
+const RECORD: u32 = 9;
+const NEXT: u32 = 10;
+const LIMIT_OF_STACK: u32 = 27;
+
+const SYS_OPENAT: u64 = 56;
+const SYS_WRITE: u64 = 64;
+const SYS_PWRITE: u64 = 68;
+const SYS_EXIT_GROUP: u64 = 94;
+const SYS_CLOCK_GETTIME: u64 = 113;
+const SYS_GETRUSAGE: u64 = 165;
+const SYS_MMAP: u64 = 222;
+const SYS_MADVISE: u64 = 233;
+
+const AT_FDCWD: u64 = -100i64 as u64;
+/// `O_RDWR`, `O_CREAT`, `O_TRUNC` and `O_CLOEXEC`.
+const OPEN_FLAGS: u64 = 0x8_0242;
+const PROT_READ_WRITE: u64 = 3;
+const MAP_SHARED: u64 = 1;
+const MADV_NOHUGEPAGE: u64 = 15;
+const MADV_POPULATE_WRITE: u64 = 23;
+const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_THREAD_CPUTIME: u64 = 3;
+const RUSAGE_THREAD: u64 = 1;
+const RUSAGE_MINOR_FAULTS: usize = 64;
+
+/// What a probe saves: `x0` to `x13`, the return address and the flags.
+const SAVED_BYTES: u32 = 128;
+/// Where `x9` is among them. Compiled code and the routines leave their results in it.
+const RESULT: usize = 72;
+const RETURN_ADDRESS: usize = 112;
+const FLAGS: usize = 120;
+
+pub struct Recorder {
+    /// The program's new entry.
+    pub start: usize,
+    find_record: usize,
+}
+
+impl Recorder {
+    /// Writes what all probes share. `state` is the address of `STATE_BYTES` zeros.
+    pub fn new(code: &mut Code, state: usize, entry: usize, path: &str, header: &[u8]) -> Self {
+        let take_chunk = take_chunk(code, state, path);
+        let find_record = find_record(code, state, take_chunk);
+        let open = open(code, state, path, header);
+
+        let start = code.routine();
+        save(code);
+        code.call(open);
+        code.address(RECORD, state + FIRST_RECORD as usize);
+        code.call(take_chunk);
+        restore(code);
+        code.far_jump(16, entry);
+        Recorder { start, find_record }
+    }
+
+    /// Writes what runs in a function's place, and gives its address. A zone's action comes first.
+    /// A routine gives `routines`, and a call that returns into them passes, with no event.
+    pub fn probe(
+        &self,
+        code: &mut Code,
+        actions: &[Action],
+        original: usize,
+        routines: &[(usize, usize)],
+    ) -> usize {
+        let kind = actions[0].kind;
+        let pass = code.routine();
+        restore(code);
+        code.far_jump(16, original);
+
+        if !kind.spans_call() {
+            let start = code.routine();
+            save(code);
+            pass_routines(code, routines, pass);
+            code.call(self.find_record);
+            record_all(code, actions, false);
+            code.store(RECORD, CURSOR as usize, NEXT);
+            code.jump(pass);
+            return start;
+        }
+
+        // What runs when the function returns here.
+        let back = code.routine();
+        save(code);
+        code.call(self.find_record);
+        record_all(code, actions, true);
+        record_usage(code, kind);
+        record(code, Field::Ticks, RETURN_TAG, Source::Result);
+        code.store(RECORD, CURSOR as usize, NEXT);
+        code.load(0, RECORD, RETURNS_BYTES as usize);
+        code.subtract_number(0, 0, 8);
+        code.store(RECORD, RETURNS_BYTES as usize, 0);
+        code.add(0, 0, RECORD);
+        code.load(1, 0, RETURNS as usize);
+        code.store(SP, RETURN_ADDRESS, 1);
+        restore(code);
+        code.ret();
+
+        // The record keeps the return address, so that arguments on the stack stay where they are.
+        let start = code.routine();
+        save(code);
+        pass_routines(code, routines, pass);
+        code.call(self.find_record);
+        code.load(0, RECORD, RETURNS_BYTES as usize);
+        code.number(1, (RECORD_BYTES - RETURNS) as u64);
+        code.compare(0, 1);
+        code.jump_if(NOT_BELOW, pass);
+        code.add_number(1, 0, 8);
+        code.store(RECORD, RETURNS_BYTES as usize, 1);
+        code.add(0, 0, RECORD);
+        code.load(1, SP, RETURN_ADDRESS);
+        code.store(0, RETURNS as usize, 1);
+
+        record_usage(code, kind);
+        record_all(code, actions, false);
+        code.store(RECORD, CURSOR as usize, NEXT);
+        code.address(0, back);
+        code.store(SP, RETURN_ADDRESS, 0);
+        restore(code);
+        code.far_jump(16, original);
+        start
+    }
+}
+
+/// The runtime's routines call each other while a thread has no stack limit, which a probe needs.
+fn pass_routines(code: &mut Code, routines: &[(usize, usize)], pass: usize) {
+    for range in routines {
+        code.address(0, range.0);
+        code.subtract(1, LINK, 0);
+        code.number(0, (range.1 - range.0) as u64);
+        code.compare(1, 0);
+        code.jump_if(BELOW, pass);
+    }
+}
+
+fn save(code: &mut Code) {
+    code.subtract_number(SP, SP, SAVED_BYTES);
+    for pair in 0..7u32 {
+        code.store_pair(2 * pair, 2 * pair + 1, SP, 16 * pair as usize);
+    }
+    code.store(SP, RETURN_ADDRESS, LINK);
+    code.read_flags(0);
+    code.store(SP, FLAGS, 0);
+    code.load(0, SP, 0);
+}
+
+fn restore(code: &mut Code) {
+    code.load(0, SP, FLAGS);
+    code.write_flags(0);
+    code.load(LINK, SP, RETURN_ADDRESS);
+    for pair in 0..7u32 {
+        code.load_pair(2 * pair, 2 * pair + 1, SP, 16 * pair as usize);
+    }
+    code.add_number(SP, SP, SAVED_BYTES);
+}
+
+fn record_all(code: &mut Code, actions: &[Action], has_returned: bool) {
+    for action in actions {
+        if (action.source == Source::Result) == has_returned {
+            let (first, second) = action.kind.fields();
+            record(code, first, action.tag, action.source);
+            if let Some(second) = second {
+                record(code, second, action.tag, action.source.after(first.words()));
+            }
+        }
+    }
+}
+
+fn record_usage(code: &mut Code, zone: Kind) {
+    if zone.has_usage() {
+        record(code, Field::Faults, USAGE_TAG, Source::Result);
+        record(code, Field::Processor, USAGE_TAG, Source::Result);
+    }
+}
+
+/// The tag is stored last, so the entry counts only once it is whole.
+fn record(code: &mut Code, field: Field, tag: u16, source: Source) {
+    match field {
+        Field::Nothing => {}
+        Field::Ticks => {
+            code.read_ticks(0);
+            code.take_bits(0, 0, 0, 48);
+            code.store_32(NEXT, 0, 0);
+            code.shift_right(0, 0, 32);
+            code.store_32(NEXT, 4, 0);
+        }
+        Field::Word => {
+            fetch(code, 0, source);
+            code.take_bits(0, 0, 0, 48);
+            code.store(NEXT, 0, 0);
+        }
+        Field::Text => copy_text(code, source),
+        Field::Faults => {
+            count_faults(code);
+            code.store(NEXT, 0, 0);
+        }
+        Field::Processor => {
+            ask(code, SYS_CLOCK_GETTIME, CLOCK_THREAD_CPUTIME);
+            code.load(0, RECORD, ANSWER as usize);
+            code.number(1, 1_000_000_000);
+            code.multiply(0, 0, 1);
+            code.load(1, RECORD, ANSWER as usize + 8);
+            code.add(0, 0, 1);
+            code.store(NEXT, 0, 0);
+        }
+    }
+    code.number(0, tag as u64);
+    code.store_16(NEXT, 6, 0);
+    code.add_number(NEXT, NEXT, 8);
+    if field == Field::Text {
+        // `x2` has the bytes that the text used.
+        code.add(NEXT, NEXT, 2);
+    }
+}
+
+/// Leaves the bytes that it used in `x2`.
+fn copy_text(code: &mut Code, source: Source) {
+    fetch(code, 1, source);
+    fetch(code, 2, source.after(1));
+    code.number(0, MAX_TEXT_BYTES as u64);
+    code.compare(2, 0);
+    let fits = code.skip_if(BELOW);
+    code.copy(2, 0);
+    code.land(fits);
+    code.store(NEXT, 0, 2);
+
+    code.add_number(3, NEXT, 8);
+    code.copy(4, 2);
+    let done = code.skip_if_zero(4);
+    let again = code.here();
+    code.load_byte_on(0, 1);
+    code.store_byte_on(3, 0);
+    code.subtract_number(4, 4, 1);
+    code.jump_if_not_zero(4, again);
+    code.land(done);
+
+    code.add_number(2, 2, 7);
+    code.shift_right(2, 2, 3);
+    code.shift_left(2, 2, 3);
+}
+
+/// Gets what a register held when the probe started.
+fn fetch(code: &mut Code, to: u32, source: Source) {
+    let offset = match source {
+        Source::Argument(word) => 8 * word,
+        Source::Result => RESULT,
+    };
+    code.load(to, SP, offset);
+}
+
+/// Puts the thread's page faults in `x0`, less `OWN_FAULTS`. It changes `x1` and `x8`.
+fn count_faults(code: &mut Code) {
+    ask(code, SYS_GETRUSAGE, RUSAGE_THREAD);
+    code.load(0, RECORD, ANSWER as usize + RUSAGE_MINOR_FAULTS);
+    code.load(1, RECORD, OWN_FAULTS as usize);
+    code.subtract(0, 0, 1);
+}
+
+/// A pair of these adds the faults between them to `OWN_FAULTS`, which meanwhile has the program's.
+fn set_faults_aside(code: &mut Code) {
+    count_faults(code);
+    code.store(RECORD, OWN_FAULTS as usize, 0);
+}
+
+/// Makes a system call that writes to the record's `ANSWER`.
+fn ask(code: &mut Code, call: u64, question: u64) {
+    code.number(0, question);
+    code.add_number(1, RECORD, ANSWER as u32);
+    code.system_call(call);
+}
+
+/// Ends the program with an error.
+fn fail(code: &mut Code, reason: &str) -> usize {
+    let text = format!("error: the tracer {reason}\n");
+    let message = code.here();
+    code.raw(text.as_bytes());
+
+    let start = code.routine();
+    code.number(0, 2);
+    code.address(1, message);
+    code.number(2, text.len() as u64);
+    code.system_call(SYS_WRITE);
+    code.number(0, 1);
+    code.system_call(SYS_EXIT_GROUP);
+    start
+}
+
+/// Creates the file, writes its header, and maps all that it may grow to.
+fn open(code: &mut Code, state: usize, path: &str, header: &[u8]) -> usize {
+    let unwritable = fail(code, &format!("can't create {path}"));
+    let unmapped = fail(code, &format!("can't map {path}"));
+    let header_address = code.here();
+    code.raw(header);
+    let path_address = code.here();
+    code.raw(path.as_bytes());
+    code.raw(&[0]);
+
+    // A thread touches only a page of the state, so a huge one would be wasted.
+    let start = code.routine();
+    code.address(3, state);
+    code.copy(0, 3);
+    code.number(1, STATE_BYTES as u64);
+    code.number(2, MADV_NOHUGEPAGE);
+    code.system_call(SYS_MADVISE);
+
+    code.number(0, AT_FDCWD);
+    code.address(1, path_address);
+    code.number(2, OPEN_FLAGS);
+    code.number(3, 0o644);
+    code.system_call(SYS_OPENAT);
+    code.address(3, state);
+    code.store(3, FILE as usize, 0);
+    code.copy(4, 0);
+
+    code.address(1, header_address);
+    code.number(2, header.len() as u64);
+    code.system_call(SYS_WRITE);
+    code.compare(0, 2);
+    code.jump_if(NOT_EQUAL, unwritable);
+    code.store(3, USED as usize, 2);
+
+    code.number(0, 0);
+    code.number(1, 1 << MAX_TRACE_BITS);
+    code.number(2, PROT_READ_WRITE);
+    code.number(3, MAP_SHARED);
+    code.number(5, 0);
+    code.system_call(SYS_MMAP);
+    code.compare(0, ZR);
+    code.jump_if(LESS, unmapped);
+    code.address(3, state);
+    code.store(3, MAPPING as usize, 0);
+    code.ret();
+    start
+}
+
+/// Moves the record in `x9` to a new chunk of the file, and points `x10` at its first entry.
+fn take_chunk(code: &mut Code, state: usize, path: &str) -> usize {
+    let too_long = fail(code, "has written all that a trace can hold");
+    let unwritable = fail(code, &format!("can't add to {path}"));
+
+    let start = code.routine();
+    set_faults_aside(code);
+    // `x11` has the chunk's place in the file, and `x10` in memory.
+    code.address(3, state);
+    code.number(2, CHUNK_BYTES as u64);
+    code.add_number(4, 3, USED as u32);
+    code.fetch_add(4, 2, 11);
+    code.add(0, 11, 2);
+    code.shift_right(0, 0, MAX_TRACE_BITS as u32);
+    code.compare(0, ZR);
+    code.jump_if(NOT_EQUAL, too_long);
+    code.load(NEXT, 3, MAPPING as usize);
+    code.add(NEXT, NEXT, 11);
+
+    code.load(0, 3, FILE as usize);
+    code.address(1, state + ZEROS as usize);
+    code.copy(3, 11);
+    code.system_call(SYS_PWRITE);
+    code.compare(0, 2);
+    code.jump_if(NOT_EQUAL, unwritable);
+
+    // This only saves a fault for each page, so it may fail.
+    code.copy(0, NEXT);
+    code.copy(1, 2);
+    code.number(2, MADV_POPULATE_WRITE);
+    code.system_call(SYS_MADVISE);
+
+    code.number(0, CLOCK_MONOTONIC);
+    code.add_number(1, NEXT, CHUNK_SECONDS as u32);
+    code.system_call(SYS_CLOCK_GETTIME);
+    code.read_ticks(0);
+    code.store(NEXT, CHUNK_TICKS, 0);
+    set_faults_aside(code);
+
+    code.load(0, RECORD, NUMBER as usize);
+    code.store(NEXT, CHUNK_THREAD, 0);
+    code.number(0, (CHUNK_BYTES - SLACK_BYTES as usize) as u64);
+    code.add(0, NEXT, 0);
+    code.store(RECORD, LIMIT as usize, 0);
+    code.add_number(NEXT, NEXT, CHUNK_ENTRIES as u32);
+    code.store(RECORD, CURSOR as usize, NEXT);
+    code.ret();
+    start
+}
+
+/// Sets `x9` and `x10` for a probe. A new thread claims the first free record from its hash on.
+fn find_record(code: &mut Code, state: usize, take_chunk: usize) -> usize {
+    let too_many = fail(code, "has seen too many threads");
+
+    let start = code.routine();
+    // `x2` is the record's place among them.
+    code.shift_right(2, LIMIT_OF_STACK, 12);
+    // The first 32 bits of the fraction of the root of 2.
+    code.number(0, 0x6a09_e667);
+    code.multiply(2, 2, 0);
+    code.take_bits(2, 2, 32 - THREAD_BITS as u32, THREAD_BITS as u32);
+
+    let again = code.here();
+    code.shift_left(RECORD, 2, RECORD_BITS as u32);
+    code.address(0, state + RECORDS as usize);
+    code.add(RECORD, RECORD, 0);
+    code.load(0, RECORD, KEY as usize);
+    code.compare(0, LIMIT_OF_STACK);
+    let is_not_ours = code.skip_if(NOT_EQUAL);
+    code.load(NEXT, RECORD, CURSOR as usize);
+    code.load(0, RECORD, LIMIT as usize);
+    code.compare(NEXT, 0);
+    code.jump_if(NOT_BELOW, take_chunk);
+    code.ret();
+
+    code.land(is_not_ours);
+    let is_taken = code.skip_if_not_zero(0);
+    code.copy(1, 0);
+    code.compare_exchange(RECORD, 1, LIMIT_OF_STACK);
+    code.compare(1, ZR);
+    let was_just_taken = code.skip_if(NOT_EQUAL);
+    code.number(1, 1);
+    code.address(3, state + THREADS as usize);
+    code.fetch_add(3, 1, 0);
+    code.add_number(0, 0, 1);
+    code.store(RECORD, NUMBER as usize, 0);
+    code.number(1, 1 << THREAD_BITS);
+    code.compare(0, 1);
+    code.jump_if(NOT_BELOW, too_many);
+    code.jump(take_chunk);
+
+    code.land(is_taken);
+    code.land(was_just_taken);
+    code.add_number(2, 2, 1);
+    code.take_bits(2, 2, 0, THREAD_BITS as u32);
+    code.jump(again);
+    start
+}

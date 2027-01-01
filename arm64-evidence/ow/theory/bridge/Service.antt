@@ -1,0 +1,381 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A finite read or write after an ordered run. Every step below is a
+-- production RattleThreads.Machine.ProcessStep.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Event, Exchange, SystemCall, replied, requested
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from RattleMemory.Memory use ThreadId
+from RattleMiniProof.OWRegions use received
+from RattleThreads.Buffers use
+    Buffered, CanAct, IsWithin, Store, assigned, patched, seen_by, stores, through
+from RattleThreads.Kernel use
+    Transfer, bytes_in, finds_transfer, found_in, filled_with, fits_buffers, kernel_writes,
+    request_for, sent_from, transfers
+from RattleThreads.Machine use
+    Host, Label, Process, Phase, advancing, answered, asking, by_kernel, by_user, copies,
+    copying, entered, enters, flushes, gathers, has_copied, holding, in_kernel, landing, other_step,
+    ready, replies, resumes, sends, with_action, with_task
+from RattleThreads.Runs use ProcessSteps, is_being_filled, is_pinned, stays, then_steps
+from native.Bool use eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌, ◌∙◌
+
+at_id : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (x : A)
+    → assigned table id x id ≡ x
+at_id table id x = ap (λ b. cond b x (table id)) ((eqb-eq-true_iff id id).1 refl)
+
+abbrev pub read_call : ℕ → ℕ → ℕ → Transfer
+read_call fd x n = record {
+    name = "read"; arguments = [ fd, n ]; sent = []; unshown = 0;
+    filled = [ range x n ]; lent = none;
+}
+
+abbrev pub write_call : ℕ → ℕ → ℕ → Transfer
+write_call fd x n = record {
+    name = "write"; arguments = [ fd, n ]; sent = [ range x n ]; unshown = 0;
+    filled = []; lent = none;
+}
+
+abbrev pub response : ℕ → List ℕ → ℕ → ℕ
+response x chunk p = get_or chunk (p - x) 0
+
+abbrev pub piece : ℕ → List ℕ → Store
+piece x chunk = record {
+    patch = λ p. cond (in_range (range x (length chunk)) p) (some (response x chunk p)) none;
+    is_unordered = false;
+}
+
+-- Short and empty chunks are allowed. The transfer writes the received
+-- prefix, which can be longer than the count returned to the caller.
+small : (chunk : List ℕ) (i : ℕ)
+    → all (λ b. ltb b 256) chunk ≡ true → get_or chunk i 0 < 256
+small [] _ _ = omega
+small (v ∷ more) zero ok = grind_qf only ok
+small (v ∷ more) (suc i) ok = small more i (grind_qf only ok)
+
+can_copy : (m : Buffered) (id x : ℕ) (chunk : List ℕ)
+    → all (λ b. ltb b 256) chunk ≡ true → CanAct m id (stores (piece x chunk))
+can_copy m id x chunk ok = record {
+    finds = λ _ v bad. absurd (none-ne-some v bad);
+    writes_bytes = λ p v. fits_at p v (in_range (range x (length chunk)) p);
+    is_drained = λ bad. absurd bad;
+}
+  where
+    fits_at : (p v : ℕ) (b : Bool) → cond b (some (response x chunk p)) none ≡ some v → v < 256
+    fits_at p v true wrote =
+        subst (λ u. u < 256) (some-injective _ v wrote) (small chunk (p - x) ok)
+    fits_at p v false never = absurd (none-ne-some v never)
+
+inside : (fd x n : ℕ) (chunk : List ℕ) → length chunk ≤ n
+    → IsWithin (piece x chunk).patch (kernel_writes (transfers (read_call fd x n)))
+inside fd x n chunk bound p hit = check _ refl hit
+  where
+    check : (b : Bool) → in_range (range x (length chunk)) p ≡ b
+        → is_some (cond b (some (response x chunk p)) none) ≡ true
+        → kernel_writes (transfers (read_call fd x n)) p ≡ true
+    check true incl _ = grind_qf only (incl, bound)
+    check false _ bad = cc only bad
+
+pub applied : (x : ℕ) (chunk : List ℕ) (old : ℕ → ℕ) (p : ℕ)
+    → patched (piece x chunk).patch old p ≡ received old (response x chunk) x (length chunk) p
+applied x chunk old p = select (in_range (range x (length chunk)) p)
+  where
+    select : (b : Bool) → patched (λ _. cond b (some (response x chunk p)) none) old p
+        ≡ cond b (response x chunk p) (old p)
+    select true = refl
+    select false = refl
+
+-- Append a store to a nonempty buffer without assuming its older bytes
+-- have reached memory already.
+through_more : (pending : List Store) (new : Store) (ram : ℕ → ℕ)
+    → through (pending ++ [ new ]) ram ≡ patched new.patch (through pending ram)
+through_more [] _ _ = refl
+through_more (old ∷ rest) new ram = through_more rest new (patched old.patch ram)
+
+abbrev pub showed : (old : List Event) (id : ThreadId) (event : Exchange) → List Event
+showed old id event = (old ++ [ requested id event.request ]) ++ [ replied id event ]
+
+abbrev pub exchange : Transfer → (ℕ → ℕ) → List (List ℕ) → ℕ → Exchange
+exchange it bytes chunks used = record {
+    request = request_for it (sent_from bytes it);
+    received = chunks;
+    result = pos used;
+}
+
+abbrev pub Legal : Transfer → List Event → ThreadId → Exchange → Type 0
+Legal it old id event =
+    bind (linux_calls it.name) (λ row.
+        some (row.allows (old ++ [ requested id event.request ]) event)) ≡ some true
+
+row_at : (it : Transfer) (old : List Event) (id : ThreadId) (event : Exchange)
+    → Legal it old id event
+    → (row : SystemCall) × (linux_calls it.name ≡ some row)
+      × (row.allows (old ++ [ requested id event.request ]) event ≡ true)
+row_at it old id event legal = choose (linux_calls it.name) refl legal
+  where
+    choose : (option : Option SystemCall) → linux_calls it.name ≡ option
+        → bind option (λ row. some (row.allows (old ++ [ requested id event.request ]) event))
+              ≡ some true
+        → (row : SystemCall) × (linux_calls it.name ≡ some row)
+          × (row.allows (old ++ [ requested id event.request ]) event ≡ true)
+    choose none _ bad = absurd (none-ne-some true bad)
+    choose (some row) found allow = (row, found, some-injective _ true allow)
+
+sent_size : (view : ℕ → ℕ) (x n : ℕ) → length (bytes_in view x n) ≡ n
+sent_size _ _ zero = refl
+sent_size view x (suc n) = ap suc (sent_size view (suc x) n)
+
+pub read_count : (fd x n used : ℕ) (history : List Event) (id : ThreadId)
+    (bytes : ℕ → ℕ) (chunk : List ℕ)
+    → Legal (read_call fd x n) history id (exchange (read_call fd x n) bytes [ chunk ] used)
+    → used ≤ length chunk
+unfolding call_table
+read_count _ _ _ used _ _ _ chunk legal =
+    let bound : leb (used * 1) (length chunk) ≡ true = grind_qf only legal in
+    omega ((leb-eq-true_iff _ _).0 bound)
+
+pub write_count : (fd x n used : ℕ) (history : List Event) (id : ThreadId)
+    (bytes : ℕ → ℕ)
+    → Legal (write_call fd x n) history id (exchange (write_call fd x n) bytes [] used)
+    → used ≤ n
+unfolding call_table
+write_count _ x n used _ _ bytes legal =
+    let bound : leb (used * 1) (length (bytes_in bytes x n)) ≡ true = grind_qf only legal in
+    omega ((leb-eq-true_iff _ _).0 bound, sent_size bytes x n)
+
+signed_result : (n used : ℕ) → n < 2 ^ 63 → used ≤ n → fits i64 (pos used) ≡ true
+signed_result n used short enough = grind_qf only (short, enough)
+
+mod _ {processor : Processor} (host : Host processor) where
+  join : {s u v : Process processor} {left right : List Label}
+      → ProcessSteps host s left u → ProcessSteps host u right v
+      → ProcessSteps host s (left ++ right) v
+  join stays rest = rest
+  join (then_steps id live step path) rest = then_steps id live step (join path rest)
+
+  -- Drain any queue, including older caller stores, via actual landing
+  -- steps. Its view becomes physical RAM. No global memory flush is needed.
+  drain : (id : ThreadId) (pending : List Store) (s : Process processor)
+      → s.ended ≡ none → s.memory.buffers id ≡ pending
+      → (ls : List Label) × (m : Buffered)
+        × ProcessSteps host s ls (record s { memory = m })
+        × (m.buffers id ≡ []) × (m.ram ≡ through pending s.memory.ram)
+  drain id [] s _ empty = ([], s.memory, stays, empty, refl)
+  drain id (old ∷ rest) s live queued =
+      let next : Buffered = record {
+          ram = patched old.patch s.memory.ram;
+          buffers = assigned s.memory.buffers id rest;
+      } in
+      let tail = drain id rest (record s { memory = next }) live
+            (at_id s.memory.buffers id rest) in
+      (landing id ∷ tail.0, tail.1, then_steps id live (flushes old rest queued) tail.2,
+       tail.3, tail.4)
+
+  mod _ (s : Process processor) (id : ThreadId) (r : processor.Registers) (it : Transfer)
+      (chunks : List (List ℕ)) (used : ℕ) where
+    abbrev view : ℕ → ℕ
+    view = seen_by s.memory id
+
+    abbrev event : Exchange
+    event = exchange it view chunks used
+
+    abbrev task : Phase → RattleThreads.Machine.Task processor
+    task phase = in_kernel r (transfers it) phase
+
+    abbrev copying_task : RattleThreads.Machine.Task processor
+    copying_task = task (copying (filled_with it.filled chunks view) (pos used))
+
+    -- Entry resolves the service using the caller's own buffered view.
+    -- The request and reply use the same bytes and actual event history.
+    issue : (find : (ℕ → ℕ) → Option Transfer)
+        → s.ended ≡ none → s.tasks id ≡ ready r
+        → host.kernel.service_at r ≡ some (finds_transfer find)
+        → find view ≡ some it
+        → host.system_calls it.name ≡ linux_calls it.name
+        → Legal it s.trace id event → fits i64 (pos used) ≡ true
+        → fits_buffers it.filled chunks ≡ true
+        → (pending : Process processor)
+          × ProcessSteps host s [ advancing id, other_step, other_step, other_step ] pending
+          × (pending.ended ≡ none) × (pending.memory ≡ s.memory)
+          × (pending.tasks id ≡ copying_task)
+          × (pending.trace ≡ showed s.trace id event)
+    issue find live own enters_at resolved lookup legal signed fit =
+        let sent = sent_from view it in
+        let actual = found_in view (finds_transfer find) in
+        let entering : RattleThreads.Machine.Task processor = in_kernel r actual entered in
+        let entered_task : entering ≡ task entered = rw resolved refl in
+        let start = assigned s.tasks id entering in
+        let seen = assigned start id (task (holding sent)) in
+        let asked = assigned seen id (task (asking sent)) in
+        let row = row_at it s.trace id event legal in
+        (_, then_steps id live (by_user own (enters enters_at))
+              (then_steps id live
+                (by_kernel (at_id s.tasks id entering ∙ entered_task) gathers)
+                (then_steps id live (by_kernel (at_id start id (task (holding sent))) sends)
+                  (then_steps id live (by_kernel (at_id seen id (task (asking sent)))
+                     (replies row.0 chunks (pos used) event refl (lookup ∙ row.1) row.2 signed fit))
+                    stays))),
+         live, refl, at_id asked id copying_task, refl)
+
+    pub record Handoff : Type 0 where
+      pub labels : List Label
+      pub before : Process processor
+      pub last : Process processor
+      pub reached : ProcessSteps host s (advancing id ∷ labels) before
+      pub pinned : before.tasks id ≡ copying_task
+      pub completes : ProcessSteps host before [ other_step ] last
+      pub unchanged : before.memory ≡ last.memory
+      pub live : last.ended ≡ none
+      pub answer : last.tasks id ≡ task (answered (pos used))
+      pub trace : last.trace ≡ showed s.trace id event
+      pub empty : last.memory.buffers id ≡ []
+      pub delivered : (p : ℕ) → last.memory.ram p ≡ filled_with it.filled chunks view p
+
+    pub path : (done : Handoff)
+        → ProcessSteps host s ((advancing id ∷ done.labels) ++ [ other_step ]) done.last
+    path done = join done.reached done.completes
+
+    -- Returning to user code is conditional on the host's register
+    -- relation. Both the trace and the memory survive this last step.
+    pub resume : (done : Handoff) (after : processor.Registers)
+        → host.kernel.Resumes r (pos used) after
+        → ProcessSteps host s (((advancing id ∷ done.labels) ++ [ other_step ]) ++ [ other_step ])
+            (with_task done.last id (ready after))
+    resume done after returns = join (path done)
+        (then_steps id done.live (by_user done.answer (resumes returns)) stays)
+
+    pub unpinned : (done : Handoff) (p : ℕ) → is_pinned (done.last.tasks id) p ≡ false
+    unpinned done p = rw done.answer refl
+
+    -- The contents handed back to the caller are already in RAM, even
+    -- though the production rule only requires agreement on filled bytes.
+    finish : (ls : List Label) (z : Process processor)
+        → ProcessSteps host s (advancing id ∷ ls) z
+        → z.ended ≡ none → z.tasks id ≡ copying_task
+        → z.trace ≡ showed s.trace id event
+        → ((p : ℕ) → seen_by z.memory id p ≡ filled_with it.filled chunks view p)
+        → Handoff
+    finish ls z steps live own shown exact =
+        let flushed = drain id (z.memory.buffers id) z live refl in
+        let m = flushed.1 in
+        let ram : (p : ℕ) → m.ram p ≡ filled_with it.filled chunks view p =
+            λ p. ap (λ f. f p) flushed.4 ∙ exact p in
+        let same : (p : ℕ) → seen_by m id p ≡ filled_with it.filled chunks view p =
+            λ p. ap (λ q. through q m.ram p) flushed.3 ∙ ram p in
+        let end = task (answered (pos used)) in
+        record {
+          labels = ls ++ flushed.0;
+          before = record z { memory = m };
+          last = with_task (record z { memory = m }) id end;
+          reached = join steps flushed.2;
+          pinned = own;
+          completes = then_steps id live (by_kernel own (has_copied (λ p _. same p))) stays;
+          unchanged = refl;
+          live = live;
+          answer = at_id z.tasks id end;
+          trace = shown;
+          empty = flushed.3;
+          delivered = ram;
+        }
+
+  -- The patch adds no store outside the received prefix, independent of
+  -- the caller's prior queue or what the kernel reports as its return count.
+  after_copy : (s : Process processor) (id x : ℕ) (chunk : List ℕ) (p : ℕ)
+      → seen_by (with_action s id (stores (piece x chunk))).memory id p
+        ≡ received (seen_by s.memory id) (response x chunk) x (length chunk) p
+  after_copy s id x chunk p =
+      let q = s.memory.buffers id in
+      let extra = piece x chunk in
+      ap (λ qs. through qs s.memory.ram p) (at_id s.memory.buffers id (q ++ [ extra ]))
+        ∙ ap (λ f. f p) (through_more q extra s.memory.ram)
+        ∙ applied x chunk (seen_by s.memory id) p
+
+  mod _ (s : Process processor) (id : ThreadId) (r : processor.Registers) (fd x n used : ℕ)
+      (find : (ℕ → ℕ) → Option Transfer) where
+    pub read : (chunk : List ℕ)
+        → s.ended ≡ none → s.tasks id ≡ ready r
+        → host.kernel.service_at r ≡ some (finds_transfer find)
+        → find (seen_by s.memory id) ≡ some (read_call fd x n)
+        → host.system_calls "read" ≡ linux_calls "read"
+        → Legal (read_call fd x n) s.trace id
+            (exchange (read_call fd x n) (seen_by s.memory id) [ chunk ] used)
+        → n < 2 ^ 63
+        → length chunk ≤ n → all (λ b. ltb b 256) chunk ≡ true
+        → (used ≤ length chunk) × (used ≤ n) × Handoff s id r (read_call fd x n) [ chunk ] used
+    read chunk live own enters_at resolve table legal short fits_chunk ok =
+        let it = read_call fd x n in
+        let count = read_count fd x n used s.trace id (seen_by s.memory id) chunk legal in
+        let bound : used ≤ n = omega (count, fits_chunk) in
+        let signed = signed_result n used short bound in
+        let fit : fits_buffers it.filled [ chunk ] ≡ true =
+              rw ((leb-eq-true_iff _ _).1 fits_chunk, ok) refl in
+        let issued = issue s id r it [ chunk ] used find live own enters_at resolve
+              table legal signed fit in
+        let pending = issued.0 in
+        let store = piece x chunk in
+        let later = with_action pending id (stores store) in
+        let updated = copying_task s id r it [ chunk ] used in
+        let copied = with_task later id updated in
+        let exact : (p : ℕ) → seen_by copied.memory id p
+                ≡ filled_with it.filled [ chunk ] (seen_by s.memory id) p =
+            λ p. after_copy pending id x chunk p
+              ∙ ap (λ m. received (seen_by m id) (response x chunk) x (length chunk) p) issued.3 in
+        (count, bound, finish s id r it [ chunk ] used [ other_step, other_step, other_step, other_step ] copied
+            (join issued.1
+              (then_steps id issued.2
+                 (by_kernel issued.4 (copies store (can_copy pending.memory id x chunk ok)
+                    (inside fd x n chunk fits_chunk))) stays))
+            issued.2 (at_id later.tasks id updated) issued.5 exact)
+
+    pub write :
+        s.ended ≡ none → s.tasks id ≡ ready r
+        → host.kernel.service_at r ≡ some (finds_transfer find)
+        → find (seen_by s.memory id) ≡ some (write_call fd x n)
+        → host.system_calls "write" ≡ linux_calls "write"
+        → Legal (write_call fd x n) s.trace id
+            (exchange (write_call fd x n) (seen_by s.memory id) [] used)
+        → n < 2 ^ 63
+        → (used ≤ n) × Handoff s id r (write_call fd x n) [] used
+    write live own enters_at resolve table legal short =
+        let it = write_call fd x n in
+        let count = write_count fd x n used s.trace id (seen_by s.memory id) legal in
+        let signed = signed_result n used short count in
+        let issued = issue s id r it [] used find live own enters_at resolve
+              table legal signed refl in
+        (count, finish s id r it [] used [ other_step, other_step, other_step ] issued.0
+            issued.1 issued.2 issued.4 issued.5 (λ p. ap (λ m. seen_by m id p) issued.3))
+
+  -- The pin protects the entire original capacity at the last copying
+  -- phase, even when the response is empty. The next step removes it.
+  mod _ (s : Process processor) (id : ThreadId) (r : processor.Registers) (fd x n used : ℕ) where
+    pub read_buffer : (chunk : List ℕ)
+        → (done : Handoff s id r (read_call fd x n) [ chunk ] used) (p : ℕ)
+        → (is_pinned (done.before.tasks id) p ≡ in_range (range x n) p)
+          × (is_being_filled (done.before.tasks id) p ≡ in_range (range x n) p)
+          × (is_pinned (done.last.tasks id) p ≡ false)
+          × (done.last.memory.ram p
+              ≡ received (seen_by s.memory id) (response x chunk) x (length chunk) p)
+    read_buffer chunk done p =
+        let pin = done.pinned in
+        (rw pin (grind_qf), rw pin (grind_qf),
+         unpinned s id r (read_call fd x n) [ chunk ] used done p, done.delivered p)
+
+    pub write_buffer : (done : Handoff s id r (write_call fd x n) [] used) (p : ℕ)
+        → (is_pinned (done.before.tasks id) p ≡ in_range (range x n) p)
+          × (is_being_filled (done.before.tasks id) p ≡ false)
+          × (is_pinned (done.last.tasks id) p ≡ false)
+          × (done.last.memory.ram p ≡ seen_by s.memory id p)
+    write_buffer done p =
+        let pin = done.pinned in
+        (rw pin (grind_qf), rw pin refl,
+         unpinned s id r (write_call fd x n) [] used done p, done.delivered p)

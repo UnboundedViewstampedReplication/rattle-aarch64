@@ -26,7 +26,8 @@ that has a lemma is also an `expect.tsv` line, so that the two modes check the s
 What a recording means for the model (PROOF-PLAN Appendix C), and what becomes of the vector:
 
   end `ok`               `stepped`, every number as recorded.                        lemma
-  end `SVC`              `trapped syscall` at pc + 4; `out` is the input with pc + 4. lemma
+  end `SVC`              `trapped syscall`, or `trapped (named n)` for `SyscallNamed n`, at
+                         pc + 4; `out` is the input with pc + 4.                     lemma
   SIGTRAP, SIGILL        at `pc = SLOT`: `trapped breakpoint`, `trapped undefined`.   lemma
   SIGSEGV, SIGBUS        at a fetch (`pc` is not SLOT and is `si_addr`): the branch ran, `stepped` with the
                          bad target as pc. The fault is the next fetch's.             lemma

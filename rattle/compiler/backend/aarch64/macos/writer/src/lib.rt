@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Writes a signed macOS executable from two files: the AArch64 Linux executable that the compiler
+//! linked, and the runtime template, which clang prelinked from the Mac runtime's C and assembly.
+//! It lays them out and signs as `macos/native/link.h` and `guest.h` do, and gives the same bytes.
+//!
+//! Before it returns a file, `read::check` reads it back beside the image and refuses it unless it is
+//! right. That check's contract is `executable`'s: a returned file is `specs.MacFile.IsMacFile`.
+//! Nothing is claimed of the gate's address, the runtime's own segments, the signature, or macOS.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![never_panics]
+
+mod bytes;
+mod commands;
+mod elf;
+mod left;
+mod read;
+mod runs;
+mod sha256;
+mod sign;
+
+/// The runtime loads the guest at multiples of this.
+const PAGE: u64 = 16384;
+const STUB_BYTES: u64 = 40;
+/// The one instruction of the routine that stands for a C function (`cli::macos::IMPORT`).
+const IMPORT: u32 = 0x0000_C0DE;
+
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from Rattle.macho_writer.specs.MacFile use IsMacFile };
+ghost { from Rattle.macho_writer.specs.MacFile use Reaches };
+ghost { from Rattle.macho_writer.specs.MacFile use adrp_word };
+ghost { from Rattle.macho_writer.specs.MacFile use branch_word };
+ghost { from Rattle.macho_writer.specs.MacFile use stub_words };
+ghost { from Rattle.macho_writer.specs.MacFile use field };
+ghost { from native.List use take };
+ghost { from native.List use drop };
+ghost { from native.List use length };
+
+type Failure = &'static str;
+
+const SHORT: Failure = "a file is cut short";
+
+/// The next multiple of `to`.
+fn up(value: u64, to: u64) -> u64
+    ensures next { 0 < to → value + to ≤ 2 ^ 64 → (result % to ≡ 0) × (value ≤ result) × (result < value + to) }
+{
+    let over = value.wrapping_add(to.wrapping_sub(1));
+    over.wrapping_sub(over.checked_rem(to).unwrap_or(0))
+}
+
+fn part(bytes: &[u8], at: u64, len: u64) -> Result<&[u8], Failure>
+    ensures bytes { IfOk result (λ found. (at + len ≤ length bytes.now) × (found.now ≡ take len (drop at bytes.now))) }
+{
+    let end = at.checked_add(len).ok_or(SHORT)?;
+    bytes.get(place(at)?..place(end)?).ok_or(SHORT)
+}
+
+/// A little-endian number of `width` bytes.
+fn get(bytes: &[u8], at: u64, width: u64) -> Result<u64, Failure>
+    ensures number {
+        IfOk result (λ value. (at + width ≤ length bytes.now)
+            × (value ≡ field bytes.now at width))
+    }
+{
+    let digits = part(bytes, at, width)?;
+    let mut eight = [0u8; 8];
+    eight.get_mut(..digits.len()).ok_or(SHORT)?.copy_from_slice(digits);
+    Ok(u64::from_le_bytes(eight))
+}
+
+fn set(bytes: &mut [u8], at: u64, width: u64, value: u64) -> Result<(), Failure> {
+    let digits = value.to_le_bytes();
+    put(bytes, at, digits.get(..place(width)?).ok_or(SHORT)?)
+}
+
+fn put(bytes: &mut [u8], at: u64, data: &[u8]) -> Result<(), Failure> {
+    part(bytes, at, wide(data.len()))?;
+    let mut index = 0;
+    while index < data.len() {
+        let room = bytes.get_mut(place(at)?.wrapping_add(index)).ok_or(SHORT)?;
+        *room = data.get(index).copied().ok_or(SHORT)?;
+        index = index.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// An offset as a position in memory.
+fn place(at: u64) -> Result<usize, Failure>
+    ensures same { IfOk result (λ position. position ≡ at) }
+{
+    usize::try_from(at).map_err(|_| SHORT)
+}
+
+fn wide(len: usize) -> u64
+    ensures same { result ≡ len }
+{
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// The low 32 bits.
+fn low(value: u64) -> u32 {
+    u32::try_from(value & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+struct Load {
+    flags: u64,
+    offset: u64,
+    address: u64,
+    file: u64,
+    memory: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Guest<'a> {
+    bytes: &'a [u8],
+    read: Load,
+    execute: Load,
+    write: Load,
+    entry: u64,
+    /// The bytes of the code section, which starts where the executable segment does.
+    code: u64,
+    text: u64,
+    symbols: &'a [u8],
+}
+
+/// A part of the image that must start at a multiple of 8.
+fn table(bytes: &[u8], at: u64, len: u64) -> Result<&[u8], Failure> {
+    if at % 8 != 0 {
+        return Err("invalid image range");
+    }
+    part(bytes, at, len)
+}
+
+fn parse(image: &[u8]) -> Result<Guest<'_>, Failure> {
+    const OTHER: Failure = "expected a Rattle AArch64 Linux executable";
+    if part(image, 0, 7)? != b"\x7fELF\x02\x01\x01" || get(image, 16, 2)? != 3
+        || get(image, 18, 2)? != 183 || get(image, 52, 2)? != 64 || get(image, 54, 2)? != 56
+        || get(image, 58, 2)? != 64
+    {
+        return Err(OTHER);
+    }
+    let count = get(image, 56, 2)?;
+    let programs = table(image, get(image, 32, 8)?, count.wrapping_mul(56))?;
+    let mut loads = Vec::new();
+    let mut index = 0u64;
+    while index < count {
+        let header = part(programs, index.wrapping_mul(56), 56)?;
+        index = index.wrapping_add(1);
+        if get(header, 0, 4)? != 1 {
+            continue;
+        }
+        let load = Load {
+            flags: get(header, 4, 4)?,
+            offset: get(header, 8, 8)?,
+            address: get(header, 16, 8)?,
+            file: get(header, 32, 8)?,
+            memory: get(header, 40, 8)?,
+        };
+        if load.memory < load.file {
+            return Err("invalid guest segments");
+        }
+        table(image, load.offset, load.file)?;
+        loads.push(load);
+    }
+    let &[read, execute, write] = loads.as_slice() else {
+        return Err("invalid guest segments");
+    };
+    let (limit, virtual_limit) = (64u64 << 20, 1u64 << 30);
+    if read.flags != 4 || execute.flags != 5 || write.flags != 6 || read.address != 0 || read.file == 0
+        || execute.address % PAGE != 0 || write.address % PAGE != 0 || read.memory > execute.address
+        || execute.address >= write.address || execute.memory > write.address.wrapping_sub(execute.address)
+        || write.address > limit || write.file > limit.wrapping_sub(write.address) || write.file % 4096 != 0
+        || write.memory > virtual_limit.wrapping_sub(write.address)
+        || write.address.wrapping_add(up(write.memory, PAGE)) >= virtual_limit
+    {
+        return Err("unsupported guest layout (64 MiB disk, under 1 GiB virtual)");
+    }
+    let count = get(image, 60, 2)?;
+    let sections = table(image, get(image, 40, 8)?, count.wrapping_mul(64))?;
+    let (mut text, mut code) = (0u64, 0u64);
+    let mut symbols: &[u8] = &[];
+    let mut index = 1u64;
+    while index < count {
+        let header = part(sections, index.wrapping_mul(64), 64)?;
+        let kind = get(header, 4, 4)?;
+        if kind == 1 && get(header, 8, 8)? & 4 != 0 {
+            let size = get(header, 32, 8)?;
+            if text != 0 || get(header, 16, 8)? != execute.address || get(header, 24, 8)? != execute.offset
+                || size == 0 || size % 4 != 0 || size > execute.file
+            {
+                return Err("invalid guest code section");
+            }
+            text = index;
+            code = size;
+        }
+        if kind == 2 {
+            let size = get(header, 32, 8)?;
+            if !symbols.is_empty() || get(header, 56, 8)? != 24 || size % 24 != 0 {
+                return Err("invalid guest symbol table");
+            }
+            symbols = table(image, get(header, 24, 8)?, size)?;
+        }
+        index = index.wrapping_add(1);
+    }
+    if symbols.is_empty() || text == 0 {
+        return Err("missing guest symbols or code");
+    }
+    let entry = get(image, 24, 8)?;
+    Ok(Guest { bytes: image, read, execute, write, entry, code, text, symbols })
+}
+
+/// The address of each system call inside a function. Other bytes of the code section are data.
+fn calls(guest: &Guest<'_>) -> Result<Vec<u64>, Failure> {
+    let start = guest.execute.address;
+    let code = part(guest.bytes, guest.execute.offset, guest.code)?;
+    let end = start.wrapping_add(guest.code);
+    let mut cursor = start;
+    let mut entry = false;
+    let mut found = Vec::new();
+    let mut at = 0u64;
+    while at < wide(guest.symbols.len()) {
+        let symbol = part(guest.symbols, at, 24)?;
+        at = at.wrapping_add(24);
+        if get(symbol, 4, 1)? & 15 != 2 {
+            continue;
+        }
+        let (section, address, size) = (get(symbol, 6, 2)?, get(symbol, 8, 8)?, get(symbol, 16, 8)?);
+        if section != guest.text || address % 4 != 0 || address < cursor || address > end || size == 0
+            || size > end.wrapping_sub(address) || size % 4 != 0
+        {
+            return Err("invalid guest function range");
+        }
+        entry = entry || guest.entry == address;
+        cursor = address.wrapping_add(size);
+        let mut word = address;
+        while word < cursor {
+            let instruction = get(code, word.wrapping_sub(start), 4)?;
+            if instruction & 0xFFE0_001F == 0xD400_0001 {
+                found.push(word);
+            }
+            if instruction == u64::from(IMPORT) {
+                return Err("a program with C functions takes Apple's tools");
+            }
+            word = word.wrapping_add(4);
+        }
+    }
+    if !entry {
+        return Err("missing guest entry function");
+    }
+    Ok(found)
+}
+
+fn branch(from: u64, to: u64) -> Result<u32, Failure>
+    ensures word { IfOk result (λ found. (found ≡ branch_word from to) × Reaches from to) }
+{
+    if from % 4 != to % 4 || (from <= to && to - from >= 0x800_0000) || (to < from && from - to > 0x800_0000) {
+        return Err("a branch is out of range");
+    }
+    let distance = to.wrapping_sub(from);
+    let words = u32::try_from(distance / 4 % 0x400_0000).map_err(|_| SHORT)?;
+    Ok(0x1400_0000 + words)
+}
+
+/// `adrp x17` at `from` for the page of `target`.
+fn adrp(from: u64, target: u64) -> Result<u32, Failure>
+    ensures word { IfOk result (λ found. found ≡ adrp_word from target) }
+{
+    let pages = (target / 4096).wrapping_sub(from / 4096) % 0x20_0000;
+    let pages = u32::try_from(pages).map_err(|_| SHORT)?;
+    Ok(0x9000_0011 + pages % 4 * 0x2000_0000 + pages / 4 * 32)
+}
+
+/// Where the guest and its stubs go: in the file, and as addresses.
+#[derive(Clone, Copy)]
+struct Places {
+    guest: u64,
+    base: u64,
+    stubs: u64,
+    stubs_address: u64,
+    gate: u64,
+    key: u64,
+}
+
+/// The ten words of the stub at `at` of the system call that returns to `back`.
+fn words(at: u64, back: u64, gate: u64, key: u64) -> Result<[u32; 10], Failure>
+    ensures ten { IfOk result (λ found. (found ≡ stub_words at back gate key) × Reaches (at + 36) gate) }
+{
+    let first = at.checked_add(8).ok_or(SHORT)?;
+    let second = at.checked_add(24).ok_or(SHORT)?;
+    let last = at.checked_add(36).ok_or(SHORT)?;
+    let slot = u32::try_from(key % 4096 / 8).map_err(|_| SHORT)?;
+    let within = u32::try_from(back % 4096).map_err(|_| SHORT)?;
+    Ok([
+        // The thread pointer, without its low bits.
+        0xD53B_D070,
+        0x927D_F210,
+        // The frame at the runtime's key, where `x0` is saved.
+        adrp(first, key)?,
+        0xF940_0231 + slot * 1024,
+        0xF871_6A10,
+        0xF900_0200,
+        // The return address at +152, then the gate.
+        adrp(second, back)?,
+        0x9100_0231 + within * 1024,
+        0xF900_4E11,
+        branch(last, gate)?,
+    ])
+}
+
+/// Copies the guest and, for each system call, puts a branch to a stub in its place.
+fn emit(out: &mut [u8], guest: &Guest<'_>, sites: &[u64], places: &Places) -> Result<(), Failure> {
+    let Places { guest: start, base, stubs, stubs_address, gate, key } = *places;
+    put(out, start, part(guest.bytes, guest.read.offset, guest.read.file)?)?;
+    let code = part(guest.bytes, guest.execute.offset, guest.code)?;
+    put(out, start.wrapping_add(guest.execute.address), code)?;
+    let data = part(guest.bytes, guest.write.offset, guest.write.file)?;
+    put(out, start.wrapping_add(guest.write.address), data)?;
+    let mut index = 0;
+    while index < sites.len() {
+        let site = sites.get(index).copied().ok_or(SHORT)?;
+        let stub = wide(index).wrapping_mul(STUB_BYTES);
+        let at = stubs_address.wrapping_add(stub);
+        let back = base.wrapping_add(site).wrapping_add(4);
+        let words = words(at, back, gate, key)?;
+        let mut word = 0;
+        while word < words.len() {
+            let value = words.get(word).copied().ok_or(SHORT)?;
+            set(out, stubs.wrapping_add(stub).wrapping_add(wide(word).wrapping_mul(4)), 4, u64::from(value))?;
+            word = word.wrapping_add(1);
+        }
+        let jump = branch(base.wrapping_add(site), at)?;
+        set(out, start.wrapping_add(site), 4, u64::from(jump))?;
+        index = index.wrapping_add(1);
+    }
+    Ok(())
+}
+
+const SEGMENT: u64 = 0x19;
+const UUID: u64 = 0x1B;
+const CODE_SIGNATURE: u64 = 0x1D;
+
+/// The segments of the template that the writer changes, each by the offset of its load command.
+#[derive(Clone, Copy)]
+struct Commands {
+    read: u64,
+    execute: u64,
+    write: u64,
+    link_edit: u64,
+    text: u64,
+    /// The offset of the section that tells where the gate and the entry are.
+    meta: u64,
+    uuid: u64,
+    end: u64,
+    /// The lowest offset in the file that a section has.
+    first: u64,
+}
+
+const TEMPLATE: Failure = "unsupported runtime template";
+
+fn name_is(bytes: &[u8], at: u64, name: &[u8]) -> Result<bool, Failure> {
+    let field = part(bytes, at, 16)?;
+    let len = name.len();
+    Ok(field.get(..len) == Some(name) && field.get(len) == Some(&0))
+}
+
+fn commands(template: &[u8]) -> Result<Commands, Failure> {
+    let mut found = Commands {
+        read: 0,
+        execute: 0,
+        write: 0,
+        link_edit: 0,
+        text: 0,
+        meta: 0,
+        uuid: 0,
+        end: 0,
+        first: wide(template.len()),
+    };
+    let count = get(template, 16, 4)?;
+    let mut at = 32u64;
+    let mut index = 0u64;
+    while index < count {
+        let (kind, size) = (get(template, at, 4)?, get(template, at.wrapping_add(4), 4)?);
+        if size < 8 {
+            return Err(TEMPLATE);
+        }
+        if kind == UUID {
+            found.uuid = at.wrapping_add(8);
+        }
+        if kind == SEGMENT {
+            let name = at.wrapping_add(8);
+            let is_text = name_is(template, name, b"__TEXT")?;
+            if name_is(template, name, b"__RRO")? {
+                found.read = at;
+            } else if name_is(template, name, b"__RTEXT")? {
+                found.execute = at;
+            } else if name_is(template, name, b"__RDATA")? {
+                found.write = at;
+            } else if name_is(template, name, b"__LINKEDIT")? {
+                found.link_edit = at;
+            } else if is_text {
+                found.text = at;
+            } else if found.read != 0 {
+                return Err("unexpected segment following the guest");
+            }
+            let sections = get(template, at.wrapping_add(64), 4)?;
+            let mut number = 0u64;
+            while number < sections {
+                let section = at.wrapping_add(72).wrapping_add(number.wrapping_mul(80));
+                let offset = get(template, section.wrapping_add(48), 4)?;
+                if offset != 0 && offset < found.first {
+                    found.first = offset;
+                }
+                if is_text && name_is(template, section, b"__rmeta")? {
+                    found.meta = section;
+                }
+                number = number.wrapping_add(1);
+            }
+        }
+        at = at.wrapping_add(size);
+        index = index.wrapping_add(1);
+    }
+    found.end = at;
+    if found.read == 0 || found.execute == 0 || found.write == 0 || found.link_edit == 0
+        || found.text == 0 || found.meta == 0 || found.uuid == 0
+    {
+        return Err(TEMPLATE);
+    }
+    Ok(found)
+}
+
+/// Adds `by` to each of the offsets at `fields` of a load command that isn't zero.
+fn shift(out: &mut [u8], command: u64, fields: &[u64], by: u64) -> Result<(), Failure> {
+    let mut index = 0;
+    while index < fields.len() {
+        let at = command.wrapping_add(fields.get(index).copied().ok_or(SHORT)?);
+        let old = get(out, at, 4)?;
+        if old != 0 {
+            set(out, at, 4, old.wrapping_add(by))?;
+        }
+        index = index.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Moves the tables of `__LINKEDIT`, which the load commands point to.
+fn relocate(out: &mut [u8], by: u64) -> Result<(), Failure> {
+    let count = get(out, 16, 4)?;
+    let mut at = 32u64;
+    let mut index = 0u64;
+    while index < count {
+        let (kind, size) = (get(out, at, 4)?, get(out, at.wrapping_add(4), 4)?);
+        match kind {
+            // `LC_DYLD_INFO_ONLY`
+            0x8000_0022 => shift(out, at, &[8, 16, 24, 32, 40], by)?,
+            // `LC_SYMTAB`
+            0x2 => shift(out, at, &[8, 16], by)?,
+            // `LC_DYSYMTAB`
+            0xB => {
+                if get(out, at.wrapping_add(32), 4)? != 0 || get(out, at.wrapping_add(40), 4)? != 0
+                    || get(out, at.wrapping_add(48), 4)? != 0 || get(out, at.wrapping_add(64), 4)? != 0
+                    || get(out, at.wrapping_add(72), 4)? != 0
+                {
+                    return Err("unsupported runtime relocations");
+                }
+                shift(out, at, &[56], by)?;
+            }
+            // `LC_DATA_IN_CODE`, `LC_FUNCTION_STARTS`
+            0x29 | 0x26 => shift(out, at, &[8], by)?,
+            // Segments, `LC_MAIN`, dylibs, dyld, the UUID and the versions point to none.
+            0x19 | 0x8000_0028 | 0xC | 0xE | 0x1B | 0x32 | 0x2A => {}
+            _ => return Err("unsupported runtime load command"),
+        }
+        at = at.wrapping_add(size);
+        index = index.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Places a segment and its first section. A second section is its zeroed rest.
+fn map(
+    out: &mut [u8],
+    command: u64,
+    address: u64,
+    offset: u64,
+    memory: u64,
+    file: u64,
+    used: u64,
+) -> Result<(), Failure> {
+    set(out, command.wrapping_add(24), 8, address)?;
+    set(out, command.wrapping_add(32), 8, memory)?;
+    set(out, command.wrapping_add(40), 8, offset)?;
+    set(out, command.wrapping_add(48), 8, file)?;
+    let section = command.wrapping_add(72);
+    set(out, section.wrapping_add(32), 8, address)?;
+    set(out, section.wrapping_add(40), 8, used)?;
+    set(out, section.wrapping_add(48), 4, offset)?;
+    if get(out, command.wrapping_add(64), 4)? == 2 {
+        let zeroed = section.wrapping_add(80);
+        if get(out, zeroed.wrapping_add(64), 4)? & 0xFF != 1 {
+            return Err("missing runtime BSS");
+        }
+        set(out, zeroed.wrapping_add(32), 8, address.wrapping_add(used))?;
+        set(out, zeroed.wrapping_add(40), 8, memory.wrapping_sub(used))?;
+    }
+    Ok(())
+}
+
+/// The load command and section of `__RSTUBS`.
+fn stubs_segment(base: u64, front: u64, offset: u64, need: u64) -> Result<Vec<u8>, Failure> {
+    let mut command = Vec::new();
+    command.resize(152, 0u8);
+    set(&mut command, 0, 4, SEGMENT)?;
+    set(&mut command, 4, 4, 152)?;
+    put(&mut command, 8, b"__RSTUBS")?;
+    set(&mut command, 24, 8, base)?;
+    set(&mut command, 32, 8, front)?;
+    set(&mut command, 40, 8, offset)?;
+    set(&mut command, 48, 8, front)?;
+    set(&mut command, 56, 4, 5)?;
+    set(&mut command, 60, 4, 5)?;
+    set(&mut command, 64, 4, 1)?;
+    put(&mut command, 72, b"__text")?;
+    put(&mut command, 88, b"__RSTUBS")?;
+    set(&mut command, 104, 8, base)?;
+    set(&mut command, 112, 8, need)?;
+    set(&mut command, 120, 4, offset)?;
+    set(&mut command, 124, 4, 2)?;
+    set(&mut command, 136, 4, 0x8000_0400)?;
+    Ok(command)
+}
+
+/// The address at a signed 32-bit distance from `from`.
+fn relative(from: u64, distance: u64) -> u64 {
+    let back = if distance >= 1 << 31 { 1u64 << 32 } else { 0 };
+    from.wrapping_add(distance).wrapping_sub(back)
+}
+
+/// The signed executable of `image`, run by the runtime of `template`.
+pub fn executable(template: &[u8], image: &[u8]) -> Result<Vec<u8>, Failure>
+    ensures sound { IfOk result (λ file. IsMacFile file image.now) }
+{
+    let guest = parse(image)?;
+    let sites = calls(&guest)?;
+    let found = commands(template)?;
+    let Commands { read, execute, write, link_edit, text, meta, mut uuid, end, first } = found;
+
+    let data_file = up(if guest.write.file != 0 { guest.write.file } else { 1 }, PAGE);
+    let data_memory = up(if guest.write.memory != 0 { guest.write.memory } else { 1 }, PAGE);
+    // All stubs follow the code, or all of them go to a segment before the guest.
+    let span = guest.write.address.wrapping_sub(guest.execute.address);
+    let need = wide(sites.len()).wrapping_mul(STUB_BYTES);
+    let apart = need > span.wrapping_sub(guest.code);
+    let front = if apart { up(need, PAGE) } else { 0 };
+    let extra = if apart { 152 } else { 0 };
+
+    let start = get(template, read.wrapping_add(40), 8)?;
+    let base = get(template, read.wrapping_add(24), 8)?;
+    let old_edit = get(template, link_edit.wrapping_add(40), 8)?;
+    let edit_bytes = get(template, link_edit.wrapping_add(48), 8)?;
+    if get(template, meta.wrapping_add(40), 8)? != 16 || get(template, read.wrapping_add(64), 4)? != 1
+        || get(template, execute.wrapping_add(64), 4)? != 1 || get(template, write.wrapping_add(64), 4)? != 2
+        || get(template, read.wrapping_add(56), 4)? != 1 || get(template, read.wrapping_add(60), 4)? != 1
+        || get(template, execute.wrapping_add(56), 4)? != 5 || get(template, execute.wrapping_add(60), 4)? != 5
+        || get(template, write.wrapping_add(56), 4)? != 3 || get(template, write.wrapping_add(60), 4)? != 3
+        || !(start < get(template, execute.wrapping_add(40), 8)?
+            && get(template, execute.wrapping_add(40), 8)? < get(template, write.wrapping_add(40), 8)?
+            && get(template, write.wrapping_add(40), 8)? < old_edit)
+        || old_edit.wrapping_add(edit_bytes) != wide(template.len())
+        || end.wrapping_add(16).wrapping_add(extra) > first
+    {
+        return Err(TEMPLATE);
+    }
+
+    let new_edit = start.wrapping_add(front).wrapping_add(guest.write.address).wrapping_add(data_file);
+    let signed = up(new_edit.wrapping_add(edit_bytes), 16);
+    let signature = sign::bytes(signed);
+    let mut out = Vec::new();
+    out.resize(place(signed.wrapping_add(signature))?, 0u8);
+    put(&mut out, 0, part(template, 0, start)?)?;
+    relocate(&mut out, new_edit.wrapping_sub(old_edit))?;
+    put(&mut out, new_edit, part(template, old_edit, edit_bytes)?)?;
+
+    let moved = base.wrapping_add(front);
+    let place = start.wrapping_add(front);
+    let meta_offset = get(&out, meta.wrapping_add(48), 4)?;
+    let meta_address = get(&out, meta.wrapping_add(32), 8)?;
+    set(&mut out, meta_offset, 8, front.wrapping_add(guest.entry))?;
+    let gate = relative(meta_address, get(&out, meta_offset.wrapping_add(8), 4)?);
+    let key = relative(meta_address, get(&out, meta_offset.wrapping_add(12), 4)?);
+    let places = Places {
+        guest: place,
+        base: moved,
+        stubs: if apart { start } else { place.wrapping_add(guest.execute.address).wrapping_add(guest.code) },
+        stubs_address: if apart { base } else { moved.wrapping_add(guest.execute.address).wrapping_add(guest.code) },
+        gate,
+        key,
+    };
+    emit(&mut out, &guest, &sites, &places)?;
+
+    let code = guest.code.wrapping_add(if apart { 0 } else { need });
+    let address = guest.execute.address;
+    map(&mut out, read, moved, place, address, address, guest.read.file)?;
+    map(&mut out, execute, moved.wrapping_add(address), place.wrapping_add(address), span, span, code)?;
+    let address = guest.write.address;
+    map(&mut out, write, moved.wrapping_add(address), place.wrapping_add(address), data_memory, data_file, guest.write.file)?;
+    let edit_size = signed.wrapping_add(signature).wrapping_sub(new_edit);
+    set(&mut out, link_edit.wrapping_add(40), 8, new_edit)?;
+    set(&mut out, link_edit.wrapping_add(24), 8, moved.wrapping_add(guest.write.address).wrapping_add(data_memory))?;
+    set(&mut out, link_edit.wrapping_add(48), 8, edit_size)?;
+    set(&mut out, link_edit.wrapping_add(32), 8, up(edit_size, PAGE))?;
+
+    let mut commands_end = end;
+    let mut count = get(&out, 16, 4)?;
+    let mut size = get(&out, 20, 4)?;
+    let text_bytes = get(&out, text.wrapping_add(48), 8)?;
+    if apart {
+        let moved_commands = part(&out, read, end.wrapping_sub(read))?.to_vec();
+        put(&mut out, read.wrapping_add(extra), &moved_commands)?;
+        put(&mut out, read, &stubs_segment(base, front, start, need)?)?;
+        count = count.wrapping_add(1);
+        size = size.wrapping_add(extra);
+        commands_end = commands_end.wrapping_add(extra);
+        if uuid > read {
+            uuid = uuid.wrapping_add(extra);
+        }
+    }
+    set(&mut out, commands_end, 4, CODE_SIGNATURE)?;
+    set(&mut out, commands_end.wrapping_add(4), 4, 16)?;
+    set(&mut out, commands_end.wrapping_add(8), 4, signed)?;
+    set(&mut out, commands_end.wrapping_add(12), 4, signature)?;
+    set(&mut out, 16, 4, count.wrapping_add(1))?;
+    set(&mut out, 20, 4, size.wrapping_add(16))?;
+
+    let digest = sha256::digest(part(&out, 0, signed)?);
+    put(&mut out, uuid, digest.get(..16).ok_or(SHORT)?)?;
+    let (sixth, eighth) = (uuid.wrapping_add(6), uuid.wrapping_add(8));
+    let version = (get(&out, sixth, 1)? & 15) | 0x50;
+    set(&mut out, sixth, 1, version)?;
+    let variant = (get(&out, eighth, 1)? & 63) | 0x80;
+    set(&mut out, eighth, 1, variant)?;
+    sign::sign(&mut out, signed, text_bytes)?;
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index < sites.len() {
+        offsets.push(sites.get(index).copied().ok_or(SHORT)?.wrapping_sub(guest.execute.address));
+        index = index.wrapping_add(1);
+    }
+    let first = if apart { 0 } else { guest.code };
+    read::check(&out, image, &read::Hint { sites: &offsets, apart, first, gate, key })?;
+    Ok(out)
+}
+
+/// Whether `file` is a Mac executable of `image`. The four numbers say where the reader looks and
+/// can't make a wrong file of the image pass. That the gate and the key are the runtime's is not
+/// claimed.
+pub fn accepts(file: &[u8], image: &[u8], apart: bool, first: u64, gate: u64, key: u64) -> Result<(), Failure>
+    ensures sound { IfOk result (λ _. IsMacFile file.now image.now) }
+{
+    let guest = parse(image)?;
+    let sites = calls(&guest)?;
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index < sites.len() {
+        offsets.push(sites.get(index).copied().ok_or(SHORT)?.wrapping_sub(guest.execute.address));
+        index = index.wrapping_add(1);
+    }
+    read::check(file, image, &read::Hint { sites: &offsets, apart, first, gate, key })
+}

@@ -7,9 +7,9 @@
 # every declaration again. It exits with 1 if `antt check` fails or rejects any declaration.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-antt=${ANTT:-/work/rattle/rattle/build/cargo/release/antt}
-CHECK_DIR=${CHECK_DIR:-/home/dev/agents/${AGENT:-model}/linux-twin}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/proof-shared/cache}
+antt=${ANTT:-$here/../../../../../../../antt/target/release/antt}
+CHECK_DIR=${CHECK_DIR:-$here/../../../../../../build/check/linux-twin}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$here/../../../../../../build/antt-cache}
 mkdir -p "$CHECK_DIR" "$ANTT_CACHE_DIR"
 python3 -B "$here/../../../model/a64-linux/generate.py" "$CHECK_DIR/twin"
 python3 -B "$here/generate.py" "$CHECK_DIR/twin"

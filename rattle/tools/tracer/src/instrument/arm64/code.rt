@@ -1,0 +1,249 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the few AArch64 instructions that probes use, at a known address. A register is its number,
+//! and 31 is `sp` or `xzr`, as the instruction reads it.
+
+#![dialect(Rust)]
+
+use crate::format::{push, write};
+
+pub const SP: u32 = 31;
+pub const ZR: u32 = 31;
+pub const LINK: u32 = 30;
+
+pub const NOT_EQUAL: u32 = 1;
+pub const NOT_BELOW: u32 = 2;
+pub const BELOW: u32 = 3;
+pub const LESS: u32 = 11;
+
+/// A branch whose target is yet to be written.
+pub struct Forward(usize);
+
+pub struct Code {
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl Code {
+    pub fn new(start: usize) -> Self {
+        Code {
+            start,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub fn here(&self) -> usize {
+        self.start + self.bytes.len()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub fn word(&mut self, word: u32) {
+        push(&mut self.bytes, 4, word as u64);
+    }
+
+    /// Pads to where a routine should start, and gives that address.
+    pub fn routine(&mut self) -> usize {
+        while self.here() % 16 != 0 {
+            self.bytes.push(0);
+        }
+        self.here()
+    }
+
+    pub fn number(&mut self, to: u32, number: u64) {
+        self.word(0xd280_0000 | ((number & 0xffff) as u32) << 5 | to);
+        for part in 1..4u32 {
+            let bits = (number >> (16 * part) & 0xffff) as u32;
+            if bits != 0 {
+                self.word(0xf280_0000 | part << 21 | bits << 5 | to);
+            }
+        }
+    }
+
+    /// `adrp` and `add`, which reach 4 GiB.
+    pub fn address(&mut self, to: u32, address: usize) {
+        let pages = (address >> 12).wrapping_sub(self.here() >> 12) as u32;
+        self.word(0x9000_0000 | (pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5 | to);
+        self.add_number(to, to, (address & 0xfff) as u32);
+    }
+
+    pub fn copy(&mut self, to: u32, from: u32) {
+        self.word(0xaa00_03e0 | from << 16 | to);
+    }
+
+    /// `number` is below 4096.
+    pub fn add_number(&mut self, to: u32, from: u32, number: u32) {
+        self.word(0x9100_0000 | number << 10 | from << 5 | to);
+    }
+
+    pub fn subtract_number(&mut self, to: u32, from: u32, number: u32) {
+        self.word(0xd100_0000 | number << 10 | from << 5 | to);
+    }
+
+    pub fn add(&mut self, to: u32, first: u32, second: u32) {
+        self.word(0x8b00_0000 | second << 16 | first << 5 | to);
+    }
+
+    pub fn subtract(&mut self, to: u32, first: u32, second: u32) {
+        self.word(0xcb00_0000 | second << 16 | first << 5 | to);
+    }
+
+    pub fn multiply(&mut self, to: u32, first: u32, second: u32) {
+        self.word(0x9b00_7c00 | second << 16 | first << 5 | to);
+    }
+
+    pub fn compare(&mut self, first: u32, second: u32) {
+        self.word(0xeb00_001f | second << 16 | first << 5);
+    }
+
+    /// `ubfm`, of which shifts and the taking of bits are cases.
+    fn bits(&mut self, to: u32, from: u32, rotate: u32, last: u32) {
+        self.word(0xd340_0000 | rotate << 16 | last << 10 | from << 5 | to);
+    }
+
+    pub fn shift_left(&mut self, to: u32, from: u32, count: u32) {
+        self.bits(to, from, (64 - count) % 64, 63 - count);
+    }
+
+    pub fn shift_right(&mut self, to: u32, from: u32, count: u32) {
+        self.bits(to, from, count, 63);
+    }
+
+    pub fn take_bits(&mut self, to: u32, from: u32, first: u32, count: u32) {
+        self.bits(to, from, first, first + count - 1);
+    }
+
+    /// An offset is a multiple of the access's size.
+    pub fn load(&mut self, to: u32, base: u32, offset: usize) {
+        self.word(0xf940_0000 | ((offset / 8) as u32) << 10 | base << 5 | to);
+    }
+
+    pub fn store(&mut self, base: u32, offset: usize, from: u32) {
+        self.word(0xf900_0000 | ((offset / 8) as u32) << 10 | base << 5 | from);
+    }
+
+    pub fn store_32(&mut self, base: u32, offset: usize, from: u32) {
+        self.word(0xb900_0000 | ((offset / 4) as u32) << 10 | base << 5 | from);
+    }
+
+    pub fn store_16(&mut self, base: u32, offset: usize, from: u32) {
+        self.word(0x7900_0000 | ((offset / 2) as u32) << 10 | base << 5 | from);
+    }
+
+    /// Loads a byte and adds 1 to the address.
+    pub fn load_byte_on(&mut self, to: u32, base: u32) {
+        self.word(0x3840_1400 | base << 5 | to);
+    }
+
+    pub fn store_byte_on(&mut self, base: u32, from: u32) {
+        self.word(0x3800_1400 | base << 5 | from);
+    }
+
+    /// `offset` is a multiple of 8 below 512.
+    pub fn store_pair(&mut self, first: u32, second: u32, base: u32, offset: usize) {
+        self.word(0xa900_0000 | ((offset / 8) as u32) << 15 | second << 10 | base << 5 | first);
+    }
+
+    pub fn load_pair(&mut self, first: u32, second: u32, base: u32, offset: usize) {
+        self.word(0xa940_0000 | ((offset / 8) as u32) << 15 | second << 10 | base << 5 | first);
+    }
+
+    /// `ldaddal`, which leaves the old word in `old`.
+    pub fn fetch_add(&mut self, base: u32, with: u32, old: u32) {
+        self.word(0xf8e0_0000 | with << 16 | base << 5 | old);
+    }
+
+    /// `casal`, which leaves the old word in `expected`.
+    pub fn compare_exchange(&mut self, base: u32, expected: u32, with: u32) {
+        self.word(0xc8e0_fc00 | expected << 16 | base << 5 | with);
+    }
+
+    /// The processor's counter, `cntvct_el0`.
+    pub fn read_ticks(&mut self, to: u32) {
+        self.word(0xd53b_e040 | to);
+    }
+
+    pub fn read_flags(&mut self, to: u32) {
+        self.word(0xd53b_4200 | to);
+    }
+
+    pub fn write_flags(&mut self, from: u32) {
+        self.word(0xd51b_4200 | from);
+    }
+
+    /// It changes `x0` and `x8`.
+    pub fn system_call(&mut self, number: u64) {
+        self.number(8, number);
+        self.word(0xd400_0001);
+    }
+
+    /// The words from here to `target`.
+    fn words_to(&self, target: usize) -> u32 {
+        (target.wrapping_sub(self.here()) >> 2) as u32
+    }
+
+    pub fn jump(&mut self, target: usize) {
+        let distance = self.words_to(target);
+        self.word(0x1400_0000 | distance & 0x3ff_ffff);
+    }
+
+    pub fn call(&mut self, target: usize) {
+        let distance = self.words_to(target);
+        self.word(0x9400_0000 | distance & 0x3ff_ffff);
+    }
+
+    /// Reaches 4 GiB, through a register that it changes.
+    pub fn far_jump(&mut self, through: u32, target: usize) {
+        self.address(through, target);
+        self.word(0xd61f_0000 | through << 5);
+    }
+
+    pub fn far_call(&mut self, through: u32, target: usize) {
+        self.address(through, target);
+        self.word(0xd63f_0000 | through << 5);
+    }
+
+    /// Reaches 1 MiB.
+    pub fn jump_if(&mut self, condition: u32, target: usize) {
+        let distance = self.words_to(target);
+        self.word(0x5400_0000 | (distance & 0x7ffff) << 5 | condition);
+    }
+
+    pub fn jump_if_not_zero(&mut self, register: u32, target: usize) {
+        let distance = self.words_to(target);
+        self.word(0xb500_0000 | (distance & 0x7ffff) << 5 | register);
+    }
+
+    pub fn skip_if(&mut self, condition: u32) -> Forward {
+        self.word(0x5400_0000 | condition);
+        Forward(self.bytes.len() - 4)
+    }
+
+    pub fn skip_if_zero(&mut self, register: u32) -> Forward {
+        self.word(0xb400_0000 | register);
+        Forward(self.bytes.len() - 4)
+    }
+
+    pub fn skip_if_not_zero(&mut self, register: u32) -> Forward {
+        self.word(0xb500_0000 | register);
+        Forward(self.bytes.len() - 4)
+    }
+
+    pub fn land(&mut self, branch: Forward) {
+        let at = branch.0;
+        let words = ((self.bytes.len() - at) / 4) as u32;
+        let old = crate::format::read(&self.bytes, at, 4).unwrap_or(0) as u32;
+        write(&mut self.bytes, at, 4, (old | words << 5) as u64);
+    }
+
+    pub fn ret(&mut self) {
+        self.word(0xd65f_03c0);
+    }
+}

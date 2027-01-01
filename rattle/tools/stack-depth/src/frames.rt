@@ -1,12 +1,13 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 //! An upper bound on the stack that one call takes, in the unoptimized backend's code.
 
 use crate::graph::Error;
 use crate::owned;
 use base::ItemId;
 use layout::{Environment, Types, View};
+use machine_constants::IS_AARCH64;
 use mir::Ty;
 use object::{Contents, Object, Symbol};
 use std::collections::{HashMap, HashSet};
@@ -88,8 +89,65 @@ pub fn open_bytes(ty: Ty, environment: &Environment, types: &mut Types<'_>) -> R
     Ok(bytes)
 }
 
+/// `stp x29, x30, [sp, #-16]!` and `mov x29, sp`, AArch64's opening of a frame. A frame takes 16
+/// bytes and its size there too, a call pushes nothing, and a thunk opens its frame the same way. So
+/// the other sizes here hold on both.
+const PROLOGUE_AARCH64: [u8; 8] = [0xFD, 0x7B, 0xBF, 0xA9, 0xFD, 0x03, 0x00, 0x91];
+
+/// The size in the prologue's `sub x9, x29, size`, before the check of the stack's limit.
+fn opened_by_aarch64(code: &[u8]) -> Option<u64> {
+    if !code.starts_with(&PROLOGUE_AARCH64) {
+        return None;
+    }
+    let first = instruction(code, 8)?;
+
+    // `mov x9, x29`: an empty frame.
+    if first == 0xAA1D_03E9 {
+        return Some(0);
+    }
+    // `sub x9, x29, #low`.
+    if first & 0xFFC0_03FF == 0xD100_03A9 {
+        return Some(u64::from((first >> 10) & 0xFFF));
+    }
+    // `sub x9, x29, #high, lsl #12`, and `sub x9, x9, #low` if the size is no whole page.
+    if first & 0xFFC0_03FF == 0xD140_03A9 {
+        let high = u64::from((first >> 10) & 0xFFF) << 12;
+        let low = match instruction(code, 12) {
+            Some(second) if second & 0xFFC0_03FF == 0xD100_0129 => u64::from((second >> 10) & 0xFFF),
+            _ => 0,
+        };
+        return Some(high + low);
+    }
+    // From 16 MiB, the size is in `x16`: `movz` and `movk`, or one `movz` for a multiple of 64 KiB.
+    // Then `sub x9, x29, x16`.
+    const SUB_X16: u32 = 0xCB10_03A9;
+    let second = instruction(code, 12)?;
+    let part = u64::from((first >> 5) & 0xFFFF);
+
+    if first & 0xFFE0_001F == 0xD2A0_0010 && second == SUB_X16 {
+        return Some(part << 16);
+    }
+    if first & 0xFFE0_001F == 0xD280_0010
+        && second & 0xFFE0_001F == 0xF2A0_0010
+        && instruction(code, 16)? == SUB_X16
+    {
+        return Some(part | (u64::from((second >> 5) & 0xFFFF) << 16));
+    }
+    None
+}
+
+fn instruction(code: &[u8], at: usize) -> Option<u32> {
+    match code.get(at..)? {
+        [a, b, c, d, ..] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => None,
+    }
+}
+
 /// The size in the prologue's `lea rsp, [rbp - size]`.
 fn opened_by(code: &[u8]) -> Option<u64> {
+    if IS_AARCH64 {
+        return opened_by_aarch64(code);
+    }
     if !code.starts_with(&PROLOGUE) {
         return None;
     }

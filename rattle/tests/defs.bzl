@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 """Rules for testing the compiler on whole programs."""
 
 load("//bazel:limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
@@ -109,11 +109,16 @@ def theorem_test(name, tags = [], x86_theory = False, **kwargs):
 
 def _verdict_test_impl(ctx):
     program = ctx.executable.program
+    if ctx.attr.proof_view and UnprovedInfo in ctx.attr.program:
+        fail("%s has no verdict in this configuration, since a crate below it is an AArch64 twin that isn't proved, and it is linked as it is (compiler/backend/aarch64/BAZEL.md)" % ctx.attr.program.label)
     return _script(ctx, "test -s %s\n" % program.short_path, [program])
 
 _verdict_test = rule(
     implementation = _verdict_test_impl,
-    attrs = {"program": attr.label(executable = True, cfg = "target")},
+    attrs = {
+        "program": attr.label(executable = True, cfg = "target"),
+        "proof_view": attr.bool(),
+    },
     test = True,
 )
 
@@ -122,7 +127,8 @@ def verdict_test(name, program, tags = [], **kwargs):
     declared = native.existing_rule(program.removeprefix(":"))
     if declared["kind"] == "_hosted_binary" or not declared.get("proved", True):
         fail("%s isn't proved" % program)
-    _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
+    proof_view = select({"//compiler/backend/aarch64:use_a64_logic": True, "//conditions:default": False})
+    _verdict_test(name = name, program = program, proof_view = proof_view, size = "small", tags = tags, **kwargs)
 
 def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
@@ -137,6 +143,9 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     So do those of a program that names a `processor`, which the machine may lack.
     With a `signal`, they send the program that one once it has printed something.
     """
+    # An `x86-...` processor builds for x86-64 alone. Elsewhere the programs and every test of them are skipped.
+    if kwargs.get("processor"):
+        kwargs["target_compatible_with"] = ["@platforms//cpu:x86_64"]
     rattle_binary(name = name, **({"fallback": False} | kwargs))
     kwargs.pop("fuel", None)
     programs = [name]

@@ -1,0 +1,226 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One concrete execution of the graph's chosen order. A turn answers
+-- an actual outstanding request by the thread named in that event.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, false, true
+from std.Option use none
+from std.Path use ◌≡◌
+from Rattle.a64_linux_chip.specs.Isa use a64Isa
+use Rattle.a64_linux_chip.specs.Base.Lts as Lts
+from Rattle.a64_linux_chip.specs.Base.Address use Loc, Loc-Value, Loc-place
+from Rattle.a64_linux_chip.specs.Base.Bits use Bits, Byte, toNat
+from Rattle.a64_linux_chip.specs.Machine.Memory use Fence, Memory, RmwKind, StoreKind, fenced
+from Rattle.a64_linux_chip.specs.Machine.Prog use Prog
+from Rattle.a64_linux_chip.specs.Machine.Request use Req, Req-Ans
+from Rattle.a64_linux_chip.specs.State.Regs use Regs, UserRegs
+from Rattle.a64_linux_chip.specs.State.Translation use AccessKind
+from Rattle.a64_linux_user.specs.Abi.Elf use File
+from Rattle.a64_linux_user.specs.Linux.Execve.Loaded use Launch
+from Rattle.a64_linux_user.specs.Linux.Host use Host
+from Rattle.a64_linux_user.specs.Linux.Interface use interface
+from Rattle.a64_linux_user.specs.Linux.State use State
+from Rattle.a64_linux_user.specs.Linux.Mm.Allocator use Allocator
+from Rattle.a64_linux_user.specs.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-accessible, Buffer-loc
+use Rattle.a64_linux_user.specs.Machine.Closed as Machine
+from Rattle.a64_linux_user.specs.Machine.Kernel use Kernel
+from Rattle.a64_linux_user.specs.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans
+from Rattle.a64_linux_user.specs.Machine.Pins use KernelReq-pinsAfter
+from Rattle.a64_linux_user.specs.Machine.Properties use Reachable
+use Rattle.a64_linux_user.specs.Machine.Step as User
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig
+from Rattle.a64_linux_user.specs.Machine.UserMachine use
+    Agent-thread, Pins, Thread, Threads-get, UserMachine, reach, seenBy, setThread, space
+from Rattle.linux.specs.Executable use IsHost, IsStart, MayShow, Process, is_open, linux_with, outside, snapshot
+from Rattle.linux.specs.Claim use KeepsClaim, MeetsClaim, source_of
+from Rattle.linux.specs.Rights use HasRights
+from Rattle.linux.specs.Settings use inputs_of, launched
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim
+from RattleLinuxInputs.Inputs use Inputs
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMiniProof.OWHistory use Event, Action, Observes, Sequential, acquire, atomic, fence,
+    memory, missed, receive, release, send, wait_word
+from RattleMiniProof.OWOrder use Complete
+from RattleMiniProof.OWDAG use Graph, Bounded, Unique, Reorder, Sorted
+from RattleMiniProof.OWReplay use Sources
+from RattleMiniProof.OWLinear use LocalOrder, Preserves
+from RattleMiniProof.OWProject use Sample, events
+from RattleMiniProof.OWRegions use Map
+from RattleMiniProof.OWSchedule use Typed, NoConflict
+from RattleMiniProof.OWTyped use run, Cell, steps, Layout, Overlap, Explained
+
+abbrev pub little : List Byte → ℕ
+little [] = 0
+little (b ∷ bs) = toNat b + 256 * little bs
+
+-- CPU requests use physical locations. Check them against the current
+-- address space rather than assuming a virtual address is a physical one.
+abbrev pub Mapped : AddressSpace → AccessKind → ℕ → Loc → Type 0
+Mapped aspace mode cell loc =
+    (part : Buffer) × (part.kind ≡ mode) × (toNat part.start ≡ cell)
+      × (0 < part.size) × (Buffer-accessible part aspace ≡ true)
+      × (Buffer-loc part aspace ≡ loc)
+
+pub data CPU (aspace : AddressSpace) : Action → (q : Req) → Req-Ans q → Type 0 where
+    loaded : (p : ℕ) (loc : Loc) (v : Loc-Value loc)
+        → Mapped aspace AccessKind.read p loc
+        → CPU aspace (acquire p (toNat v)) (Req.load loc) v
+    stored : (p : ℕ) (loc : Loc) (v : Loc-Value loc)
+        → Mapped aspace AccessKind.write p loc
+        → CPU aspace (release p (toNat v)) (Req.store StoreKind.plain (Loc-place loc v)) tt
+    changed : (p : ℕ) (loc : Loc) (f : Loc-Value loc → Loc-Value loc) (v : Loc-Value loc)
+        → Mapped aspace AccessKind.write p loc
+        → CPU aspace (atomic p (toNat v) (toNat (f v))) (Req.rmw RmwKind.lock loc f) v
+    unchanged : (p : ℕ) (loc : Loc) (f : Loc-Value loc → Loc-Value loc) (v : Loc-Value loc)
+        → Mapped aspace AccessKind.write p loc → f v ≡ v
+        → CPU aspace (missed p (toNat v)) (Req.rmw RmwKind.lock loc f) v
+    drained : CPU aspace fence (Req.fence Fence.drain) tt
+
+pub data Service : Action → (q : KernelReq interface State) → KernelReq-Ans q → Type 0 where
+    waiting : (p : Bits 64) (f : Bits 32 → State → State) (v : Bits 32)
+        → Service (wait_word (toNat p) (toNat v)) (KernelReq.load p f) v
+    sent : (b : Buffer) (bs : List Byte)
+        → Service (send (toNat b.start) (little bs)) (KernelReq.pinRead b) bs
+    received : (p : Bits 64) (bs : List Byte)
+        → Service (receive (toNat p) (little bs)) (KernelReq.store p bs) tt
+
+mod _ (config : UserConfig) (allocator : Allocator) (hang : HangingCalls) where
+  abbrev linux : Kernel interface State
+  linux = linux_with allocator
+  abbrev transition : Process → Machine.Label → Process → Type 0
+  transition = Machine.Step a64Isa config linux (outside hang)
+
+  abbrev view : Process → ℕ → UserMachine interface State
+  view s i = seenBy linux s.machine i
+
+  pub record UserTurn (e : Event) (s : Process) : Type 0 where
+    pub saved : Regs
+    pub delayed : Bool
+    pub q : Req
+    pub answer : Req-Ans q
+    pub k : Req-Ans q → Prog Regs
+    pub regs : Regs
+    pub mem : Memory ℕ
+    pub ready : Threads-get s.machine.threads e.tid ≡ Thread.running saved delayed (Prog.ask q k)
+    pub matches : CPU (space linux (view s e.tid)) e.action q answer
+
+  pub record KernelTurn (e : Event) (s : Process) : Type 0 where
+    pub pins : Pins
+    pub q : KernelReq interface State
+    pub answer : KernelReq-Ans q
+    pub k : KernelReq-Ans q → KernelProg interface State UserRegs
+    pub result : UserMachine interface State
+    pub ready : Threads-get s.machine.threads e.tid ≡ Thread.inKernel pins (KernelProg.ask q k)
+    pub matches : Service e.action q answer
+    pub clear : fenced s.machine.mem (Agent-thread e.tid) ≡ false
+
+  pub data Turn (e : Event) (s : Process) : Type 0 where
+    user : UserTurn e s → Turn e s
+    kernel : KernelTurn e s → Turn e s
+
+  abbrev pub after : (e : Event) (s : Process) → Turn e s → Process
+  after e s (user t) = record s {
+      machine = record (setThread s.machine e.tid (Thread.running t.regs t.delayed (t.k t.answer))) {
+          mem = t.mem
+      }
+  }
+  after e s (kernel t) = record s {
+      machine = setThread t.result e.tid
+        (Thread.inKernel (KernelReq-pinsAfter (reach linux (view s e.tid)) t.pins t.q) (t.k t.answer))
+  }
+
+  abbrev pub Answer : (e : Event) (s : Process) → Turn e s → Type 0
+  Answer e s (user t) = User.UserAnswer config linux (view s e.tid) e.tid
+      t.saved t.q t.answer t.regs t.mem
+  Answer e s (kernel t) = User.KernelAnswer config linux (view s e.tid) e.tid
+      t.q t.answer none t.result
+
+  pub step : (e : Event) (s : Process) (t : Turn e s)
+      → Answer e s t → transition s (record { activity = User.Activity.progress e.tid; task = none }) (after e s t)
+  step e s (user t) valid =
+      Machine.ofMachine (User.Step.user t.ready (User.UserStep.answer valid))
+  step e s (kernel t) valid =
+      Machine.ofMachine (User.Step.kernel t.ready (User.KernelStep.answer valid) t.clear)
+
+  mod _ (boot : Process) (initial : ℕ → ℕ) where
+    abbrev reached : Process → Type 0
+    reached = Reachable a64Isa config linux (outside hang) boot
+
+    -- Each entry contains an actual pre-state and pending request.
+    -- There is no supplied endpoint or relation on arbitrary prefixes.
+    abbrev pub Script : List Event → Type 0
+    Script [] = Unit
+    Script (e ∷ past) = Script past × (s : Process) × Turn e s
+
+    abbrev pub endpoint : (xs : List Event) → Script xs → Process
+    endpoint [] _ = boot
+    endpoint (e ∷ _) turn = after e turn.1 turn.2
+
+    -- The gaps can contain instruction fetches, translation, kernel work
+    -- and world events. They must be genuine steps of the same process.
+    -- Only the requested read outcome from this replay is needed.
+    abbrev pub Linked : (xs : List Event) → Script xs → Type 0
+    Linked [] _ = Unit
+    Linked (e ∷ past) turn =
+        Linked past turn.0
+        × (labels : List Machine.Label)
+        × Lts.Steps transition (endpoint past turn.0) labels turn.1
+        × (Observes (λ p v. memory initial past p ≡ v) e.action → Answer e turn.1 turn.2)
+
+    advance : {s t : Process} {ls : List Machine.Label}
+        → reached s → Lts.Steps transition s ls t → reached t
+    advance here Lts.nil = here
+    advance here (Lts.cons first rest) = advance (Lts.step here first) rest
+
+    pub follow : (xs : List Event) (script : Script xs)
+        → Linked xs script → Sequential initial xs → reached (endpoint xs script)
+    follow [] _ _ _ = Lts.start
+    follow (e ∷ past) turn links seen =
+        let before = follow past turn.0 links.0 seen.1 in
+        let now = advance before links.2 in
+        Lts.step now (step e turn.1 turn.2 (links.3 seen.0))
+
+-- Use the very certificate interface returned by Construct.constructed.
+-- Its runs field supplies the ordered theorem for the launch in question.
+mod _ {κ μ} (defaults : RuntimeConfig) (program : Program) (main : ℕ)
+    (claim : Inputs → Claim {κ, μ}) (file : File)
+    (certificate : MeetsClaim defaults program main claim file)
+    (host : Host) (launch : Launch) (hang : HangingCalls) (boot : Process)
+    (allocator : Allocator) where
+  abbrev source : Source
+  source = launched launch certificate.locals_size (source_of defaults program main)
+
+  mod _ (machine : IsHost source host launch) (began : IsStart host hang file launch boot)
+      (owners : Map) (cells : ℕ → Cell) (samples : List Sample)
+      (initial : ℕ → ℕ) (g : Graph) (n : ℕ)
+      (typed : Typed owners (steps samples)) (layout : Layout cells samples)
+      (uniq : Unique (events samples)) (bounded : Bounded g (events samples) n)
+      (reads : Sources initial g (events samples)) (complete : Complete (events samples))
+      (edges : LocalOrder g (events samples)) where
+    abbrev pub replay : List Event
+    replay = (run owners cells samples initial g n typed layout uniq bounded reads complete edges).0
+
+    mod _ (script : Script host.config allocator hang boot initial replay) where
+      abbrev pub now : Process
+      now = endpoint host.config allocator hang boot initial replay script
+
+      pub safe : Linked host.config allocator hang boot initial replay script
+          → Reorder (events samples) replay × Sorted g replay × Preserves (events samples) replay
+            × Sequential initial replay × Explained samples
+            × NoConflict (steps samples) × Overlap (steps samples)
+            × Reachable a64Isa host.config (linux_with allocator) (outside hang) boot now
+            × HasRights (linux_with allocator) now.machine
+            × IsRunFrom (is_open boot.machine.kernel) (snapshot now).trace
+            × KeepsClaim (claim (inputs_of launch)) (snapshot now)
+            × MayShow source (snapshot now)
+      safe linked =
+          let proof = run owners cells samples initial g n typed layout uniq bounded reads complete edges in
+          let current = follow host.config allocator hang boot initial replay script linked proof.3 in
+          let well = certificate.runs host launch hang boot machine began allocator in
+          (proof.1, proof.2, proof.4, proof.3, proof.5, proof.6, proof.7,
+           current, well.has_rights now current, well.follows_table now current,
+           well.keeps now current, well.is_explained now current)

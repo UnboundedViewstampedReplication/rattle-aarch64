@@ -1,0 +1,244 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A finite word trace and a synchronous Linux read or write meet at a
+-- single ordered-memory boundary. Compute it from the graph alone, without
+-- assuming a final memory, a serialization or a caller queue invariant.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all
+from RattleLinux.SystemCalls use linux_calls
+from RattleMemory.Memory use ThreadId
+from RattleMiniProof.ARMSuffices use Config, Execution, Fits, IsAllowed, Op, SameAs, barrier, halt, load, store, swap, written
+use RattleMiniProof.Emitted as Emitted
+from RattleMiniProof.OWRegions use received
+from RattleMiniProof.Service use
+    Handoff, Legal, exchange, path, read, read_buffer, read_call, response, showed, write,
+    write_buffer, write_call
+from RattleMiniProof.WordBridge use Accounts, Issued, Plan, Trace, address, effect, fits, graph, program, replay
+from RattleThreads.Buffers use Buffered, seen_by
+from RattleThreads.Kernel use Transfer, finds_transfer
+from RattleThreads.Machine use Host, Process, advancing, other_step, ready
+from RattleThreads.Runs use ProcessSteps, is_being_filled, is_pinned
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌≡◌, ◌∙◌
+
+mod _ (x : Execution) (p : ℕ) where
+  abbrev pub At : ℕ → ℕ → Type 0
+  At k v = written x k ≡ some (p, v)
+
+  -- The greatest coherence position, which may occur well before the
+  -- end of the given enumeration. Failed compares contribute no store.
+  pub data Top (n : ℕ) : Type 0 where
+    original : ((k v : ℕ) → k < n → ¬ At k v) → Top n
+    latest : (k v : ℕ) → k < n → At k v
+        → ((j w : ℕ) → j < n → At j w → x.place j ≤ x.place k) → Top n
+
+  abbrev Test : ℕ → Type 0
+  Test n = ((v : ℕ) → ¬ At n v) ⊎ ((v : ℕ) × At n v)
+
+  test : (n : ℕ) → Test n
+  test n = inspect (written x n) refl
+    where
+      address : (a v : ℕ) → written x n ≡ some (a, v)
+          → (b : Bool) → eqb a p ≡ b → Test n
+      address a v hit true same = let eq : a ≡ p = grind_qf only same in inr (v, rw eq at hit)
+      address a v hit false diff =
+          inl λ w other. let bad : a ≡ p = cc only (hit, other) in grind_qf only (bad, diff)
+      inspect : (opt : Option (ℕ × ℕ)) → written x n ≡ opt → Test n
+      inspect none miss = inl λ v bad. cc only (miss, bad)
+      inspect (some (a, v)) hit = address a v hit (eqb a p) refl
+
+  split : (k n : ℕ) → k < suc n → (k < n) ⊎ (k ≡ n)
+  split k n inside = compare (ltb k n) refl
+    where
+      compare : (b : Bool) → ltb k n ≡ b → (k < n) ⊎ (k ≡ n)
+      compare true low = inl (grind_qf only low)
+      compare false high = inr (grind_qf only (high, inside))
+
+  extend : (n : ℕ) → Top n → Test n → Top (suc n)
+  extend n (original old) (inl absent) = original λ j v below writes.
+      elim (split j n below) [
+        | inl earlier ↦ old j v earlier writes
+        | inr here ↦ absent v (rw here at writes)
+      ]
+  extend n (original old) (inr (v, hit)) = latest n v omega hit λ j w below writes.
+      elim (split j n below) [
+        | inl earlier ↦ absurd (old j w earlier writes)
+        | inr here ↦ rw here omega
+      ]
+  extend n (latest k v low has max) (inl absent) =
+      latest k v (omega only low) has λ j w below writes.
+        elim (split j n below) [
+          | inl earlier ↦ max j w earlier writes
+          | inr here ↦ absurd (absent w (rw here at writes))
+        ]
+  extend n (latest k v low has max) (inr (u, hit)) = choose (ltb (x.place k) (x.place n)) refl
+    where
+      choose : (b : Bool) → ltb (x.place k) (x.place n) ≡ b → Top (suc n)
+      choose true higher = latest n u omega hit λ j w below writes.
+          elim (split j n below) [
+            | inl earlier ↦ grind_qf only (higher, max j w earlier writes)
+            | inr here ↦ rw here omega
+          ]
+      choose false lower = latest k v (omega only low) has λ j w below writes.
+          elim (split j n below) [
+            | inl earlier ↦ max j w earlier writes
+            | inr here ↦ rw here (grind_qf only lower)
+          ]
+
+  pub scan : (n : ℕ) → Top n
+  scan zero = original λ _ _ bad _. omega only bad
+  scan (suc n) = extend n (scan n) (test n)
+
+  abbrev pub value : ℕ → Top x.count → ℕ
+  value first (original _) = first
+  value _ (latest _ v _ _ _) = v
+
+abbrev pub final_bytes : (ℕ → ℕ) → Execution → ℕ → ℕ
+final_bytes start x p = value x p (start p) (scan x p x.count)
+
+effect_byte : (op : Op) (old p v : ℕ) → Fits op → effect op old ≡ some (p, v) → v < 256
+effect_byte (load _ _) _ _ _ _ bad = cc only bad
+effect_byte barrier _ _ _ _ bad = cc only bad
+effect_byte halt _ _ _ _ bad = cc only bad
+effect_byte (store _ w _ _) _ _ v small hit =
+    let same : v ≡ w = cc only hit in rw same small
+effect_byte (swap a f _) old p v fit hit = choose (f old) refl hit
+  where
+    choose : (val : Option ℕ) → f old ≡ val
+        → elim val as (λ _. Option (ℕ × ℕ)) [ none ↦ none | some w ↦ some (a, w) ] ≡ some (p, v) → v < 256
+    choose none _ bad = cc only bad
+    choose (some w) wrote found = fit old v (cc only (wrote, found))
+
+mod _ (tr : Trace) (start : ℕ → ℕ) where
+  abbrev pub ram : ℕ → ℕ
+  ram = final_bytes start (graph tr)
+
+  abbrev pub boundary : Buffered
+  boundary = record { ram = ram; buffers = λ _. [] }
+
+  pub bounded : ((p : ℕ) → start p < 256) → (p : ℕ) → ram p < 256
+  bounded small p = bound (scan (graph tr) p tr.count)
+    where
+      bound : (top : Top (graph tr) p tr.count) → value (graph tr) p (start p) top < 256
+      bound (original _) = small p
+      bound (latest k v _ wrote _) =
+          let f = tr.frame k in
+          effect_byte ((graph tr).does k) ((graph tr).got k) p v
+            (fits f.kind (address f) f.registers) wrote
+
+  mod _ (code : Plan) where
+    pub record Prefix : Type 0 where
+      pub config : Config
+      pub ordered : SameAs (program code) start (graph tr) config
+      pub decoded : (n : ℕ) → n < tr.count → Accounts tr n
+      pub memory : config.memory ≡ boundary
+      pub views : (t : ThreadId) → seen_by config.memory t ≡ ram
+      pub bytes : (p : ℕ) → ram p < 256
+
+    pub prefix : ((p : ℕ) → start p < 256)
+        → ((n : ℕ) → n < tr.count → Issued tr code n) → IsAllowed start (graph tr)
+        → Prefix
+    prefix small issued allowed =
+        let run = replay tr code start small issued allowed in
+        let c = run.0 in
+        let same = run.1 in
+        let combine : (ℕ → ℕ) → (ThreadId → List RattleThreads.Buffers.Store) → Buffered =
+              λ mem queues. record { ram = mem; buffers = queues } in
+        let equal : c.memory ≡ boundary =
+              ap₂ combine
+                (fun_ext λ p. matches c same p (scan (graph tr) p tr.count))
+                (fun_ext same.landed) in
+        record {
+          config = c; ordered = same; decoded = run.2; memory = equal;
+          views = λ t. ap (λ m. seen_by m t) equal;
+          bytes = bounded small;
+        }
+      where
+        matches : (c : Config) → SameAs (program code) start (graph tr) c
+            → (p : ℕ) (top : Top (graph tr) p tr.count)
+            → c.memory.ram p ≡ value (graph tr) p (start p) top
+        matches _ same p (original clear) = same.untouched p clear
+        matches _ same p (latest k v low has max) = same.last_store k p v low has
+            (λ j w below hit later. omega only (max j w below hit, later))
+
+    -- The probe forms need neither a decode nor a readiness assumption.
+    pub emitted : ((p : ℕ) → start p < 256)
+        → ((n : ℕ) → n < tr.count → Emitted.Selected tr code n)
+        → IsAllowed start (graph tr) → Prefix
+    emitted small selected allowed =
+        prefix small (λ n live. Emitted.issued tr code n (selected n live)) allowed
+
+    -- The graph supplies all memory, not the remaining process fields.
+    -- No link is assumed between the service registers and the word frames.
+    mod _ {processor : Processor} (host : Host processor) (shell : Process processor)
+        (id : ThreadId) (r : processor.Registers) where
+      abbrev entry : Process processor
+      entry = record shell { memory = boundary }
+
+      pub record Joined (it : Transfer) (chunks : List (List ℕ)) (used : ℕ) : Type 0 where
+        pub words : Prefix
+        pub service : Handoff host entry id r it chunks used
+        pub steps : ProcessSteps host (record shell { memory = words.config.memory })
+            ((advancing id ∷ service.labels) ++ [ other_step ]) service.last
+        pub trace : service.last.trace ≡ showed shell.trace id (exchange it ram chunks used)
+        pub empty : service.before.memory.buffers id ≡ []
+        pub copied : (p : ℕ) → service.before.memory.ram p
+            ≡ RattleThreads.Kernel.filled_with it.filled chunks ram p
+
+      abbrev couple : (words : Prefix) (it : Transfer) (chunks : List (List ℕ)) (used : ℕ)
+          → Handoff host entry id r it chunks used → Joined it chunks used
+      couple words it chunks used done = record {
+        words = words;
+        service = done;
+        steps = subst (λ m. ProcessSteps host (record shell { memory = m })
+            ((advancing id ∷ done.labels) ++ [ other_step ]) done.last)
+            (sym words.memory) (path host entry id r it chunks used done);
+        trace = done.trace;
+        empty = ap (λ m. m.buffers id) done.unchanged ∙ done.empty;
+        copied = λ p. ap (λ m. m.ram p) done.unchanged ∙ done.delivered p;
+      }
+
+      mod _ (fd x n used : ℕ) (find : (ℕ → ℕ) → Option Transfer)
+          (live : shell.ended ≡ none) (own : shell.tasks id ≡ ready r)
+          (enter : host.kernel.service_at r ≡ some (finds_transfer find))
+          (short : n < 2 ^ 63) where
+        -- Any Prefix, in particular either prefix or emitted above, works.
+        -- The transfer resolver and Linux row only see graph-derived bytes.
+        pub then_read : (words : Prefix) (chunk : List ℕ)
+            → find ram ≡ some (read_call fd x n)
+            → host.system_calls "read" ≡ linux_calls "read"
+            → Legal (read_call fd x n) shell.trace id (exchange (read_call fd x n) ram [ chunk ] used)
+            → length chunk ≤ n → all (λ b. ltb b 256) chunk ≡ true
+            → (joined : Joined (read_call fd x n) [ chunk ] used)
+              × (used ≤ length chunk) × (used ≤ n)
+              × ((p : ℕ) → (is_pinned (joined.service.before.tasks id) p ≡ in_range (range x n) p)
+                × (is_being_filled (joined.service.before.tasks id) p ≡ in_range (range x n) p)
+                × (is_pinned (joined.service.last.tasks id) p ≡ false)
+                × (joined.service.last.memory.ram p ≡ received ram (response x chunk) x (length chunk) p))
+        then_read words chunk resolve table legal fits_chunk octets =
+            let result = read host entry id r fd x n used find chunk live own enter
+                  resolve table legal short fits_chunk octets in
+            (couple words (read_call fd x n) [ chunk ] used result.2,
+             result.0, result.1, read_buffer host entry id r fd x n used chunk result.2)
+
+        pub then_write : (words : Prefix)
+            → find ram ≡ some (write_call fd x n)
+            → host.system_calls "write" ≡ linux_calls "write"
+            → Legal (write_call fd x n) shell.trace id (exchange (write_call fd x n) ram [] used)
+            → (joined : Joined (write_call fd x n) [] used)
+              × (used ≤ n)
+              × ((p : ℕ) → (is_pinned (joined.service.before.tasks id) p ≡ in_range (range x n) p)
+                × (is_being_filled (joined.service.before.tasks id) p ≡ false)
+                × (is_pinned (joined.service.last.tasks id) p ≡ false)
+                × (joined.service.last.memory.ram p ≡ ram p))
+        then_write words resolve table legal =
+            let result = write host entry id r fd x n used find live own enter
+                  resolve table legal short in
+            (couple words (write_call fd x n) [] used result.1, result.0,
+             write_buffer host entry id r fd x n used result.1)

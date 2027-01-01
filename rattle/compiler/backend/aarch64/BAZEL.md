@@ -18,7 +18,7 @@ Nothing is needed. `bazel build //compiler/backend/link` on AArch64 compiles `li
 | not use the twin `NAME` | `--define=a64_NAME=off` |
 | use a twin that is off by default | `--define=a64_NAME=on` |
 
-`NAME` is a key of `TWINS` in `twins.bzl`: `baseline`, `quick`, `runtime`, `tables`, `adapters`, `hosted`, `machine`, `listings`, and the four `o3_` crates. The `o3_` ones are off by default, as their lines in `overlay` are commented. A flag is part of the build's configuration, so a build with another set of twins builds its own copy of every crate above them.
+`NAME` is a key of `TWINS` in `twins.bzl`: `baseline`, `quick`, `runtime`, `tables`, `adapters`, `hosted`, `machine`, `listings`, and the `o3_` crates. A flag is part of the build's configuration, so a build with another set of twins builds its own copy of every crate above them.
 
 `--define=a64_logic=on` and the default build write the same `bazel-out`: a run that is to stand as evidence, with a
 shared `--disk_cache` set, passes `--disk_cache=` to ignore it.
@@ -51,27 +51,13 @@ So the x86-64 label keeps its name, its package and its crate name, which Bazel 
 | `alias(actual = select(...))` or `label_flag` | The x86-64 target would have to move to another name, since the alias takes its label. A rule names its outputs and its crate after its label, so that changes the crate name, every output path and every action. |
 | One attribute `twin` that forwards providers | Chosen. One definition of a twin, in its own package. The attribute is empty on x86-64, so no action changes. |
 
-## What was checked
+## Checking the swap
 
-On the tree as it was before this change, with this change added (a separate Bazel workspace):
-
-- **x86-64 is the same.** `bazel aquery` of the Rattle steps of the closures of `runtime`, `tables`, `table_listings`, `adapters`, `hosted`, `link` and `x64_backend` has 745 actions. With `--define=a64_twins=none` it has the same 745, equal in every field (command line, inputs, outputs, environment, action key), but for the hash of the configuration, which any `--define` changes. The order of the actions differs from one query to the next. (The check ran on AArch64, which had no x86-64 target platform with a C toolchain. `--define=a64_twins=none` selects the branch that an x86-64 platform selects, which is the default of each `select`.)
-- **The twins are used.** By default `link`'s Object steps read `aarch64/machine/machine_constants.rti`, and `--define=a64_machine=off` and `--define=a64_twins=none` give the x86-64 one. `link` has no Contracts, Theorem or Typing step with the twins, and has them without.
-- **A twin builds through its x86-64 label.** `bazel build //compiler/backend/machine:machine_constants` makes `bazel-bin/compiler/backend/aarch64/machine/machine_constants.rti` and `.rtc`: 34 actions, ok.
-- **The whole compiler analyses.** `bazel aquery` of the Object steps of the closure of `//compiler/cli/rattle` (1,681 of them) succeeds with the twins on.
-- **The list test fails when it should.** `twins_test` passes, and fails when `overlay` has a line that `twins.bzl` lacks.
+`bazel test //compiler/backend/aarch64:twins_test` fails if `overlay` and `twins.bzl` differ.
 
 ## Variant packages
 
 A twin that is mostly its x86-64 crate's files (the proof crates, `link` and `object`, when only their A64 values differ) can be a package of links: `src`, `specs` and `proofs` are relative links to the x86-64 folders, or to their files, with real files where the text differs. It is a twin like any other. The swap needs no other mechanism, and a package of links needs no other swap, since a consumer reaches a twin only through the x86-64 label's `twin` attribute.
-
-What works (a scratch package in the workspace; nothing in the repository):
-
-- `glob(["src/**"])` finds a link to a file, and a link to a folder with the files below it.
-- A twin of `machine_constants` whose `src` is a link to a folder, and one whose `src/lib.rt` is a link to a file, both build: 9 actions, ok, in the sandbox.
-- A link to `compiler/limits/{src,specs,proofs}` gives the Contracts step the same module names as `//compiler/limits:limits`: `Agrees.antt=...`, since a name is the file's path in its package, and the package's is the same.
-
-Not tested: a proof that runs through links, and a twin of proved crates that all have links.
 
 What a package of links needs:
 
@@ -82,7 +68,17 @@ What a package of links needs:
 
 ## A twin that changes what a shared crate means
 
-The virtual `assembler` crate that stands for `x86/assembler` in a proof build is one. Every crate that names `x86/assembler` would get it if the twin were on, and the quick and optimizing generators import the whole x86-64 `Instruction` set. So it is off in a default build (`default = False`, `overlay = False`), and it has no switch of its own (`setting = "a64_logic"`): the AArch64 proof view uses it. Crates that need the x86-64 one are not in that view.
+The virtual `assembler` crate that stands for `x86/assembler` is one: x86-64's `Instruction` set, each lowered to AArch64's. The baseline is built on it, so it is on in every AArch64 build, in `overlay` as here, and every crate that names `x86/assembler` gets it. `--define=a64_twins=none` gives x86-64's.
+
+## The proof view's labels
+
+**Theorem suites on arm64 run with the proof view only.** For example:
+
+    bazel test --define=a64_logic=on //compiler/backend/link/tests:link_tests_test
+
+Without the define, a `theorem_test` above an unproved twin fails and says so.
+
+In the proof view x86-64's labels of the generator, the linker and the crates whose proofs rest on them stand for their proved AArch64 crates. In `twins.bzl` that is a `proof =` field (`baseline`, `link`: the plain build keeps `label`) or a row with `setting = "a64_logic"` and `overlay = False` for a crate that only the proofs replace. `twins_test` fails on a proof label with no theorem_test of its own, and on a crate under `aarch64/proofs` that no row names.
 
 ## Adding a twin
 
@@ -99,6 +95,10 @@ with it, as `bazel test --define=a64_logic=on //compiler/backend/abi/tables:tabl
 - puts the logic's 48-bit libraries in (`logic.bzl`);
 - makes `x86/assembler` stand for the virtual crate (`twins.bzl`);
 - gives `object`, `abi/tables/linking` and `abi/tables/recipes` their AArch64 specs and proofs (`proofs_for_machine`).
+
+A passing `verdict_test` or proved binary on AArch64 is a verdict on the program's MIR. What the backend's own
+proofs say of the executable, with their limits, is in [PORT.md](PORT.md#what-is-proved). The compiler's note that no theorem
+covers an executable, for a system call that is left out or for foreign code, is hidden by Bazel.
 
 An x86-64 crate whose proofs rest on 47 bits and that has its own AArch64 target is not part of the view:
 `codegen/baseline/refinement:x64_refinement` is `proofs/x64_refinement` there.
@@ -117,8 +117,8 @@ target has no .antt file of its own at those paths.
 The crates depend on `assembler:a64_assembler`, which is the assembler crate, under the name that the specs use.
 `a64_model`, `a64_small` and `a64_native` have a `_test` that checks them. `virtual:assembler` is a proved crate
 that reads its specs from `proofs/virtual_specs`; `proofs/virtual_theory` and `proofs/x64_refinement` are the crates
-above it, checked once it passes. `proofs/tables_specs` has the tables twin's specs and proofs; the twin is not proved
-yet. Not there yet: the generator.
+above it, checked once it passes. `proofs/tables_specs` has the tables twin's specs and proofs, and `proofs/x64_backend` compiles the
+generator's twin again as a proved crate.
 
 ## What it doesn't do
 
@@ -126,6 +126,7 @@ yet. Not there yet: the generator.
 - It is not a `--target` choice. The build follows the machine that runs it, as `bootstrap.sh` does.
 - `NAME.dev` and `NAME_files` of an x86-64 crate stay the x86-64 crate's, since they are for editing and packaging it.
 - `theorem_test` on a crate that stands for an unproved twin fails its analysis, since it needs `ProofInfo`. All of them are `manual`.
+- `verdict_test` in the proof view fails its analysis for a program with an unproved twin below it, which is linked as it is and has no verdict. In the default view it passes on the linked program.
 
 ## The top statements (`refinement/x86`, `refinement/linux`)
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified for the independent Linux AArch64 port by parasxos, 2026-12-22.
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 # Builds the compiler, as build/rattle.
 #
 #   Stage 0 is antt, which Cargo builds.
@@ -16,14 +16,16 @@
 #
 # On an AArch64 host everything is for AArch64: steps.sh picks the backend of compiler/backend/aarch64 and the
 # musl of that machine, and stage 1 uses the AArch64 stage-0 backend. That backend has only the baseline
-# generator, so stages 3 to 5 are baseline builds too. `-O3` and the profile are accepted and unused, so
-# no stage is faster than the one before.
+# generator, so stage 1 is a baseline build. From stage 3 the levels are as on x86-64.
 
 set -euo pipefail
 
 given=${1:+$(realpath "$1")}
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
+
+# The AArch64 compiler would end with SIGILL, after a long build, on a processor without these atomics.
+[ "$RATTLE_BACKEND" != aarch64 ] || bootstrap/check-lse.sh
 
 rm -rf build/stage{1..5}
 [ "$given" ] || rm -f build/rattle

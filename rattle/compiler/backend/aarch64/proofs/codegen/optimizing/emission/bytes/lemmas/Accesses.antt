@@ -1,0 +1,357 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A 64-bit load, a store and an atomic load: the virtual instructions that stand for them.
+-- The rows are in `Rows/`.
+pub from Rattle.o3_bytes.specs.Rows.Accesses use StandsFor
+
+from A64Native.Chip64 use Shows64
+from A64Small.Core64 use Core64
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use
+    AllPass, AtAccess, Chip, Follows, HasCode, Runs, Shows, Starts, no_rights,
+    range_of
+from Rattle.assembler.specs.Instructions use
+    Address, Bits64, LoadAcquire, Mem, Mov, Register, Store
+from Rattle.assembler.specs.Lemmas.Running use keeps_stack, placed, words_at
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Lowering use is_rsp
+from Rattle.assembler.specs.Machine use
+    Core, access_of, effective, execute, load, register_number, stored
+from Rattle.o3_bytes.specs.Lemmas.Single use more_rights
+from Rattle.o3_bytes.specs.Behaves use kept
+from Rattle.o3_bytes.specs.Behaves use Waits
+from Rattle.o3_bytes.specs.Behaves use
+    Agrees, Comes, From, IsBytes, IsShown, Makes, Matches, Permits, Setter, Standing, Syncs
+from Rattle.o3_bytes.specs.Lemmas.Single use comes, virtual_runs
+from Rattle.machine.types use Reg as Gpr, Size, Width
+from Rattle.x64.specs.Exec use exec, meaning
+use Rattle.x64.specs.State as S
+use Rattle.x64.types as X
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads
+from RattleLanguage.Bytes use end_of, range
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use low_part
+from native.Nat use div-div-eq-div-mul
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Words in memory
+
+pub loads_below : (count start : ℕ) (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256)
+    → load_bytes memory count start < 256 ^ count
+unfolding load_bytes
+loads_below zero _ _ _ = omega
+loads_below (suc count) start memory small =
+    omega only (small start, loads_below count (suc start) memory small)
+
+pub load_same : (count start : ℕ) (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256)
+    → load count start memory ≡ load_bytes memory count start
+unfolding load load_bytes
+load_same zero _ _ _ = refl
+load_same (suc count) start memory small =
+    grind (load_same count (start + 1) memory small, small start)
+
+pub stored_same : (count start value : ℕ) (memory : ℕ → ℕ) (a : ℕ)
+    → stored count start value memory a ≡ store_bytes memory count start value a
+unfolding stored store_bytes
+stored_same zero _ _ _ _ = grind
+stored_same (suc count) start value memory a =
+    grind (stored_same count (start + 1) (value / 256) memory a,
+      div-div-eq-div-mul value 256 (256 ^ (a - (start + 1))))
+
+pub each_allowed : (test : _) (permissions : _) (count start : ℕ)
+    → allowed test permissions count start ≡ true
+    → (a : ℕ) → start ≤ a → a < start + count → test (permissions a) ≡ true
+unfolding allowed
+each_allowed _ _ zero _ _ a above below = absurd (omega only (above, below))
+each_allowed test permissions (suc count) start all a above below =
+    (elim (eqb a start) as (λ b. eqb a start ≡ b → test (permissions a) ≡ true) [
+      | true ↦ λ same. grind
+      | false ↦ λ other.
+          each_allowed test permissions count (suc start) (grind) a (grind) (grind)
+    ])
+      refl
+
+pub covered8 : (readable : ℕ → Bool) (start : ℕ) (core : S.Core)
+    → ((a : ℕ) → can_read (core.perm a) ≡ true → (readable a ≡ true) × (a < 2 ^ 48))
+    → allowed can_read core.perm 8 start ≡ true
+    → AllPass readable (range start 8)
+covered8 readable start core permits all = record {
+  each = λ a above below. (permits a (each_allowed _ _ 8 start all a above below)).0;
+  is_low = omega only ((permits (start + 7) (each_allowed _ _ 8 start all (start + 7) omega omega)).1);
+}
+
+pub covered4 : (readable : ℕ → Bool) (start : ℕ) (core : S.Core)
+    → ((a : ℕ) → can_read (core.perm a) ≡ true → (readable a ≡ true) × (a < 2 ^ 48))
+    → allowed can_read core.perm 4 start ≡ true
+    → AllPass readable (range start 4)
+covered4 readable start core permits all = record {
+  each = λ a above below. (permits a (each_allowed _ _ 4 start all a above below)).0;
+  is_low = omega only ((permits (start + 3) (each_allowed _ _ 4 start all (start + 3) omega omega)).1);
+}
+
+-- ## x86-64's side
+
+abbrev load_into : Gpr → X.Mem-Type → X.Inst
+load_into to place =
+    X.Inst.Op X.Coding.Plain (X.Op-Type.Mov Size.S64 to (X.Rm.Mem place))
+
+abbrev store_from : X.Mem-Type → Gpr → X.Inst
+store_from place from =
+    X.Inst.Op X.Coding.Plain (X.Op-Type.Store Width.W64 place from)
+
+abbrev acquire_into : Gpr → X.Mem-Type → X.Inst
+acquire_into to place = X.Inst.Sync X.SyncOp.Load Width.W64 place to
+
+loaded : (to : Gpr) (place : X.Mem-Type) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (load_into to place) next core ≡ some after
+    → let start = S.address core.gpr place in
+      (allowed can_read core.perm 8 start ≡ true)
+      × (at next (record core {
+           gpr = update core.gpr to.n (low_part w64 (load_bytes core.mem 8 start));
+         }) ≡ after)
+unfolding exec meaning perform
+loaded _ _ _ _ _ ran = grind_qf
+
+stored_at : (place : X.Mem-Type) (from : Gpr) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (store_from place from) next core ≡ some after
+    → let start = S.address core.gpr place in
+      (allowed can_write core.perm 8 start ≡ true)
+      × (at next (record core {
+           mem = store_bytes core.mem 8 start (low_part w64 (core.gpr from.n));
+         }) ≡ after)
+unfolding exec meaning perform
+stored_at _ _ _ _ _ ran = grind_qf
+
+acquired : (to : Gpr) (place : X.Mem-Type) (core : S.Core) (next : ℕ) (after : S.State)
+    → exec (acquire_into to place) next core ≡ some after
+    → let start = S.address core.gpr place in
+      (start % 8 ≡ 0)
+      × (at next (record core {
+           gpr = update core.gpr to.n (load_bytes core.mem 8 start);
+         }) ≡ after)
+unfolding exec perform
+acquired _ _ _ _ _ ran = grind_qf
+
+-- What the x86-64 core may access, the rights cover.
+permits_range : {rights : (address : ℕ) → Bool} {test : _} {permissions : _}
+    → ((address : ℕ) → test (permissions address) ≡ true
+        → (rights address ≡ true) × (address < 2 ^ 48))
+    → (start : ℕ)
+    → allowed test permissions 8 start ≡ true
+    → AllPass rights (range start 8)
+permits_range permits start all = record {
+  each = λ a above below. (permits a (each_allowed _ _ 8 start all a above below)).0;
+  is_low = omega only ((permits (start + 7)
+      (each_allowed _ _ 8 start all (start + 7) omega omega)).1);
+}
+
+-- ## The lines
+
+mod _ {chip : Chip} (follows : Follows chip) {image : Image} {text : Placement}
+    (has_code : HasCode image text.image)
+    (image_bytes : (address n : ℕ) → image.bytes address ≡ some n → n < 256) where
+  pub loads_behaves : {from to : ℕ} {before : Setter} (into : Register) (d : Gpr) (a : Address)
+      (place : X.Mem-Type)
+      → d.n ≡ register_number into
+      → is_rsp into ≡ false
+      → StandsFor a place
+      → Standing (Mov into (Mem a)) text from to
+      → From chip image before from (exec (load_into d place) to) before
+  unfolding update
+  loads_behaves {from} {to} {before} into d a place is_into not_stack stands code readable writable core cpu
+      next permits formed small shown ran =
+      let v = shown.virtual in
+      let start = S.address core.gpr place in
+      let same : start ≡ effective a v = stands before core v shown.matches in
+      let did = loaded d place core to next ran in
+      let may = permits_range permits.reads start did.0 in
+      let value = load_bytes core.mem 8 start in
+      let value_is : low_part w64 value ≡ load 8 (effective a v) v.bytes =
+        grind_qf only (loads_below 8 start core.mem formed.2,
+          load_same 8 start core.mem formed.2, same, shown.matches.bytes) in
+      virtual_runs follows has_code image_bytes code readable writable cpu shown.shows
+        shown.same_bytes small (rw not_stack tt)
+        (subst (λ x. AllPass readable (range x 8)) same may)
+        λ result may_give later shows bytes.
+          kept chip did.1
+            (record {
+              virtual = execute (Mov into (Mem a)) to result v;
+              shows = shows;
+              same_bytes = bytes;
+              matches = record {
+                registers = λ r. grind_qf only (shown.matches.registers r, value_is, is_into);
+                flags = shown.matches.flags;
+                vectors = shown.matches.vectors;
+                bytes = shown.matches.bytes;
+              };
+              fits = shown.fits;
+            }) refl
+
+  pub stores_behaves : {from to : ℕ} {before : Setter} (value : Register) (s : Gpr) (a : Address)
+      (place : X.Mem-Type)
+      → s.n ≡ register_number value
+      → StandsFor a place
+      → Standing (Store Bits64 a value) text from to
+      → From chip image before from (exec (store_from place s) to) before
+  stores_behaves {from} {to} {before} value s a place is_value stands code readable writable core cpu next
+      permits formed small shown ran =
+      let v = shown.virtual in
+      let start = S.address core.gpr place in
+      let same : start ≡ effective a v = stands before core v shown.matches in
+      let did = stored_at place s core to next ran in
+      let may = permits_range permits.writes start did.0 in
+      let word_is : low_part w64 (core.gpr s.n) ≡ v.register value =
+        grind_qf only (formed.0 s.n, is_value, shown.matches.registers value) in
+      virtual_runs follows has_code image_bytes code readable writable cpu shown.shows
+        shown.same_bytes small tt (subst (λ x. AllPass writable (range x 8)) same may)
+        λ result may_give later shows bytes.
+          kept chip did.1
+            (record {
+              virtual = execute (Store Bits64 a value) to result v;
+              shows = shows;
+              same_bytes = bytes;
+              matches = record {
+                registers = shown.matches.registers;
+                flags = shown.matches.flags;
+                vectors = shown.matches.vectors;
+                bytes = fun_ext λ x.
+                    sym (grind_qf only (stored_same 8 (effective a v) (v.register value) v.bytes x,
+                      same, word_is, shown.matches.bytes));
+              };
+              fits = shown.fits;
+            }) refl
+
+  pub acquires_syncs : {from to : ℕ} {before : Setter} (into : Register) (d : Gpr) (a : Address)
+      (place : X.Mem-Type)
+      → d.n ≡ register_number into
+      → is_rsp into ≡ false
+      → StandsFor a place
+      → Is (LoadAcquire Bits64 into a) text from to
+      → Syncs chip image before from (acquire_into d place) to before
+  unfolding update
+  acquires_syncs {from} {to} {before} into d a place is_into not_stack stands code core cpu formed
+      small shown =
+      let v = shown.virtual in
+      let shows = shown.shows in
+      let n = shows.native in
+      let bytes_shown : cpu.bytes ≡ n.bytes = shown.same_bytes ∙ sym shows.represents.bytes in
+      let starts : Starts v n = record {
+        represents = shows.represents;
+        stack = shows.stack;
+        registers = λ r.
+            subst (λ (all : A.Register → ℕ). all r < 2 ^ 64) shows.is_shown.register
+              (follows.native.are_words cpu.registers r);
+        vector = λ x.
+            subst (λ (all : A.Fp → ℕ). all x < 2 ^ 64) shows.is_shown.vector
+              (follows.native.are_halves cpu.registers x);
+        upper = λ x.
+            subst (λ (all : A.Fp → ℕ). all x < 2 ^ 64) shows.is_shown.upper
+              (follows.native.are_upper_halves cpu.registers x);
+        bytes = subst (λ (bytes : ℕ → ℕ). (b : ℕ) → bytes b < 256) bytes_shown small;
+      } in
+      let runs =
+        (follows.lowers_once (LoadAcquire Bits64 into a) (reads (range (effective a v) 8)) tt).runs
+          (words_at text.image) from to v n code.in_range
+          (placed (LoadAcquire Bits64 into a) text from to code) starts in
+      λ readable writable.
+      subst⁻¹
+        (λ (bytes : ℕ → ℕ). Comes chip image (plain readable writable) (Waits chip image (acquire_into d place) to before core v.link cpu.bytes)
+          (record { registers = cpu.registers; bytes = bytes }))
+        bytes_shown
+        (comes follows {image = image} {text = text} has_code image_bytes (more_rights runs) cpu.registers shows.is_shown starts.bytes
+          λ registers pc waiting holds at_access.
+            (holds.0 ∙ sym shown.same_bytes, λ bytes bytes_small access state makes _ bound ran.
+              let now = record core { mem = bytes } in
+              let v_now = record v { bytes = bytes } in
+              let same : S.address core.gpr place ≡ effective a v =
+                stands before now v_now (record {
+                  registers = shown.matches.registers;
+                  flags = shown.matches.flags;
+                  vectors = shown.matches.vectors;
+                  bytes = refl;
+                }) in
+              let did = acquired d place now to state ran in
+              let aligned : effective a v % 8 ≡ 0 = subst (λ x. x % 8 ≡ 0) same did.0 in
+              let made : reads (range (effective a v) 8) ≡ access =
+                sym (makes ∙ ap (λ x. reads (range x 8)) same) in
+              let ends : effective a v + 8 ≤ 2 ^ 48 =
+                grind_qf only (bound, ap (λ (it : Access). end_of (range_of it)) made) in
+              let once =
+                holds.1 bytes access bytes_small aligned (made, aligned, ends) in
+              let shown_now : Shows64 chip registers pc (record waiting { bytes = bytes }) =
+                record {
+                  is_at = at_access.is_at;
+                  register = at_access.register;
+                  vector = at_access.vector;
+                  upper = at_access.upper;
+                  tpidr = at_access.tpidr;
+                  flags = at_access.flags;
+                } in
+              let (may_run, goes) =
+                follows.native.executes image (words_at text.image) (atomic access)
+                  once.instruction pc once.end registers (record waiting { bytes = bytes }) has_code
+                  once.code shown_now bytes_small image_bytes once.can_execute once.is_allowed
+                  once.suits in
+              (may_run,
+                λ later went.
+                  let (result, may_native, after_native, wrote) = goes later went in
+                  let (given, may_give, unchanged, rest) = once.after result may_native in
+                  let mem_is : bytes ≡ state.core.mem =
+                    ap (λ (s : S.State). s.core.mem) did.1 in
+                  (wrote ∙ unchanged ∙ mem_is,
+                    λ meanwhile mean_small.
+                      λ readable writable. comes follows {image = image} {text = text} has_code image_bytes (more_rights (rest meanwhile mean_small)) later.registers
+                        (record {
+                          is_at = after_native.is_at;
+                          register = after_native.register;
+                          vector = after_native.vector;
+                          upper = after_native.upper;
+                          tpidr = after_native.tpidr;
+                          flags = after_native.flags;
+                        })
+                        mean_small
+                        λ registers' pc' ending ended shown'.
+                          let (is_at, represents) = ended in
+                          let value_is :
+                              load_bytes bytes 8 (S.address core.gpr place)
+                                ≡ load 8 (effective a v) bytes =
+                            grind_qf only (load_same 8 (S.address core.gpr place) bytes bytes_small,
+                              same) in
+                          subst
+                            (λ (s : S.State). (held_now : IsShown chip before
+                              (record s { core = record s.core { mem = meanwhile } })
+                              (record { registers = registers'; bytes = ending.bytes }))
+                              × (held_now.virtual.link ≡ v.link))
+                            did.1
+                            (record {
+                              virtual =
+                                  record (execute (LoadAcquire Bits64 into a) to given v_now) {
+                                    bytes = meanwhile;
+                                  };
+                              shows = record {
+                                native = ending;
+                                is_shown =
+                                    subst (λ pc. Shows64 chip registers' pc ending) is_at shown';
+                                represents = represents;
+                                stack = keeps_stack (LoadAcquire Bits64 into a) to given v_now
+                                    code.in_range.0 aligned shows.stack;
+                              };
+                              same_bytes = represents.bytes;
+                              matches = record {
+                                registers = λ r.
+                                    grind_qf only (shown.matches.registers r, value_is, is_into);
+                                flags = shown.matches.flags;
+                                vectors = shown.matches.vectors;
+                                bytes = refl;
+                              };
+                              fits = shown.fits;
+                            }, refl)))))

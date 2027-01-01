@@ -28,8 +28,8 @@ lower.set_state(joined); lower.forget();            // at a label; after a call
 ## What differs from x86-64
 
 - A division by 0, and of the most negative number by -1, stop with `brk` (`SIGTRAP`), where x86-64 faults with `SIGFPE`.
-- `rdx:rax` divided is refused unless `rdx` is known to be 0 (`mov` or `xor` of it, right before) or the sign of `rax` (`cdq` of the same size). A divide of 128 bits by 64 has no AArch64 form.
-- `pdep` and `pext` have no form and are refused. `prefetch` writes nothing.
+- `rdx:rax` divided takes one `udiv` or `sdiv` where `rdx` is known to be 0 or the sign of `rax`. Elsewhere an unsigned one is a long division in a loop, as AArch64 has no instruction for 128 bits by 64, and a signed one is refused.
+- `pdep` and `pext` have no instruction: each is a loop that takes a turn for each one of the mask.
 - Memory order is AArch64's. A plain load or store is plain.
 
 ## What is in which file
@@ -44,8 +44,17 @@ lower.set_state(joined); lower.forget();            // at a label; after a call
 
 ## Tests
 
-`tests/run.sh [SECTION...]` runs them on AArch64 Linux (the `rattle` container, if this isn't it). `lowering_words` is a Rust program that reads a case per line (x86-64 instructions as tokens) and prints the words that `Lower` writes, or the cause that it refuses. `cases.py` makes about 6,900 cases, puts the words in a C program that sets the registers and memory, runs each on 1 to 100 sets of values (85,000 runs), and compares every register and each byte that `reference.py` (an x86-64 model with the manual's widths and flags) wrote, or might have. Where the Rust has to accept or refuse, the case says so, and a refusal is counted by its cause.
+`tests/run.sh [SECTION...]` runs them on AArch64 Linux. `lowering_words` is a Rust program that reads a case per line (x86-64 instructions as tokens) and prints the words that `Lower` writes, or the cause that it refuses. `cases.py` makes about 6,900 cases, puts the words in a C program that sets the registers and memory, runs each on 1 to 100 sets of values (85,000 runs), and compares every register and each byte that `reference.py` (an x86-64 model with the manual's widths and flags) wrote, or might have. Where the Rust has to accept or refuse, the case says so, and a refusal is counted by its cause.
 
-The sections are `moves`, `alu` (each operation at each width with each operand form), `tests` (each state of the flags with each test), `carries` (`adc` and `sbb` after each other instruction), `stack`, `unary`, `shifts`, `counts`, `products`, `divides`, `choices` (`setcc`, `cmovcc`, `jcc` after each kind), `automatic` (the backward pass: an `imul` before a `cmp` makes no flags, one before a `set` does) and `floatflags` (`ucomis` with NaNs and zeros of both signs).
+The sections are `moves`, `alu` (each operation at each width with each operand form), `tests` (each state of the flags with each test), `carries` (`adc` and `sbb` after each other instruction), `stack`, `unary`, `shifts`, `counts`, `products`, `divides`, `choices` (`setcc`, `cmovcc`, `jcc` after each kind), `automatic` (the backward pass: an `imul` before a `cmp` makes no flags, one before a `set` does), `floatflags` (`ucomis` with NaNs and zeros of both signs), `scalars` (one float in a vector register)
+and `paths`: a condition picks one of two ways that set the flags differently, and each of 14 tests
+reads them after the join, by `setcc`, `cmovcc` and `jcc`. Its control turns one condition in the built
+code of each case, which has to show.
+
+### On a Mac
+
+`python3 -B tests/mac.py --kit KIT [--seed N] [--out FILE]` builds `lowering_words` with the Mac compiler
+and runs these cases and those of the emit layer on Apple silicon. It lists what ran for each form and
+the forms that have no case. [The last table](../../../../../arm64-evidence/lowering-mac).
 
 Not covered: the paths of `Lower::inst` that write no data (`Ret`, `JmpTo`, `CallTo`), and any instruction that traps (the division by 0 stops are written, and never run).

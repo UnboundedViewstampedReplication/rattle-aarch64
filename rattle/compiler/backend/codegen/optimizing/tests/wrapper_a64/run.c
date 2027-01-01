@@ -294,6 +294,19 @@ static uint64_t table_area[1024], filled_area[1024];
 
 static uint64_t *type_table(void) { return &type_area[2]; }
 
+// The ready word, at 16 below the table, is read with `ldar`, or with `ldur` and then `dmb ish`, so that
+// the reads of the other words come after it.
+static int orders_ready(const struct wrapper *it) {
+    for (size_t at = 0; at + 8 <= it->size; at += 4) {
+        uint32_t word, next;
+        memcpy(&word, it->code + at, 4);
+        memcpy(&next, it->code + at + 4, 4);
+        if ((word & 0xFFFFFC00u) == 0xC8DFFC00u) return 1;
+        if ((word & 0xFFFFFC00u) == 0xF85F0000u && next == 0xD5033BBFu) return 1;
+    }
+    return 0;
+}
+
 static void fill_tables(void) {
     type_area[0] = TYPE_INFO;  // [type - 16]: its info, and so the log of its alignment
     type_area[1] = TYPE_SIZE;  // [type - 8]
@@ -351,7 +364,7 @@ static int64_t decoded_list_size(const uint8_t *code) {
 
 static uint64_t align_down(uint64_t value, uint64_t alignment) { return value & ~(alignment - 1); }
 
-// What the wrapper does to `sp`, by the x86-64 wrapper's arithmetic. `candidates` are the numbers that it
+// What the wrapper does to `sp`, by the x86-64 wrapper's arithmetic with every write of `sp` rounded to 16. `candidates` are the numbers that it
 // compares with the limit, in order.
 struct expected {
     uint64_t list_size, buffer[16], storage_end, final_sp, candidates[64];
@@ -364,7 +377,7 @@ static void expect_sp(struct wrapper *it, uint64_t anchor, struct expected *e) {
     uint64_t sp = anchor - e->list_size;
     e->candidates[e->candidate_count++] = sp;
     for (int i = 0; i < it->buffers; i++) {
-        sp = align_down(sp - TYPE_SIZE, 8);
+        sp = align_down(sp - TYPE_SIZE, 16);
         e->candidates[e->candidate_count++] = sp;
         e->buffer[i] = sp;
     }
@@ -379,6 +392,8 @@ static void expect_sp(struct wrapper *it, uint64_t anchor, struct expected *e) {
                 e->candidates[e->candidate_count++] = end;
             }
             if (end < lowest) lowest = end;
+            lowest = align_down(lowest, 16);
+            e->candidates[e->candidate_count++] = lowest;
         }
         sp = lowest;
     }
@@ -492,6 +507,7 @@ static void test_case(struct wrapper *it) {
     struct expected e;
     memset(&e, 0, sizeof e);
 
+    CHECK(!it->steps || orders_ready(it), "no barrier after the read of the ready word");
     for (int mode = READY; mode <= UNREADY; mode++) {
         if (mode == UNREADY && !it->steps) continue;
         run(it, (enum Mode)mode, 0x10000, &e, true);

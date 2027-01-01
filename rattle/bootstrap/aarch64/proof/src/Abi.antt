@@ -1,0 +1,763 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The generator's theorem and the runtime's proofs each have the convention: the first over the virtual
+-- core (`refinement/specs/Convention.antt`), the second over the native one (`Convention64.antt`), with each
+-- virtual register where the lowering puts it. Here they are one `Abi`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_native.specs.Chip64 use Chip64, core_of
+from Rattle.a64_native.specs.Running use Abi
+from Rattle.a64_small.specs.Core64 use Core64
+from std.Equiv use Iso, iso_to_equiv
+from Rattle.a64_assembler.specs.Instructions use Sp
+use Rattle.assembler.specs.Follows as Virtual
+from Rattle.assembler.specs.Lowering use float, real
+use Rattle.assembler.specs.Machine as VirtualCore
+use Rattle.runtime_theory.specs.Convention64 as N
+use Rattle.runtime_theory.specs.Interface64 as NI
+use Rattle.x64_refinement.specs.Convention as V
+use Rattle.x64_refinement.specs.Interface as VI
+from RattleFunction.Processor use
+    Cpu, Encoding, Routine, Setting, function, map_pages, overflow, panic, remap_pages, spawn,
+    system_call, unmap_pages, wait, wake
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use FunctionId, IntTy, Ty
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    witness_of
+from RattleLanguage.Value use Callee, Value
+from RattleTables.View use View
+from std.Univalence use ua
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use
+    ap, ap₂, fun_ext, refl, sym, transport, transport-transport⁻¹, transport⁻¹, transport⁻¹-transport,
+    ◌∙◌, ◌≡◌
+
+-- ## Signatures
+
+abbrev pub to_native : V.Passing → N.Passing
+to_native V.not_passed = N.not_passed
+to_native V.in_word = N.in_word
+to_native V.in_two_words = N.in_two_words
+to_native V.in_float = N.in_float
+to_native V.by_address = N.by_address
+to_native (V.in_many_words count) = N.in_many_words count
+
+abbrev pub native_signature : V.Signature → N.Signature
+native_signature it = record {
+  parameters = map to_native it.parameters;
+  result = to_native it.result;
+}
+
+abbrev pub native_interface : VI.Interface → NI.Interface
+native_interface it = record {
+  Tables = it.Tables;
+  cache = it.cache;
+  view = it.view;
+  declared = λ id. native_signature (it.declared id);
+  returns_by_size = it.returns_by_size;
+  way_in = it.way_in;
+  system_call_id = it.system_call_id;
+}
+
+type_same : (value : Value) → V.type_of value ≡ N.type_of value
+type_same Value.unit = refl
+type_same (Value.bool _) = refl
+type_same (Value.int _ _) = refl
+type_same (Value.float _ _) = refl
+type_same (Value.maybe_nan _ _) = refl
+type_same (Value.ptr _) = refl
+type_same (Value.any_bytes _ _) = refl
+type_same (Value.aggregate _ _ _) = refl
+
+cond_map : {X Y : Type 0} (f : X
+    → Y) (test : Bool) (x y : X) → f (cond test x y) ≡ cond test (f x) (f y)
+cond_map _ true _ _ = refl
+cond_map _ false _ _ = refl
+
+cond_both : {X : Type 0} (test : Bool) {x x' y y' : X}
+    → x ≡ x' → y ≡ y' → cond test x y ≡ cond test x' y'
+cond_both test first second = λ i. cond test (first i) (second i)
+
+by_size_same : (size : ℕ) → to_native (V.passing_by_size size) ≡ N.passing_by_size size
+by_size_same size =
+    cond_map to_native (eqb size 0) V.not_passed _
+    ∙ cond_both (eqb size 0) refl (
+      cond_map to_native (leb size 8) V.in_word _
+      ∙ cond_both (leb size 8) refl (
+        cond_map to_native (leb size 16) V.in_two_words V.by_address))
+
+returning_same : (size : ℕ) → to_native (V.returning_by_size size) ≡ N.returning_by_size size
+returning_same size =
+    cond_map to_native (leb size 16) (V.passing_by_size size) _
+    ∙ cond_both (leb size 16) (by_size_same size) (
+      cond_map to_native (leb size 56) (V.in_many_words ((size + 7) / 8)) V.by_address)
+
+direct_same : (declarations : Declarations) (ty : Concrete)
+    → to_native (V.direct_passing declarations ty) ≡ N.direct_passing declarations ty
+direct_same _ (scalar (Ty.float _)) = refl
+direct_same _ (scalar (Ty.maybe_nan _)) = refl
+direct_same declarations (scalar Ty.unit) = by_size_same (V.type_size declarations (scalar Ty.unit))
+direct_same declarations (scalar Ty.bool) = by_size_same (V.type_size declarations (scalar Ty.bool))
+direct_same declarations (scalar Ty.usize) =
+    by_size_same (V.type_size declarations (scalar Ty.usize))
+direct_same declarations (scalar Ty.isize) =
+    by_size_same (V.type_size declarations (scalar Ty.isize))
+direct_same declarations (scalar Ty.raw_pointer) =
+    by_size_same (V.type_size declarations (scalar Ty.raw_pointer))
+direct_same declarations (scalar Ty.non_null) =
+    by_size_same (V.type_size declarations (scalar Ty.non_null))
+direct_same declarations (scalar (Ty.int a)) =
+    by_size_same (V.type_size declarations (scalar (Ty.int a)))
+direct_same declarations (scalar (Ty.array a b)) =
+    by_size_same (V.type_size declarations (scalar (Ty.array a b)))
+direct_same declarations (scalar (Ty.simd a b)) =
+    by_size_same (V.type_size declarations (scalar (Ty.simd a b)))
+direct_same declarations (scalar (Ty.named a)) =
+    by_size_same (V.type_size declarations (scalar (Ty.named a)))
+direct_same declarations (scalar (Ty.maybe_uninit a)) =
+    by_size_same (V.type_size declarations (scalar (Ty.maybe_uninit a)))
+direct_same declarations (scalar (Ty.generic a)) =
+    by_size_same (V.type_size declarations (scalar (Ty.generic a)))
+direct_same declarations (array_of a b) = by_size_same (V.type_size declarations (array_of a b))
+direct_same declarations (simd_of a b) = by_size_same (V.type_size declarations (simd_of a b))
+direct_same declarations (maybe_uninit_of a) =
+    by_size_same (V.type_size declarations (maybe_uninit_of a))
+direct_same declarations (instance_of a b) =
+    by_size_same (V.type_size declarations (instance_of a b))
+direct_same declarations (a_const a) = by_size_same (V.type_size declarations (a_const a))
+direct_same declarations (witness_of a b) = by_size_same (V.type_size declarations (witness_of a b))
+
+returned_same : (declarations : Declarations) (ty : Concrete)
+    → to_native (V.direct_returning declarations ty) ≡ N.direct_returning declarations ty
+returned_same _ (scalar (Ty.float _)) = refl
+returned_same _ (scalar (Ty.maybe_nan _)) = refl
+returned_same declarations (scalar Ty.unit) =
+    returning_same (V.type_size declarations (scalar Ty.unit))
+returned_same declarations (scalar Ty.bool) =
+    returning_same (V.type_size declarations (scalar Ty.bool))
+returned_same declarations (scalar Ty.usize) =
+    returning_same (V.type_size declarations (scalar Ty.usize))
+returned_same declarations (scalar Ty.isize) =
+    returning_same (V.type_size declarations (scalar Ty.isize))
+returned_same declarations (scalar Ty.raw_pointer) =
+    returning_same (V.type_size declarations (scalar Ty.raw_pointer))
+returned_same declarations (scalar Ty.non_null) =
+    returning_same (V.type_size declarations (scalar Ty.non_null))
+returned_same declarations (scalar (Ty.int a)) =
+    returning_same (V.type_size declarations (scalar (Ty.int a)))
+returned_same declarations (scalar (Ty.array a b)) =
+    returning_same (V.type_size declarations (scalar (Ty.array a b)))
+returned_same declarations (scalar (Ty.simd a b)) =
+    returning_same (V.type_size declarations (scalar (Ty.simd a b)))
+returned_same declarations (scalar (Ty.named a)) =
+    returning_same (V.type_size declarations (scalar (Ty.named a)))
+returned_same declarations (scalar (Ty.maybe_uninit a)) =
+    returning_same (V.type_size declarations (scalar (Ty.maybe_uninit a)))
+returned_same declarations (scalar (Ty.generic a)) =
+    returning_same (V.type_size declarations (scalar (Ty.generic a)))
+returned_same declarations (array_of a b) = returning_same (V.type_size declarations (array_of a b))
+returned_same declarations (simd_of a b) = returning_same (V.type_size declarations (simd_of a b))
+returned_same declarations (maybe_uninit_of a) =
+    returning_same (V.type_size declarations (maybe_uninit_of a))
+returned_same declarations (instance_of a b) =
+    returning_same (V.type_size declarations (instance_of a b))
+returned_same declarations (a_const a) = returning_same (V.type_size declarations (a_const a))
+returned_same declarations (witness_of a b) =
+    returning_same (V.type_size declarations (witness_of a b))
+
+word_same : (ty : Concrete) → to_native (V.word_passing ty) ≡ N.word_passing ty
+word_same (scalar (Ty.int IntTy.u8)) = refl
+word_same (scalar (Ty.int IntTy.u16)) = refl
+word_same (scalar (Ty.int IntTy.u32)) = refl
+word_same (scalar (Ty.int IntTy.u64)) = refl
+word_same (scalar (Ty.int IntTy.u128)) = refl
+word_same (scalar (Ty.int IntTy.i8)) = refl
+word_same (scalar (Ty.int IntTy.i16)) = refl
+word_same (scalar (Ty.int IntTy.i32)) = refl
+word_same (scalar (Ty.int IntTy.i64)) = refl
+word_same (scalar (Ty.int IntTy.i128)) = refl
+word_same (scalar Ty.unit) = refl
+word_same (scalar Ty.bool) = refl
+word_same (scalar Ty.usize) = refl
+word_same (scalar Ty.isize) = refl
+word_same (scalar Ty.raw_pointer) = refl
+word_same (scalar Ty.non_null) = refl
+word_same (scalar (Ty.float _)) = refl
+word_same (scalar (Ty.maybe_nan _)) = refl
+word_same (scalar (Ty.array _ _)) = refl
+word_same (scalar (Ty.simd _ _)) = refl
+word_same (scalar (Ty.named _)) = refl
+word_same (scalar (Ty.maybe_uninit _)) = refl
+word_same (scalar (Ty.generic _)) = refl
+word_same (array_of _ _) = refl
+word_same (simd_of _ _) = refl
+word_same (maybe_uninit_of _) = refl
+word_same (instance_of _ _) = refl
+word_same (a_const _) = refl
+word_same (witness_of _ _) = refl
+
+-- The parameters of a signature that goes by each argument's type.
+parameters_same : (passing : Concrete → V.Passing) (native : Concrete → N.Passing)
+    → ((ty : Concrete) → to_native (passing ty) ≡ native ty)
+    → (arguments : List Value)
+    → map to_native (map (λ value. passing (V.type_of value)) arguments)
+      ≡ map (λ value. native (N.type_of value)) arguments
+parameters_same _ _ _ [] = refl
+parameters_same passing native same (value ∷ rest) =
+    λ i. (same (V.type_of value) ∙ ap native (type_same value)) i
+      ∷ parameters_same passing native same rest i
+
+signature_same : (declarations : Declarations) (by_size : Bool) (declared : FunctionId → V.Signature)
+    (routine : Routine) (arguments : List Value)
+    → native_signature (V.signature_of declarations by_size declared routine arguments)
+      ≡ N.signature_of declarations by_size (λ id. native_signature (declared id)) routine arguments
+signature_same declarations _ declared (function callee result zero) arguments =
+    cond_map native_signature (eqb (length callee.generic_args) 0)
+      (V.direct_signature declarations arguments result) (declared callee.id)
+    ∙ cond_both (eqb (length callee.generic_args) 0)
+      (λ i. record {
+        parameters =
+            parameters_same (V.direct_passing declarations) (N.direct_passing declarations)
+              (direct_same declarations) arguments i;
+        result = returned_same declarations result i;
+      })
+      refl
+signature_same declarations by_size _ (function _ result (suc _)) arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = (
+          cond_map to_native by_size
+            (V.descriptor_signature declarations arguments result).result (V.word_passing result)
+          ∙ cond_both by_size (returning_same (V.type_size declarations result))
+            (word_same result)) i;
+    }
+signature_same _ _ _ overflow arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ panic arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ map_pages arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ unmap_pages arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ remap_pages arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ spawn arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ wait arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ wake arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+signature_same _ _ _ (system_call _) arguments =
+    λ i. record {
+      parameters = parameters_same V.word_passing N.word_passing word_same arguments i;
+      result = word_same (scalar Ty.unit) i;
+    }
+
+-- ## Where the words go
+
+abbrev pub native_slot : V.Slot → N.Slot
+native_slot (V.word_slot index) = N.word_slot index
+native_slot (V.float_slot index) = N.float_slot index
+native_slot (V.stack_slot index) = N.stack_slot index
+
+abbrev pub native_taken : V.Taken → N.Taken
+native_taken it = record { words = it.words; floats = it.floats; stack = it.stack }
+
+next_word_same : (taken : V.Taken)
+    → native_slot (V.next_word taken) ≡ N.next_word (native_taken taken)
+next_word_same taken =
+    cond_map native_slot (ltb taken.words 6) (V.word_slot taken.words) (V.stack_slot taken.stack)
+
+next_slot_same : (passing : V.Passing) (taken : V.Taken)
+    → native_slot (V.next_slot passing taken)
+      ≡ N.next_slot (to_native passing) (native_taken taken)
+next_slot_same V.in_float taken =
+    cond_map native_slot (ltb taken.floats 8) (V.float_slot taken.floats) (V.next_word taken)
+    ∙ cond_both (ltb taken.floats 8) refl (next_word_same taken)
+next_slot_same V.not_passed taken = next_word_same taken
+next_slot_same V.in_word taken = next_word_same taken
+next_slot_same V.in_two_words taken = next_word_same taken
+next_slot_same V.by_address taken = next_word_same taken
+next_slot_same (V.in_many_words _) taken = next_word_same taken
+
+take_slot_same : (slot : V.Slot) (taken : V.Taken)
+    → native_taken (V.take_slot slot taken) ≡ N.take_slot (native_slot slot) (native_taken taken)
+take_slot_same (V.word_slot _) _ = refl
+take_slot_same (V.float_slot _) _ = refl
+take_slot_same (V.stack_slot _) _ = refl
+
+take_next_same : (passing : V.Passing) (taken : V.Taken)
+    → native_taken (V.take_next passing taken)
+      ≡ N.take_next (to_native passing) (native_taken taken)
+take_next_same passing taken =
+    take_slot_same (V.next_slot passing taken) taken
+    ∙ ap (λ slot. N.take_slot slot (native_taken taken)) (next_slot_same passing taken)
+
+after_same : (passing : V.Passing) (taken : V.Taken)
+    → native_taken (V.after_argument passing taken)
+      ≡ N.after_argument (to_native passing) (native_taken taken)
+after_same V.not_passed _ = refl
+after_same V.in_two_words taken =
+    take_next_same V.in_word (V.take_next V.in_word taken)
+    ∙ ap (N.take_next N.in_word) (take_next_same V.in_word taken)
+after_same V.in_word taken = take_next_same V.in_word taken
+after_same V.in_float taken = take_next_same V.in_float taken
+after_same V.by_address taken = take_next_same V.by_address taken
+after_same (V.in_many_words count) taken = take_next_same (V.in_many_words count) taken
+
+after_all_same : (passings : List V.Passing) (taken : V.Taken)
+    → native_taken (V.after_arguments passings taken)
+      ≡ N.after_arguments (map to_native passings) (native_taken taken)
+after_all_same [] _ = refl
+after_all_same (first ∷ rest) taken =
+    after_all_same rest (V.after_argument first taken)
+    ∙ ap (N.after_arguments (map to_native rest)) (after_same first taken)
+
+word_register_same : (index : ℕ) → real (V.word_register index) ≡ N.word_register index
+word_register_same zero = refl
+word_register_same (suc zero) = refl
+word_register_same (suc (suc zero)) = refl
+word_register_same (suc (suc (suc zero))) = refl
+word_register_same (suc (suc (suc (suc zero)))) = refl
+word_register_same (suc (suc (suc (suc (suc index))))) = refl
+
+result_register_same : (index : ℕ) → real (V.result_register index) ≡ N.result_register index
+result_register_same zero = refl
+result_register_same (suc zero) = refl
+result_register_same (suc (suc zero)) = refl
+result_register_same (suc (suc (suc zero))) = refl
+result_register_same (suc (suc (suc (suc zero)))) = refl
+result_register_same (suc (suc (suc (suc (suc zero))))) = refl
+result_register_same (suc (suc (suc (suc (suc (suc index)))))) = refl
+
+float_register_same : (index : ℕ) → float (V.float_register index) ≡ N.float_register index
+float_register_same zero = refl
+float_register_same (suc zero) = refl
+float_register_same (suc (suc zero)) = refl
+float_register_same (suc (suc (suc zero))) = refl
+float_register_same (suc (suc (suc (suc zero)))) = refl
+float_register_same (suc (suc (suc (suc (suc zero))))) = refl
+float_register_same (suc (suc (suc (suc (suc (suc zero)))))) = refl
+float_register_same (suc (suc (suc (suc (suc (suc (suc index))))))) = refl
+
+-- ## What holds at a call, as a sum of its parts
+
+abbrev pub HoldsAt : Declarations → Encoding → Value → Concrete → (ℕ → ℕ) → Type 0
+HoldsAt declarations Stands value ty actual =
+    (layout : Layout) × (nans : ℕ) × (bytes : Bytes)
+    × (layout_of declarations ty ≡ some layout) × (layout.encode nans value ≡ some bytes)
+    × ((i : ℕ) → i < layout.size → Stands (bytes i) (actual i))
+
+holds_same : (declarations : Declarations) (Stands : Encoding) (value : Value) (actual : ℕ → ℕ)
+    → V.Holds declarations Stands value actual ≡ N.Holds declarations Stands value actual
+holds_same declarations Stands value actual =
+    ua (iso_to_equiv virtual)
+    ∙ ap (λ ty. HoldsAt declarations Stands value ty actual) (type_same value)
+    ∙ sym (ua (iso_to_equiv native))
+  where
+    virtual : Iso (V.Holds declarations Stands value actual)
+        (HoldsAt declarations Stands value (V.type_of value) actual)
+    virtual = record {
+      fun = λ h. (h.layout, h.nans, h.bytes, h.has_layout, h.encodes, h.each);
+      inv = λ (layout, nans, bytes, has_layout, encodes, each). record {
+        layout = layout; nans = nans; bytes = bytes;
+        has_layout = has_layout; encodes = encodes; each = each;
+      };
+      rinv = λ _. refl;
+      linv = λ _. refl;
+    }
+
+    native : Iso (N.Holds declarations Stands value actual)
+        (HoldsAt declarations Stands value (N.type_of value) actual)
+    native = record {
+      fun = λ h. (h.layout, h.nans, h.bytes, h.has_layout, h.encodes, h.each);
+      inv = λ (layout, nans, bytes, has_layout, encodes, each). record {
+        layout = layout; nans = nans; bytes = bytes;
+        has_layout = has_layout; encodes = encodes; each = each;
+      };
+      rinv = λ _. refl;
+      linv = λ _. refl;
+    }
+
+-- ## One call, on the virtual core and on the native one that it is made of
+
+mod _ (chip : Chip64) (setting : Setting) (signature : V.Signature)
+    (start : Cpu chip.Registers) where
+  abbrev pub virtual_core : VirtualCore.Core
+  virtual_core = Virtual.core_of chip start
+
+  abbrev pub native_core : Core64
+  native_core = core_of chip start
+
+  abbrev pub onative : N.Signature
+  onative = native_signature signature
+
+  slot_same : (slot : V.Slot)
+      → V.slot_word setting signature virtual_core slot
+        ≡ N.slot_word setting onative native_core (native_slot slot)
+  unfolding A64.Base.load VirtualCore.load
+  slot_same (V.word_slot index) = ap native_core.register (word_register_same index)
+  slot_same (V.float_slot index) = ap native_core.vector (float_register_same index)
+  slot_same (V.stack_slot _) = refl
+
+  end_same : V.arguments_end setting signature virtual_core
+      ≡ N.arguments_end setting onative native_core
+  end_same = ap (λ (taken : N.Taken). native_core.register Sp + 8 * taken.stack)
+      (after_all_same signature.parameters V.none_taken)
+
+  next_word_word : (taken : V.Taken)
+      → V.slot_word setting signature virtual_core (V.next_word taken)
+        ≡ N.slot_word setting onative native_core (N.next_word (native_taken taken))
+  next_word_word taken =
+      slot_same (V.next_word taken)
+      ∙ ap (N.slot_word setting onative native_core) (next_word_same taken)
+
+  next_slot_word : (passing : V.Passing) (taken : V.Taken)
+      → V.slot_word setting signature virtual_core (V.next_slot passing taken)
+        ≡ N.slot_word setting onative native_core
+          (N.next_slot (to_native passing) (native_taken taken))
+  next_slot_word passing taken =
+      slot_same (V.next_slot passing taken)
+      ∙ ap (N.slot_word setting onative native_core) (next_slot_same passing taken)
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    abbrev pub InCallerAt : (end : ℕ) → Range → Type 0
+    InCallerAt end part =
+        ((end ≤ part.start) × (end_of part ≤ end_of setting.stack))
+        × ((address : ℕ) → in_range part address ≡ true → is_private address ≡ true)
+
+    caller_same : (part : Range)
+        → V.IsInCaller setting signature virtual_core Stands is_private part
+          ≡ N.IsInCaller setting onative native_core Stands is_private part
+    caller_same part =
+        ua (iso_to_equiv virtual)
+        ∙ ap (λ end. InCallerAt end part) end_same
+        ∙ sym (ua (iso_to_equiv by_native))
+      where
+        virtual : Iso (V.IsInCaller setting signature virtual_core Stands is_private part)
+            (InCallerAt (V.arguments_end setting signature virtual_core) part)
+        virtual = record {
+          fun = λ h. (h.is_above, h.each);
+          inv = λ (is_above, each). record { is_above = is_above; each = each };
+          rinv = λ _. refl;
+          linv = λ _. refl;
+        }
+
+        by_native : Iso (N.IsInCaller setting onative native_core Stands is_private part)
+            (InCallerAt (N.arguments_end setting onative native_core) part)
+        by_native = record {
+          fun = λ h. (h.is_above, h.each);
+          inv = λ (is_above, each). record { is_above = is_above; each = each };
+          rinv = λ _. refl;
+          linv = λ _. refl;
+        }
+
+    argument_same : (passing : V.Passing) (value : Value) (taken : V.Taken)
+        → V.HasArgument setting signature virtual_core Stands is_private passing value taken
+          ≡ N.HasArgument setting onative native_core Stands is_private (to_native passing) value
+            (native_taken taken)
+    argument_same V.not_passed _ _ = refl
+    argument_same V.in_two_words value taken =
+        holds_same setting.program.declarations Stands value _
+        ∙ ap (λ (word : ℕ). N.Holds setting.program.declarations Stands value (N.word_bytes word))
+          (ap₂ (λ (low high : ℕ). low + 2 ^ 64 * high) (next_word_word taken)
+            (next_word_word (V.take_next V.in_word taken)
+              ∙ ap (λ (next : N.Taken).
+                    N.slot_word setting onative native_core (N.next_word next))
+                  (take_next_same V.in_word taken)))
+    argument_same V.by_address value taken =
+        ap₂ (λ (left right : Type 0). left × right)
+          (caller_same (V.place_for setting signature virtual_core (V.type_of value)
+              (V.slot_word setting signature virtual_core (V.next_word taken)))
+            ∙ ap₂ (λ (at : ℕ) (ty : Concrete).
+                  N.IsInCaller setting onative native_core Stands is_private
+                    (range at (N.padded (N.type_size setting.program.declarations ty))))
+                (next_word_word taken) (type_same value))
+          (holds_same setting.program.declarations Stands value
+              (V.bytes_from (V.slot_word setting signature virtual_core (V.next_word taken))
+                virtual_core.bytes)
+            ∙ ap (λ (at : ℕ). N.Holds setting.program.declarations Stands value
+                  (N.bytes_from at native_core.bytes))
+                (next_word_word taken))
+    argument_same V.in_word value taken =
+        holds_same setting.program.declarations Stands value _
+        ∙ ap (λ (word : ℕ). N.Holds setting.program.declarations Stands value (N.word_bytes word))
+          (next_slot_word V.in_word taken)
+    argument_same V.in_float value taken =
+        holds_same setting.program.declarations Stands value _
+        ∙ ap (λ (word : ℕ). N.Holds setting.program.declarations Stands value (N.word_bytes word))
+          (next_slot_word V.in_float taken)
+    argument_same (V.in_many_words count) value taken =
+        holds_same setting.program.declarations Stands value _
+        ∙ ap (λ (word : ℕ). N.Holds setting.program.declarations Stands value (N.word_bytes word))
+          (next_slot_word (V.in_many_words count) taken)
+
+    arguments_same : (passings : List V.Passing) (arguments : List Value) (taken : V.Taken)
+        → V.HasArguments setting signature virtual_core Stands is_private passings arguments taken
+          ≡ N.HasArguments setting onative native_core Stands is_private (map to_native passings)
+            arguments (native_taken taken)
+    arguments_same (passing ∷ others) (value ∷ rest) taken =
+        λ i. argument_same passing value taken i
+          × (arguments_same others rest (V.after_argument passing taken)
+            ∙ ap (N.HasArguments setting onative native_core Stands is_private
+                (map to_native others) rest) (after_same passing taken)) i
+    arguments_same [] _ _ = refl
+    arguments_same (_ ∷ _) [] _ = refl
+
+-- The place for a result, and the bytes that it comes back in, go by the result's passing alone.
+mod _ (chip : Chip64) (setting : Setting) (start : Cpu chip.Registers)
+    (parameters : List V.Passing) where
+  abbrev pub signature_with : V.Passing → V.Signature
+  signature_with passing = record { parameters = parameters; result = passing }
+
+  place_same : (passing : V.Passing) (result : Concrete)
+      → V.result_place setting (signature_with passing)
+          (virtual_core chip setting (signature_with passing) start) result
+        ≡ N.result_place setting (native_signature (signature_with passing))
+          (native_core chip setting (signature_with passing) start) result
+  place_same V.by_address _ = refl
+  place_same V.not_passed _ =
+      ap (λ at. range at 0)
+        (end_same chip setting (record { parameters = parameters; result = V.not_passed }) start)
+  place_same V.in_word _ =
+      ap (λ at. range at 0)
+        (end_same chip setting (record { parameters = parameters; result = V.in_word }) start)
+  place_same V.in_two_words _ =
+      ap (λ at. range at 0)
+        (end_same chip setting (record { parameters = parameters; result = V.in_two_words }) start)
+  place_same V.in_float _ =
+      ap (λ at. range at 0)
+        (end_same chip setting (record { parameters = parameters; result = V.in_float }) start)
+  place_same (V.in_many_words count) _ =
+      ap (λ at. range at 0)
+        (end_same chip setting (record { parameters = parameters; result = (V.in_many_words count) }) start)
+
+  bytes_same : (passing : V.Passing) (after : Cpu chip.Registers)
+      → V.result_bytes setting (signature_with passing)
+          (virtual_core chip setting (signature_with passing) start)
+          (virtual_core chip setting (signature_with passing) after)
+        ≡ N.result_bytes setting (native_signature (signature_with passing))
+          (native_core chip setting (signature_with passing) start)
+          (native_core chip setting (signature_with passing) after)
+  bytes_same (V.in_many_words _) after =
+      fun_ext λ index. ap (λ r. N.word_bytes (chip.register after.registers r) (index % 8))
+        (result_register_same (index / 8))
+  bytes_same V.not_passed _ = refl
+  bytes_same V.in_word _ = refl
+  bytes_same V.in_two_words _ = refl
+  bytes_same V.in_float _ = refl
+  bytes_same V.by_address _ = refl
+
+-- ## The two records of a call
+
+mod _ (chip : Chip64) (setting : Setting) (signature : V.Signature) (Stands : Encoding) where
+  starts_same : (start : Cpu chip.Registers) (is_private : (address : ℕ) → Bool) (view : View)
+      (callee : Callee) (arguments : List Value) (result : Concrete)
+      → V.IsStart setting signature (virtual_core chip setting signature start) Stands is_private
+          view callee arguments result
+        ≡ N.IsStart setting (native_signature signature)
+          (native_core chip setting signature start) Stands is_private view callee arguments result
+  starts_same start is_private view callee arguments result = ua (iso_to_equiv fields)
+    where
+      listed : V.HasArguments setting signature (virtual_core chip setting signature start)
+            Stands is_private signature.parameters arguments V.none_taken
+          ≡ N.HasArguments setting (native_signature signature)
+            (native_core chip setting signature start) Stands is_private
+            (map to_native signature.parameters) arguments (native_taken V.none_taken)
+      listed = arguments_same chip setting signature start Stands is_private signature.parameters
+          arguments V.none_taken
+
+      placed : V.IsInCaller setting signature (virtual_core chip setting signature start) Stands
+            is_private
+            (V.result_place setting signature (virtual_core chip setting signature start) result)
+          ≡ N.IsInCaller setting (native_signature signature)
+            (native_core chip setting signature start) Stands is_private
+            (N.result_place setting (native_signature signature)
+              (native_core chip setting signature start) result)
+      placed =
+          caller_same chip setting signature start Stands is_private
+            (V.result_place setting signature (virtual_core chip setting signature start) result)
+          ∙ ap (N.IsInCaller setting (native_signature signature)
+                (native_core chip setting signature start) Stands is_private)
+              (place_same chip setting start signature.parameters signature.result result)
+
+      fields : Iso
+          (V.IsStart setting signature (virtual_core chip setting signature start) Stands
+            is_private view callee arguments result)
+          (N.IsStart setting (native_signature signature)
+            (native_core chip setting signature start) Stands is_private view callee arguments
+            result)
+      fields = record {
+        fun = λ h. record {
+          has_arguments = transport listed h.has_arguments;
+          has_descriptor = h.has_descriptor;
+          has_result_place = transport placed h.has_result_place;
+          can_return = h.can_return;
+          is_aligned = h.is_aligned;
+          has_thread_pointer = h.has_thread_pointer;
+          has_limit = h.has_limit;
+          is_above_limit = h.is_above_limit;
+        };
+        inv = λ h. record {
+          has_arguments = transport⁻¹ listed h.has_arguments;
+          has_descriptor = h.has_descriptor;
+          has_result_place = transport⁻¹ placed h.has_result_place;
+          can_return = h.can_return;
+          is_aligned = h.is_aligned;
+          has_thread_pointer = h.has_thread_pointer;
+          has_limit = h.has_limit;
+          is_above_limit = h.is_above_limit;
+        };
+        rinv = λ h. λ i. record h {
+          has_arguments = transport-transport⁻¹ listed h.has_arguments i;
+          has_result_place = transport-transport⁻¹ placed h.has_result_place i;
+        };
+        linv = λ h. λ i. record h {
+          has_arguments = transport⁻¹-transport listed h.has_arguments i;
+          has_result_place = transport⁻¹-transport placed h.has_result_place i;
+        };
+      }
+
+  returns_same : (start after : Cpu chip.Registers) (result : Value) (pc : ℕ)
+      → V.HasReturned setting signature (virtual_core chip setting signature start) Stands result
+          pc (virtual_core chip setting signature after)
+        ≡ N.HasReturned setting (native_signature signature)
+          (native_core chip setting signature start) Stands result pc
+          (native_core chip setting signature after)
+  returns_same start after result pc = ua (iso_to_equiv fields)
+    where
+      returned : V.Holds setting.program.declarations Stands result
+            (V.result_bytes setting signature (virtual_core chip setting signature start)
+              (virtual_core chip setting signature after))
+          ≡ N.Holds setting.program.declarations Stands result
+            (N.result_bytes setting (native_signature signature)
+              (native_core chip setting signature start) (native_core chip setting signature after))
+      returned =
+          holds_same setting.program.declarations Stands result _
+          ∙ ap (N.Holds setting.program.declarations Stands result)
+              (bytes_same chip setting start signature.parameters signature.result after)
+
+      fields : Iso
+          (V.HasReturned setting signature (virtual_core chip setting signature start) Stands
+            result pc (virtual_core chip setting signature after))
+          (N.HasReturned setting (native_signature signature)
+            (native_core chip setting signature start) Stands result pc
+            (native_core chip setting signature after))
+      fields = record {
+        fun = λ h. record {
+          has_result = transport returned h.has_result;
+          is_back = h.is_back;
+          keeps_registers = h.keeps_registers;
+        };
+        inv = λ h. record {
+          has_result = transport⁻¹ returned h.has_result;
+          is_back = h.is_back;
+          keeps_registers = h.keeps_registers;
+        };
+        rinv = λ h. λ i. record h {
+          has_result = transport-transport⁻¹ returned h.has_result i;
+        };
+        linv = λ h. λ i. record h {
+          has_result = transport⁻¹-transport returned h.has_result i;
+        };
+      }
+
+-- ## One `Abi`
+
+pub same_abi : (chip : Chip64) (it : VI.Interface)
+    → VI.abi_for chip it ≡ NI.abi_for chip (native_interface it)
+same_abi chip it = λ i. record {
+  Tables = it.Tables;
+  Passes = passes i;
+  Returns = returns i;
+  frame_top = frames i;
+  is_lent = lent i;
+  cache = λ _ _. it.cache;
+}
+  where
+    virtual : Abi chip
+    virtual = VI.abi_for chip it
+
+    onative : Abi chip
+    onative = NI.abi_for chip (native_interface it)
+
+    signed : (setting : Setting) (routine : Routine) (arguments : List Value)
+        → native_signature (VI.signature_for it setting routine arguments)
+          ≡ NI.signature_for (native_interface it) setting routine arguments
+    signed setting routine arguments =
+        signature_same setting.program.declarations it.returns_by_size it.declared routine
+          arguments
+
+    passes : virtual.Passes ≡ onative.Passes
+    passes = fun_ext λ setting. fun_ext λ tables. fun_ext λ Stands. fun_ext λ is_private.
+        fun_ext λ routine. fun_ext λ arguments. fun_ext λ start.
+          starts_same chip setting (VI.signature_for it setting routine arguments) Stands start
+            is_private (it.view tables (NI.callee_of routine)) (NI.callee_of routine) arguments
+            (NI.result_of routine)
+          ∙ ap (λ signature. N.IsStart setting signature (core_of chip start) Stands is_private
+                (it.view tables (NI.callee_of routine)) (NI.callee_of routine) arguments
+                (NI.result_of routine))
+              (signed setting routine arguments)
+
+    returns : virtual.Returns ≡ onative.Returns
+    returns = fun_ext λ setting. fun_ext λ Stands. fun_ext λ routine. fun_ext λ arguments.
+        fun_ext λ start. fun_ext λ result. fun_ext λ after.
+          returns_same chip setting (VI.signature_for it setting routine arguments) Stands start
+            after result (chip.program_counter after.registers)
+          ∙ ap (λ signature. N.HasReturned setting signature (core_of chip start) Stands result
+                (chip.program_counter after.registers) (core_of chip after))
+              (signed setting routine arguments)
+
+    frames : virtual.frame_top ≡ onative.frame_top
+    frames = fun_ext λ setting. fun_ext λ routine. fun_ext λ arguments. fun_ext λ start.
+        end_same chip setting (VI.signature_for it setting routine arguments) start
+        ∙ ap (λ signature. N.arguments_end setting signature (core_of chip start))
+            (signed setting routine arguments)
+
+    lent : virtual.is_lent ≡ onative.is_lent
+    lent = fun_ext λ setting. fun_ext λ routine. fun_ext λ arguments. fun_ext λ start.
+        let signature = VI.signature_for it setting routine arguments in
+        ap in_range (
+          place_same chip setting start signature.parameters signature.result
+            (NI.result_of routine)
+          ∙ ap (λ other. N.result_place setting other (core_of chip start)
+                (NI.result_of routine)) (signed setting routine arguments))
+
+-- What holds at the generator's `Abi` with a view of its tables holds at the runtime's.
+pub at_native_abi : (chip : Chip64) (it : VI.Interface)
+      (P : (abi : Abi chip) → (abi.Tables → View) → Type 1) (view : it.Tables → View)
+    → P (VI.abi_for chip it) view
+    → P (NI.abi_for chip (native_interface it)) view
+unfolding same_abi
+at_native_abi chip it P view holds = transport (λ i. P (same_abi chip it i) view) holds

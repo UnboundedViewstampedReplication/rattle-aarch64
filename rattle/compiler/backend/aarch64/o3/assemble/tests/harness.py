@@ -41,7 +41,7 @@ SHAPES = {
     'here': 'L', 'jmp': 'L', 'jcc': 'c L', 'ret': '', 'addrof': 'R L', 'jmpto': 'R', 'entry': 'L L',
     'sync': 's s M R', 'const': 'R N', 'movsxd': 'R O', 'enter': 's s', 'leave': 's s', 'lea': 's R M', 'mov': 's R O', 'alu': 's s R O', 'set': 'c O', 'cmov': 'c s R O',
     'store': 's M R', 'fload': 's V M', 'fstore': 's M V', 'movaps': 'V V', 'vload': 'V M', 'vstore': 'M V',
-    'toxmm': 's V R', 'fromxmm': 's R V', 'farith': 's s V V O', 'fma': 's V V O', 'ucomis': 's V O',
+    'toxmm': 's V R', 'fromxmm': 's R V', 'farith': 's s V V O', 'fma': 's V V O', 'vfma': 's V V V', 'ucomis': 's V O',
     'i2f': 's s V O', 'f2i': 's s R O', 'f2f': 's V O', 'xorps': 'V V O', 'andps': 'V V O', 'andnps': 'V V O',
     'orps': 'V V O', 'pause': '',
 }

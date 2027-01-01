@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Memory operands: x86-64's `[base + index * scale + disp]` as loads and stores of AArch64's. An
-//! address that no single access names goes through `x17`. None of these touches the flags.
+//! address that no single access names goes through `x17`, and one with an offset of 16 MiB or more
+//! through `x16` as well. None of these touches the flags.
 
 use crate::regs::{ADDRESS, SCRATCH, is_sp, real};
 use crate::words::{add_offset, reach};
@@ -12,6 +13,8 @@ use a64_assembler::{
 };
 use machine::{Scale, Width};
 use x64::{Imm, Mem};
+
+ghost { from Rattle.x64_lower.specs.Written use Grew };
 
 pub fn access(w: Width) -> Access {
     match w {
@@ -32,7 +35,9 @@ pub fn log_of(w: Width) -> u8 {
     }
 }
 
-pub fn bits_of(w: Width) -> u32 {
+pub fn bits_of(w: Width) -> u32
+    ensures bounds { (8 ≤ result) × (result ≤ 64) }
+{
     match w {
         Width::W8 => 8,
         Width::W16 => 16,
@@ -63,21 +68,23 @@ pub fn imm_width(i: Imm) -> Width {
 /// An immediate's value, sign-extended from its width.
 pub fn imm_value(i: Imm) -> i64 {
     match i {
-        Imm::I8 { bits } => (bits as i8) as i64,
-        Imm::I16 { bits } => (bits as i16) as i64,
-        Imm::I32 { bits } => (bits as i32) as i64,
+        Imm::I8 { bits } => i64::from(bits.cast_signed()),
+        Imm::I16 { bits } => i64::from(bits.cast_signed()),
+        Imm::I32 { bits } => i64::from(bits.cast_signed()),
         Imm::I64 { value } => value as i64,
     }
 }
 
 /// How an access reaches its address.
-enum Where {
+pub enum Where {
     Plain(Place),
     Registers(Registers),
 }
 
 /// `x17` holds `base + (index << scale) + disp`, which it names.
-fn sum_of(asm: &mut Assembler, base: Phys, index: Phys, scale: u8, disp: i32) -> Place {
+fn sum_of(asm: &mut Assembler, base: Phys, index: Phys, scale: u8, disp: i32) -> Place
+    ensures grew { Grew asm.old asm.new }
+{
     let mut from = base;
     if is_sp(from) {
         asm.emit(A::Mov(ADDRESS, from));
@@ -91,7 +98,9 @@ fn sum_of(asm: &mut Assembler, base: Phys, index: Phys, scale: u8, disp: i32) ->
 }
 
 /// `may_index` says whether the access takes a register offset. A sign-extending load here doesn't.
-fn place(asm: &mut Assembler, w: Width, m: Mem, may_index: bool) -> Where {
+fn place(asm: &mut Assembler, w: Width, m: Mem, may_index: bool) -> Where
+    ensures grew { Grew asm.old asm.new }
+{
     match m {
         Mem::Base { base, disp } => {
             let at = Place { base: real(base), offset: disp };
@@ -121,7 +130,9 @@ fn place(asm: &mut Assembler, w: Width, m: Mem, may_index: bool) -> Where {
 }
 
 /// Loads `w` bits, zero-extended, into the register, which is not the stack pointer.
-pub fn load(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
+pub fn load(asm: &mut Assembler, w: Width, to: Phys, m: Mem)
+    ensures grew { Grew asm.old asm.new }
+{
     match place(asm, w, m, true) {
         Where::Plain(at) => asm.emit(A::Load(access(w), to, at)),
         Where::Registers(r) => asm.emit(A::LoadIndexed(access(w), to, r)),
@@ -129,7 +140,9 @@ pub fn load(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
 }
 
 /// Loads `w` bits, sign-extended to 64.
-pub fn load_signed(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
+pub fn load_signed(asm: &mut Assembler, w: Width, to: Phys, m: Mem)
+    ensures grew { Grew asm.old asm.new }
+{
     match place(asm, w, m, false) {
         Where::Plain(at) => asm.emit(A::LoadSigned(access(w), to, at)),
         Where::Registers(_) => {}
@@ -137,16 +150,50 @@ pub fn load_signed(asm: &mut Assembler, w: Width, to: Phys, m: Mem) {
 }
 
 /// Stores the low `w` bits of the register, which may be the zero register (31) but not the stack
-/// pointer.
-pub fn store(asm: &mut Assembler, w: Width, m: Mem, from: Phys) {
-    match place(asm, w, m, true) {
+/// pointer, and not `x16`: a far address is made there. `address_first` is for a value that is.
+pub fn store(asm: &mut Assembler, w: Width, m: Mem, from: Phys)
+    ensures grew { Grew asm.old asm.new }
+{
+    let at = address_first(asm, w, m);
+    store_at(asm, w, at, from);
+}
+
+/// The address of a store, for a step that then makes the value in `x16` and gives it to `store_at`.
+pub fn address_first(asm: &mut Assembler, w: Width, m: Mem) -> Where
+    ensures grew { Grew asm.old asm.new }
+{
+    place(asm, w, m, true)
+}
+
+pub fn store_at(asm: &mut Assembler, w: Width, at: Where, from: Phys)
+    ensures grew { Grew asm.old asm.new }
+{
+    match at {
         Where::Plain(at) => asm.emit(A::Store(access(w), at, from)),
         Where::Registers(r) => asm.emit(A::StoreIndexed(access(w), r, from)),
     }
 }
 
+/// `prfm pldl1keep`, the plain read hint. It faults on no address. The assembler has no form for it,
+/// so it is written as a word: an offset that is a multiple of 8 up to 32,760 goes in the instruction,
+/// and any other address goes through `x17`.
+pub fn prefetch(asm: &mut Assembler, m: Mem)
+    ensures grew { Grew asm.old asm.new }
+{
+    let (base, offset) = match m {
+        Mem::Base { base, disp } if disp >= 0 && disp <= 32760 && disp % 8 == 0 => (real(base), disp as u32),
+        _ => {
+            address_of(asm, ADDRESS, m);
+            (ADDRESS, 0)
+        }
+    };
+    asm.emit_word(0xF980_0000 | (offset / 8) << 10 | (base as u32) << 5);
+}
+
 /// The address itself, in the register, which may be the stack pointer.
-pub fn address_of(asm: &mut Assembler, to: Phys, m: Mem) {
+pub fn address_of(asm: &mut Assembler, to: Phys, m: Mem)
+    ensures grew { Grew asm.old asm.new }
+{
     match m {
         Mem::Base { base, disp } => add_offset(asm, to, real(base), disp as i64),
         Mem::Indexed { base, index, scale, disp } => {

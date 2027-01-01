@@ -1,0 +1,231 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64's `codegen/plain`: walks a program's MIR for a system call that its theorem leaves out, one that
+//! AArch64's Linux doesn't have, so that the runtime's routine translates it into another one.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+#![never_panics]
+
+ghost { from Rattle.codegen.specs.Internal.Index use Every, functions_of };
+ghost { from Rattle.codegen.specs.Program use code_of, function_entry };
+ghost {
+  from Rattle.plain.specs.Walk use
+    PlainBody, PlainFunction, Stays, covers, may_call, plain_statement
+};
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use intrinsic_of, name_of };
+ghost { from RattleGuarantees.Crates use link, with_id };
+ghost { from RattleInstances.Calls use CallOnly, calls_only };
+ghost { from RattleLanguage.Limits use CompilationConfig };
+ghost { from RattleLanguage.Target use x86_64 };
+ghost { from RattleLinux.SystemCalls use linux_calls };
+ghost { from std.List use map };
+ghost { from std.Bool use true };
+ghost { from std.Option use none, some };
+
+use codegen::{Named, Unit};
+use fallback::{Cause, Fallback, Loss};
+use mir::{AllStatements, Body, Entry, Intrinsic, PackedFunction, Rvalue, Statement};
+use runtime::{is_plain_call, is_translated_call};
+
+/// The name of the first call, in the order of the program, that leaves it uncovered. With `None`, the
+/// program is one that the theorem of an executable is about (`codegen`'s `IsPlain`).
+pub fn unplain_call(units: &[Unit]) -> Option<String>
+    ensures {
+        (limits : CompilationConfig) → result ≡ none
+          → CallOnly may_call (link x86_64 limits linux_calls (map code_of units.now)).functions
+    }
+{
+    let mut found = None;
+    for unit in units {
+        add_functions(unit.functions(), &mut found);
+    }
+    found
+}
+
+fn add_functions(functions: &[Named<PackedFunction>], found: &mut Option<String>)
+    ensures { Stays found.old found.new (Every PlainFunction functions.now) }
+{
+    for function in functions {
+        add_body(function.item().get().body, found);
+    }
+}
+
+/// Walks one function as it is written: a specialized program's versions, which are in no unit.
+pub fn add_function(function: &Named<PackedFunction>, found: &mut Option<String>)
+    ensures { Stays found.old found.new (PlainFunction function.now) }
+{
+    add_body(function.item().get().body, found);
+}
+
+/// The same of one function: the name of its first call that leaves the program uncovered.
+pub fn uncovered_call(function: &Named<PackedFunction>) -> Option<String>
+    ensures { result ≡ none → PlainFunction function.now }
+{
+    let mut found = None;
+    add_function(function, &mut found);
+    found
+}
+
+/// Whether the theorem covers what this does. It may say `false` of one that is covered, as of a call that
+/// Linux doesn't have.
+pub fn covers(it: &Intrinsic<'_>) -> bool
+    ensures { result ≡ true → covers (intrinsic_of it.now) ≡ true }
+{
+    match it {
+        Intrinsic::SystemCall(call) => match std::str::from_utf8(call.name()) {
+            Ok(text) => is_plain_call(text),
+            // The backend refuses such a name.
+            Err(_) => false,
+        },
+        _ => true,
+    }
+}
+
+fn add_body(body: Body<'_>, found: &mut Option<String>)
+    ensures { Stays found.old found.new (PlainBody (body_of body)) }
+{
+    for statement in AllStatements::new(body) {
+        add_statement(statement, found);
+    }
+}
+
+fn add_statement(statement: Statement<'_>, found: &mut Option<String>)
+    ensures { Stays found.old found.new (plain_statement (statement_of statement) ≡ true) }
+{
+    if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(call), _)) = statement {
+        add_name(call.name(), found);
+    }
+}
+
+fn add_name(name: &[u8], found: &mut Option<String>)
+    ensures { Stays found.old found.new (may_call (name_of name.now) ≡ true) }
+{
+    if found.is_some() {
+        return;
+    }
+
+    match std::str::from_utf8(name) {
+        Ok(text) => {
+            if !is_plain_call(text) {
+                *found = Some(String::from(text));
+            }
+        }
+
+        // The backend refuses such a name.
+        Err(_) => *found = Some(String::new()),
+    }
+}
+
+/// Whether `new`, a pass's result, may take `old`'s place: it keeps the program covered if it was. A
+/// `false` is noted in `dropped`, with the function and the call. Every pass of an AArch64 build asks this.
+pub fn keeping_plain(
+    old: &[Unit],
+    new: &[Unit],
+    pass: &'static str,
+    dropped: &mut Vec<Fallback>,
+) -> bool
+    ensures {
+        (limits : CompilationConfig) → result ≡ true
+          → CallOnly may_call (link x86_64 limits linux_calls (map code_of old.now)).functions
+          → CallOnly may_call (link x86_64 limits linux_calls (map code_of new.now)).functions
+    }
+{
+    if unplain_call(new).is_none() || surely_unplain(old) {
+        return true;
+    }
+    note(new, pass, dropped);
+    false
+}
+
+/// Names the first function of the result that has such a call. The list of uncovered calls says which.
+fn note(units: &[Unit], pass: &'static str, dropped: &mut Vec<Fallback>) {
+    for unit in units {
+        for function in unit.functions() {
+            let mut found = None;
+            add_body(function.item().get().body, &mut found);
+            if found.is_some() {
+                dropped.push(Fallback {
+                    function: function.name().clone(),
+                    loss: Loss::Unsimplified,
+                    cause: Cause {
+                        pass,
+                        reason: "a system call in it isn't covered by the arm64 theorem, so the \
+                                 pass is dropped for the whole program",
+                    },
+                });
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the program surely has a call that leaves it uncovered: with `true`, no theorem of an
+/// executable is about it. It may say `false` of a program that has one, where the call is not in the
+/// function as it is written.
+pub fn surely_unplain(units: &[Unit]) -> bool
+    ensures {
+        (limits : CompilationConfig) → result ≡ true
+          → CallOnly may_call (link x86_64 limits linux_calls (map code_of units.now)).functions → ⊥
+    }
+{
+    for unit in units {
+        for function in unit.functions() {
+            if is_translated(function) && first_is_translated(units, function.id().to_bits()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The same of the first function of this id, which is the one that a call of the id reaches.
+fn first_is_translated(units: &[Unit], id: u64) -> bool
+    ensures {
+        result ≡ true
+          → (f : _) × (with_id (map function_entry (functions_of units.now)) id ≡ some f)
+              × (calls_only may_call f.body ≡ true → ⊥)
+    }
+{
+    for unit in units {
+        for function in unit.functions() {
+            if function.id().to_bits() == id {
+                return is_translated(function);
+            }
+        }
+    }
+    false
+}
+
+/// Whether this function names a translated call where it is written.
+fn is_translated(function: &Named<PackedFunction>) -> bool
+    ensures {
+        result ≡ true
+          → calls_only may_call (function_entry function.now).1.body ≡ true → ⊥
+    }
+{
+    let written = function.item().get();
+    if !matches!(written.entry, Entry::Start) {
+        return false;
+    }
+    for statement in AllStatements::new(written.body) {
+        if names_translated(statement) {
+            return true;
+        }
+    }
+    false
+}
+
+fn names_translated(statement: Statement<'_>) -> bool
+    ensures { result ≡ true → plain_statement (statement_of statement) ≡ true → ⊥ }
+{
+    if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(call), _)) = statement {
+        return match std::str::from_utf8(call.name()) {
+            Ok(text) => is_translated_call(text),
+            // The backend refuses such a name.
+            Err(_) => false,
+        };
+    }
+    false
+}

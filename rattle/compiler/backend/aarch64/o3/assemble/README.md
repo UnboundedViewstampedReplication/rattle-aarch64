@@ -1,6 +1,6 @@
 # The last step of O3, for AArch64
 
-The twin of [`codegen/optimizing/x86/assemble`](../../../codegen/optimizing/x86/assemble). It has the crate name `x64_assemble` and the same public items (`assemble`, `places::Places`), so `o3_emit` compiles against it unchanged. Nothing here is proved.
+The twin of [`codegen/optimizing/x86/assemble`](../../../codegen/optimizing/x86/assemble). It has the crate name `x64_assemble` and the same public items (`assemble`, `places::Places`), so `o3_emit` compiles against it unchanged. Its proofs aren't complete (`aarch64/proofs/o3_assemble`).
 
 `assemble(code, id, places, bytes, image)` writes one function's items as AArch64 code. Layout, selection and allocation still speak x86-64's instructions (`x64::Op`, with the registers that have those roles, as in [PORT.md](../../PORT.md)), and each is lowered here.
 
@@ -12,7 +12,7 @@ The twin of [`codegen/optimizing/x86/assemble`](../../../codegen/optimizing/x86/
 | `src/places.rt` | `Places`: the length of each item, and where each label stands |
 | `../../lower` (`x64_lower`) | The lowering of each `Op`, `Sync`, `Ret` and the rest, and the tests of the flags. Its floats, shared words and the four bit operations on vectors are written by this unit |
 
-## What `assemble` guarantees
+## What `assemble` is written to do (tested, not proved)
 
 - Every item is a whole number of words, and `places.sizes[k].len` is its length in bytes.
 - A line that waits for an address is written as `o3_emit/src/line.rt` says, with its distance at zero: `bl`, `b`, a branch on the opposite condition over a `b`, `adrp` and `add`, and `adr` for the pool. `relocate` fills in or lists the last word, or the last two.
@@ -31,10 +31,15 @@ x86-64 code tests flags that an earlier instruction set, and AArch64's are not t
 - A conversion to an integer gives the most negative number for a NaN and for a number out of range, as `cvttsd2si` does. It spoils the flags, so a test after it is refused.
 - `Inst::Sync` is `ldar`, `swpal`, `ldaddal` and `casal`, which are of ARMv8.1. They order each other and nothing else. `Target::ReleaseStore` and the fence are exchanges (`swpal`) of `o3_emit`'s writing, which order more than a release needs.
 - `Item::Enter` and `Item::Leave` (from `x64_asm`'s twin) lower `sp` by `size` and keep `x30` in the word at `size - 8`, or put it back. The size is a multiple of 16 below 2 GiB, and a large one goes through `x16` and `x17`. They keep the flags.
-- `Push`, `Pop`, `Item::Call` and the other items that `o3_emit` spells out first are refused, and so is a `Vector`, `ShiftLanes`, `Pshufd`, `Signs`, `MixLanes` and `Long` operation (`Why::Unlowered`, for unit 7) and a division of `rdx:rax` whose `rdx` is not known (`Why::WideDivide`).
+- `Push`, `Pop`, `Item::Call` and the other items that `o3_emit` spells out first are refused, and so is a `Vector`, `ShiftLanes`, `Pshufd`, `Signs`, `MixLanes` and `Long` operation (`Why::Unlowered`) and a division of `rdx:rax` whose `rdx` is not known (`Why::WideDivide`).
 
 ## What was tested
 
-`src/tests.rt` has 41 tests of the words that items come to (the Bazel target is `x64_assemble_run`; they were run as a plain program, and the target itself has not been run). `tests/` runs the function on AArch64 Linux against an x86-64 reference, as `x64_lower/tests` does: `tests/run.sh [SECTION...]` builds `assemble_words`, a Rust program that reads items and prints the words that `assemble` writes, puts them in a C program that sets the registers, the float registers and the memory, and compares every register, every float and each byte that `tests/refx.py` wrote. The sections are `compares` (every test after `ucomis`, as a jump, a `set` and a `cmov`, of both precisions, with NaNs and zeros of both signs), `arith` (the four operations, the root and the five roundings, `fma`), `convert` (integers, floats and back, at both sizes), `moves` (loads and stores of floats and vectors at 15 forms of address, and the bit operations), `sync` (each step at each width and form of address), `flow` (flags across labels, loops, far jumps, jump tables), `frames` (`Enter` and `Leave` at six sizes with and without the link, and the stack check's `lea` from `rsp` up to 2 GiB) and `conds` (every test after `cmp`, `sub`, `add`, `and`, `xor` and `or`, near and far).
+`src/tests.rt` has tests of the words that items come to (`x64_assemble_run`). `tests/` runs the function on AArch64 Linux against an x86-64 reference, as `x64_lower/tests` does: `tests/run.sh [SECTION...]` builds `assemble_words`, a Rust program that reads items and prints the words that `assemble` writes, puts them in a C program that sets the registers, the float registers and the memory, and compares every register, every float and each byte that `tests/refx.py` wrote. The sections are `compares` (every test after `ucomis`, as a jump, a `set` and a `cmov`, of both precisions, with NaNs and zeros of both signs), `arith` (the four operations, the root and the five roundings, `fma`), `convert` (integers, floats and back, at both sizes), `moves` (loads and stores of floats and vectors at 15 forms of address, and the bit operations), `sync` (each step at each width and form of address), `flow` (flags across labels, loops, far jumps, jump tables), `frames` (`Enter` and `Leave` at six sizes with and without the link, and the stack check's `lea` from `rsp` up to 2 GiB) and `conds` (every test after `cmp`, `sub`, `add`, `and`, `xor` and `or`, near and far).
 
 Not covered: memory order (no test here can show it), what `o3_emit` makes of the placeholder words (its own tests), a function of 1 MiB or more beyond the one far jump case, and the two-round pass on a function with many labels (it is only run on small ones).
+
+## What a proof rests on
+
+`assemble`'s ensures `slice` and `labels` are not proved yet. The theorem of `o3_emit`
+(`aarch64/proofs/o3_emit`) rests on them.

@@ -1,0 +1,215 @@
+//! A parent and its children, through glibc's fork, execve, wait4 and pipe2. `reference.c` is
+//! the same program in C, and both have to print the same lines.
+
+use std::ffi::{CString, c_char, c_int};
+
+unsafe extern "C" {
+    fn fork() -> c_int;
+    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+    fn wait4(pid: c_int, status: &mut c_int, options: c_int, usage: usize) -> c_int;
+    fn pipe2(ends: &mut [c_int; 2], flags: c_int) -> c_int;
+    fn write(fd: c_int, data: *const u8, len: usize) -> isize;
+    fn read(fd: c_int, data: *mut u8, len: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    #[link_name = "fcntl"]
+    fn descriptor_flags(fd: c_int, command: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn raise(signal: c_int) -> c_int;
+    fn getppid() -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
+/// What the second pipe is opened with. It is O_CLOEXEC, so no program that replaces this one
+/// has it.
+const PRIVATE: c_int = 0o2000000;
+const F_GETFD: c_int = 1;
+const WNOHANG: c_int = 1;
+const SIGKILL: c_int = 9;
+const SIGTERM: c_int = 15;
+
+fn errno() -> c_int {
+    unsafe { *__errno_location() }
+}
+
+/// Replace this process, and return only the error's number.
+fn replace(path: &str, args: &[&str], env: &[&str]) -> c_int {
+    let path = CString::new(path.as_bytes().to_vec()).unwrap();
+    let args: Vec<CString> = args.iter().map(|a| CString::new(a.as_bytes().to_vec()).unwrap()).collect();
+    let env: Vec<CString> = env.iter().map(|a| CString::new(a.as_bytes().to_vec()).unwrap()).collect();
+    let mut argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    argv.push(core::ptr::null());
+    let mut envp: Vec<*const c_char> = env.iter().map(|a| a.as_ptr()).collect();
+    envp.push(core::ptr::null());
+    unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    errno()
+}
+
+fn start() -> c_int {
+    let pid = unsafe { fork() };
+    assert!(pid >= 0);
+    pid
+}
+
+/// Start this program again as a child.
+fn child(this: &str, args: &[&str], env: &[&str]) -> c_int {
+    let pid = start();
+    if pid == 0 {
+        let mut all = vec![this, "child"];
+        all.extend_from_slice(args);
+        let error = replace(this, &all, env);
+        println!("child could not start: {error}");
+        unsafe { _exit(126) }
+    }
+    pid
+}
+
+fn leaving(code: c_int) -> c_int {
+    let pid = start();
+    if pid == 0 {
+        unsafe { _exit(code) }
+    }
+    pid
+}
+
+fn raising(signal: c_int) -> c_int {
+    let pid = start();
+    if pid == 0 {
+        unsafe {
+            raise(signal);
+            _exit(99)
+        }
+    }
+    pid
+}
+
+fn wait(pid: c_int, options: c_int) -> (c_int, c_int) {
+    let mut status: c_int = 0;
+    let got = unsafe { wait4(pid, &mut status, options, 0) };
+    (got, status)
+}
+
+/// Wait for exactly this child, and say what its status was.
+fn report(name: &str, pid: c_int) {
+    let (got, status) = wait(pid, 0);
+    println!("{name}: same child {}, status {status:#06x}", got == pid);
+}
+
+fn pipe(flags: c_int) -> [c_int; 2] {
+    let mut ends = [0; 2];
+    assert_eq!(unsafe { pipe2(&mut ends, flags) }, 0);
+    ends
+}
+
+fn as_child(args: &[String]) -> ! {
+    match args[0].as_str() {
+        "descriptors" => {
+            let kept: c_int = args[1].parse().unwrap();
+            let private: c_int = args[2].parse().unwrap();
+            let text = "through the inherited descriptor";
+            let sent = unsafe { write(kept, text.as_ptr(), text.len()) };
+            println!("child wrote {sent} bytes");
+            let flags = unsafe { descriptor_flags(private, F_GETFD) };
+            let error = if flags < 0 { errno() } else { 0 };
+            println!("child finds the private descriptor: {flags}, error {error}");
+            std::process::exit(10)
+        }
+        "arguments" => {
+            for (i, a) in std::env::args().enumerate().skip(3) {
+                println!("argument {}: {} bytes [{a}]", i - 2, a.len());
+            }
+            std::process::exit(11)
+        }
+        "environment" => {
+            for (key, value) in std::env::vars() {
+                println!("variable [{key}] = [{value}]");
+            }
+            println!("HOME present: {}", std::env::var("HOME").is_ok());
+            std::process::exit(12)
+        }
+        _ => std::process::exit(98),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let this = args[0].as_str();
+    if args.len() > 2 && args[1] == "child" {
+        as_child(&args[2..]);
+    }
+
+    let kept = pipe(0);
+    let private = pipe(PRIVATE);
+    let (kept_in, private_in) = (format!("{}", kept[1]), format!("{}", private[1]));
+    let pid = child(this, &["descriptors", &kept_in, &private_in], &[]);
+    unsafe { close(kept[1]) };
+    report("descriptors", pid);
+    let mut data = [0u8; 100];
+    let n = unsafe { read(kept[0], data.as_mut_ptr(), data.len()) };
+    println!("parent read {n}: {}", std::str::from_utf8(&data[..n as usize]).unwrap());
+    unsafe {
+        close(kept[0]);
+        close(private[0]);
+        close(private[1]);
+    }
+
+    let pid = child(this, &["arguments", "", "two words", "λόγος", "-n", "a=b"], &[]);
+    report("arguments", pid);
+    let pid = child(this, &["environment"], &["ONE=1", "EMPTY=", "SPACE=a b", "EQUALS=x=y"]);
+    report("environment", pid);
+
+    for (name, path) in [("missing", "/no/such/program"), ("not executable", "/etc/passwd")] {
+        let pid = start();
+        if pid == 0 {
+            let error = replace(path, &[path], &[]);
+            println!("{name}: execve returned, error {error}");
+            unsafe { _exit(if error == 2 { 127 } else { 126 }) }
+        }
+        report(name, pid);
+    }
+
+    let children = [
+        ("exit 7", leaving(7)),
+        ("exit 0", leaving(0)),
+        ("exit 255", leaving(255)),
+        ("exit 259", leaving(259)),
+        ("SIGKILL", raising(SIGKILL)),
+        ("SIGTERM", raising(SIGTERM)),
+    ];
+    for (name, pid) in children.iter().rev() {
+        report(name, *pid);
+    }
+
+    let gate = pipe(PRIVATE);
+    let pid = start();
+    if pid == 0 {
+        let mut byte = [0u8; 1];
+        unsafe {
+            close(gate[1]);
+            read(gate[0], byte.as_mut_ptr(), 1);
+            _exit(5)
+        }
+    }
+    let (got, _) = wait(pid, WNOHANG);
+    println!("running child, not waiting: {got}");
+    unsafe {
+        close(gate[0]);
+        close(gate[1]);
+    }
+    report("released", pid);
+
+    let pids = [leaving(1), leaving(2), leaving(3), raising(SIGTERM)];
+    let mut seen = [None; 4];
+    for _ in 0..pids.len() {
+        let (got, status) = wait(-1, 0);
+        let at = pids.iter().position(|p| *p == got).unwrap();
+        assert!(seen[at].is_none());
+        seen[at] = Some(status);
+    }
+    for (i, status) in seen.iter().enumerate() {
+        println!("any child {i}: status {:#06x}", status.unwrap());
+    }
+    let (got, _) = wait(-1, 0);
+    println!("no child left: {got}, error {}", errno());
+    let (got, _) = wait(unsafe { getppid() }, 0);
+    println!("not our child: {got}, error {}", errno());
+}

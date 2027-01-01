@@ -1,115 +1,351 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Gives each jump its size, and puts it in the code. Every word has four bytes, so a jump has one
-//! word, or two if it is a conditional one that is too far for `b.cond`, or none if it goes to the
-//! next word. A jump in a table always has one.
+//! Writes the items through the virtual assembler, in the order and with the targets that have been
+//! decided. A jump that only goes to what follows it is left out.
+//!
+//! `write` gives no code if the walk missed a target, and says it refused. The proof speaks of the
+//! code that is given: that `finish` never refuses for this reason is not proved.
+
+ghost {
+    from Rattle.a64_encode.specs.Writing use
+        AreAimed, AreChains, AreCovered, AreEntries, AreInOrder, AreIndexed, AreNamed, AreWaiting,
+        FollowAtMost, jump_in, point_in
+};
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use suc };
+ghost { from std.List use [], ◌∷◌ };
+ghost { from Rattle.assembler.specs.Labels use IsComplete, IsMade, Settles };
+ghost { from Rattle.assembler.specs.Assembler use empty };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from Rattle.a64_encode.specs.Writing use takes_symbol as takes };
+ghost { from Rattle.a64_encode.specs.Laid use ItemCode };
+ghost { from Rattle.a64_encode.specs.Straight use ArePaired, Bound, IsLeftOut, Straight };
+ghost { from native.List use get_elem?, take };
+ghost { from std.Option use none, some };
+ghost { from std.Path use ◌≡◌ };
+ghost { from Rattle.assembler.types use instruction-RelativeOp as RelativeOp };
+ghost { from Rattle.assembler.specs.Assembler use Appends, Meets, Nothing, RefersToLabel };
 
 use crate::table::Table;
-use crate::{ALWAYS, ENTRY, Jump, Point, Reference};
-use object::{Relocation, Symbol};
-
-pub const NO_JUMP: Jump = Jump {
-    bytes: 0,
-    label: 0,
-    condition: 0,
-    before: 0,
+use crate::{ENTRY, ALWAYS, Item, Jump, NONE, Point, condition};
+use assembler::{
+    Assembler, Condition, Instruction as V, Label, RelativeOp, Unbound,
 };
+use object::{Code, Symbol};
 
-/// The most that a jump of one word may go, with room for the jumps that may grow. `b.cond` reaches
-/// a megabyte either way.
-const NEAR: usize = (1 << 20) - 64;
+/// A jump that skips fewer items and jumps than this reaches its target with one `b.cond`: none of
+/// them lowers to more than 68 bytes, and `b.cond` reaches 1 MiB.
+const NEAR: usize = (1 << 20) / 68 - 64;
 
-/// The size of the longest jump.
-const LONGEST: usize = 8;
-
-/// Sets `before` in the entry after each of these jumps.
-pub fn size_jumps(jumps: &mut Table<Jump>, labels: &Table<Point>, count: u32) {
-    for index in 0..count {
-        let jump = jumps.item(index);
-        let size = size_of(jumps, jump, index, labels.item(jump.label));
-        jumps.item_mut(index + 1).before = jump.before + size;
-    }
-}
-
-/// Going forward, the jumps between are taken to be long.
-#[inline(always)]
-fn size_of(jumps: &Table<Jump>, jump: Jump, index: u32, to: Point) -> u32 {
-    let distance = if to.jumps > index {
-        to.bytes - jump.bytes + (to.jumps - index - 1) as usize * LONGEST
-    } else {
-        jump.bytes - to.bytes + (jump.before - jumps.item(to.jumps).before) as usize + LONGEST
-    };
-    if jump.condition == ENTRY {
-        4
-    } else if distance == 0 {
-        0
-    } else if jump.condition == ALWAYS || distance < NEAR {
-        4
-    } else {
-        8
-    }
-}
-
-pub fn weave(
-    out: &mut Vec<u8>,
-    bytes: &[u8],
-    jumps: &Table<Jump>,
-    labels: &Table<Point>,
-    count: u32,
-) {
-    out.clear();
-    let mut done = 0;
-    for index in 0..count {
-        let jump = jumps.item(index);
-        let after = jumps.item(index + 1).before;
-        out.extend_from_slice(&bytes[done..jump.bytes]);
-        done = jump.bytes;
-
-        let target = offset(jumps, labels.item(jump.label));
-        let start = jump.bytes as u32 + jump.before;
-        push_jump(out, after - jump.before, jump.condition, target.wrapping_sub(start));
-    }
-    out.extend_from_slice(&bytes[done..bytes.len()]);
-}
-
-/// `distance` is from the jump's first word to where it goes.
-#[inline(always)]
-fn push_jump(out: &mut Vec<u8>, size: u32, condition: u8, distance: u32) {
-    if size == 4 {
-        if condition >= ALWAYS {
-            push_word(out, 0x1400_0000 + field(26, distance));
-        } else {
-            push_word(out, 0x5400_0000 + field(19, distance) * 32 + condition as u32);
+/// Whether the assembler takes each item's symbol: a jump or a call goes to code.
+pub fn are_entries(items: &[Item]) -> bool
+    ensures entries { IsTrue result → AreEntries items.now }
+{
+    for index in 0..items.len() {
+        if let Item::Refer(op, symbol) = items[index] {
+            if !takes_symbol(op, symbol) {
+                return false;
+            }
         }
-    } else if size == 8 {
-        // A branch on the opposite condition over the `b`.
-        push_word(out, 0x5400_0000 + 2 * 32 + (condition ^ 1) as u32);
-        push_word(out, 0x1400_0000 + field(26, distance.wrapping_sub(4)));
+    }
+    true
+}
+
+fn takes_symbol(op: RelativeOp, symbol: Symbol) -> bool
+    ensures value { result ≡ takes op symbol }
+{
+    match op {
+        RelativeOp::LoadAddress(_) => true,
+        _ => matches!(symbol, Symbol::Function(_) | Symbol::Thunk(_) | Symbol::Runtime(_)),
     }
 }
 
-/// A distance in two's complement, as `bits` bits of words.
-#[inline(always)]
-fn field(bits: u32, distance: u32) -> u32 {
-    (distance / 4) % (1u32 << bits)
+#[derive(Drop)]
+pub struct Writer {
+    words: Assembler,
+    /// The label of each jump's target, until it is bound.
+    names: Vec<Option<Label>>,
+    labels: Vec<Option<Unbound>>,
+    /// The jumps that are left out.
+    are_dropped: Table<bool>,
+    /// Whether the last `write` gave up because the virtual assembler refused something.
+    pub refused: bool,
+    /// The first jump whose target comes after so many jumps, and the next one after each.
+    first: Table<u32>,
+    next: Table<u32>,
 }
 
-#[inline(always)]
-fn push_word(out: &mut Vec<u8>, word: u32) {
-    out.extend_from_slice(&word.to_le_bytes());
-}
-
-pub fn relocations(references: &Table<Reference>, jumps: &Table<Jump>) -> Vec<Relocation<Symbol>> {
-    let mut out = Vec::with_capacity(references.len() as usize);
-    for it in references.as_slice() {
-        out.push(Relocation::new(offset(jumps, it.start), it.field, it.target));
+impl Writer {
+    pub fn new() -> Writer {
+        Writer {
+            words: Assembler::new(),
+            labels: Vec::new(),
+            names: Vec::new(),
+            are_dropped: Table::new(),
+            refused: false,
+            first: Table::new(),
+            next: Table::new(),
+        }
     }
-    out
+
+    pub fn write(
+        &mut self,
+        items: &[Item],
+        jumps: &Table<Jump>,
+        targets: &Table<Point>,
+        count: u32,
+    ) -> Option<Code>
+        requires few { (count < 2 ^ 31) × (length items.now < 2 ^ 31) }
+        requires sizes { (count < length jumps.now) × (count ≤ length targets.now) }
+        requires ordered { AreInOrder jumps.now count (length items.now) count }
+        requires aimed { AreAimed jumps.now targets.now count (length items.now) }
+        requires follow { FollowAtMost targets.now count }
+        requires entries { AreEntries items.now }
+        requires labeled { AreIndexed jumps.now count }
+        ensures laid {
+            IfSome result λ code.
+              Meets code
+                (Straight items.now (take count jumps.now) targets.now (length code.bytes))
+        }
+        ensures has_code { IfSome result λ code. 0 < length items.now → 0 < length code.bytes }
+    {
+        let laid = self.lay_out(items, jumps, targets, count);
+        self.refused = laid.is_none();
+        laid?;
+        // Code that is too large is the one reason to give up here.
+        self.words.finish().ok()
+    }
+
+    fn lay_out(
+        &mut self,
+        items: &[Item],
+        jumps: &Table<Jump>,
+        targets: &Table<Point>,
+        count: u32,
+    ) -> Option<()>
+        requires few { (count < 2 ^ 31) × (length items.now < 2 ^ 31) }
+        requires sizes { (count < length jumps.now) × (count ≤ length targets.now) }
+        requires ordered { AreInOrder jumps.now count (length items.now) count }
+        requires aimed { AreAimed jumps.now targets.now count (length items.now) }
+        requires follow { FollowAtMost targets.now count }
+        requires entries { AreEntries items.now }
+        requires labeled { AreIndexed jumps.now count }
+        ensures complete { IfSome result λ _. IsComplete self.new.words }
+        ensures appends {
+            IfSome result λ _.
+              Appends empty self.new.words
+                (Straight items.now (take count jumps.now) targets.now
+                  (length self.new.words.code.bytes))
+        }
+    {
+        self.words.clear();
+        self.drop_jumps(jumps, targets, count);
+        self.aim(targets, count);
+        let mut done = 0;
+        for index in 0..count + 1 {
+            let end = if index < count { jumps.item(index).bytes } else { items.len() };
+            for at in done..end {
+                self.bind_here(targets, index, at)?;
+                self.item(items[at])?;
+            }
+            self.bind_here(targets, index, end)?;
+            if index < count && !self.are_dropped.item(index) {
+                let jump = jumps.item(index);
+                let to = self.names[index as usize]?;
+                let target = targets.item(index);
+                let between = target.bytes.abs_diff(jump.bytes) + target.jumps.abs_diff(index) as usize;
+                if jump.condition == ALWAYS || jump.condition == ENTRY {
+                    self.words.try_jump(RelativeOp::Jump, to).ok()?;
+                } else if between < NEAR {
+                    self.short_jump(condition(jump.condition), to)?;
+                } else {
+                    self.words.try_jump(RelativeOp::JumpIf(condition(jump.condition)), to).ok()?;
+                }
+            }
+            done = end;
+        }
+        // Each label is bound by now: one that were not would be a target that the walk has missed.
+        for index in 0..count {
+            if self.labels[index as usize].is_some() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// One `b.cond`, for a target that is near.
+    fn short_jump(&mut self, test: Condition, to: Label) -> Option<()>
+        requires made { IsMade self.old.words to }
+        ensures appends {
+            IfSome result λ _.
+              Appends self.old.words self.new.words (RefersToLabel (RelativeOp.JumpIfNear test) to)
+        }
+        ensures kept {
+            IfSome result λ _.
+              Settles self.old.words self.new.words × (self.new.labels ≡ self.old.labels)
+        }
+        ensures tables {
+            (self.new.first ≡ self.old.first) × (self.new.next ≡ self.old.next)
+            × (self.new.names ≡ self.old.names) × (self.new.are_dropped ≡ self.old.are_dropped)
+        }
+    {
+        self.words.try_jump(RelativeOp::JumpIfNear(test), to).ok()
+    }
+
+    /// A jump whose target is where it is, but for jumps that are left out too, has no effect. The
+    /// entries of a table stay.
+    fn drop_jumps(&mut self, jumps: &Table<Jump>, targets: &Table<Point>, count: u32)
+        requires few { count < 2 ^ 31 }
+        requires sizes { (count ≤ length jumps.now) × (count ≤ length targets.now) }
+        requires follow { FollowAtMost targets.now count }
+        ensures sizes { length self.new.are_dropped ≡ count }
+        ensures left_out {
+            (index : ℕ) → get_elem? self.new.are_dropped index ≡ some true
+            → IsLeftOut jumps.now targets.now self.new.are_dropped index
+        }
+        ensures kept { self.new.words ≡ self.old.words }
+        // An unconditional jump to its own next place is left out.
+        ensures short {
+            (index : ℕ) → index < count → (jump_in jumps.now index).condition ≡ 16
+            → point_in targets.now index
+              ≡ record { bytes = (jump_in jumps.now index).bytes; jumps = suc index }
+            → get_elem? self.new.are_dropped index ≡ some true
+        }
+    {
+        self.are_dropped.fill(count, false);
+        // The first jump from the one after this that stays.
+        let mut stays = count;
+        for later in 0..count {
+            let index = count - 1 - later;
+            let (jump, to) = (jumps.item(index), targets.item(index));
+            // The jumps up to the target then have this one's place: nothing is written between.
+            if jump.condition != ENTRY && to.jumps > index && to.bytes == jump.bytes && to.jumps <= stays
+                && jumps.item(to.jumps - 1).bytes == jump.bytes
+            {
+                self.are_dropped.put(index, true);
+            } else {
+                stays = index;
+            }
+        }
+    }
+
+    /// Gives each jump that stays a label, and lists them by where their targets are.
+    fn aim(&mut self, targets: &Table<Point>, count: u32)
+        requires few { count < 2 ^ 31 }
+        requires sizes { (count ≤ length targets.now) × (length self.old.are_dropped ≡ count) }
+        requires follow { FollowAtMost targets.now count }
+        requires complete { IsComplete self.old.words }
+        ensures chains { AreChains self.new.first self.new.next count }
+        ensures sizes { (length self.new.names ≡ count) × (length self.new.labels ≡ count) }
+        ensures named { AreNamed self.new.words self.new.names }
+        ensures waiting { AreWaiting self.new.words self.new.labels }
+        ensures covered { AreCovered self.new.words self.new.labels }
+        ensures kept { self.new.are_dropped ≡ self.old.are_dropped }
+        ensures paired { ArePaired self.new.names self.new.labels }
+        ensures opens { Appends self.old.words self.new.words Nothing }
+    {
+        self.labels.clear();
+        self.names.clear();
+        self.first.fill(count + 1, NONE);
+        self.next.fill(count, NONE);
+        for index in 0..count {
+            if self.are_dropped.item(index) {
+                self.labels.push(None);
+                self.names.push(None);
+            } else {
+                let label = self.words.new_label();
+                // A jump back to it is written after it is bound.
+                self.names.push(Some(label.label()));
+                self.labels.push(Some(label));
+                let after = targets.item(index).jumps;
+                self.next.put(index, self.first.item(after));
+                self.first.put(after, index);
+            }
+        }
+    }
+
+    fn bind_here(&mut self, targets: &Table<Point>, after: u32, at: usize) -> Option<()>
+        requires inside { after < length self.old.first }
+        requires chains { AreChains self.old.first self.old.next (length self.old.next) }
+        requires sizes {
+            (length self.old.labels ≡ length self.old.next)
+            × (length self.old.next ≤ length targets.now)
+        }
+        requires waiting { AreWaiting self.old.words self.old.labels }
+        requires covered { AreCovered self.old.words self.old.labels }
+        ensures covered { AreCovered self.new.words self.new.labels }
+        ensures kept {
+            (self.new.first ≡ self.old.first) × (self.new.next ≡ self.old.next)
+            × (self.new.names ≡ self.old.names) × (self.new.are_dropped ≡ self.old.are_dropped)
+            × (length self.new.labels ≡ length self.old.labels)
+            × (length self.old.words.labels ≤ length self.new.words.labels)
+        }
+        ensures waiting { AreWaiting self.new.words self.new.labels }
+        ensures binds {
+            IfSome result λ _.
+              Appends self.old.words self.new.words (Bound self.old.labels self.new.labels)
+        }
+        ensures fewer {
+            (index : ℕ) (it : _) → get_elem? self.new.labels index ≡ some (some it)
+            → get_elem? self.old.labels index ≡ some (some it)
+        }
+        ensures placed {
+            (index : ℕ) (it : _) → get_elem? self.old.labels index ≡ some (some it)
+            → get_elem? self.new.labels index ≡ some none
+            → point_in targets.now index ≡ record { bytes = at; jumps = after }
+        }
+    {
+        let mut index = self.first.item(after);
+        while index != NONE {
+            let target = targets.item(index);
+            if target.bytes == at && target.jumps == after {
+                let label = self.labels[index as usize].take()?;
+                // A second label here would take the flags away again, to no effect.
+                self.words.bind(label);
+            }
+            index = self.next.item(index);
+        }
+        Some(())
+    }
+
+    fn item(&mut self, item: Item) -> Option<()>
+        requires entry { AreEntries [ item ] }
+        ensures appends { IfSome result λ _. Appends self.old.words self.new.words (ItemCode item) }
+        ensures kept {
+            IfSome result λ _.
+              Settles self.old.words self.new.words × (self.new.labels ≡ self.old.labels)
+        }
+        ensures tables {
+            (self.new.first ≡ self.old.first) × (self.new.next ≡ self.old.next)
+            × (self.new.names ≡ self.old.names) × (self.new.are_dropped ≡ self.old.are_dropped)
+        }
+    {
+        match item {
+            Item::One(instruction) => self.words.try_emit_ordered(instruction).ok()?,
+            Item::Refer(op, symbol) => self.words.try_refer(op, symbol).ok()?,
+        }
+        Some(())
+    }
 }
 
-/// Where a point is, once the jumps before it are in.
-#[inline(always)]
-fn offset(jumps: &Table<Jump>, point: Point) -> u32 {
-    point.bytes as u32 + jumps.item(point.jumps).before
+#[cfg(test)]
+mod tests {
+    use super::Writer;
+    use crate::table::Table;
+    use crate::{ALWAYS, Jump, Point};
+
+    /// A jump back whose target is at no point that the walk visits.
+    #[test]
+    fn a_target_that_the_walk_misses_is_refused() {
+        let no_jump = Jump { bytes: 0, label: 0, condition: ALWAYS };
+        let mut jumps = Table::new();
+        jumps.fill(2, no_jump);
+        let mut targets = Table::new();
+        targets.fill(1, Point { bytes: 5, jumps: 1 });
+        let mut writer = Writer::new();
+        assert!(writer.write(&[], &jumps, &targets, 1).is_none());
+        assert!(writer.refused);
+    }
 }

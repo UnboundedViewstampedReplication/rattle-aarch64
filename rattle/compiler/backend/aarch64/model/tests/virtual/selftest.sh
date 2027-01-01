@@ -27,5 +27,5 @@ mutate() {  # name, file, sed expression, groups
 
 mutate lowering-register Lowering.antt 's/^real Rcx = A.X3/real Rcx = A.X4/' alu 24
 mutate lowering-condition Lowering.antt 's/^condition Below = A.Below/condition Below = A.BelowOrEqual/' test 60 'Set'
-mutate machine-carry Machine.antt 's/(carried (leb (2 ^ 64) total))) (set_register r (wrap total) s)/(carried (ltb (2 ^ 64) total))) (set_register r (wrap total) s)/' alu 40 'Adc reg'
+mutate machine-carry Machine.antt 's/(carried (leb (2 ^ 64) total) (eqb/(carried (ltb (2 ^ 64) total) (eqb/' alu 40 'Adc reg'
 mutate machine-shift Machine.antt 's/execute (Shift Shl r) _ _ s = compute r (wrap (s.register r \* 2 ^ (s.register Rcx % 64))) s/execute (Shift Shl r) _ _ s = compute r (wrap (s.register r * 2 ^ (s.register Rcx % 32))) s/' arith 40 'Shift Shl'

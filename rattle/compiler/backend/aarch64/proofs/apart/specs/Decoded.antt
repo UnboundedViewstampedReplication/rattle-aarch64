@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two or more threads that run instruction words, as the model of the processor reads them, over the
+-- store buffers of `refinement/threads`. It does what `perform` of
+-- `model/a64-linux/chip/Isa.antt` does, without pages, fetches and the kernel. Of a thread's
+-- registers it keeps x0 to x31, `pc` and the flags.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌
+from Rattle.a64_assembler.specs.Instructions use Instruction
+from Rattle.a64_model.specs.State use
+    Access, Nzcv, Outcome, State, blank, faulted, fence, reads, stepped, trapped, updates, writes
+from Rattle.a64_model.specs.Step use access_of, decode, exec
+from Rattle.apart.specs.Apart use Mark, mark_of
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Patch, Store, after_action, assigned, loads, locks, no_patch, patched,
+    seen_by, stores
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Thread : Type 0 where
+  pub regs : List ℕ
+  pub pc : ℕ
+  pub flags : Nzcv
+
+-- The bytes at `count` addresses from `first`.
+abbrev pub read : (bytes : ℕ → ℕ) → (first count : ℕ) → List ℕ
+read bytes first zero = []
+read bytes first (suc n) = bytes first ∷ read bytes (suc first) n
+
+abbrev pub expand : Thread → (bytes : ℕ → ℕ) → State
+expand t bytes = record blank {
+  x = λ n. get_or t.regs n 0;
+  pc = t.pc;
+  nzcv = t.flags;
+  bytes = bytes;
+}
+
+abbrev pub collapse : State → Thread
+collapse s = record { regs = read s.x 0 32; pc = s.pc; flags = s.nzcv }
+
+abbrev pub within : (first count address : ℕ) → Bool
+within first count address = not (ltb address first) && ltb address (first + count)
+
+abbrev pub span : (first count : ℕ) → (bytes : ℕ → ℕ) → Patch
+span first count bytes = λ address. cond (within first count address) (some (bytes address)) none
+
+abbrev pub spot_of : Option Access → ℕ × ℕ
+spot_of (some (reads _ first count)) = (first, count)
+spot_of (some (writes _ first count)) = (first, count)
+spot_of (some (updates _ first count)) = (first, count)
+spot_of _ = (0, 0)
+
+-- The action on the memory, from the bytes before the instruction and after it.
+abbrev pub action_of : Option Access → (old new : ℕ → ℕ) → Action
+action_of none old _ = loads no_patch
+action_of (some (reads _ first count)) old _ = loads (span first count old)
+action_of (some (writes _ first count)) _ new =
+    stores record { patch = span first count new; is_unordered = false }
+action_of (some (updates _ first count)) old new =
+    locks (span first count old) (span first count new)
+action_of (some fence) _ _ = locks no_patch no_patch
+
+abbrev pub outcome_of : Option Access → State → Outcome → Option (Action × Thread)
+outcome_of access before (stepped after) =
+    some (action_of access before.bytes after.bytes, collapse after)
+outcome_of _ _ _ = none
+
+abbrev pub perform : Instruction → State → Option (Action × Thread)
+perform i before = outcome_of (access_of i before) before (exec i before)
+
+-- The registers hold no memory, so where an instruction goes does not depend on it.
+abbrev pub spot : (word : ℕ) → Thread → ℕ × ℕ
+spot word t = elim (decode word) [
+  | none ↦ (0, 0)
+  | some i ↦ spot_of (access_of i (expand t (λ _. 0)))
+]
+
+-- What the word does if the memory it reads holds `got`.
+abbrev pub move_got : (word : ℕ) → Thread → (got : List ℕ) → Option (Action × Thread)
+move_got word t got = elim (decode word) [
+  | none ↦ none
+  | some i ↦ perform i (expand t (λ address. get_or got (address - (spot word t).0) 0))
+]
+
+abbrev pub move : (word : ℕ) → Thread → (seen : ℕ → ℕ) → Option (Action × Thread)
+move word t seen = move_got word t (read seen (spot word t).0 (spot word t).1)
+
+abbrev pub mark_at : (word : ℕ) → Thread → Option Mark
+mark_at word t = elim (decode word) [
+  | none ↦ none
+  | some i ↦ mark_of i (expand t (λ _. 0))
+]
+
+-- `code t n` is the `n`th word of thread `t`'s code, which starts at address 0.
+pub record Config : Type 0 where
+  pub threads : ThreadId → Thread
+  pub memory : Buffered
+
+abbrev pub word_of : (code : ThreadId → ℕ → ℕ) → ThreadId → Thread → ℕ
+word_of code t s = code t (s.pc / 4)
+
+pub data Next (code : ThreadId → ℕ → ℕ) (c : Config) : ThreadId → Action → Mark → Type 0 where
+  next_is : (t : ThreadId) (action : Action) (after : Thread) (mark : Mark)
+      → move (word_of code t (c.threads t)) (c.threads t) (seen_by c.memory t) ≡ some (action, after)
+      → mark_at (word_of code t (c.threads t)) (c.threads t) ≡ some mark
+      → Next code c t action mark
+
+abbrev pub result : Config → ThreadId → Action × Thread → Config
+result c t it = record {
+  threads = assigned c.threads t it.1;
+  memory = after_action c.memory t it.0;
+}
+
+pub data Step (code : ThreadId → ℕ → ℕ) : Config → Config → Type 0 where
+  moves : (c : Config) (t : ThreadId) (action : Action) (after : Thread)
+      → move (word_of code t (c.threads t)) (c.threads t) (seen_by c.memory t) ≡ some (action, after)
+      → CanAct c.memory t action
+      → Step code c (result c t (action, after))
+  flushes : (c : Config) (t : ℕ) (oldest : Store) (rest : List Store)
+      → c.memory.buffers t ≡ oldest ∷ rest
+      → Step code c (record c {
+          memory = record {
+            ram = patched oldest.patch c.memory.ram;
+            buffers = assigned c.memory.buffers t rest;
+          };
+        })
+
+pub data Run (code : ThreadId → ℕ → ℕ) (first : Config) : Config → Type 0 where
+  none_yet : Run code first first
+  and_then : {c d : Config} → Run code first c → Step code c d → Run code first d

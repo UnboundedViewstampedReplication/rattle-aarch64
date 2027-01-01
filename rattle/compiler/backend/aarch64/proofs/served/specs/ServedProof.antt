@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Served.antt`, proved. `one_thread_suffices` gives a run of the machine with store buffers that
+-- does what the execution does. The model's memory follows that run: it serves each access and
+-- lands each store at once, so its bytes are what the thread sees in the machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.apart.specs.Apart use Mark
+from Rattle.a64_linux_chip.specs.Base.Address use Contents-holds, Contents-write, oldBytes, newBytes
+from Rattle.a64_linux_chip.specs.Base.Bits use Byte, ofNat, toNat
+from Rattle.a64_linux_chip.specs.Base.Table use get, get_ofFn, get_set, ofFn
+from Rattle.a64_linux_chip.specs.Config.Profile use Profile, allows
+from Rattle.a64_linux_chip.specs.Init use DecidableEq, ◌==◌, ◌||◌
+from Rattle.a64_linux_chip.specs.Machine.Memory use
+    BufferEntry, Fence, Internal, MemEvent, Memory, RmwKind, Serve, StoreKind, canLoad, canRmw,
+    drained, enqueue, eqAgent, fenced, forwardsWhole, initial, land, noteWrites, pending, setBuffer,
+    setPrefetched, view
+from Rattle.a64_linux_chip.specs.Std.BitVec use eqBits, toNat_ofNat
+from Rattle.a64_linux_chip.specs.Std.Nat use eqNat
+from Rattle.apart.specs.OneThread use OnlyThread
+from Rattle.apart.specs.OneThreadProof use one_thread_suffices, only_thread_runs
+from Rattle.apart.specs.Suffices use
+    Config, Execution, Follows, IsAllowed, IsBytes, Op, Program, Run, SameAs, Step, advanced,
+    and_then, barrier, fences, flushes, halt, initial as machine_initial, load, loads_it,
+    none_yet as machine_none, one_byte, store, stores_it, swap, swaps_it, written_over
+from Rattle.served.specs.Served use
+    ModelRun, ModelState, ModelStep, OneThreadServed, ServedBy, and_then as model_then, beginning,
+    byte, byte_at, cpu, fences as model_fences, inside, loads_it as model_loads, moved, none_yet,
+    stores_it as model_stores, swaps_it as model_swaps
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, after_action, assigned, Patch, Store, no_patch, patched, seen_by, through
+from native.Nat use mod-eq_of_lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+same : {A : Type 0} ⦃i : DecidableEq A⦄ (a : A) → (a == a) ≡ true
+same ⦃i⦄ a = i.beq_self a
+
+of_eq : (a b : ℕ) → (a == b) ≡ true → a ≡ b
+of_eq a b hit = eqNat.eq_of_beq a b hit
+
+not_same : (a b : ℕ) → ¬ (a ≡ b) → (a == b) ≡ false
+not_same a b differs = elim (either (a == b)) [
+  | inl hit ↦ absurd (differs (of_eq a b hit))
+  | inr miss ↦ miss
+]
+
+or_true : (b : Bool) → (b || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+-- ## What an instruction is not
+
+abbrev is_halt : Op → Bool
+is_halt halt = true
+is_halt _ = false
+
+not_halted : {o other : Op} → o ≡ halt → o ≡ other → is_halt other ≡ false → ⊥
+not_halted first second not =
+    absurd (false≢true (sym not ∙ sym (ap is_halt second) ∙ ap is_halt first))
+
+-- ## Bytes
+
+read_back_byte : (v : ℕ) → v < 256 → toNat (byte v) ≡ v
+read_back_byte v small = toNat_ofNat 8 v ∙ mod-eq_of_lt small
+
+-- ## The model's memory with nothing buffered
+
+module _ (profile : Profile) (m : Memory ℕ) (empty : get m.buffer cpu ≡ []) where
+  view_is : (at : ℕ) → get (view m cpu) at ≡ get m.contents at
+  unfolding view pending
+  view_is at = get_ofFn _ at ∙ rw (empty) refl
+
+  is_drained : drained m cpu ≡ true
+  unfolding drained
+  is_drained = rw (empty) refl
+
+  can_load : (loc : List ℕ) → canLoad profile m cpu loc ≡ true
+  unfolding canLoad fenced pending forwardsWhole
+  can_load loc = rw (empty) (or_true _)
+
+  serves_load : (at : ℕ) (b : Byte) → get m.contents at ≡ b
+      → Serve profile m cpu (MemEvent.load ((at, b) ∷ [])) m
+  unfolding Contents-holds
+  serves_load at b holds =
+      let found : (get (view m cpu) at == b) ≡ true =
+        ap (λ v. v == b) (view_is at ∙ holds) ∙ same b in
+      Serve.load ((at, b) ∷ []) (can_load _) (rw (found) refl)
+
+  serves_rmw : (at : ℕ) (old new : Byte) → get m.contents at ≡ old
+      → (after : Memory ℕ)
+        × (Serve profile m cpu
+              (MemEvent.rmw RmwKind.lock (record { addr = at; old = old; new = new } ∷ []))
+              after
+            × (get after.buffer cpu ≡ [])
+            × ((other : ℕ) → get after.contents other
+                ≡ get (Contents-write m.contents ((at, new) ∷ [])) other))
+  unfolding canRmw oldBytes newBytes Contents-holds land noteWrites setPrefetched Rattle.a64_linux_chip.specs.Machine.Memory.overwrite
+  serves_rmw at old new holds =
+      let found : (get m.contents at == old) ≡ true = ap (λ v. v == old) holds ∙ same old in
+      (_, (Serve.rmw RmwKind.lock (record { addr = at; old = old; new = new } ∷ []) is_drained
+        (rw (found) refl), empty, λ other. refl))
+
+  -- A store is served into the buffer and lands.
+  stored : (at : ℕ) (b : Byte)
+      → (middle after : Memory ℕ)
+        × (Serve profile m cpu (MemEvent.store StoreKind.plain ((at, b) ∷ [])) middle
+          × Internal profile middle cpu after
+          × (get after.buffer cpu ≡ [])
+          × ((other : ℕ) → get after.contents other
+              ≡ get (Contents-write m.contents ((at, b) ∷ [])) other))
+  unfolding noteWrites setPrefetched enqueue setBuffer land Rattle.a64_linux_chip.specs.Base.Address.Bytes-loc Contents-write Rattle.a64_linux_chip.specs.Machine.Memory.overwrite Rattle.a64_linux_chip.specs.Base.Table.set Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-bytes
+  stored at b =
+      let entry : BufferEntry = BufferEntry.write StoreKind.plain ((at, b) ∷ []) in
+      let middle = noteWrites (enqueue m cpu entry) cpu StoreKind.plain (at ∷ []) in
+      let held : get middle.buffer cpu ≡ [] ++ (entry ∷ []) =
+        get_set m.buffer cpu cpu _ ∙ ap (λ q. q ++ (entry ∷ [])) empty in
+      let step : Internal profile middle cpu _ = Internal.propagate [] entry [] held refl in
+      (middle, _, (Serve.store StoreKind.plain ((at, b) ∷ []), step,
+        get_set _ cpu cpu _, λ other. refl))
+
+written_byte : (contents : _) (at : ℕ) (b : Byte) (other : ℕ)
+    → get (Contents-write contents ((at, b) ∷ [])) other
+      ≡ cond (eqb other at) b (get contents other)
+unfolding Contents-write
+written_byte contents at b other = elim (either (eqb other at)) [
+  | inl hit ↦
+      let is : other ≡ at = (eqb-eq-true_iff other at).0 hit in
+      let model : (other == at) ≡ true = ap (λ n. n == at) is ∙ same at in
+      get_set contents at other b ∙ rw (model) refl
+  | inr miss ↦
+      let differs : ¬ (other ≡ at) = (eqb-eq-false_iff other at).0 miss in
+      get_set contents at other b ∙ rw (miss) refl
+]
+
+-- ## What the thread sees in the machine
+
+abbrev is_nil : List Store → Bool
+is_nil [] = true
+is_nil _ = false
+
+through_last : (queue : List Store) (it : Store) (ram : ℕ → ℕ)
+    → through (queue ++ (it ∷ [])) ram ≡ patched it.patch (through queue ram)
+through_last [] it ram = refl
+through_last (oldest ∷ rest) it ram = through_last rest it (patched oldest.patch ram)
+
+patched_byte : (at value a : ℕ) (old : ℕ → ℕ)
+    → patched (one_byte at value) old a ≡ cond (eqb a at) value (old a)
+patched_byte at value a old = elim (either (eqb a at)) [
+  | inl hit ↦ rw (hit) refl
+  | inr miss ↦ rw (miss) refl
+]
+
+byte_choice : (b : Bool) (v w : ℕ) → cond b (byte v) (byte w) ≡ byte (cond b v w)
+byte_choice true _ _ = refl
+byte_choice false _ _ = refl
+
+small_choice : (b : Bool) (v w : ℕ) → v < 256 → w < 256 → cond b v w < 256
+small_choice true _ _ first _ = first
+small_choice false _ _ _ second = second
+
+eqb_self : (n : ℕ) → eqb n n ≡ true
+eqb_self n = (eqb-eq-true_iff n n).1 refl
+
+-- A byte written on both sides keeps them the same.
+written_holds : (before after : _) (old : ℕ → ℕ) (at value : ℕ)
+    → ((a : ℕ) → get before a ≡ byte (old a))
+    → ((a : ℕ) → get after a ≡ get (Contents-write before ((at, byte value) ∷ [])) a)
+    → (a : ℕ) → get after a ≡ byte (patched (one_byte at value) old a)
+written_holds before after old at value held is a =
+    is a ∙ written_byte before at (byte value) a
+      ∙ ap (λ b. cond (eqb a at) (byte value) b) (held a)
+      ∙ byte_choice (eqb a at) value (old a) ∙ ap byte (sym (patched_byte at value a old))
+
+written_small : (old : ℕ → ℕ) (at value : ℕ) → ((a : ℕ) → old a < 256) → value < 256
+    → (a : ℕ) → patched (one_byte at value) old a < 256
+written_small old at value olds fits a =
+    subst⁻¹ (λ n. n < 256) (patched_byte at value a old)
+      (small_choice (eqb a at) value (old a) fits (olds a))
+
+mod _ (profile : Profile) (p : Program) (t : ThreadId) (start : ℕ → ℕ) (only : OnlyThread t p)
+    (bytes : IsBytes p start) where
+
+  record Follow (c : Config) : Type 0 where
+    state : ModelState
+    run : ModelRun profile p t (beginning start) state
+    done : state.done ≡ c.done t
+    seen : state.seen ≡ c.seen t
+    empty : get state.mem.buffer cpu ≡ []
+    holds : (at : ℕ) → get state.mem.contents at ≡ byte (seen_by c.memory t at)
+    small : (at : ℕ) → seen_by c.memory t at < 256
+    others : (u : ThreadId) → ¬ (u ≡ t) → c.memory.buffers u ≡ []
+
+  is_mine : (u : ThreadId) {o : Op} (done : ℕ) (seen : List ℕ) → p u done seen ≡ o
+      → is_halt o ≡ false → u ≡ t
+  is_mine u done seen says not = elim (either (eqb u t)) [
+    | inl hit ↦ (eqb-eq-true_iff u t).0 hit
+    | inr miss ↦ absurd (not_halted (only u done seen ((eqb-eq-false_iff u t).0 miss)) says not)
+  ]
+
+  at_start : Follow (machine_initial start)
+  unfolding initial get Rattle.a64_linux_chip.specs.Base.Table.const
+  at_start = record {
+    state = beginning start;
+    run = none_yet;
+    done = refl;
+    seen = refl;
+    empty = refl;
+    holds = λ at. get_ofFn _ at;
+    small = bytes.at_first;
+    others = λ _ _. refl;
+  }
+
+  others_stay : {c : Config} (f : Follow c) (queue : List Store) (u : ThreadId) → ¬ (u ≡ t)
+      → cond (eqb u t) queue (c.memory.buffers u) ≡ []
+  others_stay f queue u other =
+      rw ((eqb-eq-false_iff u t).1 other) (f.others u other)
+
+  after_load : {c : Config} (f : Follow c) (at value : ℕ) (mark : Mark)
+      → p t (c.done t) (c.seen t) ≡ load at mark
+      → CanAct c.memory t (Action.loads (one_byte at value))
+      → Follow (advanced c t (value ∷ []) (Action.loads (one_byte at value)))
+  after_load {c} f at value mark says can =
+      let is_value : seen_by c.memory t at ≡ value =
+        can.finds at value (rw (eqb_self at) refl) in
+      let fits : value < 256 = subst (λ v. v < 256) is_value (f.small at) in
+      let asks : p t f.state.done f.state.seen ≡ load at mark = rw (f.done, f.seen) says in
+      let served = serves_load profile f.state.mem f.empty at (byte value)
+        (f.holds at ∙ ap byte is_value) in
+      record {
+        state = moved f.state (toNat (byte value) ∷ []) f.state.mem;
+        run = model_then f.run
+          (model_loads f.state at mark (byte value) f.state.mem asks served);
+        done = rw (eqb_self t) (ap suc f.done);
+        seen = rw (eqb_self t, read_back_byte value fits, f.seen) refl;
+        empty = f.empty;
+        holds = f.holds;
+        small = f.small;
+        others = f.others;
+      }
+
+  after_store : {c : Config} (f : Follow c) (at value : ℕ) (mark : Mark) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ store at value mark needs
+      → CanAct c.memory t
+          (Action.stores record { patch = one_byte at value; is_unordered = false })
+      → Follow (advanced c t []
+          (Action.stores record { patch = one_byte at value; is_unordered = false }))
+  after_store {c} f at value mark needs says can =
+      let it : Store = record { patch = one_byte at value; is_unordered = false } in
+      let fits : value < 256 = can.writes_bytes at value (rw (eqb_self at) refl) in
+      let asks : p t f.state.done f.state.seen ≡ store at value mark needs =
+        rw (f.done, f.seen) says in
+      let landing = stored profile f.state.mem f.empty at (byte value) in
+      let middle = landing.0 in
+      let after = landing.1 in
+      let done_it = landing.2 in
+      let now : seen_by (after_action c.memory t (Action.stores it)) t
+          ≡ patched it.patch (seen_by c.memory t) =
+        rw (eqb_self t) (through_last (c.memory.buffers t) it c.memory.ram) in
+      let first = model_then f.run
+        (model_stores f.state at value mark needs middle asks done_it.0) in
+      record {
+        state = record { done = suc f.state.done; seen = f.state.seen ++ []; mem = after };
+        run = model_then first (inside (moved f.state [] middle) after done_it.1);
+        done = rw (eqb_self t) (ap suc f.done);
+        seen = rw (eqb_self t, f.seen) refl;
+        empty = done_it.2;
+        holds = λ a. written_holds f.state.mem.contents after.contents (seen_by c.memory t)
+          at value f.holds done_it.3 a ∙ ap (λ h. byte (h a)) (sym now);
+        small = λ a. subst⁻¹ (λ h. h a < 256) now
+          (written_small (seen_by c.memory t) at value f.small fits a);
+        others = others_stay f (c.memory.buffers t ++ (it ∷ []));
+      }
+
+  after_swap : {c : Config} (f : Follow c) (at old : ℕ) (new : ℕ → Option ℕ) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ swap at new needs
+      → CanAct c.memory t
+          (Action.locks (one_byte at old) (one_byte at (written_over old (new old))))
+      → Follow (advanced c t (old ∷ [])
+          (Action.locks (one_byte at old) (one_byte at (written_over old (new old)))))
+  after_swap {c} f at old new needs says can =
+      let value = written_over old (new old) in
+      let is_old : seen_by c.memory t at ≡ old = can.finds at old (rw (eqb_self at) refl) in
+      let old_fits : old < 256 = subst (λ v. v < 256) is_old (f.small at) in
+      let fits : value < 256 = can.writes_bytes at value (rw (eqb_self at) refl) in
+      let drains : c.memory.buffers t ≡ [] = can.is_drained tt in
+      let asks : p t f.state.done f.state.seen ≡ swap at new needs =
+        rw (f.done, f.seen) says in
+      let put = written_over (toNat (byte old)) (new (toNat (byte old))) in
+      let put_is : put ≡ value = ap (λ v. written_over v (new v)) (read_back_byte old old_fits) in
+      let landing = serves_rmw profile f.state.mem f.empty at (byte old) (byte put)
+        (f.holds at ∙ ap byte is_old) in
+      let after = landing.0 in
+      let done_it = landing.1 in
+      let written_value : (a : ℕ) → get after.contents a
+          ≡ get (Contents-write f.state.mem.contents ((at, byte value) ∷ [])) a =
+        subst (λ v. (a : ℕ) → get after.contents a
+            ≡ get (Contents-write f.state.mem.contents ((at, byte v) ∷ [])) a)
+          put_is done_it.2 in
+      let was : seen_by c.memory t ≡ c.memory.ram = ap (λ q. through q c.memory.ram) drains in
+      let now : seen_by (after_action c.memory t
+            (Action.locks (one_byte at old) (one_byte at value))) t
+          ≡ patched (one_byte at value) (seen_by c.memory t) =
+        ap (λ q. through q (patched (one_byte at value) c.memory.ram)) drains
+          ∙ ap (patched (one_byte at value)) (sym was) in
+      record {
+        state = moved f.state (toNat (byte old) ∷ []) after;
+        run = model_then f.run
+          (model_swaps f.state at new needs (byte old) after asks done_it.0);
+        done = rw (eqb_self t) (ap suc f.done);
+        seen = rw (eqb_self t, read_back_byte old old_fits, f.seen) refl;
+        empty = done_it.1;
+        holds = λ a. written_holds f.state.mem.contents after.contents (seen_by c.memory t)
+          at value f.holds written_value a ∙ ap (λ h. byte (h a)) (sym now);
+        small = λ a. subst⁻¹ (λ h. h a < 256) now
+          (written_small (seen_by c.memory t) at value f.small fits a);
+        others = f.others;
+      }
+
+  after_fence : {c : Config} (f : Follow c)
+      → p t (c.done t) (c.seen t) ≡ barrier
+      → CanAct c.memory t (Action.locks no_patch no_patch)
+      → Follow (advanced c t [] (Action.locks no_patch no_patch))
+  after_fence {c} f says can =
+      let drains : c.memory.buffers t ≡ [] = can.is_drained tt in
+      let asks : p t f.state.done f.state.seen ≡ barrier = rw (f.done, f.seen) says in
+      let served : Serve profile f.state.mem cpu (MemEvent.fence Fence.drain) f.state.mem =
+        Serve.drain (is_drained profile f.state.mem f.empty) in
+      let now : seen_by (after_action c.memory t (Action.locks no_patch no_patch)) t
+          ≡ seen_by c.memory t =
+        ap (λ q. through q (patched no_patch c.memory.ram)) drains
+          ∙ sym (ap (λ q. through q c.memory.ram) drains) in
+      record {
+        state = moved f.state [] f.state.mem;
+        run = model_then f.run (model_fences f.state f.state.mem asks served);
+        done = rw (eqb_self t) (ap suc f.done);
+        seen = rw (eqb_self t, f.seen) refl;
+        empty = f.empty;
+        holds = λ a. f.holds a ∙ ap (λ h. byte (h a)) (sym now);
+        small = λ a. subst⁻¹ (λ h. h a < 256) now (f.small a);
+        others = f.others;
+      }
+
+  -- A store lands in the machine. The thread sees the same bytes, and the model has nothing to do.
+  after_flush : {c : Config} (f : Follow c) (oldest : Store) (rest : List Store)
+      → c.memory.buffers t ≡ oldest ∷ rest
+      → Follow (record c {
+          memory = record {
+            ram = patched oldest.patch c.memory.ram;
+            buffers = λ other. cond (eqb other t) rest (c.memory.buffers other);
+          };
+        })
+  after_flush {c} f oldest rest held =
+      let now : through (cond (eqb t t) rest (c.memory.buffers t))
+            (patched oldest.patch c.memory.ram)
+          ≡ seen_by c.memory t =
+        rw (eqb_self t) (sym (ap (λ q. through q c.memory.ram) held)) in
+      record {
+        state = f.state;
+        run = f.run;
+        done = f.done;
+        seen = f.seen;
+        empty = f.empty;
+        holds = λ a. f.holds a ∙ ap (λ h. byte (h a)) (sym now);
+        small = λ a. subst⁻¹ (λ h. h a < 256) now (f.small a);
+        others = others_stay f rest;
+      }
+
+  one_more : {c d : Config} → Follow c → Step p c d → Follow d
+  one_more f (loads_it c u at value mark says can) =
+      let is : u ≡ t = is_mine u _ _ says refl in
+      subst⁻¹ (λ w. Follow (advanced c w (value ∷ []) (Action.loads (one_byte at value)))) is
+        (after_load f at value mark
+          (subst (λ w. p w (c.done w) (c.seen w) ≡ load at mark) is says)
+          (subst (λ w. CanAct c.memory w (Action.loads (one_byte at value))) is can))
+  one_more f (stores_it c u at value mark needs says can) =
+      let is : u ≡ t = is_mine u _ _ says refl in
+      let it : Store = record { patch = one_byte at value; is_unordered = false } in
+      subst⁻¹ (λ w. Follow (advanced c w [] (Action.stores it))) is
+        (after_store f at value mark needs
+          (subst (λ w. p w (c.done w) (c.seen w) ≡ store at value mark needs) is says)
+          (subst (λ w. CanAct c.memory w (Action.stores it)) is can))
+  one_more f (swaps_it c u at old new needs says can) =
+      let is : u ≡ t = is_mine u _ _ says refl in
+      let does : Action =
+        Action.locks (one_byte at old) (one_byte at (written_over old (new old))) in
+      subst⁻¹ (λ w. Follow (advanced c w (old ∷ []) does)) is
+        (after_swap f at old new needs
+          (subst (λ w. p w (c.done w) (c.seen w) ≡ swap at new needs) is says)
+          (subst (λ w. CanAct c.memory w does) is can))
+  one_more f (fences c u says can) =
+      let is : u ≡ t = is_mine u _ _ says refl in
+      let does : Action = Action.locks no_patch no_patch in
+      subst⁻¹ (λ w. Follow (advanced c w [] does)) is
+        (after_fence f
+          (subst (λ w. p w (c.done w) (c.seen w) ≡ barrier) is says)
+          (subst (λ w. CanAct c.memory w does) is can))
+  one_more f (flushes c u oldest rest held) = elim (either (eqb u t)) [
+    | inl hit ↦
+        let is : u ≡ t = (eqb-eq-true_iff u t).0 hit in
+        subst⁻¹ (λ w. Follow (record c {
+              memory = record {
+                ram = patched oldest.patch c.memory.ram;
+                buffers = λ other. cond (eqb other w) rest (c.memory.buffers other);
+              };
+            })) is
+          (after_flush f oldest rest (subst (λ w. c.memory.buffers w ≡ oldest ∷ rest) is held))
+    | inr miss ↦
+        absurd (false≢true (ap is_nil (sym held ∙ f.others u ((eqb-eq-false_iff u t).0 miss))))
+  ]
+
+  follow : {c : Config} → Run p (machine_initial start) c → Follow c
+  follow machine_none = at_start
+  follow (and_then before step) = one_more (follow before) step
+
+pub one_thread_served : OneThreadServed
+one_thread_served profile p t start only bytes x follows allowed =
+    let alone = only_thread_runs p t only x follows in
+    let ran = one_thread_suffices p t start bytes x follows alone allowed in
+    let c = ran.0 in
+    let does = ran.1 in
+    let f = follow profile p t start only bytes does.run in
+    let landed : seen_by c.memory t ≡ c.memory.ram =
+      ap (λ q. through q c.memory.ram) (does.landed t) in
+    let same_byte : (at : ℕ) → byte_at f.state at ≡ c.memory.ram at =
+      λ at. ap toNat (f.holds at) ∙ read_back_byte _ (f.small at) ∙ ap (λ h. h at) landed in
+    record {
+      end = f.state;
+      run = f.run;
+      landed = is_drained profile f.state.mem f.empty;
+      same_way = f.done ∙ does.same_way t;
+      same_loads = f.seen ∙ does.same_loads t;
+      last_store = λ n at value inside writes newest.
+        same_byte at ∙ does.last_store n at value inside writes newest;
+      untouched = λ at none. same_byte at ∙ does.untouched at none;
+    }

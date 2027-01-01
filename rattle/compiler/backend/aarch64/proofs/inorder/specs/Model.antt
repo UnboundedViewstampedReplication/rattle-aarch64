@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The model machine's memory allows each request that an in-order run makes, from a processor with
+-- nothing buffered and nothing fetched early, and no other agent's buffer or copies change.
+-- `Run` uses them; alone they say nothing about Arm.
+use Rattle.a64_linux_chip.specs.Base.Address.{
+  byteAfter, ByteUpdate, Bytes, Bytes-loc, Contents-holds, Contents-write, Loc, newBytes, oldBytes,
+}
+use Rattle.a64_linux_chip.specs.Base.Table
+use Rattle.a64_linux_chip.specs.Base.Table.{Table}
+use Rattle.a64_linux_chip.specs.Config.Profile
+use Rattle.a64_linux_chip.specs.Config.Profile.{Profile}
+use Rattle.a64_linux_chip.specs.Init.{
+  Bool, List, Nat, [], none, some, true, false, if◌then◌else◌, !◌, ◌&&◌, ◌||◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌,
+  refl, eqNat, eqBits, ◌!=◌,
+}
+use Rattle.a64_linux_chip.specs.Machine.Memory
+use Rattle.a64_linux_chip.specs.Machine.Memory.{Agent, BufferEntry, MemEvent, Memory, RmwKind, StoreKind}
+use Rattle.a64_linux_chip.specs.Std.List
+use Rattle.a64_linux_chip.specs.Std.Option
+use Rattle.a64_linux_chip.specs.Config.Choice.{Choice}
+use Rattle.a64_linux_chip.specs.Machine.Memory.{Fence, eqAgent, eqRmwKind}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- Processor `j` has no store on the way to memory and no early copy of code.
+pub record Clean (m : Memory Nat) (j : Nat) : Type 0 where
+  pub buffer : Table.get m.buffer (Agent.processor j) ≡ []
+  pub prefetched : Table.get m.prefetched (Agent.processor j) ≡ []
+
+-- No other agent's store buffer or early copies change from `m` to `m2`.
+pub record Others (m m2 : Memory Nat) (j : Nat) : Type 0 where
+  pub buffer : (a : Agent Nat) → (a == Agent.processor j) ≡ false
+      → Table.get m2.buffer a ≡ Table.get m.buffer a
+  pub prefetched : (a : Agent Nat) → (a == Agent.processor j) ≡ false
+      → Table.get m2.prefetched a ≡ Table.get m.prefetched a
+
+-- A table set at one key keeps what it has at another.
+pub kept : {α : Type 0} (t : Table (Agent Nat) α) (k a : Agent Nat) (v : α) → (a == k) ≡ false
+    → Table.get (Table.set t k v) a ≡ Table.get t a
+kept t k a v other = Table.get_set t k a v ∙ ap (λ b. if b then v else Table.get t a) other
+
+pub others_same : (m : Memory Nat) (j : Nat) → Others m m j
+others_same m j = record { buffer = λ _ _. refl; prefetched = λ _ _. refl }
+
+self : (j : Nat) → (Agent.processor j == Agent.processor j) ≡ true
+self j = Memory.eqAgent.beq_self (Agent.processor j)
+
+module _ (p : Profile) (m : Memory Nat) (j : Nat) (clean : Clean m j) where
+
+  abbrev me : Agent Nat
+  me = Agent.processor j
+
+  pending_none : Memory.pending m me ≡ []
+  unfolding Memory.pending
+  pending_none = ap (List.map Memory.BufferEntry-bytes) clean.buffer
+
+  view_is : Memory.view m me ≡ m.contents
+  unfolding Memory.view Table.get Table.ofFn List.foldl
+  view_is = Table.ext (Memory.view m me) m.contents (λ a.
+    ap (λ q. List.foldl (byteAfter a) (Table.get m.contents a) q) pending_none)
+
+  -- A load of the bytes that memory has.
+  pub load_allowed : (bytes : Bytes) → Contents-holds m.contents bytes ≡ true
+      → Memory.Serve p m me (MemEvent.load bytes) m
+  unfolding Memory.canLoad Memory.fenced Memory.forwardsWhole List.any List.find? Option.all Memory.pending Table.get
+  load_allowed bytes holds =
+      Memory.Serve.load bytes ready (subst (λ t. Contents-holds t bytes ≡ true) (sym view_is) holds)
+    where
+    or_true : (b : Bool) → (b || true) ≡ true
+    or_true true = refl
+    or_true false = refl
+    ready : Memory.canLoad p m me (Bytes-loc bytes) ≡ true
+    ready =
+        ap (λ q. ! List.any q (Memory.BufferEntry-isFence Memory.BufferedFence.mfence)
+                && (Profile.allows p Choice.partialForwarding
+                  || Memory.forwardsWhole (List.map Memory.BufferEntry-bytes q) (Bytes-loc bytes)))
+          clean.buffer
+        ∙ or_true (Profile.allows p Choice.partialForwarding)
+
+  -- A store, which then lands.
+  pub store_allowed : (bytes : Bytes)
+      → (m1 : Memory Nat) × (m2 : Memory Nat)
+        × (Memory.Serve p m me (MemEvent.store StoreKind.plain bytes) m1)
+        × (Memory.Internal p m1 me m2) × Clean m2 j × Others m m2 j
+        × (m2.contents ≡ Contents-write m.contents bytes)
+  unfolding Memory.noteWrites Memory.enqueue Memory.setBuffer Memory.setPrefetched Memory.land Memory.overwrite Memory.BufferEntry-bytes Memory.Agent-isProcessor Table.get Table.set List.all
+  store_allowed bytes =
+      (m1, m2,
+        Memory.Serve.store StoreKind.plain bytes,
+        Memory.Internal.propagate [] e [] held refl,
+        record {
+          buffer = Table.get_set m1.buffer me me ([] ++ []) ∙ ap (λ b. if b then [] else Table.get m1.buffer me) (self j);
+          prefetched =
+              Table.get_set m.prefetched me me noted
+              ∙ ap (λ b. if b then noted else Table.get m.prefetched me) (self j)
+              ∙ ap (List.map (λ x. Memory.Prefetched-note x StoreKind.plain (Bytes-loc bytes))) clean.prefetched;
+        },
+        record {
+          buffer = λ a other. kept m1.buffer me a ([] ++ []) other
+              ∙ kept m.buffer me a (Table.get m.buffer me ++ (e ∷ [])) other;
+          prefetched = λ a other. kept m.prefetched me a noted other;
+        },
+        refl)
+    where
+    e : BufferEntry
+    e = BufferEntry.write StoreKind.plain bytes
+    noted : List Memory.Prefetched
+    noted = List.map (λ x. Memory.Prefetched-note x StoreKind.plain (Bytes-loc bytes))
+        (Table.get m.prefetched me)
+    m1 : Memory Nat
+    m1 = Memory.noteWrites (Memory.enqueue m me e) me StoreKind.plain (Bytes-loc bytes)
+    m2 : Memory Nat
+    m2 = Memory.setBuffer (Memory.land m1 (Memory.Agent-isProcessor me) (Memory.BufferEntry-bytes e)) me
+        ([] ++ [])
+    held : Table.get m1.buffer me ≡ [] ++ e ∷ []
+    held =
+        Table.get_set m.buffer me me (Table.get m.buffer me ++ (e ∷ []))
+        ∙ ap (λ b. if b then Table.get m.buffer me ++ (e ∷ []) else Table.get m.buffer me) (self j)
+        ∙ ap (λ q. q ++ (e ∷ [])) clean.buffer
+
+  -- A write that reaches memory leaves no early copy where there was none.
+  still_none : (noticed : Bool) (bytes : Bytes)
+      → Table.get (Memory.land m noticed bytes).prefetched me ≡ []
+  unfolding Memory.land Memory.markMissed Memory.overwrite List.filter
+  still_none true _ = clean.prefetched
+  still_none false bytes =
+      Table.get_map m.prefetched _ me ∙ ap (List.map _) clean.prefetched
+
+  -- An atomic access.
+  pub rmw_allowed : (changes : List ByteUpdate) → Contents-holds m.contents (oldBytes changes) ≡ true
+      → (m2 : Memory Nat) × (Memory.Serve p m me (MemEvent.rmw RmwKind.lock changes) m2)
+        × Clean m2 j × Others m m2 j × (m2.contents ≡ Contents-write m.contents (newBytes changes))
+  unfolding Memory.canRmw Memory.drained Memory.noteWrites Memory.setPrefetched Memory.land Memory.overwrite List.isEmpty Memory.Agent-isProcessor
+  rmw_allowed changes holds =
+      (m2,
+        Memory.Serve.rmw RmwKind.lock changes (ap List.isEmpty clean.buffer) holds,
+        record {
+          buffer = written.0;
+          prefetched =
+              Table.get_set landed.prefetched me me noted
+              ∙ ap (λ b. if b then noted else Table.get landed.prefetched me) (self j)
+              ∙ ap (List.map (λ x. Memory.Prefetched-note x StoreKind.plain loc))
+                (still_none noticed (newBytes changes));
+        },
+        record {
+          buffer = λ _ _. refl;
+          prefetched = λ a other. kept landed.prefetched me a noted other;
+        },
+        written.1)
+    where
+    noticed : Bool
+    noticed = Memory.Agent-isProcessor me && RmwKind.lock == RmwKind.lock
+    landed : Memory Nat
+    landed = Memory.land m noticed (newBytes changes)
+    loc : Loc
+    loc = Memory.RmwKind-noticed changes RmwKind.lock
+    noted : List Memory.Prefetched
+    noted = List.map (λ x. Memory.Prefetched-note x StoreKind.plain loc) (Table.get landed.prefetched me)
+    m2 : Memory Nat
+    m2 = Memory.noteWrites landed me StoreKind.plain loc
+    written : (Table.get m2.buffer me ≡ []) × (m2.contents ≡ Contents-write m.contents (newBytes changes))
+    written = (clean.buffer, refl)
+
+  no_copies : (loc : Loc) → List.flatMap (Memory.stale m me) loc ≡ []
+  unfolding List.flatMap Memory.stale List.filter
+  no_copies [] = refl
+  no_copies (a ∷ rest) =
+      ap (λ h. List.filter (λ x. x.addr == a && x.val != Table.get (Memory.view m me) a) h
+          ++ List.flatMap (Memory.stale m me) rest) clean.prefetched
+      ∙ no_copies rest
+
+  -- A fetch of the bytes that memory has.
+  pub fetch_allowed : (loc : Loc)
+      → (m2 : Memory Nat)
+        × (Memory.Serve p m me (MemEvent.fetch loc (some (List.map (Table.get m.contents) loc))) m2)
+        × Clean m2 j × Others m m2 j × (m2.contents ≡ m.contents)
+  unfolding Memory.fetched Memory.setPrefetched List.any List.filter
+  fetch_allowed loc =
+      (m2,
+        subst (λ b. Memory.Serve p m me (MemEvent.fetch loc b) m2) got (Memory.Serve.fetch loc),
+        record {
+          buffer = clean.buffer;
+          prefetched =
+              Table.get_set m.prefetched me me left
+              ∙ ap (λ b. if b then left else Table.get m.prefetched me) (self j)
+              ∙ ap (List.filter (λ x. x.rewritten || x.missed)) clean.prefetched;
+        },
+        record {
+          buffer = λ _ _. refl;
+          prefetched = λ a other. kept m.prefetched me a left other;
+        },
+        refl)
+    where
+    left : List Memory.Prefetched
+    left = [] ++ List.filter (λ x. x.rewritten || x.missed) (Table.get m.prefetched me)
+    m2 : Memory Nat
+    m2 = Memory.afterFetch m me [] (Table.get m.prefetched me)
+    got : Memory.fetched m me loc ≡ some (List.map (Table.get m.contents) loc)
+    got =
+        ap (λ l. if List.any l (λ x. x.missed) then none
+            else some (List.map (Table.get (Memory.view m me)) loc)) (no_copies loc)
+        ∙ ap (λ t. some (List.map (Table.get t) loc)) view_is
+
+  pub fence_allowed : Memory.Serve p m me (MemEvent.fence Fence.drain) m
+  unfolding Memory.drained List.isEmpty
+  fence_allowed = Memory.Serve.drain (ap List.isEmpty clean.buffer)

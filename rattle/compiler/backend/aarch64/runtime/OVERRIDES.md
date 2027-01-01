@@ -4,12 +4,10 @@ One line for each real file of the twin that is not a copy of x86's. A file that
 The folder `specs/` is the twin's own text of `runtime/specs/`: the same module names, so that the
 crates that use `Rattle.runtime.specs` see the twin's when the variant is chosen (`aarch64/BAZEL.md`).
 
-2026-12-21. The files of `specs/` were checked with `antt check` against N0a's mount, one module at a
-time and then together, from an empty cache: 10 modules, 142 declarations admitted, 0 rejected, no hole,
-no axiom (105 s). They are written from `src/*.rt` by reading, one fragment for each function, in the
+The files of `specs/` are written from `src/*.rt` by reading, one fragment for each function, in the
 order in which the function emits. The instruction counts of `UnmapCode`, `RemapCode` and `WakeCode`
-(14, 28 and 10) are those of the machine code that `tests/native/run.sh` builds. Nothing proves yet that
-a fragment is what its function emits: `Meets` does that, in H0.
+(14, 28 and 10) are those of the machine code that `tests/native/run.sh` builds. `runtime_test` proves that each function
+appends its fragment (`ensures appends`, `Meets`). It says nothing of what the fragment does; that is `theory/`.
 
 | File | What differs, and why |
 |---|---|
@@ -21,7 +19,7 @@ a fragment is what its function emits: `Meets` does that, in H0.
 | `specs/TheConstants.antt` | `vdso-EM_AARCH64` for `vdso-EM_X86_64`, no `linux-SYS_CLOCK_GETTIME`, and `vdso-PAGE_BYTES`. Not checked here: it re-exports what the generated `Rattle.runtime.types` has. The values of the 37 constants that it spells out are the twin's, and they equal x86's. |
 | `specs/Calls.antt` | New. The table of `src/calls.rt` (301 rows: the AArch64 number, the `u32` bits, the form). Written by `tests/rows.py`. |
 | `specs/Forms.antt` | New. The routine of each form: forms 0 and 1 (a call by its number, with a try of the vDSO for 1), the 17 that gain a directory, a flag or a zero (12 to 28, `at_forms` of `forms.rt`), and the choice of the others from the files below. Anything else is `Unwritten`, a fragment that nothing meets. |
-| `specs/Flags.antt`, `specs/Stat.antt`, `specs/Times.antt`, `specs/Events.antt` | New. One fragment for each function of `src/flags.rt`, `stat.rt`, `times.rt` and `events.rt` (forms 2 to 7 and 24, 8 to 11 and 38 and 39, 29 and 35 to 37, 30 to 34), written by reading the Rust in the order it emits, with the T5 rules (`select` normalization, `utimes` microseconds, the epoll count and its mapping). 2026-12-21: 14 modules, 169 declarations admitted, 0 rejected, no hole, from an empty cache. Nothing proves yet that a fragment is what its function emits (H1/H2). |
+| `specs/Flags.antt`, `specs/Stat.antt`, `specs/Times.antt`, `specs/Events.antt` | New. One fragment for each function of `src/flags.rt`, `stat.rt`, `times.rt` and `events.rt` (forms 2 to 7 and 24, 8 to 11 and 38 and 39, 29 and 35 to 37, 30 to 34), written by reading the Rust in the order it emits, (`select` normalization, `utimes` microseconds, the epoll count and its mapping). Each function ensures that it appends its fragment (`runtime_test`). |
 | `tests/spec_lint.py` | New. Compares each function of `src/*.rt` that has a fragment in `specs/` (89 of them, with both forms of `stat`, `epoll_events` and `run_program`) with that fragment, instruction by instruction: the order, the registers, the offsets, the numbers, the conditions and the labels, and the numbers that the specs name (`MostEvents`, `max_stack` and the others) with the Rust constants. All equal, and a changed offset, number or condition is caught (tried on eight changes). It says nothing about what a fragment means. Run it with `python3 -I tests/spec_lint.py` after a change to `src/` or `specs/`. |
 | `specs/Direct.antt` | New. `Direct`, `Near` and `Steady`: what a load or store reaches, and that code makes no jump and binds no label. |
 | `specs/Lib.antt` | `Calls`, `Forms`, `Flags`, `Stat`, `Times` and `Events` are modules too. |
@@ -35,4 +33,4 @@ a fragment is what its function emits: `Meets` does that, in H0.
 | `src/lib.rt`, `proofs/Answers/Calls.antt`, `proofs/Invariants/Root.antt` | `system_call` and `system_calls` have contracts: each wanted call of the table has its routine. `finished_reaching` ends in `unreachable!()`, which the proof covers. |
 
 `specs/Allows.antt`, `specs/Lemmas.antt` and `specs/Lemmas/Lists.antt` are x86's: the twin has the same
-functions and nothing else is different. `theory/translate/` is a library of its own (H2-0).
+functions and nothing else is different. `theory/translate/` is a library of its own.

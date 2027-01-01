@@ -15,7 +15,7 @@ On AArch64 Linux:
 
 The vectors go in `OUT`, by default a new directory, which the run prints. They are not in git, because the same seed
 makes the same ones. What is in git is the recorder, the generator, the checks and `sample/`, the first vector of each
-form and file (281 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
+form and file (392 vectors). `sample/` changes only if a different processor gives different answers. A run that is not
 the whole set (`--only`, `--count`, `--seed`) leaves it alone.
 
 For each class there are two files. `CLASS.tsv` has the vectors that ran on (`end` is `ok`) and the system
@@ -28,9 +28,10 @@ a fetch at a bad branch target, `udf`, `brk`), so the checker can have one rule 
 |---|---|
 | `record.c` | Runs one case at a time on the processor, and writes the answer. |
 | `classes.py` | Makes the cases: six classes, a fixed seed, `as` for the words. |
-| `verify.py` | Writes the vector files from the recording (`finish`), and checks the run: every case has its vector and did what it was meant to, every constructor of `Instruction` has vectors, 80 cases worked out by hand, and the architecture's tables. Also writes the counts and the sample. |
+| `verify.py` | Writes the vector files from the recording (`finish`), and checks the run: every case has its vector and did what it was meant to, every constructor of `Instruction` has vectors, 86 cases worked out by hand, and the architecture's tables. Also writes the counts and the sample. |
 | `encoding.sh` | Checks with `antt` that `encode inst = word` for every vector (the check of `assembler/tests/encoding/check.sh`, on these instructions). |
 | `run.sh` | Does all of it. |
+| `encodes.py`, `BUILD.bazel` | The Bazel test `encoding_sample_test`, which needs no hardware: every constructor of `Instruction` has a form, each `inst` of `sample/` encodes as its `word`, and this file says how many vectors `sample/` has. |
 | `check.sh`, `b2.py`, `gen_lemmas.py` | Check the model against the vectors. |
 
 ## What a vector is
@@ -98,17 +99,26 @@ by hand (the carry out of an add, a division by -1), then values at the edges (0
 2^32, ...), then values near the edges and random ones. The registers are picked at random, and an
 operand register is sometimes the same as another one, or register 31.
 
+The `integer` and `memory` classes end in a few fixed cases, on top of their 2,000: `sp` plus or minus a number,
+a compare with a shifted number, loads and stores at `sp` plus a scaled offset, and a store of `xzr`. They are not
+the first of their form, so the sample does not have them.
+
+The `vector` class also ends in fixed cases: each permute (`VectorPermute`) at each lane width, with the
+destination apart, equal to either source and to both, and the sources equal, on lanes that can all be told apart.
+`verify.py reference` works their answers out itself.
+
 | Class | Vectors | Forms | Constructors |
 |---|---|---|---|
 | `integer` | 2000 | 90 | `MovZero`, `MovKeep`, `MovNot`, `Mov`, `Alu` and `Alu32` (all 12 operations, with carry), `AluImm`, `AluImm32`, `AluShifted`, `Shift`, `Shift32`, `ShiftImm`, `ShiftImm32`, `Mul`, `Mul32` (multiply, high multiply, divide), `MulAdd`, `MulSub` (and 32), `Bits`, `BitsOn32`, `ZeroExtend`, `SignExtend`, `BitfieldInsert`, `BitfieldExtract`, `ReadThreadPointer`, `WriteThreadPointer` |
-| `memory` | 2000 | 44 | `Load`, `Store`, `LoadSigned` (scaled and unscaled offsets, `sp` bases), `LoadIndexed`, `StoreIndexed`, `LoadPair`, `StorePair` (offset, pre and post index), `LoadAcquire`, `StoreRelease`, `LoadFp`, `StoreFp`, `LoadFpIndexed`, `StoreFpIndexed`, `LoadVector`, `StoreVector` (128 bits). 13 stop with a bus error (`sp` not aligned to 16, or `ldar` and `stlr` across 16 bytes) and 43 with a segmentation
+| `memory` | 2000 | 45 | `Load`, `Store`, `LoadSigned` (scaled and unscaled offsets, `sp` bases), `LoadIndexed`, `StoreIndexed`, `LoadPair`, `StorePair` (offset, pre and post index), `LoadAcquire`, `StoreRelease`, `LoadFp`, `StoreFp`, `LoadFpIndexed`, `StoreFpIndexed`, `LoadVector`, `StoreVector` (128 bits), `Prefetch`. 12 stop with a bus error (`sp` not aligned to 16, or `ldar` and `stlr` across 16 bytes) and 36 with a segmentation
 fault on an address that is not mapped. Some of the others are not aligned to their size. |
 | `atomic` | 2000 | 27 | `Atomic` (add, clear, xor, set, swap, compare and swap) at 8, 16, 32 and 64 bits, 82 vectors each: for compare and swap, about half match (success), a quarter differ in one bit, the rest differ only above the width or are random. `Barrier`, `Nop`, `Pause`. |
-| `control` | 2000 | 15 | `Set`, `Select` and `Relative (BranchIf c)` for **every one of the 14 conditions and every one of the 16 settings of NZCV** (672 vectors). `Relative` `Branch`, `BranchLink`, `BranchIfZero`, `BranchIfNonzero`, `LoadAddress`, `LoadPage`, with offsets that land in the code page and offsets at the limits of each form (they fault at the target). `CallIndirect`, `JumpIndirect`, `Ret` with targets in the code page, not aligned, unmapped, and with bits 48 to 63 set. `Syscall` (16, not run: `SVC`), `Undefined`, `Breakpoint`. |
+| `control` | 2016 | 16 | `Set`, `Select` and `Relative (BranchIf c)` for **every one of the 14 conditions and every one of the 16 settings of NZCV** (672 vectors). `Relative` `Branch`, `BranchLink`, `BranchIfZero`, `BranchIfNonzero`, `LoadAddress`, `LoadPage`, with offsets that land in the code page and offsets at the limits of each form (they fault at the target). `CallIndirect`, `JumpIndirect`, `Ret` with targets in the code page, not aligned, unmapped, and with bits 48 to 63 set. `Syscall` and `SyscallNamed` (16 each, not run: `SVC`), `Undefined`, `Breakpoint`. |
 | `float` | 2000 | 48 | `Float` (add, subtract, multiply, divide, max, min, sqrt, abs, negate, the five roundings, `TiesAway` too), `FloatMulAdd`, `FloatCompare`, `IntToFloat`, `IntToFloat32`, `FloatToInt`, `FloatToInt32`, `FloatToFloat`, `FloatMove`, `ToFp`, `FromFp`, in both precisions. The values are zeros, ones, the largest and smallest normal numbers, subnormals, infinities, quiet and signalling NaNs with payloads, the numbers around 2^31, 2^53 and 2^63, and random ones. `fpsr` starts at 0, or now and then with some flags set, and is in `out` when it changed. |
-| `vector` | 2000 | 7 | `CountBytes` (`cnt v.8b`) and `AddBytes` (`addv b, v.8b`), on 128-bit registers whose upper half is random and has to be cleared; `MoveVector` and `VectorBits` (`and`, `bic`, `orr`, `eor` on 16 bytes). |
+| `vector` | 2000 | 66 | `CountBytes` (`cnt v.8b`) and `AddBytes` (`addv b, v.8b`), on 128-bit registers whose upper half is random and has to be cleared; `MoveVector` and `VectorBits` (`and`, `bic`, `orr`, `eor` on 16 bytes); `VectorLanes` (each operation at each lane width that has it) and `VectorShift` (by the least and the greatest amount, and others). The two halves of their sources differ. |
 
-All 70 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors. `verify.py coverage`
+All 89 constructors of `Instruction` in `assembler/src/instruction.rt` have vectors in `sample/` (30 December
+2026). `verify.py coverage`
 reads that list, so a constructor that is added later fails the run until it has a form in `classes.py`.
 
 ## How it works
@@ -137,7 +147,7 @@ fault at its target.
 - Every case has its vector, which starts with the case's seven fields. No case with `ok` expected stopped, no
   case that was meant to fault ran, none timed out, none wrote outside the window.
 - Every constructor of `Instruction` has vectors.
-- 80 cases that were worked out by hand from the architecture, before they were run, give exactly the answer
+- 86 cases that were worked out by hand from the architecture, before they were run, give exactly the answer
   that was written down, and nothing else in the state differs. Among them: `adds` of -1 and 1 (the sum is 0,
   and N Z C V is 0110), INT_MAX + 1 (1001), INT_MIN + INT_MIN (0111), `subs` of 0 - 1 (1000), `adc` and `sbc`
   with the carry in, `sdiv` of INT_MIN by -1 (INT_MIN, no trap), division by zero (0), `umulh`, shifts by 64
@@ -168,7 +178,7 @@ fault at its target.
   is `0x2000_0000_0808`. A target with bit 48 set faults at that address. These cases have `expect any`, and are in
   `control.tsv`; a check can leave them out.
 - **A single thread.** Nothing here says anything about memory ordering: `dmb ish`, `ldar`, `stlr` and the `al`
-  atomics are checked as single-thread effects. That is for the threads work (K1).
+  atomics are checked as single-thread effects. That is for the threads work.
 - **FPCR is 0.** Other rounding modes, flush to zero and default NaN mode are not recorded. The cumulative flags of
   FPSR are (IOC, DZC, OFC, UFC, IXC, IDC), and QC is carried through.
 - **`svc` is not run.** What the kernel does with the registers cannot be read before it acts. (Run on this kernel,
@@ -181,4 +191,4 @@ fault at its target.
 `inst` is what the model steps on, `word` is what the processor ran, and `encoding.sh` says that the two agree. `end`
 says what to expect: `ok` is a step, `SVC` is `trapped syscall` at the next instruction, a signal at
 `pc = 0x200000000800` is the instruction itself trapping or faulting, and a signal at another `pc` is a branch that
-went there (a step with `pc` at the target). Appendix C of the plan has the rules. FPCR is 0 in every vector.
+went there (a step with `pc` at the target). FPCR is 0 in every vector.

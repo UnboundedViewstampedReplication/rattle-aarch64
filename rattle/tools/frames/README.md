@@ -29,6 +29,8 @@ tools/frames/report.sh perf.data app.frames
 
 A program with foreign code keeps its image's build id, so without `--no-buildid`, `perf` may take another build's symbols from its cache. With it, `perf record` doesn't open the copy. So if it won't work in the sandbox, put the sandbox's command before `./app.frames` instead.
 
+On AArch64 the steps are the same. The items of its O3 assembler that x86-64's lacks are read by the crate in `aarch64/`. `tests/check.sh` uses binutils' `addr2line` if `llvm-addr2line` is missing. `report.sh` has not been run there.
+
 ## How it works
 
 No pass carries frames. The hooks show each version of a function, and the recorder matches its lines with those of the version before, as a diff would. It goes by the registers and blocks that a pass kept, and then by operators, constants and order. So a new step needs no hook of its own, if it ends where the others do.
@@ -38,6 +40,7 @@ No pass carries frames. The hooks show each version of a function, and the recor
 | `hooks/` | The recorder. Start at `src/matching.rt` |
 | `records/` | What it prints |
 | `cli/` | `frames` |
+| `items/`, `aarch64/` | The assembler's items that only one machine has |
 | `tests/` | A program whose constants say where each instruction belongs, and `check.sh` for its copy |
 
 ## Limits

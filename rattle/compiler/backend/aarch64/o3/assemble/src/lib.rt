@@ -3,7 +3,8 @@
 
 //! Asm to bytes, for AArch64.
 //!
-//! Each item is lowered to AArch64's instructions by `x64_lower`, except the jumps and calls, which
+//! Each item is lowered to AArch64's instructions, through the virtual chip where `virt.rt` covers it and
+//! by `x64_lower` else, except the jumps and calls, which
 //! `control.rt` writes. The rounds of `walk.rt` settle how long each jump is and what the flags mean at
 //! each label. Nothing here is proved.
 //!
@@ -15,22 +16,44 @@
 //! - An `Item::Address` is one `adr`, with its distance at zero.
 
 #![targets("x86_64-linux", "aarch64-linux")]
+#![total(derives)]
+#![never_panics]
 
 pub mod places;
 
 mod control;
+mod virt;
+mod virt_float;
+mod virt_lanes;
+mod virt_shuffles;
+
+mod virt_memory;
 mod walk;
 
 #[cfg(test)]
 mod tests;
 
+ghost { from Rattle.ids.types use Label as Name };
+ghost { from Rattle.image.specs.View use IsOk, placed_at };
+ghost { from Rattle.x64_asm.specs.Fine use items_of };
+ghost { from Rattle.x64_asm.types use Item };
+ghost { from Rattle.x64_assemble.specs.Settled use Settled, sizes_below };
+ghost { from Rattle.o3_bytes.specs.Behaves use is_declined_vector };
+ghost { from Rattle.x64.types use Inst };
+ghost { from Rattle.x64_assemble.specs.Drafted use Drafted };
+ghost { from Rattle.assembler.specs.Assembler use Draft };
+ghost { from native.List use drop, take };
+ghost { from Rattle.x64_assemble.specs.Drafted use entry_word, patched_entries };
+ghost { from native.List use get_elem?, get_or, length };
+ghost { from std.Option use some };
+
 use a64_assembler::Assembler;
-use ids::{FnId, Label};
+use ids::{FNS, FnId, Label};
 use image::{Image, Placed, put32};
 use machine_constants::PADDING;
 use places::Places;
 use refusal::{Outcome, Refusal, Table};
-use x64_asm::{Code, Item};
+use x64_asm::{Code, ITEMS, Item, LABELS};
 
 /// A distance within the code or a frame has 31 bits.
 const MAX_CODE: usize = i32::MAX as usize;
@@ -49,7 +72,9 @@ const CODE_IS_FULL: Outcome = Outcome::Refused {
 /// The most that an item may be, which `walk.rs` checks.
 const LONGEST_ITEM: usize = 255;
 
-fn wrong_item(k: usize) -> Outcome {
+fn wrong_item(k: usize) -> Outcome
+    ensures refused { IsOk result → ⊥ }
+{
     Outcome::Refused {
         why: Refusal::Internal,
         detail: k as u64,
@@ -57,23 +82,33 @@ fn wrong_item(k: usize) -> Outcome {
 }
 
 /// Writes the distance of each entry of a jump table, from the table's label to its target's.
-fn write_entries(code: &Code, p: &Places, start: usize, bytes: &mut [u8]) -> Result<(), usize> {
+fn write_entries(code: &Code, p: &Places, bytes: &mut [u8]) -> Result<(), usize>
+    requires items { code.now.nitems ≤ 4194304 }
+    requires labels { p.now.nlabels ≤ 1048576 }
+    requires room { sizes_below p.now code.now.nitems ≤ length bytes.old }
+    ensures written {
+        (done : _) → result ≡ Ok done
+        → bytes.new ≡ patched_entries p.now 0 0 (items_of code.now) bytes.old
+    }
+{
     let mut at = 0;
     for k in 0..code.nitems {
         if let Item::Entry { table, to } = code.items[k] {
-            if !p.is_placed(table) || !p.is_placed(to) {
+            if !p.is_placed(table) || !p.is_placed(to) || at + 4 > bytes.len() {
                 return Err(k);
             }
-            let distance = distance_between(p, table, to);
-            put32(bytes, start + at, (distance & 0xFFFF_FFFF) as u32);
+            put32(bytes, at, distance_between(p, table, to));
         }
         at += p.sizes[k].len as usize;
     }
     Ok(())
 }
 
-fn distance_between(p: &Places, from: Label, to: Label) -> i64 {
-    p.labels[to.id as usize] as i64 - p.labels[from.id as usize] as i64
+fn distance_between(p: &Places, from: Label, to: Label) -> u32
+    requires { (from.id < 1048576) × (to.id < 1048576) }
+    ensures value { result ≡ entry_word p.now from to }
+{
+    p.labels[to.id as usize].wrapping_sub(p.labels[from.id as usize])
 }
 
 /// Adds one function's bytes after those written so far, at a multiple of 16. Every label that an
@@ -85,7 +120,36 @@ pub fn assemble(
     p: &mut Places,
     bytes: &mut [u8],
     image: &mut Image,
-) -> Outcome {
+) -> Outcome
+    ensures slice {
+        IsOk result
+        → (0 < length image.new.placed)
+          × (image.new.len - (placed_at image.new id.id).at ≡ p.new.len)
+          × (p.new.len ≡ sizes_below p.new code.now.nitems)
+          × ((placed_at image.new id.id).at ≤ image.new.len) × (image.new.len ≤ length bytes.new)
+    }
+    ensures labels {
+        IsOk result
+        → (i : ℕ) (it : Name) → get_elem? (items_of code.now) i ≡ some (Item.Here it)
+          → get_or p.new.labels it.id 0 ≡ sizes_below p.new i
+    }
+    ensures nonempty { IsOk result → 0 < p.new.len }
+    ensures undeclined {
+        IsOk result
+        → (i : ℕ) (it : Inst) → get_elem? (items_of code.now) i ≡ some (Item.Inst it)
+          → is_declined_vector it ≡ false
+    }
+    ensures drafted {
+        IsOk result
+        → (draft : Draft) × Settled code.now p.new draft
+          × Drafted code.now p.new draft
+              (take p.new.len (drop (placed_at image.new id.id).at bytes.new))
+    }
+{
+    // The callers keep within these: a `Code` holds no more, and the image of one is small.
+    if code.nitems > ITEMS || code.nlabels > LABELS || id.id as usize >= FNS || image.len > MAX_CODE {
+        return wrong_item(0);
+    }
     let start = image.next_start();
     let mut asm = Assembler::new();
     if let Err(k) = walk::settle(code, p, &mut asm) {
@@ -113,7 +177,7 @@ pub fn assemble(
     };
     image.place(id, row, FILL, bytes);
     bytes[start..end].copy_from_slice(finished.bytes());
-    match write_entries(code, p, start, bytes) {
+    match write_entries(code, p, &mut bytes[start..end]) {
         Ok(()) => Outcome::Ok,
         Err(k) => wrong_item(k),
     }

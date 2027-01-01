@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Darwin's reserved x18 and stack alignment across scalar and paired
+-- integer memory operations, including paired stack pushes and pops.
+from A64.Base use update, wrap
+use A64.Insn.Mem as M
+from A64.Registers use effective, read_zr, word_of_int, write_sp
+from A64.State use State, advance, faulted, load_bytes, store_bytes, unmodelled
+from A64.Step use exec
+from Darwin.Base use Aligned, Clean, Good, Keeps, Stable, finish, lift, zr
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use reg_field
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Instruction, Load, LoadPair, Offset, PairMode, PostIndex, PreIndex, Register,
+    Store, StorePair, Width
+from native.Bool use eqb
+from native.Nat use add-mod, dvd_of_mod-eq-zero, mod-mod_of_dvd
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌, ◌∙◌
+
+-- A read of x18 is harmless here. It cannot be the writeback target.
+-- The address operand treats field 31 as SP, including its Zr alias.
+abbrev pub SafeBase : Address → Type 0
+SafeBase a = Clean a.base × (eqb (reg_field a.base) 31 ≡ true → word_of_int a.offset % 16 ≡ 0)
+
+abbrev pub Writeback : PairMode → Address → Type 0
+Writeback Offset _ = Unit
+Writeback PreIndex a = SafeBase a
+Writeback PostIndex a = SafeBase a
+
+pub data Supported : Instruction → Type 0 where
+    ldr : (w : Width) (d : Register) (a : Address)
+        → Clean d → Supported (Load w d a)
+    str : (w : Width) (a : Address) (r : Register) → Supported (Store w a r)
+    ldp : (m : PairMode) (d d2 : Register) (a : Address)
+        → Clean d → Clean d2 → Writeback m a → Supported (LoadPair m d d2 a)
+    stp : (m : PairMode) (r r2 : Register) (a : Address)
+        → Writeback m a → Supported (StorePair m r r2 a)
+
+stack : (base : Register) (s : State) → Aligned s → M.stack_ok base s ≡ true
+stack base s aligned = grind_qf only aligned
+
+wrapped : (v : ℕ) → wrap v % 16 ≡ v % 16
+wrapped v = mod-mod_of_dvd 16 v (dvd_of_mod-eq-zero 16 {n = 2 ^ 64} refl)
+
+-- The model wraps both the address calculation and the write to SP.
+aligned_base : (s : State) (off : ℕ) → Aligned s → off % 16 ≡ 0
+    → wrap (wrap (s.sp + off)) % 16 ≡ 0
+aligned_base s off aligned multiple =
+    wrapped (wrap (s.sp + off)) ∙ wrapped (s.sp + off)
+      ∙ add-mod s.sp off 16 ∙ rw (aligned, multiple) refl
+
+indexed : (a : Address) (s u : State) → Stable s u → Aligned s → SafeBase a
+    → Good s (write_sp a.base (effective a s) u)
+indexed a s u same aligned (clean, multiple) = which (eqb (reg_field a.base) 31) refl
+  where
+    which : (sp : Bool) → eqb (reg_field a.base) 31 ≡ sp
+        → Good s (cond sp (record u { sp = wrap (effective a s) })
+                   (record u { x = update u.x (reg_field a.base) (wrap (effective a s)) }))
+    which true here = (same.0, rw here (aligned_base s (word_of_int a.offset) aligned (multiple here)))
+    which false _ = (rw clean same.0, (lift s u same aligned).1)
+
+pair : (m : PairMode) (a : Address) (s u : State)
+    → Stable s u → Aligned s → Writeback m a → Good s (M.written_back m a s u)
+pair Offset _ s u same aligned _ = lift s u same aligned
+pair PreIndex a s u same aligned ok = indexed a s u same aligned ok
+pair PostIndex a s u same aligned ok = indexed a s u same aligned ok
+
+pub keeps : (i : Instruction) → Supported i → Keeps i
+keeps _ (ldr w d a clean) s t aligned step =
+    let size = M.bytes_of w in
+    let at = effective a s in
+    let next = M.load_into d size at s in
+    let same = zr d (load_bytes size at s) s clean in
+    finish s (advance next) t (lift s next same aligned)
+      (rw (stack a.base s aligned) at step)
+keeps _ (str w a r) s t aligned step =
+    let next = M.store_from r (M.bytes_of w) (effective a s) s in
+    finish s (advance next) t (refl, aligned) (rw (stack a.base s aligned) at step)
+keeps _ (ldp m d d2 a clean second_ok back) s t aligned step =
+    choose (M.unspecified_pair true m d d2 a) refl
+  where
+    choose : (bad : Bool) → M.unspecified_pair true m d d2 a ≡ bad → Good s t
+    choose true invalid =
+        let failure : exec (LoadPair m d d2 a) s ≡ faulted unmodelled = rw invalid refl in
+        cc only (step, failure)
+    choose false valid =
+        let p = M.pair_at m a s in
+        let first = M.load_into d 8 p s in
+        let next = M.load_into d2 8 (p + 8) first in
+        let left = zr d (load_bytes 8 p s) s clean in
+        let right = zr d2 (load_bytes 8 (p + 8) first) first second_ok in
+        let both : Stable s next = (right.0 ∙ left.0, right.1 ∙ left.1) in
+        finish s (advance (M.written_back m a s next)) t (pair m a s next both aligned back)
+          (rw (valid, stack a.base s aligned) at step)
+keeps _ (stp m r r2 a back) s t aligned step =
+    choose (M.unspecified_pair false m r r2 a) refl
+  where
+    choose : (bad : Bool) → M.unspecified_pair false m r r2 a ≡ bad → Good s t
+    choose true invalid =
+        let failure : exec (StorePair m r r2 a) s ≡ faulted unmodelled = rw invalid refl in
+        cc only (step, failure)
+    choose false valid =
+        let p = M.pair_at m a s in
+        let next = store_bytes 8 (p + 8) (read_zr r2 s) (store_bytes 8 p (read_zr r s) s) in
+        finish s (advance (M.written_back m a s next)) t
+          (pair m a s next (refl, refl) aligned back)
+          (rw (valid, stack a.base s aligned) at step)

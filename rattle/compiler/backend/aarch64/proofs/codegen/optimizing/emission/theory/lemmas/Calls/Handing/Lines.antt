@@ -1,0 +1,465 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running a call's own lines, for a call and a tail call alike. On AArch64 a call pushes nothing: the callee
+-- is reached with the core as it was, and the link register says where it returns.
+
+from Rattle.o3_bytes.specs.Behaves use Falls, IsCall, live_of, upper_left
+from Rattle.o3_emission.specs.Lemmas.Uppers use stays_any
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+use Rattle.assembler.specs.Machine as V
+from Rattle.machine.types use Size
+from Rattle.o3_bytes.specs.Behaves use
+    Comes, From, FromUpper, FromWith, HasUpper, IsShown, Keeps, Permits, Setter, Upper
+from Rattle.assembler.specs.Follows use Chip
+from Rattle.o3_emission.specs.Internal.Setup use Setup, frame, scene, target_register
+from Rattle.o3_emission.specs.Lemmas.Calls.Handing.Words use IsHanded, has_word_for, spares_rax
+from Rattle.o3_emission.specs.Lemmas.Positions use flows
+from Rattle.o3_emission.specs.Lemmas.Runs use granted, run_from, run_from_with, runs_then
+from Rattle.o3_emission.specs.Lemmas.Stepping use may_read
+from Rattle.o3_emission.specs.Lemmas.Single.Instructions use loads, run
+from Rattle.o3_emission.specs.Rewritten use above, move, register, through, transfer, where_of
+from Rattle.o3_interface.specs.Boundary use IsReadyFor, destination, pointer
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use AreMapped, CpuOf, Frame, is_spill
+from Rattle.assembler.specs.Machine use IsCodeAddress, load
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq
+from Rattle.o3_interface.specs.Names use
+    Action, Callee, atomic, barrier, is_jump, thread_offset, to_descriptor, to_pointer, to_symbol,
+    word_for
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.o3_bytes.specs.Lines use Line, call_to, jump_to, symbol
+from Rattle.wide_run.specs.Places use Where
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Inst, Op-Type as Op, Rm
+from Rattle.x64_layout_theory.specs.Laid use Each, Spares
+from Rattle.x64_refinement.specs.Instructions use R10
+from RattleIntegers.Integer use neg_ℤ, pos
+from RattleLemmas.Memory use Permission, can_read, can_write, load_bytes, unmapped, update
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr
+from RattleFunction.Processor use plain
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_same
+from RattleLemmas.Words use displace
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What holds where a call's lines come back.
+abbrev pub Forgotten : (it : Setup) (line : ℕ) → Type 0
+Forgotten it line = (it.known line ≡ Setter.nothing) × (it.upper line ≡ Upper.upper_any)
+
+forgotten : (it : Setup) (call : ℕ) (line : Line)
+    → get_elem? it.lines call ≡ some line
+    → IsCall line → Falls line
+    → upper_left line (it.upper call) ≡ Upper.upper_any
+    → {state : State} {cpu : CpuOf (scene it)}
+    → IsShown it.x86.chip (it.known call) state cpu
+    → Forgotten it (suc call)
+forgotten it call line found is_call falls alone shown =
+    (it.behaves.returns call line found is_call (live_of shown),
+      stays_any alone (it.behaves.upper_falls call line found falls (live_of shown)))
+
+mod _ (it : Setup) (readable writable : ℕ → Bool) where
+  -- The core at `target`, after at least one instruction, with this in the link register.
+  abbrev pub IsReached : (after : Setter) → (target : ℕ) → Core → (link count : ℕ)
+      → CpuOf (scene it) → Type 0
+  IsReached after target core link count cpu =
+      Runs (scene it) readable writable
+        (λ more later.
+          count < more
+          × (now : IsShown it.x86.chip after (at target core) later) × (now.virtual.link ≡ link))
+        count cpu
+
+  mod _ (line count target : ℕ) (core : Core) (cpu : CpuOf (scene it)) (fits : IsWellFormed core)
+      {before after : Setter} (shown : IsShown it.x86.chip before (at (it.address line) core) cpu) where
+    -- `call_to`'s line: the link register gets the next line.
+    pub calls_line :
+        FromWith it.x86.chip it.x86.setting.image before (it.address line) (λ _. Unit)
+          (λ core. some (at target core)) after (λ _ v. v.link ≡ it.address (suc line))
+        → IsReached after target core (it.address (suc line)) count cpu
+    calls_line from =
+        run_from_with it (λ core. some (at target core)) core cpu
+          (at target (granted readable writable core)) from fits shown tt refl
+          λ _ _ moved (now, linked). Runs.arrives (moved,
+              record {
+                virtual = now.virtual;
+                shows = now.shows;
+                same_bytes = now.same_bytes;
+                matches = record {
+                  registers = now.matches.registers;
+                  flags = now.matches.flags;
+                  bytes = now.matches.bytes;
+                  vectors = now.matches.vectors;
+                };
+                fits = now.fits;
+              },
+              linked)
+
+    -- `jump_to`'s line: the callee returns in this function's place.
+    pub jumps_line :
+        ((ra : ℕ) → FromWith it.x86.chip it.x86.setting.image before (it.address line)
+          (λ v. v.link ≡ ra) (λ core. some (at target core)) after (λ _ v. v.link ≡ ra))
+        → IsReached after target core shown.virtual.link count cpu
+    jumps_line from =
+        run_from_with it (λ core. some (at target core)) core cpu
+          (at target (granted readable writable core)) (from shown.virtual.link) fits shown refl refl
+          λ _ _ moved (now, linked). Runs.arrives (moved,
+              record {
+                virtual = now.virtual;
+                shows = now.shows;
+                same_bytes = now.same_bytes;
+                matches = record {
+                  registers = now.matches.registers;
+                  flags = now.matches.flags;
+                  bytes = now.matches.bytes;
+                  vectors = now.matches.vectors;
+                };
+                fits = now.fits;
+              },
+              linked)
+
+  -- A call or a jump through a register: the target is in it, and is a multiple of 4.
+  mod _ (line count target : ℕ) (core : Core) (cpu : CpuOf (scene it)) (fits : IsWellFormed core)
+      {before : Setter} (shown : IsShown it.x86.chip before (at (it.address line) core) cpu) where
+    pub calls_through : {after : Setter} (number : ℕ)
+        → core.gpr number ≡ target
+        → FromWith it.x86.chip it.x86.setting.image before (it.address line) (λ _. Unit)
+          (λ core. cond (eqb (core.gpr number) target) (some (at target core)) none) after
+          (λ _ v. v.link ≡ it.address (suc line))
+        → IsReached after target core (it.address (suc line)) count cpu
+    calls_through number aimed from =
+        run_from_with it (λ core. cond (eqb (core.gpr number) target) (some (at target core)) none)
+          core cpu (at target (granted readable writable core)) from fits shown tt
+          (grind_qf only (aimed))
+          λ _ _ moved (now, linked). Runs.arrives (moved,
+              record {
+                virtual = now.virtual;
+                shows = now.shows;
+                same_bytes = now.same_bytes;
+                matches = record {
+                  registers = now.matches.registers;
+                  flags = now.matches.flags;
+                  bytes = now.matches.bytes;
+                  vectors = now.matches.vectors;
+                };
+                fits = now.fits;
+              },
+              linked)
+
+    pub jumps_through : {after : Setter} (number : ℕ)
+        → core.gpr number ≡ target
+        → From it.x86.chip it.x86.setting.image before (it.address line)
+          (λ core. cond (eqb (core.gpr number) target) (some (at target core)) none) after
+        → IsReached after target core shown.virtual.link count cpu
+    jumps_through number aimed from =
+        run_from it (λ core. cond (eqb (core.gpr number) target) (some (at target core)) none)
+          core cpu (at target (granted readable writable core)) from fits shown
+          (grind_qf only (aimed))
+          λ _ _ moved (now, linked). Runs.arrives (moved,
+              record {
+                virtual = now.virtual;
+                shows = now.shows;
+                same_bytes = now.same_bytes;
+                matches = record {
+                  registers = now.matches.registers;
+                  flags = now.matches.flags;
+                  bytes = now.matches.bytes;
+                  vectors = now.matches.vectors;
+                };
+                fits = now.fits;
+              },
+              linked)
+
+-- The pointer that a call through a register takes is in `r10`.
+pub points_at :
+    (it : Setup) (frame : Frame (scene it)) (callee : Callee) {start : Core} {words : List ℕ}
+    (core : Core)
+    → IsHanded start (map where_of callee.parameters) words core
+    → word_for R10 callee.parameters words ≡ some (pointer frame callee words)
+    → core.gpr target_register ≡ pointer frame callee words
+points_at it frame callee {words = words} core handed found =
+    has_word_for core R10 callee.parameters (pointer frame callee words)
+      (ap (word_for R10 callee.parameters) handed.has_words ∙ found)
+
+-- The link register at the callee: a call's is the next line, and a jump keeps this function's.
+abbrev pub linked_to : (is_tail : Bool) (next kept : ℕ) → ℕ
+linked_to true _ kept = kept
+linked_to false next _ = next
+
+-- What is known of RDX holds with any permissions.
+has_granted : (upper : Upper) (core : Core) (readable writable : ℕ → Bool)
+    → HasUpper upper core
+    → HasUpper upper (granted readable writable core)
+has_granted Upper.upper_any _ _ _ _ = tt
+has_granted Upper.upper_zero _ _ _ has = has
+has_granted (Upper.upper_spread _) _ _ _ has = has
+has_granted (Upper.upper_with _ u) core readable writable has =
+    (has.0, has_granted u core readable writable has.1)
+
+-- `Runs`' own, which is private there.
+permits : (chip : Chip) (readable writable : ℕ → Bool) (core : Core)
+    → AreMapped readable writable
+    → Permits chip readable writable (granted readable writable core)
+permits _ readable writable _ mapped = record {
+  reads = λ address may.
+      let has : readable address ≡ true = granted_reads (readable address) (writable address) may in
+      (has, omega only ((mapped address (rw has refl)).1));
+  writes = λ address may.
+      let has = granted_writes (readable address) (writable address) may in
+      (has.1, omega only ((mapped address (rw has.0 refl)).1));
+}
+  where
+    granted_reads : (r w : Bool)
+        → can_read (cond r (cond w Permission.writable Permission.readable) unmapped) ≡ true
+        → r ≡ true
+    granted_reads true _ _ = refl
+    granted_reads false _ never = absurd (false≢true never)
+    granted_writes : (r w : Bool)
+        → can_write (cond r (cond w Permission.writable Permission.readable) unmapped) ≡ true
+        → (r ≡ true) × (w ≡ true)
+    granted_writes true true _ = (refl, refl)
+    granted_writes true false never = absurd (false≢true never)
+    granted_writes false _ never = absurd (false≢true never)
+
+mod _ (it : Setup) (readable writable : ℕ → Bool) where
+  -- `run_from` for a line that asks something of RDX.
+  run_from_upper : (line count : ℕ) {before after : Setter} {upper : Upper}
+      (effect : Core → Option State) (core : Core) (cpu : CpuOf (scene it)) (next : State)
+      → FromUpper it.x86.chip it.x86.setting.image before upper (it.address line) effect after
+      → IsWellFormed core
+      → HasUpper upper core
+      → (shown : IsShown it.x86.chip before (at (it.address line) core) cpu)
+      → effect (granted readable writable core) ≡ some next
+      → {Goal : ℕ → CpuOf (scene it) → Type 0}
+      → ((more : ℕ) (later : CpuOf (scene it))
+          → count < more
+          → Keeps it.x86.chip after next shown.virtual.link later
+          → Runs (scene it) readable writable Goal more later)
+      → Runs (scene it) readable writable Goal count cpu
+  run_from_upper line count {after = after} {upper} effect core cpu next from fits has shown ran
+      {Goal} rest =
+      Runs.assumes λ sane mapped.
+        let under : IsShown it.x86.chip _ (at _ (granted readable writable core)) cpu =
+          record {
+            virtual = shown.virtual;
+            shows = shown.shows;
+            same_bytes = shown.same_bytes;
+            matches = record {
+              registers = shown.matches.registers;
+              flags = shown.matches.flags;
+              bytes = shown.matches.bytes;
+              vectors = shown.matches.vectors;
+            };
+            fits = shown.fits;
+          } in
+        let (may, more_steps) =
+          from readable writable _ cpu next
+            (permits it.x86.chip readable writable core mapped) fits
+            (has_granted upper core readable writable has) sane.has_bytes under ran in
+        Runs.executes may λ later step.
+          Runs.assumes λ there _. onward _ later omega (more_steps later step there.has_bytes)
+    where
+      onward : (more : ℕ) (later : CpuOf (scene it))
+          → count < more
+          → Comes it.x86.chip it.x86.setting.image (plain readable writable)
+              (Keeps it.x86.chip after next shown.virtual.link) later
+          → Runs (scene it) readable writable Goal more later
+      onward more later moved (Comes.has_come done) = rest more later moved done
+      onward more _ moved (Comes.goes_on may next_step) =
+          Runs.executes may λ last step.
+            Runs.assumes λ there _.
+              onward (suc more) last omega (next_step last step there.has_bytes)
+
+mod _ (it : Setup) (readable writable : ℕ → Bool) where
+  mod _ (start : Core) (words : List ℕ) (callee : Callee) (bytes : Bytes) (kept : ℕ)
+      (has_bytes : (address : ℕ)
+        → is_spill (frame it) address ≡ false
+        → start.mem address ≡ bytes address) where
+    -- The core at a line, with the arguments where the callee reads them.
+    abbrev pub IsHandedAt : (line : ℕ) → CpuOf (scene it) → Type 0
+    IsHandedAt line cpu =
+        (core : Core) × IsHanded start (map where_of callee.parameters) words core
+        × (shown : IsShown it.x86.chip (it.known line) (at (it.address line) core) cpu)
+        × (shown.virtual.link ≡ kept)
+
+    -- At the callee.
+    abbrev pub HasLeft : (is_tail : Bool) → Action → (back count : ℕ) → CpuOf (scene it) → Type 0
+    HasLeft is_tail action back count cpu =
+        0 < count
+        × (core : Core) × IsHanded start (map where_of callee.parameters) words core
+        × (known : Setter)
+        × (now : IsShown it.x86.chip known
+          (at (destination (frame it) callee words action bytes) core) cpu)
+        × (now.virtual.link ≡ linked_to is_tail (it.address back) kept)
+        × (is_tail ≡ false → Forgotten it back)
+
+    has_left : (is_tail : Bool) (action : Action) (back count target link : ℕ) (core : Core)
+        (known : Setter) (cpu : CpuOf (scene it))
+        → target ≡ destination (frame it) callee words action bytes
+        → link ≡ linked_to is_tail (it.address back) kept
+        → (is_tail ≡ false → Forgotten it back)
+        → IsHanded start (map where_of callee.parameters) words core
+        → Runs (scene it) readable writable
+          (λ more later. count < more
+            × (now : IsShown it.x86.chip known (at target core) later) × (now.virtual.link ≡ link))
+          count cpu
+        → Runs (scene it) readable writable (HasLeft is_tail action back) count cpu
+    has_left is_tail action back count target link core known cpu aims linked forgot handed run =
+        runs_then run λ _ later _ (moved, now, is_linked).
+          let there :
+              (shown : IsShown it.x86.chip known
+                (at (destination (frame it) callee words action bytes) core) later)
+              × (shown.virtual.link ≡ linked_to is_tail (it.address back) kept) =
+            subst
+              (λ address.
+                (shown : IsShown it.x86.chip known (at address core) later)
+                × (shown.virtual.link ≡ linked_to is_tail (it.address back) kept))
+              aims (now, is_linked ∙ linked) in
+          Runs.arrives (omega, core, handed, known, there.0, there.1, forgot)
+
+    -- A call or a jump through the register, at `here`.
+    through_register : (is_tail : Bool) (here number count target : ℕ) (core : Core)
+        (cpu : CpuOf (scene it))
+        → get_elem? it.lines here ≡ some (through is_tail number)
+        → IsWellFormed core
+        → (shown : IsShown it.x86.chip (it.known here) (at (it.address here) core) cpu)
+        → shown.virtual.link ≡ kept
+        → core.gpr number ≡ target
+        → IsCodeAddress target
+        → Runs (scene it) readable writable
+          (λ more later. count < more
+            × (now : IsShown it.x86.chip (it.after here) (at target core) later)
+              × (now.virtual.link ≡ linked_to is_tail (it.address (suc here)) kept))
+          count cpu
+    through_register true here number count target core cpu found fits shown is_kept aimed code =
+        runs_then
+          (jumps_through it readable writable here count target core cpu fits shown number aimed
+            (it.behaves.each here _ found target code))
+          λ _ _ _ (moved, now, linked). Runs.arrives (moved, now, linked ∙ is_kept)
+    through_register false here number count target core cpu found fits shown _ aimed code =
+        calls_through it readable writable here count target core cpu fits shown number aimed
+          (it.behaves.each here _ found target code)
+
+    listed_first : (line : ℕ) (first : Line)
+        → get_elem? it.lines (line + 0) ≡ some first
+        → get_elem? it.lines line ≡ some first
+    listed_first _ first listed =
+        subst (λ index. get_elem? it.lines index ≡ some first) omega listed
+
+    pub transfers : (is_tail pauses : Bool) (action : Action) (line back count : ℕ)
+        (cpu : CpuOf (scene it))
+        → is_jump action ≡ true
+        → IsReadyFor (frame it) callee words action readable bytes
+        → Each (Spares rax) (map where_of callee.parameters)
+        → back ≡ line + length (transfer is_tail pauses action)
+        → ((k : ℕ) (own : Line)
+          → get_elem? (transfer is_tail pauses action) k ≡ some own
+          → get_elem? it.lines (line + k) ≡ some own)
+        → (handed_at : IsHandedAt line cpu)
+        → HasUpper (it.upper line) handed_at.0
+        → Runs (scene it) readable writable (HasLeft is_tail action back) count cpu
+    transfers true pauses (to_symbol name) line back count cpu _ _ _ ends listed
+          (core, handed, shown, is_kept) _ =
+        let found = listed_first line (jump_to (symbol name)) (listed 0 (jump_to (symbol name)) refl) in
+        has_left true (to_symbol name) back count (it.linked.address name) shown.virtual.link core
+          (it.after line) cpu refl is_kept (λ never. absurd (false≢true (sym never))) handed
+          (jumps_line it readable writable line count (it.linked.address name) core cpu handed.fits
+            shown
+            (it.behaves.each line _ found
+              (omega only (it.behaves.places_are_low (symbol name)))))
+    transfers false pauses (to_symbol name) line back count cpu _ _ _ ends listed
+          (core, handed, shown, _) _ =
+        let found = listed_first line (call_to (symbol name)) (listed 0 (call_to (symbol name)) refl) in
+        let is_next : back ≡ suc line = omega in
+        has_left false (to_symbol name) back count (it.linked.address name) (it.address (suc line))
+          core (it.after line) cpu refl (ap it.address (sym is_next))
+          (λ _. subst (λ n. Forgotten it n) (sym is_next)
+            (forgotten it line (call_to (symbol name)) found tt tt refl shown))
+          handed
+          (calls_line it readable writable line count (it.linked.address name) core cpu handed.fits
+            shown
+            (it.behaves.each line _ found
+              (omega only (it.behaves.places_are_low (symbol name)))))
+    transfers is_tail pauses to_pointer line back count cpu _ (found, code) _ ends listed
+          (core, handed, shown, is_kept) _ =
+        let at_line = listed_first line (through is_tail 10) (listed 0 (through is_tail 10) refl) in
+        let is_next : back ≡ suc line = omega in
+        has_left is_tail to_pointer back count (pointer (frame it) callee words) _ core
+          (it.after line) cpu refl (ap (λ next. linked_to is_tail (it.address next) kept) (sym is_next))
+          (λ same. subst (λ n. Forgotten it n) (sym is_next)
+            (forgotten it line (through false 10)
+              (subst (λ tail. get_elem? it.lines line ≡ some (through tail 10)) same at_line)
+              tt tt refl shown))
+          handed
+          (through_register is_tail line target_register count _ core cpu at_line handed.fits shown
+            is_kept (points_at it (frame it) callee core handed found) code)
+    transfers is_tail pauses to_descriptor line back count cpu _
+          (found, apart, (deep, near), loadable, code) spared ends listed
+          (core, handed, shown, is_kept) upper_has =
+        let is_next : back ≡ suc (suc line) = omega in
+        let below = pointer (frame it) callee words - 8 in
+        let here : displace (core.gpr target_register) (neg_ℤ (pos 8)) ≡ below =
+          rw (points_at it (frame it) callee core handed found) (omega only (deep, near)) in
+        let target = load_bytes core.mem 8 below in
+        let loaded = spares_rax target (load_bytes-lt core.mem handed.fits.2 8 _) spared handed in
+        let is_destination : target ≡ load 8 below bytes =
+          load-eq core.mem handed.fits.2 8 _
+          ∙ load_cong 8 _ _ bytes core.mem
+              λ k small. rw handed.has_bytes (ap (◌% 256) (has_bytes _ (apart _ omega omega))) in
+        let first_listed =
+            listed_first line (move 0 (Rm.Mem (above 10 (neg_ℤ (pos 8)))))
+              (listed 0 (move 0 (Rm.Mem (above 10 (neg_ℤ (pos 8))))) refl) in
+        let second_listed = listed 1 (through is_tail 0) refl in
+        let second : get_elem? it.lines (suc line) ≡ some (through is_tail 0) =
+          subst (λ index. get_elem? it.lines index ≡ some (through is_tail 0)) omega
+            second_listed in
+        let loading : Op = Op.Mov Size.S64 (register 0) (Rm.Mem (above 10 (neg_ℤ (pos 8)))) in
+        let ran : run loading (it.address (suc line)) (granted readable writable core)
+            ≡ some (at (it.address (suc line))
+              (granted readable writable (set_gpr core 0 target))) =
+          loads (it.address (suc line)) (granted readable writable core) (register 0)
+              (above target_register (neg_ℤ (pos 8)))
+              (rw here (may_read it readable writable core 8 below λ k small. loadable _ omega omega))
+            ∙ rw here refl in
+        run_from_upper it readable writable line count (run loading (it.address (suc line))) core
+          cpu (at (it.address (suc line)) (granted readable writable (set_gpr core 0 target)))
+          (it.behaves.each line _ first_listed).0 handed.fits upper_has shown ran
+          λ more later _ (after, linked).
+            let shown_loaded :
+                IsShown it.x86.chip (it.after line)
+                  (at (it.address (suc line)) (set_gpr core 0 target)) later =
+              record {
+                virtual = after.virtual;
+                shows = after.shows;
+                same_bytes = after.same_bytes;
+                matches = record {
+                  registers = after.matches.registers;
+                  flags = after.matches.flags;
+                  bytes = after.matches.bytes;
+                  vectors = after.matches.vectors;
+                };
+                fits = after.fits;
+              } in
+            let (next, same) = flows it line _ first_listed tt shown_loaded in
+            has_left is_tail to_descriptor back more target _ _ (it.after (suc line)) later
+              is_destination
+              (ap (λ to. linked_to is_tail (it.address to) kept) (sym is_next))
+              (λ same_tail. subst (λ n. Forgotten it n) (sym is_next)
+                (forgotten it (suc line) (through false 0)
+                  (subst (λ tail. get_elem? it.lines (suc line) ≡ some (through tail 0)) same_tail
+                    second)
+                  tt tt refl next))
+              loaded
+              (through_register is_tail (suc line) 0 more target _ later second loaded.fits next
+                (same ∙ linked ∙ is_kept) (update_same core.gpr 0 target)
+                (rw is_destination code))
+    transfers _ _ (atomic _ _) _ _ _ _ never _ _ _ _ _ _ = cc
+    transfers _ _ thread_offset _ _ _ _ never _ _ _ _ _ _ = cc
+    transfers _ _ barrier _ _ _ _ never _ _ _ _ _ _ = cc

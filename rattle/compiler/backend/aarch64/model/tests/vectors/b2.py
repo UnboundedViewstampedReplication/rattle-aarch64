@@ -42,7 +42,7 @@ OWNERS = {
     'proof-mem': ['Load', 'LoadSigned', 'LoadIndexed', 'Store', 'StoreIndexed', 'StoreRelease', 'LoadAcquire',
                   'LoadPair', 'StorePair', 'LoadFp', 'StoreFp', 'LoadFpIndexed', 'StoreFpIndexed', 'LoadVector', 'StoreVector'],
     'proof-atomic': ['Atomic', 'Barrier', 'CountBytes', 'AddBytes', 'MoveVector', 'VectorBits'],
-    'proof-branch': ['Relative', 'CallIndirect', 'JumpIndirect', 'Ret', 'Syscall', 'Undefined', 'Breakpoint', 'Pause',
+    'proof-branch': ['Relative', 'CallIndirect', 'JumpIndirect', 'Ret', 'Syscall', 'SyscallNamed', 'Undefined', 'Breakpoint', 'Pause',
                      'Nop', 'ReadThreadPointer', 'WriteThreadPointer'],
     'proof-float': ['ToFp', 'FromFp', 'Float', 'FloatMulAdd', 'FloatCompare', 'IntToFloat', 'FloatToInt',
                     'FloatToFloat', 'FloatMove', 'IntToFloat32', 'FloatToInt32'],

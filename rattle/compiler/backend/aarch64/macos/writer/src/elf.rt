@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reads again from the image what `specs.MacFile.IsImage` says of it.
+
+use crate::{get, Failure};
+
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from Rattle.macho_writer.specs.MacFile use field };
+ghost { from Rattle.macho_writer.specs.MacFile use loads_from };
+ghost { from Rattle.macho_writer.specs.MacFile use load_at };
+ghost { from Rattle.macho_writer.specs.MacFile use IsImage };
+ghost { from Rattle.macho_writer.specs.Elf use loaded };
+ghost { from Rattle.macho_writer.specs.Elf use program_of };
+
+const IMAGE: Failure = "not the executable that the writer takes";
+
+#[derive(Clone, Copy)]
+pub(crate) struct Load {
+    pub(crate) flags: u64,
+    pub(crate) offset: u64,
+    pub(crate) address: u64,
+    pub(crate) file: u64,
+    pub(crate) memory: u64,
+}
+
+/// The three segments, and the code section: its length and its number.
+#[derive(Clone, Copy)]
+pub(crate) struct Program {
+    pub(crate) read: Load,
+    pub(crate) execute: Load,
+    pub(crate) write: Load,
+    pub(crate) code: u64,
+    pub(crate) section: u64,
+}
+
+/// A `PT_LOAD` header, and the headers after it.
+#[derive(Clone, Copy)]
+struct Next {
+    at: u64,
+    count: u64,
+    k: u64,
+}
+
+fn sum(a: u64, b: u64) -> Result<u64, Failure>
+    ensures { IfOk result (λ total. total ≡ a + b) }
+{
+    a.checked_add(b).ok_or(IMAGE)
+}
+
+/// Where header `k` of the table at `table` of entries of `width` bytes starts.
+fn entry(table: u64, width: u64, k: u64) -> Result<u64, Failure>
+    ensures { IfOk result (λ at. at ≡ table + width * k) }
+{
+    sum(table, width.checked_mul(k).ok_or(IMAGE)?)
+}
+
+/// The next `PT_LOAD` among the `count` headers from number `k`.
+fn next(image: &[u8], count: u64, k: u64) -> Result<Option<Next>, Failure>
+    ensures {
+        IfOk result (λ found. elim found [
+            Some it ↦ loads_from image.now count k ≡ load_at image.now it.at ∷ loads_from image.now it.count it.k
+          | None ↦ loads_from image.now count k ≡ []
+        ])
+    }
+{
+    if count == 0 {
+        return Ok(None);
+    }
+    let at = entry(get(image, 32, 8)?, 56, k)?;
+    let rest = count - 1;
+    let following = sum(k, 1)?;
+    if get(image, at, 4)? == 1 {
+        Ok(Some(Next { at, count: rest, k: following }))
+    } else {
+        next(image, rest, following)
+    }
+}
+
+fn load(image: &[u8], at: u64) -> Result<Load, Failure>
+    ensures {
+        IfOk result (λ it. (it.flags ≡ field image.now (at + 4) 4) × (it.offset ≡ field image.now (at + 8) 8)
+            × (it.address ≡ field image.now (at + 16) 8) × (it.file ≡ field image.now (at + 32) 8)
+            × (it.memory ≡ field image.now (at + 40) 8))
+    }
+{
+    Ok(Load {
+        flags: get(image, sum(at, 4)?, 4)?,
+        offset: get(image, sum(at, 8)?, 8)?,
+        address: get(image, sum(at, 16)?, 8)?,
+        file: get(image, sum(at, 32)?, 8)?,
+        memory: get(image, sum(at, 40)?, 8)?,
+    })
+}
+
+/// The first section from number `k` on that has code and starts where the executable segment does.
+fn section(image: &[u8], execute: Load, k: u64, count: u64) -> Result<(u64, u64), Failure>
+    requires { 0 < k }
+    ensures {
+        IfOk result (λ found. (0 < found.0) × (found.0 < count)
+            × (field image.now (field image.now 40 8 + 64 * found.0 + 4) 4 ≡ 1)
+            × (field image.now (field image.now 40 8 + 64 * found.0 + 8) 8 / 4 % 2 ≡ 1)
+            × (field image.now (field image.now 40 8 + 64 * found.0 + 16) 8 ≡ execute.address)
+            × (field image.now (field image.now 40 8 + 64 * found.0 + 24) 8 ≡ execute.offset)
+            × (field image.now (field image.now 40 8 + 64 * found.0 + 32) 8 ≡ found.1))
+    }
+{
+    if k >= count {
+        return Err(IMAGE);
+    }
+    let at = entry(get(image, 40, 8)?, 64, k)?;
+    if get(image, sum(at, 4)?, 4)? == 1
+        && get(image, sum(at, 8)?, 8)? / 4 % 2 == 1
+        && get(image, sum(at, 16)?, 8)? == execute.address
+        && get(image, sum(at, 24)?, 8)? == execute.offset
+    {
+        Ok((k, get(image, sum(at, 32)?, 8)?))
+    } else {
+        section(image, execute, sum(k, 1)?, count)
+    }
+}
+
+pub(crate) fn program(image: &[u8]) -> Result<Program, Failure>
+    ensures image {
+        IfOk result (λ it. IsImage image.now (program_of
+            (loaded it.read.flags it.read.offset it.read.address it.read.file it.read.memory)
+            (loaded it.execute.flags it.execute.offset it.execute.address it.execute.file it.execute.memory)
+            (loaded it.write.flags it.write.offset it.write.address it.write.file it.write.memory)
+            it.code))
+    }
+{
+    // The searches take a level of the stack for each header. A linked image has 7 program headers
+    // and 16 section headers.
+    if get(image, 56, 2)? > 64 || get(image, 60, 2)? > 64 {
+        return Err(IMAGE);
+    }
+    let first = next(image, get(image, 56, 2)?, 0)?.ok_or(IMAGE)?;
+    let second = next(image, first.count, first.k)?.ok_or(IMAGE)?;
+    let third = next(image, second.count, second.k)?.ok_or(IMAGE)?;
+    if next(image, third.count, third.k)?.is_some() {
+        return Err(IMAGE);
+    }
+    let read = load(image, first.at)?;
+    let execute = load(image, second.at)?;
+    let write = load(image, third.at)?;
+    let (number, code) = section(image, execute, 1, get(image, 60, 2)?)?;
+    if read.flags != 4 || execute.flags != 5 || write.flags != 6 || read.address != 0
+        || execute.offset != execute.address
+        || read.file > execute.address || execute.address >= write.address
+        || execute.file > write.address - execute.address || code > execute.file
+    {
+        return Err(IMAGE);
+    }
+    Ok(Program { read, execute, write, code, section: number })
+}

@@ -12,11 +12,13 @@ From `rattle/`:
 bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/a64_final:a64_final_test
 ```
 
+The parts are proved: the code generator, the linker, the runtime, the loading of a program, and what the generator needs of the processor and of Linux. This library states the theorem that joins them for a compiled program. Nothing builds its hypotheses (`Unproved` and `TableRuntime`) for a compiled program: the theorem of the codegen crate (`aarch64/proofs/codegen`) goes another way, and doesn't use this library's `IsRelocated`. What that theorem and the one of `build` (`aarch64/proofs/build`) say of an executable, with their limits, is in [PORT.md](../../PORT.md#what-is-proved).
+
 It rests on the virtual crate, on the proofs of its lowerings (`virtual/theory`), on the refinement crate over it and on the linking crate (`aarch64/baseline/linking`). What the chip is asked for below them, down to the decoder and the linker's words, is proved (`theory/processor`). The theorem of the refinement crate is used as it is.
 
 ## The address space
 
-The statements under this theorem use aarch64 Linux's user space of 2 ^ 48 (`aarch64/proofs`), where x86-64 has 2 ^ 47. With x86-64's bound the theorem would hold of no real aarch64 process.
+The statements under this theorem use arm64 Linux's user space of 2 ^ 48 (`aarch64/proofs`), where x86-64 has 2 ^ 47. With x86-64's bound the theorem would hold of no real arm64 process.
 
 ## Every hypothesis of `program_implements`
 
@@ -24,7 +26,7 @@ The statements under this theorem use aarch64 Linux's user space of 2 ^ 48 (`aar
 
 Two scripts test on a real program the hypotheses that reading decides: `tests/unproved.py` on the compiler's object files, and `tests/linked.py` on the linked file and the running process. Their first run found two hypotheses that recipes made false (they are definitions of code but not instructions); both are restated. `tests/runtime.sh COMPILER FILE` writes the definitions of the runtime's objects, and `unproved.py` checks them too when it is given that file. They don't see `codegen`'s byte routines, `target`, or what needs the source program.
 
-Not tested on any program: `holds.tables` (that the recipes, globals and descriptors the compiler wrote are those of the program's types; it takes reading the recipes against the interface files). `holds.needs_fit`, `holds.statics_name` and `holds.thunks_have_code` are not tested either (they speak of the build's choices, which no file has), but they are premises only for now: x86-64 proves them (`codegen/lemmas/Parts/Holding.antt`, from `function_at`), and they go away with the aarch64 codegen theorem.
+Not tested on any program: `holds.tables` (that the recipes, globals and descriptors the compiler wrote are those of the program's types; it takes reading the recipes against the interface files). `holds.needs_fit`, `holds.statics_name` and `holds.thunks_have_code` are not tested either (they speak of the build's choices, which no file has), but they are premises here: x86-64 proves them (`codegen/lemmas/Parts/Holding.antt`, from `function_at`), and the arm64 codegen theorem, which goes another way, does not remove them from this library.
 
 Much of what the compiler has to make true follows from `link` having accepted its input (`Unproved.can_link`): that each definition is well formed, that no code is at a thread local's or refers to Linux's stack, that a descriptor has its thunk, and that the list of pointers is the definitions' own (`baseline/linking/lemmas/Facts.antt`).
 
@@ -53,7 +55,7 @@ Here the compiler is the code generator and the linker.
 | `has_room` | Each relocation is inside its code. |
 | `branches_go_to_code` | A branch's target is code among the definitions. |
 | `branches_are_at_words` | Each branch starts at a word. |
-| `target` | The program's data layout is x86-64's (`x86_64`), which the aarch64 build uses too. |
+| `target` | The program's data layout is x86-64's (`x86_64`), which the arm64 build uses too. |
 | `depth_fits` | The limit on a type's depth fits in 32 bits, as the type of the compiler's setting does. |
 | `TableRuntime.defines` | The definitions have the table runtime's routines as they are listed (`DefinesRuntime`). |
 | `TableRuntime.settings_fit` | The runtime's settings lie in the image. |
@@ -105,7 +107,7 @@ It makes a process of the file as the model says (`ProcessImage-Valid`, `model/a
 
 ### The chip has to make true
 
-No field. It is assumed that the model of the processor (`aarch64/model/a64`) is the processor. The model orders memory as x86-64 does (TSO). Real AArch64 orders less, so for more than one thread this is an assumption known to be false in general (PORT.md).
+No field. It is assumed that the model of the processor (`aarch64/model/a64`) is the processor. The processor has the atomics of ARMv8.1 (LSE): the model runs them without asking for the feature, and a processor without them stops with an illegal instruction. The model orders memory as x86-64 does (TSO). Real AArch64 orders less, so for more than one thread this is an assumption known to be false in general (PORT.md).
 
 ### C code that is not ours
 

@@ -1,6 +1,6 @@
 # o3_emit on AArch64
 
-The twin of [`codegen/optimizing/emit`](../../../codegen/optimizing/emit), with its crate name and public items (`emit`, `Tables`, `Refused`, `Declined`). Nothing here is proved. [`../README.md`](../README.md) has the way of the O3 twins.
+The twin of [`codegen/optimizing/emit`](../../../codegen/optimizing/emit), with its crate name and public items (`emit`, `Tables`, `Refused`, `Declined`). Its proofs (`aarch64/proofs/o3_emit`) aren't complete: they rest on contracts of [`assemble`](../assemble) that aren't proved. [`../README.md`](../README.md) has the way of the O3 twins.
 
 `emit` runs layout, checks that the passes were told the truth about each call (`convention.rt`), checks the items (`scan.rt`), writes the lines (`rewrite.rt`), assembles them (`encode.rt`), and puts the pool after the code and lists the references (`relocate.rt`). Low's registers are x86-64's numbers, so `convention.rt` and `scan.rt` are as they are there: the reserved `r14` and `r15` are `x28` and `x27`.
 

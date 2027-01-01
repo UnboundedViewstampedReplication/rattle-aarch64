@@ -1,118 +1,150 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Instructions on words.
-//!
-//! Each is the x86-64 instruction of the same name, which `x64_lower` writes as AArch64's with the same
-//! effect: the same flags, as far as the generator looks at them, and the same values in the registers.
-//! An operand is an `Rm`: a register, or memory with an index and an offset. Words work on 4 or 8
-//! bytes. A narrower width is for a load, a store, an extension, and a test or a comparison with a
-//! number. Where AArch64 can't do what is asked, the encoder declines.
+//! The instructions on the general registers.
 
-use crate::shapes::{imm, mem, operand, reg, register, size, width};
-use crate::{DIRECT, Encoder, NO_INDEX, Rm, phys};
-use a64_assembler::{Address as Place, Instruction as A, Register as Phys, Width as Access};
-use x64::{AluOp, BitsOp, Cond, Inst, Op, ShiftOp, SyncOp, ThreeOp, UnaryOp, WideOp};
-use x64_lower::{ADDRESS, add_offset};
+ghost {
+    from Rattle.a64_encode.specs.Adding use
+        access_sized, after_alu, after_apply, after_constant, after_count, after_divide_long,
+        after_exchange, after_extend, after_immediate, after_lea, after_mov, after_move_if,
+        after_move_to, after_move_unless_below, after_multiply, after_multiply_by, after_set_byte,
+        after_set_word, after_shift, after_shift_by, after_spread_sign, after_store,
+        after_store_constant, after_store_release, after_swap_bytes, after_sync, after_test,
+        after_times, after_wide, alu_of, rm_is_register, rm_reads, signed32, word_sized
+};
+
+use crate::shapes::{address, indexed, precision, reg, source, width};
+use crate::{ALWAYS, DIRECT, Encoder, Flags, NEVER, NO_INDEX, R11, RAX, RCX, RDX, RSP, Rm};
+use assembler::{
+    AluOp, BitsOp, Instruction as V, LockedOp, ShiftOp, Source, UnaryOp, Width,
+};
+
+/// The number's low 32 bits, as a signed number.
+#[inline(always)]
+fn signed(word: u64) -> i32
+    ensures { result ≡ signed32 word }
+{
+    ((word & 0xFFFF_FFFF) as u32).cast_signed()
+}
 
 #[inline(always)]
-fn is_word(bytes: u8) -> bool {
+fn is_word(bytes: u8) -> bool
+    ensures { result ≡ word_sized bytes }
+{
     bytes == 4 || bytes == 8
 }
 
-/// A load, store or extension of 1, 2, 4 or 8 bytes.
 #[inline(always)]
-fn is_access(bytes: u8) -> bool {
+fn is_access(bytes: u8) -> bool
+    ensures { result ≡ access_sized bytes }
+{
     bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8
 }
 
 #[inline(always)]
-fn is_register(rm: Rm) -> bool {
+fn is_register(rm: Rm) -> bool
+    ensures { result ≡ rm_is_register rm }
+{
     rm.scale == DIRECT
 }
 
-pub fn mov(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+/// Whether the operand reads this register.
+#[inline(always)]
+fn reads(rm: Rm, register: u8) -> bool
+    ensures { result ≡ rm_reads rm register }
+{
+    rm.base % 16 == register % 16 || !is_register(rm) && rm.index != NO_INDEX && rm.index == register
+}
+
+fn move_to(out: &mut Encoder, wide: bool, to: u8, from: Source)
+    ensures { out.new ≡ after_move_to out.old wide to from }
+{
+    out.put(if wide { V::Mov(reg(to), from) } else { V::Mov32(reg(to), from) });
+}
+
+pub fn mov(out: &mut Encoder, width: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_mov out.old width to from }
+{
     if !is_word(width) {
         return out.decline();
     }
-    out.op(Op::Mov { s: size(width), dst: reg(to), src: operand(from) });
+    move_to(out, width == 8, to, source(from));
 }
 
-/// A 64-bit number. A number with no bits above the 32nd is zero-extended.
-pub fn constant(out: &mut Encoder, to: u8, word: u64) {
-    out.op(Op::Const { dst: reg(to), value: word });
+pub fn constant(out: &mut Encoder, to: u8, word: u64)
+    ensures { out.new ≡ after_constant out.old to word }
+{
+    out.put(V::MovAbs(reg(to), word));
 }
 
-/// `to` is memory.
-pub fn store(out: &mut Encoder, bytes: u8, to: Rm, from: u8) {
+pub fn store(out: &mut Encoder, bytes: u8, to: Rm, from: u8)
+    ensures { out.new ≡ after_store out.old bytes to from }
+{
     if is_register(to) || !is_access(bytes) {
         return out.decline();
     }
-    out.op(Op::Store { w: width(bytes), dst: mem(to), src: reg(from) });
+    out.put(if to.index == NO_INDEX {
+        V::Store(width(bytes), address(to), reg(from))
+    } else {
+        V::StoreIndexed(width(bytes), indexed(to), reg(from))
+    });
 }
 
-/// With release ordering, to an address that has the alignment of the word.
-pub fn store_release(out: &mut Encoder, bytes: u8, to: Rm, from: u8) {
-    if is_register(to) || to.index != NO_INDEX || !is_access(bytes) || from % 16 == crate::RSP {
+pub fn store_release(out: &mut Encoder, bytes: u8, to: Rm, from: u8)
+    ensures { out.new ≡ after_store_release out.old bytes to from }
+{
+    if is_register(to) || to.index != NO_INDEX || !is_access(bytes) || from % 16 == RSP {
         return out.decline();
     }
-    let mut base = phys(to.base);
-    if to.offset != 0 {
-        add_offset(&mut out.words, ADDRESS, base, to.offset as i32 as i64);
-        base = ADDRESS;
-    }
-    let access = match bytes {
-        1 => Access::Bits8,
-        2 => Access::Bits16,
-        4 => Access::Bits32,
-        _ => Access::Bits64,
-    };
-    out.emit(A::StoreRelease(access, Place { base, offset: 0 }, phys(from)));
+    out.put(V::StoreRelease(width(bytes), address(to), reg(from)));
 }
 
-/// A number, as the low `width` bytes, or as a 32-bit number that is signed if the width is 8.
-pub fn store_constant(out: &mut Encoder, bytes: u8, to: Rm, word: u64) {
-    if is_register(to) || !is_access(bytes) {
+/// The address has no index: the generator puts such a number in a register first.
+pub fn store_constant(out: &mut Encoder, bytes: u8, to: Rm, word: u64)
+    ensures { out.new ≡ after_store_constant out.old bytes to word }
+{
+    if is_register(to) || to.index != NO_INDEX || !is_access(bytes) {
         return out.decline();
     }
-    out.op(Op::StoreImm { dst: mem(to), imm: imm(bytes, word) });
+    out.put(V::StoreImm(width(bytes), address(to), signed(word)));
 }
 
-/// `movzx`, `movsx` and `movsxd`, and a plain move, from a register or memory of `width` bytes.
-pub fn extend(out: &mut Encoder, to: u8, from: Rm, bytes: u8, is_signed: bool) {
-    let dst = reg(to);
-    let src = operand(from);
+pub fn extend(out: &mut Encoder, to: u8, from: Rm, bytes: u8, is_signed: bool)
+    ensures { out.new ≡ after_extend out.old to from bytes is_signed }
+{
     match bytes {
-        1 | 2 => {
-            let narrow = if bytes == 1 { x64::Narrow::N8 } else { x64::Narrow::N16 };
-            if is_signed {
-                out.op(Op::Movsx { from: narrow, to: machine::Size::S64, dst, src });
-            } else {
-                out.op(Op::Movzx { from: narrow, dst, src });
-            }
-        }
+        1 | 2 => out.put(V::Extend(reg(to), width(bytes), source(from), is_signed)),
         4 => {
             if is_signed {
-                out.op(Op::Movsxd { dst, src });
+                out.put(V::Extend(reg(to), Width::Bits32, source(from), true));
             } else {
-                out.op(Op::Mov { s: machine::Size::S32, dst, src });
+                move_to(out, false, to, source(from));
             }
         }
-        8 => out.op(Op::Mov { s: machine::Size::S64, dst, src }),
+        8 => move_to(out, true, to, source(from)),
         _ => out.decline(),
     }
 }
 
-/// The address of memory, of 4 or 8 bytes.
-pub fn lea(out: &mut Encoder, bytes: u8, to: u8, from: Rm) {
+pub fn lea(out: &mut Encoder, bytes: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_lea out.old bytes to from }
+{
     if !is_word(bytes) || is_register(from) {
         return out.decline();
     }
-    out.op(Op::Lea { s: size(bytes), dst: reg(to), src: mem(from) });
+    out.put(if from.index == NO_INDEX {
+        V::Lea(reg(to), address(from))
+    } else {
+        V::LeaIndexed(reg(to), indexed(from))
+    });
+    if bytes == 4 {
+        out.put(V::ZeroExtend(reg(to), Width::Bits32));
+    }
 }
 
-/// The operator of x86-64's number for it.
-fn alu_op(number: u8) -> AluOp {
+fn alu_op(number: u8) -> AluOp
+    ensures { result ≡ alu_of number }
+{
     match number {
         0 => AluOp::Add,
         1 => AluOp::Or,
@@ -125,77 +157,147 @@ fn alu_op(number: u8) -> AluOp {
     }
 }
 
-/// `to` is a register.
-pub fn alu(out: &mut Encoder, number: u8, bytes: u8, to: u8, from: Rm) {
+fn apply(out: &mut Encoder, number: u8, bytes: u8, to: u8, from: Source)
+    ensures { out.new ≡ after_apply out.old number bytes to from }
+{
+    let op = alu_op(number);
+    out.put(if bytes == 8 { V::Alu(op, reg(to), from) } else { V::Alu32(op, reg(to), from) });
+    // An add's carry is read as the opposite of a subtraction's.
+    out.flags = match number {
+        0 | 2 => Flags::Added,
+        1 | 4 | 6 => Flags::Logical,
+        _ => Flags::Integers,
+    };
+}
+
+pub fn alu(out: &mut Encoder, number: u8, bytes: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_alu out.old number bytes to from }
+{
     if !is_word(bytes) || number > 7 {
         return out.decline();
     }
-    out.op(Op::Alu { op: alu_op(number), w: width(bytes), dst: reg(to), src: operand(from) });
+    apply(out, number, bytes, to, source(from));
 }
 
-/// `to` is a register, or memory. A byte or two is only for a comparison.
-pub fn immediate(out: &mut Encoder, number: u8, bytes: u8, to: Rm, word: u64) {
-    if number > 7 || !is_access(bytes) {
+pub fn immediate(out: &mut Encoder, number: u8, bytes: u8, to: Rm, word: u64)
+    ensures { out.new ≡ after_immediate out.old number bytes to word }
+{
+    if number == 7 && is_access(bytes) && !is_register(to) && to.index == NO_INDEX {
+        out.put(V::CompareMemory(AluOp::Cmp, width(bytes), address(to), Source::Imm(signed(word))));
+        out.flags = Flags::Integers;
+        return;
+    }
+    if number > 7 || !is_access(bytes) || !is_register(to) {
         return out.decline();
     }
-    out.op(Op::AluImm { op: alu_op(number), dst: operand(to), imm: imm(bytes, word) });
+    if is_word(bytes) {
+        apply(out, number, bytes, to.base, Source::Imm(signed(word)));
+    } else if number == 7 {
+        let number = Source::Imm(signed(word));
+        out.put(V::AluNarrow(AluOp::Cmp, width(bytes), reg(to.base), number));
+        out.flags = Flags::Integers;
+    } else {
+        out.decline();
+    }
 }
 
-/// Sets the flags as `and` does, and changes nothing else. A width of 1 is a byte.
-pub fn test(out: &mut Encoder, bytes: u8, own: u8) {
-    if !(is_word(bytes) || bytes == 1) {
+pub fn test(out: &mut Encoder, bytes: u8, own: u8)
+    ensures { out.new ≡ after_test out.old bytes own }
+{
+    if !is_access(bytes) {
         return out.decline();
     }
-    out.op(Op::Test { w: width(bytes), a: register(own), b: reg(own) });
+    out.put(V::Test(width(bytes), reg(own), Source::Reg(reg(own))));
+    out.flags = Flags::Logical;
 }
 
-/// A rotation to the left, 0, or a shift to the left, `SHL`, or to the right, `SHR` or `SAR`, by a
-/// number of bits, which is below the width.
-pub fn shift(out: &mut Encoder, number: u8, bytes: u8, own: u8, count: u8) {
-    if !is_word(bytes) || count >= 8 * bytes {
+pub fn shift(out: &mut Encoder, number: u8, bytes: u8, own: u8, count: u8)
+    ensures { out.new ≡ after_shift out.old number bytes own count }
+{
+    let bits: u8 = if bytes == 8 { 64 } else { 32 };
+    if !is_word(bytes) || count >= bits {
         return out.decline();
     }
     let kind = match number {
-        0 => ShiftOp::Rol,
+        0 => {
+            // A turn to the left is one to the right by the rest.
+            let by = (bits - count) % bits;
+            return out.put(if bytes == 8 { V::Rorx(reg(own), by) } else { V::Rorx32(reg(own), by) });
+        }
         4 => ShiftOp::Shl,
         5 => ShiftOp::Shr,
         _ => ShiftOp::Sar,
     };
-    out.op(Op::Shift { op: kind, s: size(bytes), dst: register(own), count });
+    out.put(if bytes == 8 {
+        V::ShiftImm(kind, reg(own), count)
+    } else {
+        V::ShiftImm32(kind, reg(own), count)
+    });
 }
 
-/// `to` is `from` shifted by the register `count`, with no change to the flags: `shlx`, `sarx` and
-/// `shrx`.
-pub fn shift_by(out: &mut Encoder, number: u8, bytes: u8, to: u8, from: Rm, count: u8) {
+/// `to = from` shifted by the register `count`.
+pub fn shift_by(out: &mut Encoder, number: u8, bytes: u8, to: u8, from: Rm, count: u8)
+    ensures { out.new ≡ after_shift_by out.old number bytes to from count }
+{
     if !is_word(bytes) {
         return out.decline();
     }
     let kind = match number {
-        4 => ThreeOp::Shlx,
-        7 => ThreeOp::Sarx,
-        _ => ThreeOp::Shrx,
+        4 => ShiftOp::Shl,
+        7 => ShiftOp::Sar,
+        _ => ShiftOp::Shr,
     };
-    out.op(Op::Three { op: kind, s: size(bytes), dst: reg(to), src: operand(from), by: reg(count) });
+    let mut value = from.base;
+    if !is_register(from) {
+        // Not into the count: a value from memory then goes through a register that is free here.
+        value = if to % 16 != count % 16 {
+            to
+        } else if count % 16 == RAX {
+            R11
+        } else {
+            RAX
+        };
+        move_to(out, bytes == 8, value, source(from));
+    }
+    out.put(V::ShiftBy(kind, width(bytes), reg(to), reg(value), reg(count)));
 }
 
-/// `to` times a register or memory. Its flags are those of the product.
-pub fn multiply(out: &mut Encoder, bytes: u8, to: u8, from: Rm) {
+fn times(out: &mut Encoder, bytes: u8, to: u8, by: Source)
+    ensures { out.new ≡ after_times out.old bytes to by }
+{
+    out.put(if bytes == 8 { V::Imul(reg(to), by) } else { V::Imul32(reg(to), by) });
+}
+
+pub fn multiply(out: &mut Encoder, bytes: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_multiply out.old bytes to from }
+{
     if !is_word(bytes) {
         return out.decline();
     }
-    out.op(Op::Imul { s: size(bytes), dst: reg(to), src: operand(from) });
+    times(out, bytes, to, source(from));
 }
 
-/// `to` is `from` times a number.
-pub fn multiply_by(out: &mut Encoder, bytes: u8, to: u8, from: Rm, word: u64) {
+pub fn multiply_by(out: &mut Encoder, bytes: u8, to: u8, from: Rm, word: u64)
+    ensures { out.new ≡ after_multiply_by out.old bytes to from word }
+{
     if !is_word(bytes) {
         return out.decline();
     }
-    out.op(Op::ImulImm { s: size(bytes), dst: reg(to), src: operand(from), imm: word as i32 });
+    let number = Source::Imm(signed(word));
+    if !reads(from, to) {
+        move_to(out, bytes == 8, to, number);
+        times(out, bytes, to, source(from));
+    } else {
+        if !is_register(from) || from.base % 16 != to % 16 {
+            move_to(out, bytes == 8, to, source(from));
+        }
+        times(out, bytes, to, number);
+    }
 }
 
-/// How many ones, trailing zeros or leading zeros, by `popcnt`, `tzcnt` and `lzcnt`'s last byte.
-pub fn count(out: &mut Encoder, which: u8, bytes: u8, to: u8, from: Rm) {
+pub fn count(out: &mut Encoder, which: u8, bytes: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_count out.old which bytes to from }
+{
     if !is_word(bytes) {
         return out.decline();
     }
@@ -204,82 +306,140 @@ pub fn count(out: &mut Encoder, which: u8, bytes: u8, to: u8, from: Rm) {
         0xBC => BitsOp::Tzcnt,
         _ => BitsOp::Lzcnt,
     };
-    out.op(Op::Bits { op: kind, s: size(bytes), dst: reg(to), src: operand(from) });
+    let mut value = from.base;
+    if !is_register(from) {
+        move_to(out, bytes == 8, to, source(from));
+        value = to;
+    }
+    out.put(if bytes == 8 {
+        V::Bits(kind, reg(to), reg(value))
+    } else {
+        V::Bits32(kind, reg(to), reg(value))
+    });
 }
 
-/// `bswap`, in 4 or 8 bytes.
-pub fn swap_bytes(out: &mut Encoder, bytes: u8, own: u8) {
+pub fn swap_bytes(out: &mut Encoder, bytes: u8, own: u8)
+    ensures { out.new ≡ after_swap_bytes out.old bytes own }
+{
     if !is_word(bytes) {
         return out.decline();
     }
-    out.op(Op::Unary { op: UnaryOp::Swap, w: width(bytes), dst: register(own) });
+    out.put(V::Unary(UnaryOp::Swap, width(bytes), reg(own)));
 }
 
-/// A multiplication or a division on `rdx` and `rax`: `MUL` and `IMUL` are 4 and 5, and `DIV` and
-/// `IDIV` are 6 and 7. A division needs `rdx` set as x86-64 does it, to 0 or to the sign of `rax`,
-/// right before, or else it has a divisor of 128 bits, which AArch64 has no instruction for. A divisor
-/// of 0, and the most negative number divided by -1, stop with a breakpoint, where x86-64 faults.
-pub fn wide(out: &mut Encoder, number: u8, bytes: u8, from: Rm) {
-    if !is_word(bytes) {
+/// `mul`, `imul`, `div` and `idiv` (numbers 4 to 7) of `rdx:rax` by a register.
+pub fn wide(out: &mut Encoder, number: u8, bytes: u8, from: Rm)
+    ensures { out.new ≡ after_wide out.old number bytes from }
+{
+    if !is_word(bytes) || !is_register(from) {
         return out.decline();
     }
-    let kind = match number {
-        4 => WideOp::Mul,
-        5 => WideOp::Imul,
-        6 => WideOp::Div,
-        _ => WideOp::Idiv,
-    };
-    if number == 7 && bytes == 4 {
-        // `cqo` before a 32-bit division gives the sign of 64 bits, which is that of `eax` where the
-        // generator has extended it. `cdq` is the same, and says so of `eax`.
-        out.op(Op::Cdq { s: machine::Size::S32 });
+    let by = reg(from.base);
+    match (number, bytes) {
+        (4, 8) => out.put(V::Mul(by)),
+        (5, 8) => out.put(V::MulSigned(by)),
+        (6, 8) => out.put(V::Div(by)),
+        (7, 8) => out.put(V::Idiv(by)),
+        (6, _) => out.put(V::Div32(by)),
+        (7, _) => {
+            // `Idiv32` takes `edx` from a `Cdq` right before. It is x86-64's `edx` if `rax` is the
+            // sign extension of `eax`.
+            out.put(V::Cdq);
+            out.put(V::Idiv32(by));
+        }
+        _ => out.decline(),
     }
-    out.op(Op::Wide { op: kind, s: size(bytes), src: operand(from) });
 }
 
-/// `cqo`: `rdx` is the sign of `rax`, 0 or -1.
-pub fn spread_sign(out: &mut Encoder) {
-    out.op(Op::Cdq { s: machine::Size::S64 });
+/// The quotient of `rdx:rax` by the register, where `rdx` is below it, in `rax`, and the remainder in
+/// `rdx`: a bit at each of 64 turns. The flags are lost.
+pub fn divide_long(out: &mut Encoder, by: u8)
+    ensures { out.new ≡ after_divide_long out.old by }
+{
+    out.put(V::DivideLong(Width::Bits64, Source::Reg(reg(by))));
+    out.flags = Flags::Integers;
 }
 
-/// `to` is `from` if the condition holds, a register or memory.
-pub fn move_if(out: &mut Encoder, condition: u8, to: u8, from: Rm) {
-    out.op(Op::Cmov { cond: crate::shapes::cond(condition), s: machine::Size::S64, dst: reg(to), src: operand(from) });
+pub fn spread_sign(out: &mut Encoder)
+    ensures { out.new ≡ after_spread_sign out.old }
+{
+    out.put(V::Cqo);
 }
 
-/// The same for `cmovnb`, which holds if there is no borrow.
-pub fn move_unless_below(out: &mut Encoder, to: u8, from: Rm) {
-    out.op(Op::Cmov { cond: Cond::Ae, s: machine::Size::S64, dst: reg(to), src: operand(from) });
-}
-
-/// `setcc`, which sets the low byte of the register to 0 or 1, and no more of it. Where the register
-/// holds 0, that is all of it: `constant(to, 0)` right before.
-pub fn set_byte(out: &mut Encoder, condition: u8, to: u8) {
-    out.op(Op::Set { cond: crate::shapes::cond(condition), dst: register(to) });
-}
-
-/// Any atomic operation but a store: `ATOMIC_LOAD`, `SWAP`, `FETCH_ADD` and `COMPARE_SWAP`, of
-/// memory in a register or an offset. A load is `ldar`, and the others are single instructions that
-/// acquire and release. Nothing is known of the flags afterwards.
-pub fn sync(out: &mut Encoder, which: u8, bytes: u8, word: Rm, own: u8) {
-    if is_register(word) || !is_access(bytes) {
+pub fn move_if(out: &mut Encoder, condition: u8, to: u8, from: Rm)
+    ensures { out.new ≡ after_move_if out.old condition to from }
+{
+    if !is_register(from) {
         return out.decline();
     }
-    let kind = match which {
-        0 => SyncOp::Load,
-        2 => SyncOp::Swap,
-        3 => SyncOp::Add,
-        _ => SyncOp::CompareSwap,
-    };
-    out.inst(Inst::Sync { op: kind, w: width(bytes), mem: mem(word), reg: reg(own) });
-    out.called();
+    match crate::shapes::test(out.flags, condition) {
+        (Some(NEVER), _) => {}
+        (Some(ALWAYS), _) => move_to(out, true, to, Source::Reg(reg(from.base))),
+        (Some(first), second) => {
+            out.put(V::Cmov(crate::condition(first), reg(to), reg(from.base)));
+            if let Some(second) = second {
+                out.put(V::Cmov(crate::condition(second), reg(to), reg(from.base)));
+            }
+        }
+        (None, _) => out.decline(),
+    }
 }
 
-/// `xchg`, of two registers.
-pub fn exchange(out: &mut Encoder, first: u8, second: u8) {
-    let (a, b) = (phys(first), phys(second));
-    out.emit(A::Mov(Phys::X16, a));
-    out.emit(A::Mov(a, b));
-    out.emit(A::Mov(b, Phys::X16));
-    out.clobbered();
+pub fn move_unless_below(out: &mut Encoder, to: u8, from: Rm)
+    ensures { out.new ≡ after_move_unless_below out.old to from }
+{
+    move_if(out, crate::ABOVE_OR_EQUAL, to, from);
+}
+
+/// The whole register is 1 or 0. One condition takes one `cset`.
+pub fn set_word(out: &mut Encoder, condition: u8, to: u8)
+    ensures { out.new ≡ after_set_word out.old condition to }
+{
+    match crate::shapes::test(out.flags, condition) {
+        (Some(NEVER), _) => return constant(out, to, 0),
+        (Some(ALWAYS), _) => return constant(out, to, 1),
+        (Some(first), None) => return out.put(V::SetWhole(crate::condition(first), reg(to))),
+        _ => {}
+    }
+    constant(out, to, 0);
+    set_byte(out, condition, to);
+}
+
+pub fn set_byte(out: &mut Encoder, condition: u8, to: u8)
+    ensures { out.new ≡ after_set_byte out.old condition to }
+{
+    match crate::shapes::test(out.flags, condition) {
+        // Virtual writes no number to a byte without losing the flags. `set_word` asks for none.
+        (Some(ALWAYS | NEVER), _) => out.decline(),
+        (Some(first), None) => out.put(V::Set(crate::condition(first), reg(to))),
+        (Some(first), Some(second)) => out.put(V::SetEither(
+            crate::condition(first),
+            crate::condition(second),
+            reg(to),
+        )),
+        (None, _) => out.decline(),
+    }
+}
+
+pub fn sync(out: &mut Encoder, which: u8, bytes: u8, word: Rm, own: u8)
+    ensures { out.new ≡ after_sync out.old which bytes word own }
+{
+    if is_register(word) || word.index != NO_INDEX || !is_access(bytes) {
+        return out.decline();
+    }
+    let (w, at, own) = (width(bytes), address(word), reg(own));
+    out.put(match which {
+        0 => V::LoadAcquire(w, own, at),
+        2 => V::Locked(LockedOp::Swap, w, at, own),
+        3 => V::Locked(LockedOp::Add, w, at, own),
+        _ => V::Locked(LockedOp::CompareSwap, w, at, own),
+    });
+    out.flags = Flags::Integers;
+}
+
+/// Swaps two registers.
+pub fn exchange(out: &mut Encoder, first: u8, second: u8)
+    ensures { out.new ≡ after_exchange out.old first second }
+{
+    out.put(V::Exchange(reg(first), reg(second)));
 }

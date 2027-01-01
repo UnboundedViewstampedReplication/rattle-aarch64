@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A library's program as one relocatable ELF object, for a static archive: `cc main.c libx.a`
+//! needs no step of ours afterwards.
+//!
+//! Our linker isn't used. The objects' items are laid out in a section of each kind, and each
+//! reference becomes a relocation for the system's linker, which therefore also adds any veneers.
+//! The exports are the only global names that it defines. A constructor starts Rattle, as in a
+//! library that has an image. No theorem covers this.
+
+use crate::boundary::{Boundary, LIBC};
+use crate::elf::{self, Header, Section, Symbol as ElfSymbol};
+use crate::enter;
+use base::Name;
+use object::{Contents, Definition, Field, Marker, Object, Runtime, Symbol, foreign_id};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Drop)]
+pub enum RelocatableError {
+    /// Only a library can be written so: exports and no `main`.
+    NotALibrary,
+    /// No object defines a symbol that this item refers to.
+    Undefined(Name),
+    /// This item is defined twice.
+    Duplicate(Name),
+    /// This static holds a table, which nothing in a library would fill.
+    TableInStatic(Name),
+    /// This item has a reference that has no relocation here.
+    Unsupported(Name),
+    /// A thread local's alignment is over a page of 64 KiB.
+    Alignment(Name),
+}
+
+// The output sections, in the order of their headers. Each is followed by its relocations.
+const RODATA: usize = 0;
+const TEXT: usize = 1;
+const DATA: usize = 2;
+const BSS: usize = 3;
+const TABLES: usize = 4;
+const LOCALS: usize = 5;
+const KINDS: usize = 6;
+
+const NAMES: [(&str, &str); 6] = [
+    (".rattle.rodata", ".rela.rattle.rodata"),
+    (".rattle.text", ".rela.rattle.text"),
+    (".rattle.data", ".rela.rattle.data"),
+    (".rattle.bss", ".rela.rattle.bss"),
+    (".rattle.tables", ".rela.rattle.tables"),
+    (".rattle.locals", ".rela.rattle.locals"),
+];
+
+const SHF_WRITE: u64 = 0x1;
+const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
+const SHF_INFO_LINK: u64 = 0x40;
+const SHT_INIT_ARRAY: u64 = 14;
+const STT_FUNC: u64 = 2;
+const STT_SECTION: u64 = 3;
+/// `STV_HIDDEN`, in the byte after a symbol's `info`.
+const HIDDEN: u64 = 2 * 256;
+
+const R_AARCH64_ABS64: u64 = 257;
+const R_AARCH64_PREL64: u64 = 260;
+const R_AARCH64_PREL32: u64 = 261;
+const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u64 = 278;
+const R_AARCH64_JUMP26: u64 = 282;
+const R_AARCH64_CALL26: u64 = 283;
+
+const RELOCATION_BYTES: u64 = 24;
+
+/// Thread locals take whole pages of the largest size that a kernel has.
+const LOCALS_ALIGN: u64 = 0x1_0000;
+
+/// Where an item or a marker is: a symbol of the output, and how far after it.
+#[derive(Clone, Copy)]
+struct Place {
+    symbol: u64,
+    addend: u64,
+}
+
+/// One output section while it grows.
+#[derive(Drop)]
+struct Part {
+    bytes: Vec<u8>,
+    /// The size, which is also the length of `bytes` in a section that the file holds.
+    size: u64,
+    align: u64,
+    relocations: Vec<u8>,
+}
+
+impl Part {
+    fn new(align: u64) -> Part {
+        Part { bytes: Vec::new(), size: 0, align, relocations: Vec::new() }
+    }
+
+    fn relocate(&mut self, offset: u64, kind: u64, target: Place) {
+        elf::push(&mut self.relocations, 8, &[offset]);
+        elf::push(&mut self.relocations, 4, &[kind, target.symbol]);
+        elf::push(&mut self.relocations, 8, &[target.addend]);
+    }
+}
+
+fn kind_of(contents: &Contents) -> usize {
+    match contents {
+        Contents::Code(_) => TEXT,
+        Contents::Constant(value) if value.pointers().is_empty() => RODATA,
+        Contents::Constant(_) | Contents::Variable(_) => DATA,
+        Contents::Zeroed(_, _) => BSS,
+        Contents::Cache(_, _) => TABLES,
+        Contents::ThreadLocal(_, _) => LOCALS,
+    }
+}
+
+/// The symbol of each section is its index among them plus 1, after the empty symbol.
+fn section_symbol(kind: usize) -> u64 {
+    (kind as u64).wrapping_add(1)
+}
+
+/// The object of a library. `objects` are its pruned code, with adapters, and the hosted runtime.
+pub fn relocatable(boundary: &Boundary, mut objects: Vec<Object>) -> Result<Vec<u8>, RelocatableError> {
+    if !boundary.is_library() {
+        return Err(RelocatableError::NotALibrary);
+    }
+    objects.push(Object::new(
+        vec![enter::define_drop_locals(boundary.destroy_all)],
+        boundary.declare_roots(&objects),
+    ));
+
+    // The names that the system's linker resolves. An import of an exported name goes to the export.
+    let mut strings = vec![0];
+    let mut globals = Vec::new();
+    let mut places = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for function in LIBC {
+        names.insert(String::from(function), ());
+    }
+    for import in &boundary.imports {
+        names.insert(String::from(import.as_str()), ());
+    }
+    for (export, _) in &boundary.exports {
+        names.remove(&String::from(export.as_str()));
+    }
+    // The empty symbol and the sections' come first.
+    let first_global = KINDS as u64 + 1;
+    for (name, ()) in &names {
+        let symbol = first_global + globals.len() as u64;
+        globals.push(ElfSymbol {
+            name: elf::push_string(&mut strings, name.as_bytes()),
+            info: elf::STB_GLOBAL,
+            section: 0,
+            value: 0,
+            size: 0,
+        });
+        places.insert(Symbol::Function(foreign_id(name.as_str())).key(), Place { symbol, addend: 0 });
+    }
+    let load_address = first_global + globals.len() as u64;
+    globals.push(ElfSymbol {
+        name: elf::push_string(&mut strings, b"__ehdr_start"),
+        info: elf::STB_GLOBAL | HIDDEN,
+        section: 0,
+        value: 0,
+        size: 0,
+    });
+
+    // Lays the items out, each at a multiple of 16 bytes or of its own alignment.
+    let mut parts = vec![
+        Part::new(16), Part::new(16), Part::new(16), Part::new(16), Part::new(16),
+        Part::new(LOCALS_ALIGN),
+    ];
+    for object in &objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let kind = kind_of(definition.contents());
+                let Some(part) = parts.get_mut(kind) else {
+                    return Err(RelocatableError::Unsupported(definition.declaration().name().clone()));
+                };
+                let offset = place(part, definition)?;
+                let at = Place { symbol: section_symbol(kind), addend: offset };
+                if places.insert(definition.symbol().key(), at).is_some() {
+                    return Err(RelocatableError::Duplicate(definition.declaration().name().clone()));
+                }
+            }
+        }
+    }
+    let Some(locals) = parts.get_mut(LOCALS) else {
+        return Err(RelocatableError::Unsupported(Name::new("_start")));
+    };
+    let locals_bytes = locals.size.wrapping_add(LOCALS_ALIGN) / LOCALS_ALIGN * LOCALS_ALIGN;
+    locals.size = locals_bytes;
+
+    let start_of = |kind: usize, addend: u64| Place { symbol: section_symbol(kind), addend };
+    // No pointer is left for the runtime to fill, so their list is empty.
+    let markers = [
+        (Marker::LoadAddress, Place { symbol: load_address, addend: 0 }),
+        (Marker::PointersStart, start_of(DATA, 0)),
+        (Marker::PointersEnd, start_of(DATA, 0)),
+        (Marker::LocalsStart, start_of(LOCALS, 0)),
+        (Marker::LocalsEnd, start_of(LOCALS, locals_bytes)),
+        (Marker::FirstLocal, start_of(LOCALS, 0)),
+        (Marker::LocalsAlign, Place { symbol: load_address, addend: LOCALS_ALIGN }),
+    ];
+    for (marker, at) in markers {
+        places.insert(Symbol::Marker(marker).key(), at);
+    }
+
+    // An export of an imported name takes the import's place.
+    for (name, entry) in &boundary.exports {
+        let Some(&at) = places.get(&Symbol::Function(*entry).key()) else {
+            return Err(RelocatableError::Undefined(name.clone()));
+        };
+        places.insert(Symbol::Function(foreign_id(name.as_str())).key(), at);
+        globals.push(ElfSymbol {
+            name: elf::push_string(&mut strings, name.as_str().as_bytes()),
+            info: elf::STB_GLOBAL | STT_FUNC,
+            // The text section's header.
+            section: header_of(TEXT),
+            value: at.addend,
+            size: 0,
+        });
+    }
+
+    // Each item's references, now that everything has its place.
+    let mut offsets = vec![0u64; KINDS];
+    for object in &objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let kind = kind_of(definition.contents());
+                let (Some(end), Some(part)) = (offsets.get_mut(kind), parts.get_mut(kind)) else {
+                    return Err(RelocatableError::Unsupported(definition.declaration().name().clone()));
+                };
+                let offset = aligned(*end, definition.contents());
+                *end = offset.wrapping_add(definition.contents().size() as u64);
+                refer(part, offset, definition, &places)?;
+            }
+        }
+    }
+
+    let Some(&start) = places.get(&Symbol::Runtime(Runtime::Start).key()) else {
+        return Err(RelocatableError::Undefined(Name::new("_start")));
+    };
+    Ok(write(parts, start, strings, globals))
+}
+
+/// A section's header index. Each section's relocations follow it.
+fn header_of(kind: usize) -> u64 {
+    (kind as u64).wrapping_mul(2).wrapping_add(1)
+}
+
+fn aligned(size: u64, contents: &Contents) -> u64 {
+    let align = contents.align().max(16);
+    size.wrapping_add(align - 1) / align * align
+}
+
+/// Adds the item's bytes to the section, and returns where they start.
+fn place(part: &mut Part, definition: &Definition) -> Result<u64, RelocatableError> {
+    let contents = definition.contents();
+    let align = contents.align().max(16);
+    if let Contents::ThreadLocal(_, _) = contents
+        && align > LOCALS_ALIGN
+    {
+        return Err(RelocatableError::Alignment(definition.declaration().name().clone()));
+    }
+    let offset = aligned(part.size, contents);
+    part.size = offset.wrapping_add(contents.size() as u64);
+    part.align = part.align.max(align);
+
+    match contents {
+        Contents::Code(code) => {
+            pad(&mut part.bytes, offset);
+            part.bytes.extend_from_slice(code.bytes());
+        }
+        Contents::Constant(value) | Contents::Variable(value) => {
+            pad(&mut part.bytes, offset);
+            part.bytes.append(&mut value.bytes().to_vec());
+        }
+        Contents::Zeroed(_, _) | Contents::Cache(_, _) | Contents::ThreadLocal(_, _) => {}
+    }
+    Ok(offset)
+}
+
+fn pad(bytes: &mut Vec<u8>, to: u64) {
+    for _byte in bytes.len() as u64..to {
+        bytes.push(0);
+    }
+}
+
+fn refer(
+    part: &mut Part,
+    offset: u64,
+    definition: &Definition,
+    places: &BTreeMap<u128, Place>,
+) -> Result<(), RelocatableError> {
+    let name = definition.declaration().name();
+    let target_of = |symbol: Symbol| match places.get(&symbol.key()) {
+        Some(&at) => Ok(at),
+        None => Err(RelocatableError::Undefined(name.clone())),
+    };
+
+    for pointer in definition.contents().pointers() {
+        if let (Symbol::Static(_), Symbol::Recipe(_)) = (definition.symbol(), pointer.target()) {
+            return Err(RelocatableError::TableInStatic(name.clone()));
+        }
+        let at = target_of(pointer.target())?;
+        let at = Place { symbol: at.symbol, addend: at.addend.wrapping_add(pointer.addend()) };
+        part.relocate(offset.wrapping_add(pointer.offset()), R_AARCH64_ABS64, at);
+    }
+
+    for relocation in definition.contents().relocations() {
+        let at = target_of(relocation.target())?;
+        let place = offset.wrapping_add(relocation.offset() as u64);
+        let word = word_at(&part.bytes, place);
+        let (kind, at) = match relocation.field() {
+            // `bl` or `b`.
+            Field::Branch26 if word >= 0x8000_0000 => (R_AARCH64_CALL26, at),
+            Field::Branch26 => (R_AARCH64_JUMP26, at),
+            Field::Page21 => (R_AARCH64_ADR_PREL_PG_HI21, at),
+            // An `add` of an immediate, or a load or store of one byte: their offsets aren't scaled.
+            Field::Low12 if word & 0x7F80_0000 == 0x1100_0000 => (R_AARCH64_ADD_ABS_LO12_NC, at),
+            Field::Low12 if word & 0xFF00_0000 == 0x3900_0000 => (R_AARCH64_LDST8_ABS_LO12_NC, at),
+            // Four bytes that count from their end.
+            Field::Near => (
+                R_AARCH64_PREL32,
+                Place { symbol: at.symbol, addend: at.addend.wrapping_sub(4) },
+            ),
+            // The two words of one distance, which counts from the first.
+            Field::WordLow => (R_AARCH64_PREL64, at),
+            Field::WordHigh => continue,
+            _ => return Err(RelocatableError::Unsupported(name.clone())),
+        };
+        part.relocate(place, kind, at);
+    }
+    Ok(())
+}
+
+/// The little-endian word at `at`, or 0 past the end.
+fn word_at(bytes: &[u8], at: u64) -> u32 {
+    let mut word = 0u32;
+    for index in 0..4u64 {
+        let byte = match bytes.get(at.wrapping_add(3 - index) as usize) {
+            Some(&byte) => byte,
+            None => 0,
+        };
+        word = word.wrapping_shl(8) | byte as u32;
+    }
+    word
+}
+
+fn write(parts: Vec<Part>, start: Place, mut strings: Vec<u8>, globals: Vec<ElfSymbol>) -> Vec<u8> {
+    let mut file = vec![0; elf::HEADER_BYTES as usize];
+    // After the parts and their relocations: the constructor, its relocation, and the tables.
+    let constructor = header_of(KINDS);
+    let symbols = constructor.wrapping_add(2);
+    let names = symbols.wrapping_add(1);
+
+    let mut symbol_table = vec![0; elf::SYMBOL_BYTES as usize];
+    for kind in 0..KINDS {
+        ElfSymbol { name: 0, info: STT_SECTION, section: header_of(kind), value: 0, size: 0 }
+            .write(&mut symbol_table);
+    }
+    for symbol in &globals {
+        symbol.write(&mut symbol_table);
+    }
+
+    let mut sections = vec![Section::empty(0, 0)];
+    let flags = [
+        SHF_ALLOC,
+        SHF_ALLOC | SHF_EXECINSTR,
+        SHF_ALLOC | SHF_WRITE,
+        SHF_ALLOC | SHF_WRITE,
+        SHF_ALLOC | SHF_WRITE,
+        SHF_ALLOC | SHF_WRITE,
+    ];
+    for (kind, part) in parts.iter().enumerate() {
+        let (Some(&(name, relocation_name)), Some(&flags)) = (NAMES.get(kind), flags.get(kind)) else {
+            continue;
+        };
+        let in_file = kind <= DATA;
+        let section = Section {
+            flags,
+            align: part.align,
+            size: part.size,
+            ..Section::empty(
+                elf::push_string(&mut strings, name.as_bytes()),
+                if in_file { elf::SHT_PROGBITS } else { elf::SHT_NOBITS },
+            )
+        };
+        sections.push(if in_file {
+            section.with_contents(&mut file, &part.bytes)
+        } else {
+            Section { offset: elf::align(&mut file), ..section }
+        });
+        let relocations = Section {
+            flags: SHF_INFO_LINK,
+            link: symbols,
+            info: header_of(kind),
+            align: 8,
+            entry_size: RELOCATION_BYTES,
+            ..Section::empty(elf::push_string(&mut strings, relocation_name.as_bytes()), elf::SHT_RELA)
+        };
+        sections.push(relocations.with_contents(&mut file, &part.relocations));
+    }
+
+    let array = Section {
+        flags: SHF_ALLOC | SHF_WRITE,
+        align: 8,
+        ..Section::empty(elf::push_string(&mut strings, b".init_array.00000"), SHT_INIT_ARRAY)
+    };
+    sections.push(array.with_contents(&mut file, &[0; 8]));
+    let relocations = Section {
+        flags: SHF_INFO_LINK,
+        link: symbols,
+        info: constructor,
+        align: 8,
+        entry_size: RELOCATION_BYTES,
+        ..Section::empty(
+            elf::push_string(&mut strings, b".rela.init_array.00000"),
+            elf::SHT_RELA,
+        )
+    };
+    let mut relocation = Vec::new();
+    elf::push(&mut relocation, 8, &[0]);
+    elf::push(&mut relocation, 4, &[R_AARCH64_ABS64, start.symbol]);
+    elf::push(&mut relocation, 8, &[start.addend]);
+    sections.push(relocations.with_contents(&mut file, &relocation));
+
+    let table = Section {
+        link: names,
+        info: KINDS as u64 + 1,
+        align: 8,
+        entry_size: elf::SYMBOL_BYTES,
+        ..Section::empty(elf::push_string(&mut strings, b".symtab"), elf::SHT_SYMTAB)
+    };
+    sections.push(table.with_contents(&mut file, &symbol_table));
+    // Its own name and the next one have to be in it before it is written. Without the second
+    // section, the system's linker makes the stack executable.
+    let own = elf::push_string(&mut strings, b".strtab");
+    let stack = elf::push_string(&mut strings, b".note.GNU-stack");
+    sections.push(Section::empty(own, elf::SHT_STRTAB).with_contents(&mut file, &strings));
+    sections.push(Section::empty(stack, elf::SHT_PROGBITS));
+
+    let header = Header {
+        kind: elf::ET_REL,
+        entry: 0,
+        segments: 0,
+        sections: elf::align(&mut file),
+        segment_count: 0,
+        section_count: sections.len() as u64,
+        names,
+    };
+    for section in &sections {
+        section.write(&mut file);
+    }
+    if let Some(start) = file.get_mut(..elf::HEADER_BYTES as usize) {
+        header.write(start);
+    }
+    file
+}

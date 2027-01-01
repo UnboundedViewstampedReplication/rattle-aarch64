@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A schedule where nothing is left to race: if each two events of one thread are ordered by one
+-- step of `ob`, a ranking of an allowed execution is a schedule for the store buffers. No premise on
+-- clashes. Each event runs at twice its rank, and a plain store lands one moment later.
+
+from Prim use omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.apart.specs.Order use
+    Forwarded, Landed, Ranking, Schedule, Stores, Times, Unwritten, is_swap
+from Rattle.apart.specs.Suffices use
+    Coherent, Coherent1, Directly, Effect, Execution, Exists, IsAllowed, IsBefore, Op, a_fence,
+    a_read, a_write, barrier, by_memory, fence, halt, load, more, number, of_swap, older, one, own,
+    read, reads, seen_by, store, swap, write, written
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What an event is
+
+abbrev pub writing : (n : ℕ) → Option ℕ → Effect
+writing n none = read n
+writing n (some _) = write n
+
+-- The last effect of an event: its write if it stores, else its read or its barrier.
+abbrev pub eff_of : Op → (got n : ℕ) → Effect
+eff_of (load _ _) _ n = read n
+eff_of (store _ _ _ _) _ n = write n
+eff_of (swap _ new _) got n = writing n (new got)
+eff_of barrier _ n = fence n
+eff_of halt _ n = read n
+
+abbrev pub eff : Execution → ℕ → Effect
+eff x n = eff_of (x.does n) (x.got n) n
+
+-- A plain store lands after it runs; a swap stores as it runs.
+abbrev extra : Op → ℕ
+extra (store _ _ _ _) = 1
+extra (load _ _) = 0
+extra (swap _ _ _) = 0
+extra barrier = 0
+extra halt = 0
+
+abbrev stored_at : ℕ → Option ℕ → Option (ℕ × ℕ)
+stored_at b result = elim result [ none ↦ none | some v ↦ some (b, v) ]
+
+abbrev written_of : Op → ℕ → Option (ℕ × ℕ)
+written_of o got = elim o [
+  | load _ _ ↦ none
+  | store at value _ _ ↦ some (at, value)
+  | swap at new _ ↦ stored_at at (new got)
+  | barrier ↦ none
+  | halt ↦ none
+]
+
+written_is : (x : Execution) (n : ℕ) → written x n ≡ written_of (x.does n) (x.got n)
+written_is _ _ = refl
+
+extra_small : (o : Op) → extra o < 2
+extra_small (load _ _) = omega
+extra_small (store _ _ _ _) = omega
+extra_small (swap _ _ _) = omega
+extra_small barrier = omega
+extra_small halt = omega
+
+extra_of_plain : (o : Op) (got : ℕ) (at : ℕ × ℕ) → written_of o got ≡ some at → is_swap o ≡ false
+    → extra o ≡ 1
+extra_of_plain (store _ _ _ _) _ _ _ _ = refl
+extra_of_plain (swap _ _ _) _ _ _ plain = absurd (false≢true (sym plain))
+extra_of_plain (load _ _) _ _ stored _ = absurd (none-ne-some _ stored)
+extra_of_plain barrier _ _ stored _ = absurd (none-ne-some _ stored)
+extra_of_plain halt _ _ stored _ = absurd (none-ne-some _ stored)
+
+extra_of_swap : (o : Op) → is_swap o ≡ true → extra o ≡ 0
+extra_of_swap (swap _ _ _) _ = refl
+extra_of_swap (store _ _ _ _) is = absurd (false≢true is)
+extra_of_swap (load _ _) _ = refl
+extra_of_swap barrier _ = refl
+extra_of_swap halt _ = refl
+
+number_writing : (n : ℕ) (result : Option ℕ) → number (writing n result) ≡ n
+number_writing _ none = refl
+number_writing _ (some _) = refl
+
+pub number_eff : (o : Op) (got n : ℕ) → number (eff_of o got n) ≡ n
+number_eff (load _ _) _ _ = refl
+number_eff (store _ _ _ _) _ _ = refl
+number_eff (swap _ new _) got n = number_writing n (new got)
+number_eff barrier _ _ = refl
+number_eff halt _ _ = refl
+
+eff_of_result : (n b at v : ℕ) (result : Option ℕ)
+    → stored_at b result ≡ some (at, v)
+    → writing n result ≡ write n
+eff_of_result _ _ _ _ none stored = absurd (none-ne-some _ stored)
+eff_of_result _ _ _ _ (some _) _ = refl
+
+eff_of_writer : (o : Op) (got n at v : ℕ) → written_of o got ≡ some (at, v)
+    → eff_of o got n ≡ write n
+eff_of_writer (store _ _ _ _) _ _ _ _ _ = refl
+eff_of_writer (swap b new _) got n at v stored = eff_of_result n b at v (new got) stored
+eff_of_writer (load _ _) _ _ _ _ stored = absurd (none-ne-some _ stored)
+eff_of_writer barrier _ _ _ _ stored = absurd (none-ne-some _ stored)
+eff_of_writer halt _ _ _ _ stored = absurd (none-ne-some _ stored)
+
+swapping_reader : (n b at : ℕ) → b ≡ at → (result : Option ℕ)
+    → (writing n result ≡ read n)
+      ⊎ ((writing n result ≡ write n)
+        × ((u : ℕ) × (stored_at b result ≡ some (at, u))))
+swapping_reader _ _ _ _ none = inl refl
+swapping_reader _ _ _ same (some u) = inr (refl, (u, ap (λ (c : ℕ). some (c, u)) same))
+
+-- What the last effect of an event that reads is: its read, or a write to the byte it read.
+reader : (o : Op) (got n at : ℕ) → reads o ≡ some at
+    → (eff_of o got n ≡ read n)
+      ⊎ ((eff_of o got n ≡ write n) × ((u : ℕ) × (written_of o got ≡ some (at, u))))
+reader (load _ _) _ _ _ _ = inl refl
+reader (swap b new _) got n at here =
+    swapping_reader n b at (some-injective b at here) (new got)
+reader (store _ _ _ _) _ _ _ here = absurd (none-ne-some _ here)
+reader barrier _ _ _ here = absurd (none-ne-some _ here)
+reader halt _ _ _ here = absurd (none-ne-some _ here)
+
+compare : (a b : ℕ) → (a < b) ⊎ (a ≡ b) ⊎ (b < a)
+compare zero zero = inr (inl refl)
+compare zero (suc _) = inl omega
+compare (suc _) zero = inr (inr omega)
+compare (suc a) (suc b) = elim (compare a b) [
+  | inl less ↦ inl (omega only (less))
+  | inr rest ↦ elim rest [
+      | inl same ↦ inr (inl (ap suc same))
+      | inr more_it ↦ inr (inr (omega only (more_it)))
+    ]
+]
+
+mod _ (start : ℕ → ℕ) (x : Execution) (allowed : IsAllowed start x)
+    (live : (n : ℕ) → n < x.count → ¬ (x.does n ≡ halt))
+    (not_self : (n : ℕ) → ¬ (x.source n ≡ some n))
+    (ordered : (m n : ℕ) → n < x.count → m < n → x.thread m ≡ x.thread n
+        → Directly start x (eff x m) (eff x n))
+    (ranking : Ranking start x) where
+
+  abbrev rank : ℕ → ℕ
+  rank n = ranking.rank (eff x n)
+
+  abbrev times : Times x
+  times = record {
+    runs = λ n. 2 * rank n;
+    lands = λ n. 2 * rank n + extra (x.does n);
+  }
+
+  -- ### Which effects are there
+  exists_writing : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at
+      → (result : Option ℕ)
+      → ((u : ℕ) → result ≡ some u → written x n ≡ some (at, u))
+      → Exists start x (writing n result)
+  exists_writing n at lt here none _ = a_read n at lt here
+  exists_writing n at lt _ (some u) stores = a_write n at u lt (stores u refl)
+
+  exists_of : (n : ℕ) → n < x.count → (o : Op) → x.does n ≡ o
+      → Exists start x (eff_of o (x.got n) n)
+  exists_of n lt (load at _) is = a_read n at lt (ap reads is)
+  exists_of n lt (store at value _ _) is =
+      a_write n at value lt (ap (λ (o : Op). written_of o (x.got n)) is)
+  exists_of n lt (swap at new _) is =
+      exists_writing n at lt (ap reads is) (new (x.got n))
+        (λ u result. ap (λ (o : Op). written_of o (x.got n)) is
+          ∙ ap (λ (r : Option ℕ). stored_at at r) result)
+  exists_of n lt barrier is = a_fence n lt is
+  exists_of n lt halt is = absurd (live n lt is)
+
+  exists_eff : (n : ℕ) → n < x.count → Exists start x (eff x n)
+  exists_eff n lt = exists_of n lt (x.does n) refl
+
+  in_thread : (m n : ℕ) → n < x.count → m < n → x.thread m ≡ x.thread n → rank m < rank n
+  in_thread m n lt before same =
+      let m_lt : m < x.count = omega only (lt, before) in
+      ranking.respects (eff x m) (eff x n) (exists_eff m m_lt) (exists_eff n lt)
+        (ordered m n lt before same)
+
+  same_event : (m n : ℕ) → m < x.count → n < x.count → rank m ≡ rank n → m ≡ n
+  same_event m n m_lt n_lt equal =
+      let one_effect : eff x m ≡ eff x n =
+        ranking.apart (eff x m) (eff x n) (exists_eff m m_lt) (exists_eff n n_lt) equal in
+      sym (number_eff (x.does m) (x.got m) m)
+        ∙ ap number one_effect
+        ∙ number_eff (x.does n) (x.got n) n
+
+  -- The rank of a write is the rank of its event.
+  write_rank : (w at v : ℕ) → written x w ≡ some (at, v)
+      → ranking.rank (write w) ≡ rank w
+  write_rank w at v stored =
+      ap ranking.rank (sym (eff_of_writer (x.does w) (x.got w) w at v stored))
+
+  read_rank : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at
+      → ranking.rank (read n) ≤ rank n
+  read_rank n at lt here =
+      elim (reader (x.does n) (x.got n) n at here) [
+        | inl plain ↦
+            let equal : rank n ≡ ranking.rank (read n) = ap ranking.rank plain in
+            omega only (equal)
+        | inr swapped_it ↦
+            let equal : rank n ≡ ranking.rank (write n) = ap ranking.rank swapped_it.0 in
+            let first : ranking.rank (read n) < ranking.rank (write n) =
+              ranking.respects (read n) (write n) (a_read n at lt here)
+                (a_write n at swapped_it.1.0 lt swapped_it.1.1) (of_swap n refl refl) in
+            omega only (equal, first)
+      ]
+
+  threads : (m n : ℕ) → (x.thread m ≡ x.thread n) ⊎ ¬ (x.thread m ≡ x.thread n)
+  threads m n = elim (compare (x.thread m) (x.thread n)) [
+    | inl less ↦ inr (λ same. omega only (less, same))
+    | inr rest ↦ elim rest [
+        | inl same ↦ inl same
+        | inr greater ↦ inr (λ same. omega only (greater, same))
+      ]
+  ]
+
+  -- ### co is the order of landing
+  coherent_lands : (m n at u v : ℕ) → m < x.count → n < x.count → written x m ≡ some (at, u)
+      → written x n ≡ some (at, v) → x.place m < x.place n → rank m < rank n
+  coherent_lands m n at u v m_lt n_lt m_stores n_stores placed =
+      let co : IsBefore start x (write m) (write n) =
+        (at, (u, m_stores), (v, n_stores), placed) in
+      elim (threads m n) [
+        | inr differ ↦
+            let ranked : ranking.rank (write m) < ranking.rank (write n) =
+              ranking.respects (write m) (write n) (a_write m at u m_lt m_stores)
+                (a_write n at v n_lt n_stores) (by_memory differ (inr co)) in
+            omega only (ranked, write_rank m at u m_stores, write_rank n at v n_stores)
+        | inl same ↦ elim (compare m n) [
+            | inl before ↦ in_thread m n n_lt before same
+            | inr rest ↦ elim rest [
+                | inl equal ↦
+                    let one_place : x.place m ≡ x.place n = ap x.place equal in
+                    absurd (omega only (placed, one_place))
+                | inr after ↦
+                    absurd (allowed.internal (write n)
+                      (more (a_write n at v n_lt n_stores)
+                        (own at (sym same, after) (v, n_stores) (u, m_stores))
+                        (one (a_write m at u m_lt m_stores) (a_write n at v n_lt n_stores)
+                          (older co))))
+              ]
+          ]
+      ]
+
+  other_thread : (n v at value : ℕ) → n < x.count → v < x.count → reads (x.does n) ≡ some at
+      → written x v ≡ some (at, value) → ¬ (v ≡ n) → IsBefore start x (read n) (write v)
+      → ¬ (x.thread n ≡ x.thread v) → ranking.rank (read n) < ranking.rank (write v)
+      → rank n < rank v
+  other_thread n v at value n_lt v_lt here v_stores other fr differ ranked =
+      let v_rank : ranking.rank (write v) ≡ rank v = write_rank v at value v_stores in
+      elim (reader (x.does n) (x.got n) n at here) [
+        | inl plain ↦
+            let equal : rank n ≡ ranking.rank (read n) = ap ranking.rank plain in
+            omega only (equal, ranked, v_rank)
+        | inr swapped_it ↦
+            let u : ℕ = swapped_it.1.0 in
+            let n_stores : written x n ≡ some (at, u) = swapped_it.1.1 in
+            let n_rank : ranking.rank (write n) ≡ rank n = write_rank n at u n_stores in
+            elim (compare (x.place n) (x.place v)) [
+              | inl lower ↦
+                  coherent_lands n v at u value n_lt v_lt n_stores v_stores lower
+              | inr rest ↦ elim rest [
+                  | inl equal ↦
+                      absurd (other (sym
+                        (allowed.one_by_one n v at u value n_lt v_lt n_stores v_stores equal)))
+                  | inr higher ↦
+                      absurd (allowed.atomic n v fr (λ same. differ (sym same))
+                        (at, (value, v_stores), (u, n_stores), higher))
+                ]
+            ]
+      ]
+
+  -- ### A read runs before the stores that are `fr`-after it land
+  after_read : (n v at value : ℕ) → n < x.count → v < x.count → reads (x.does n) ≡ some at
+      → written x v ≡ some (at, value) → ¬ (v ≡ n) → IsBefore start x (read n) (write v)
+      → (rank n < rank v) × ¬ ((x.thread v ≡ x.thread n) × v < n)
+  after_read n v at value n_lt v_lt here v_stores other fr =
+      let read_there : Exists start x (read n) = a_read n at n_lt here in
+      let write_there : Exists start x (write v) = a_write v at value v_lt v_stores in
+      elim (threads n v) [
+        | inl same ↦ elim (compare v n) [
+            | inl before ↦
+                absurd (allowed.internal (read n)
+                  (more read_there (older fr)
+                    (one write_there read_there
+                      (own at (sym same, before) (value, v_stores) here))))
+            | inr rest ↦ elim rest [
+                | inl equal ↦ absurd (other equal)
+                | inr after ↦
+                    (in_thread n v v_lt after same, λ both. omega only (after, both.1))
+              ]
+          ]
+        | inr differ ↦
+            let ranked : ranking.rank (read n) < ranking.rank (write v) =
+              ranking.respects (read n) (write v) read_there write_there
+                (by_memory differ (inr fr)) in
+            (other_thread n v at value n_lt v_lt here v_stores other fr differ ranked,
+             λ both. differ (sym both.0))
+      ]
+
+  from_earlier : (n at w : ℕ) → n < x.count → reads (x.does n) ≡ some at → x.source n ≡ some w
+      → w < x.count → written x w ≡ some (at, x.got n) → rank w < rank n
+  from_earlier n at w n_lt here is w_lt w_stores =
+      elim (threads w n) [
+        | inr differ ↦
+            let ranked : ranking.rank (write w) < ranking.rank (read n) =
+              ranking.respects (write w) (read n) (a_write w at (x.got n) w_lt w_stores)
+                (a_read n at n_lt here) (by_memory differ (inl is)) in
+            omega only (ranked, write_rank w at (x.got n) w_stores, read_rank n at n_lt here)
+        | inl same ↦ elim (compare w n) [
+            | inl before ↦ in_thread w n n_lt before same
+            | inr rest ↦ elim rest [
+                | inl equal ↦
+                    absurd (not_self n (is ∙ ap some equal))
+                | inr after ↦
+                    absurd (allowed.internal (read n)
+                      (more (a_read n at n_lt here)
+                        (own at (sym same, after) here (x.got n, w_stores))
+                        (one (a_write w at (x.got n) w_lt w_stores) (a_read n at n_lt here)
+                          (seen_by is))))
+              ]
+          ]
+      ]
+
+  later_store : (n at w v : ℕ) → n < x.count → reads (x.does n) ≡ some at → x.source n ≡ some w
+      → w < x.count → written x w ≡ some (at, x.got n) → v < x.count → (value : ℕ)
+      → written x v ≡ some (at, value) → ¬ (v ≡ n)
+      → 2 * rank w + extra (x.does w) < 2 * rank v + extra (x.does v) → rank n < rank v
+  later_store n at w v n_lt here is w_lt w_stores v_lt value v_stores other later =
+      elim (compare (x.place w) (x.place v)) [
+        | inl lower ↦
+            let fr : IsBefore start x (read n) (write v) =
+              (at, here, (value, v_stores),
+                subst (λ (s : Option ℕ). elim s [ none ↦ Unit | some u ↦ x.place u < x.place v ])
+                  (sym is) lower) in
+            (after_read n v at value n_lt v_lt here v_stores other fr).0
+        | inr rest ↦ elim rest [
+            | inl equal ↦
+                let one_write : w ≡ v =
+                  allowed.one_by_one w v at (x.got n) value w_lt v_lt w_stores v_stores equal in
+                let same_land : 2 * rank w + extra (x.does w) ≡ 2 * rank v + extra (x.does v) =
+                  ap (λ (k : ℕ). 2 * rank k + extra (x.does k)) one_write in
+                absurd (omega only (later, same_land))
+            | inr higher ↦
+                let less : rank v < rank w =
+                  coherent_lands v w at value (x.got n) v_lt w_lt v_stores w_stores higher in
+                let w_small : extra (x.does w) < 2 = extra_small (x.does w) in
+                let v_small : extra (x.does v) < 2 = extra_small (x.does v) in
+                absurd (omega only (less, w_small, v_small, later))
+          ]
+      ]
+
+  landed : (n at w : ℕ) → n < x.count → reads (x.does n) ≡ some at → x.source n ≡ some w
+      → w < x.count → written x w ≡ some (at, x.got n) → Landed x times w n at
+  landed n at w n_lt here is w_lt w_stores =
+      let earlier : rank w < rank n = from_earlier n at w n_lt here is w_lt w_stores in
+      let w_small : extra (x.does w) < 2 = extra_small (x.does w) in
+      (omega only (earlier, w_small),
+       λ v stores other later.
+         let v_small : extra (x.does v) < 2 = extra_small (x.does v) in
+         let less : rank n < rank v =
+           (later_store n at w v n_lt here is w_lt w_stores stores.0 stores.1.0 stores.1.1 other
+             later) in
+         omega only (less, v_small),
+       λ v stores same before.
+         let less : rank v < rank n = in_thread v n n_lt before same in
+         let v_small : extra (x.does v) < 2 = extra_small (x.does v) in
+         omega only (less, v_small))
+
+  -- ### What each load gets
+  gets_from : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at → (source : Option ℕ)
+      → x.source n ≡ source
+      → elim source [
+          | none ↦ Unwritten x times n at
+          | some w ↦ Forwarded x times w n at ⊎ Landed x times w n at
+        ]
+  gets_from n at n_lt here none is = λ v stores other.
+      let fr : IsBefore start x (read n) (write v) =
+        (at, here, (stores.1.0, stores.1.1),
+          subst (λ (s : Option ℕ). elim s [ none ↦ Unit | some w ↦ x.place w < x.place v ])
+            (sym is) tt) in
+      let it = after_read n v at stores.1.0 n_lt stores.0 here stores.1.1 other fr in
+      (let small : extra (x.does v) < 2 = extra_small (x.does v) in
+       let less : rank n < rank v = it.0 in
+       omega only (less, small),
+       it.1)
+  gets_from n at n_lt here (some w) is =
+      let gave = subst (λ (s : Option ℕ). elim s [
+            | none ↦ x.got n ≡ start at
+            | some w ↦ (w < x.count) × (written x w ≡ some (at, x.got n))
+          ]) is (allowed.gives n at n_lt here) in
+      inr (landed n at w n_lt here is gave.0 gave.1)
+
+  -- ### The schedule
+  lands_order : (m n : ℕ) → rank m < rank n
+      → 2 * rank m + extra (x.does m) < 2 * rank n + extra (x.does n)
+  lands_order m n less =
+      let m_small : extra (x.does m) < 2 = extra_small (x.does m) in
+      let n_small : extra (x.does n) < 2 = extra_small (x.does n) in
+      omega only (less, m_small, n_small)
+
+  pub ordered_schedules : Schedule x
+  ordered_schedules = record {
+    times = times;
+    in_order = λ m n lt before same.
+      let less : rank m < rank n = in_thread m n lt before same in
+      omega only (less);
+    later = λ n at stores plain.
+      let one_more : extra (x.does n) ≡ 1 =
+        extra_of_plain (x.does n) (x.got n) (at, stores.1.0) stores.1.1 plain in
+      omega only (one_more);
+    at_once = λ n at _ swapping.
+      let nothing : extra (x.does n) ≡ 0 = extra_of_swap (x.does n) swapping in
+      omega only (nothing);
+    fifo = λ m n a b _ n_stores before same.
+      lands_order m n (in_thread m n n_stores.0 before same);
+    drained = λ m n a _ lt before same _.
+      let less : rank m < rank n = in_thread m n lt before same in
+      let small : extra (x.does m) < 2 = extra_small (x.does m) in
+      omega only (less, small);
+    runs_apart = λ m n m_lt n_lt equal.
+      let ranks : rank m ≡ rank n = omega only (equal) in
+      same_event m n m_lt n_lt ranks;
+    lands_apart = λ m n a b m_stores n_stores equal.
+      let m_small : extra (x.does m) < 2 = extra_small (x.does m) in
+      let n_small : extra (x.does n) < 2 = extra_small (x.does n) in
+      let ranks : rank m ≡ rank n = omega only (equal, m_small, n_small) in
+      same_event m n m_stores.0 n_stores.0 ranks;
+    both_apart = λ m n a m_stores n_lt equal.
+      let m_small : extra (x.does m) < 2 = extra_small (x.does m) in
+      let ranks : rank m ≡ rank n = omega only (equal, m_small) in
+      same_event m n m_stores.0 n_lt ranks;
+    coherent = λ m n at m_stores n_stores placed.
+      lands_order m n
+        (coherent_lands m n at m_stores.1.0 n_stores.1.0 m_stores.0 n_stores.0 m_stores.1.1
+          n_stores.1.1 placed);
+    gets = λ n at lt here. gets_from n at lt here (x.source n) refl;
+  }

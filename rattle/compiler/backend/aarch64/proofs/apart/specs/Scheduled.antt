@@ -1,0 +1,1401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `ScheduleRuns`: the store buffers can follow a schedule. One moment at a time, at most one event
+-- runs or one store lands.
+
+from Prim.Native.Nat use
+    suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.apart.specs.Apart use
+    Mark
+from Rattle.apart.specs.Order use
+    Forwarded, Landed, Linearises, SameThread, Schedule, ScheduleRuns, Stores, Unwritten, drains,
+    is_swap
+from Rattle.apart.specs.Cells use
+    CellFits, CellRun, CellStep, Cells, IsWords, SameCells, cell_fences, cell_flushes, cell_loads, cell_none,
+    cell_stores, cell_swaps, cell_then, first_of
+from Rattle.apart.specs.Suffices use
+    Config, Execution, Fits, Follows, IsAllowed, IsBytes, Op, Program, Run, SameAs, Step,
+    advanced, and_then, barrier, done_before, fences, flushes, halt, initial, load, loads_before,
+    loads_it, none_yet, one_byte, reads, store, stores_it, swap, swaps_it, written, written_over
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, Patch, Store, assigned, loads, locks, no_patch, patched, stores,
+    through
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use
+    Bool, cond, false, true, ◌&&◌
+from std.List use
+    List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use
+    ◌⊎◌, inl, inr
+from std.Option use
+    Option, none, some
+from std.Path use
+    ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Small facts
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+equal_le : (a b : ℕ) → a ≤ b → b ≤ a → a ≡ b
+equal_le a b low high = omega only (low, high)
+
+equal_suc : (a b : ℕ) → a ≤ b → b < suc a → a ≡ b
+equal_suc a b low high = omega only (low, high)
+
+raised : (m n : ℕ) → (m < n) ⊎ (n ≤ m) → (suc m < suc n) ⊎ (suc n ≤ suc m)
+raised _ _ (inl h) = inl (omega only (h))
+raised _ _ (inr h) = inr (omega only (h))
+
+order_of : (m n : ℕ) → (m < n) ⊎ (n ≤ m)
+order_of _ zero = inr (grind_qf)
+order_of zero (suc _) = inl (grind_qf)
+order_of (suc m) (suc n) = raised m n (order_of m n)
+
+pick_true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+pick_true b x y h = subst (λ c. cond c x y ≡ x) (sym h) refl
+
+pick_false : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+pick_false b x y h = subst (λ c. cond c x y ≡ y) (sym h) refl
+
+same_yes : (m n : ℕ) → m ≡ n → eqb m n ≡ true
+same_yes m n h = (eqb-eq-true_iff m n).1 h
+
+same_no : (m n : ℕ) → ¬ (m ≡ n) → eqb m n ≡ false
+same_no m n h = (eqb-eq-false_iff m n).1 h
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false h = absurd (cc only (h))
+both_true false _ h = absurd (cc only (h))
+
+above : (now r : ℕ) → now ≤ r → ¬ (r ≡ now) → suc now ≤ r
+above now r low other = above_by now r low other (order_of r (suc now))
+  where
+  above_by : (now r : ℕ) → now ≤ r → ¬ (r ≡ now) → (r < suc now) ⊎ (suc now ≤ r) → suc now ≤ r
+  above_by now r low other (inl high) = absurd (other (omega only (low, high)))
+  above_by _ _ _ _ (inr h) = h
+
+-- A function that no step from `k` to `n` changes is the same at both.
+steady : {A : Type 0} (f : ℕ → A) (k n : ℕ) → k ≤ n
+    → ((m : ℕ) → k ≤ m → m < n → f (suc m) ≡ f m) → f n ≡ f k
+steady f k zero le _ = ap f (omega only (le))
+steady f k (suc n) le still =
+    steady_by f k n le still
+      (λ low. steady f k n low (λ m from below. still m from (omega only (below))))
+      (order_of n k)
+  where
+  steady_by : {A : Type 0} (f : ℕ → A) (k n : ℕ) → k ≤ suc n
+      → ((m : ℕ) → k ≤ m → m < suc n → f (suc m) ≡ f m) → (k ≤ n → f n ≡ f k)
+      → (n < k) ⊎ (k ≤ n) → f (suc n) ≡ f k
+  steady_by f k n le _ _ (inl low) = ap f (omega only (le, low))
+  steady_by f k n _ still before (inr low) = still n low (grind_qf) ∙ before low
+
+found : (f : ℕ → Bool) (k : ℕ)
+    → ((n : ℕ) × ((n < k) × (f n ≡ true))) ⊎ ((n : ℕ) → n < k → f n ≡ false)
+found f zero = inr (λ n h. absurd (omega only (h)))
+found f (suc k) = grow f k (found f k) (either (f k))
+  where
+  none_up_to : (f : ℕ → Bool) (k n : ℕ) → ((m : ℕ) → m < k → f m ≡ false) → f k ≡ false
+      → n < suc k → (n < k) ⊎ (k ≤ n) → f n ≡ false
+  none_up_to _ _ n before _ _ (inl low) = before n low
+  none_up_to f k n _ last high (inr low) = ap f (omega only (high, low)) ∙ last
+  grow : (f : ℕ → Bool) (k : ℕ)
+      → ((n : ℕ) × ((n < k) × (f n ≡ true))) ⊎ ((n : ℕ) → n < k → f n ≡ false)
+      → (f k ≡ true) ⊎ (f k ≡ false)
+      → ((n : ℕ) × ((n < suc k) × (f n ≡ true))) ⊎ ((n : ℕ) → n < suc k → f n ≡ false)
+  grow f k (inl it) _ = inl (it.0, (omega only (it.1.0), it.1.1))
+  grow f k (inr _) (inl hit) = inl (k, (grind_qf, hit))
+  grow f k (inr before) (inr miss) =
+      inr (λ n h. none_up_to f k n before miss h (order_of n k))
+
+-- ## Bytes
+
+holds_nothing : (view : ℕ → ℕ) → Holds view no_patch
+holds_nothing _ _ _ h = absurd (cc only (h))
+
+holds_patched : (patch : Patch) (old : ℕ → ℕ) → Holds (patched patch old) patch
+holds_patched patch old a n h =
+    ap (λ o. elim o [ some m ↦ m | none ↦ old a ]) h
+
+patched_miss : (patch : Patch) (a : ℕ) (old : ℕ → ℕ) → patch a ≡ none
+    → patched patch old a ≡ old a
+patched_miss patch a old h = ap (λ o. elim o [ some m ↦ m | none ↦ old a ]) h
+
+through_last : (q : List Store) (s : Store) (ram : ℕ → ℕ)
+    → through (q ++ (s ∷ [])) ram ≡ patched s.patch (through q ram)
+through_last [] _ _ = refl
+through_last (oldest ∷ q) s ram = through_last q s (patched oldest.patch ram)
+
+abbrev queued_op : Op → Bool
+queued_op (store _ _ _ _) = true
+queued_op (load _ _) = false
+queued_op (swap _ _ _) = false
+queued_op barrier = false
+queued_op halt = false
+
+abbrev as_write : ℕ → Option ℕ → Option (ℕ × ℕ)
+as_write at result = elim result [ none ↦ none | some u ↦ some (at, u) ]
+
+abbrev written_of : Op → ℕ → Option (ℕ × ℕ)
+written_of o got = elim o [
+  | load _ _ ↦ none
+  | store at value _ _ ↦ some (at, value)
+  | swap at new _ ↦ as_write at (new got)
+  | barrier ↦ none
+  | halt ↦ none
+]
+
+abbrev Plain : Op → Type 0
+Plain o =
+    (at : ℕ) × ((value : ℕ) × ((mark : Mark) × ((needs : List ℕ) × (o ≡ store at value mark needs))))
+
+plain_of : (o : Op) → queued_op o ≡ true → Plain o
+plain_of (store at value mark needs) _ = (at, (value, (mark, (needs, refl))))
+plain_of (load _ _) h = absurd (cc only (h))
+plain_of (swap _ _ _) h = absurd (cc only (h))
+plain_of barrier h = absurd (cc only (h))
+plain_of halt h = absurd (cc only (h))
+
+kind_of : (o : Op) (got at v : ℕ) → written_of o got ≡ some (at, v)
+    → Plain o ⊎ (is_swap o ≡ true)
+kind_of (store b value mark needs) _ _ _ _ = inl (b, (value, (mark, (needs, refl))))
+kind_of (swap _ _ _) _ _ _ _ = inr refl
+kind_of (load _ _) _ _ _ h = absurd (cc only (h))
+kind_of barrier _ _ _ h = absurd (cc only (h))
+kind_of halt _ _ _ h = absurd (cc only (h))
+
+swap_fits : (cells : Cells) (at b v got : ℕ) (new : ℕ → Option ℕ) (result : Option ℕ)
+    → new got ≡ result
+    → ((old value : ℕ) → new old ≡ some value → value < cells.limit at)
+    → as_write at result ≡ some (b, v) → v < cells.limit b
+swap_fits _ _ _ _ _ _ none _ _ h = absurd (cc only (h))
+swap_fits cells at b v got new (some u) is fits h =
+    subst (λ (k : ℕ × ℕ). k.1 < cells.limit k.0) (cc only (h)) (fits got u is)
+
+op_fits : (cells : Cells) (o : Op) (got b v : ℕ) → CellFits cells o → written_of o got ≡ some (b, v)
+    → v < cells.limit b
+op_fits cells (store at value _ _) _ b v fits h =
+    subst (λ (k : ℕ × ℕ). k.1 < cells.limit k.0) (cc only (h)) fits.1
+op_fits cells (swap at new _) got b v fits h =
+    swap_fits cells at b v got new (new got) refl fits.1 h
+op_fits _ (load _ _) _ _ _ _ h = absurd (cc only (h))
+op_fits _ barrier _ _ _ _ h = absurd (cc only (h))
+op_fits _ halt _ _ _ _ h = absurd (cc only (h))
+
+same_cell : (at b u v : ℕ) → as_write at (some u) ≡ some (b, v) → at ≡ b
+same_cell _ _ _ _ h = cc only (h)
+
+written_cell : (cells : Cells) (at b v got : ℕ) (new : ℕ → Option ℕ) (result : Option ℕ)
+    → cells.writable at ≡ true → as_write at result ≡ some (b, v) → cells.writable b ≡ true
+written_cell _ _ _ _ _ _ none _ h = absurd (cc only (h))
+written_cell cells at b v _ _ (some u) may h = subst (λ k. cells.writable k ≡ true) (same_cell at b u v h) may
+
+op_writable : (cells : Cells) (o : Op) (got b v : ℕ) → CellFits cells o
+    → written_of o got ≡ some (b, v) → cells.writable b ≡ true
+op_writable cells (store at value _ _) _ b v fits h =
+    written_cell cells at b v 0 (λ _. none) (some value) fits.0 h
+op_writable cells (swap at new _) got b v fits h =
+    written_cell cells at b v got new (new got) fits.0 h
+op_writable _ (load _ _) _ _ _ _ h = absurd (cc only (h))
+op_writable _ barrier _ _ _ _ h = absurd (cc only (h))
+op_writable _ halt _ _ _ _ h = absurd (cc only (h))
+
+abbrev got_of : Option ℕ → ℕ → List ℕ
+got_of at v = elim at [ none ↦ [] | some _ ↦ v ∷ [] ]
+
+-- ## The run
+
+mod _ (cells : Cells) (p : Program) (start : ℕ → ℕ) (words : IsWords cells p start) (x : Execution)
+    (follows : Follows p x) (allowed : IsAllowed start x) (s : Schedule x) where
+
+  abbrev entry : (at value : ℕ) → Store
+  entry at value = record { patch = cells.patch at value; is_unordered = false }
+
+  abbrev stored_op : Op → List Store
+  stored_op (store at value _ _) = entry at value ∷ []
+  stored_op (load _ _) = []
+  stored_op (swap _ _ _) = []
+  stored_op barrier = []
+  stored_op halt = []
+
+  shape : (o : Op) → (stored_op o ≡ []) ⊎ Plain o
+  shape (load _ _) = inl refl
+  shape (store at value mark needs) = inr (at, (value, (mark, (needs, refl))))
+  shape (swap _ _ _) = inl refl
+  shape barrier = inl refl
+  shape halt = inl refl
+
+  written_fits : (n at v : ℕ) → n < x.count → written x n ≡ some (at, v) → v < cells.limit at
+  written_fits n at v lt h =
+      op_fits cells (x.does n) (x.got n) at v
+        (subst (CellFits cells) (sym (follows n lt).0)
+          (words.stored (x.thread n) (done_before x (x.thread n) n) (loads_before x (x.thread n) n)))
+        h
+
+  got_fits : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at → x.got n < cells.limit at
+  got_fits n at lt is_read = from (x.source n) (allowed.gives n at lt is_read)
+    where
+    from : (source : Option ℕ) → elim source [
+          | none ↦ x.got n ≡ start at
+          | some w ↦ (w < x.count) × (written x w ≡ some (at, x.got n))
+        ] → x.got n < cells.limit at
+    from none first = subst (λ k. k < cells.limit at) (sym first) (words.at_first at)
+    from (some w) it = written_fits w at (x.got n) it.0 it.1
+
+  -- ### One thread's events and buffer
+
+  abbrev stored : (t k : ℕ) → List Store
+  stored t k = cond (eqb (x.thread k) t) (stored_op (x.does k)) []
+
+  abbrev queue : (t j k : ℕ) → List Store
+  queue t j zero = []
+  queue t j (suc k) = queue t j k ++ cond (ltb k j) [] (stored t k)
+
+  abbrev Queued : (m : ℕ) → Type 0
+  Queued m = Plain (x.does m)
+
+  done_idle : (t m : ℕ) → ¬ (x.thread m ≡ t) → done_before x t (suc m) ≡ done_before x t m
+  done_idle t m other = pick_false (eqb (x.thread m) t) _ _ (same_no (x.thread m) t other)
+
+  done_mine : (t m : ℕ) → x.thread m ≡ t → done_before x t (suc m) ≡ suc (done_before x t m)
+  done_mine t m own = pick_true (eqb (x.thread m) t) _ _ (same_yes (x.thread m) t own)
+
+  loads_idle : (t m : ℕ) → ¬ (x.thread m ≡ t) → loads_before x t (suc m) ≡ loads_before x t m
+  loads_idle t m other =
+      ap (λ more. loads_before x t m ++ more)
+        (pick_false (eqb (x.thread m) t) _ [] (same_no (x.thread m) t other))
+      ∙ append-nil (loads_before x t m)
+
+  loads_mine : (t m : ℕ) → x.thread m ≡ t
+      → loads_before x t (suc m) ≡ loads_before x t m ++ got_of (reads (x.does m)) (x.got m)
+  loads_mine t m own =
+      ap (λ more. loads_before x t m ++ more)
+        (pick_true (eqb (x.thread m) t) _ [] (same_yes (x.thread m) t own))
+
+  queue_quiet : (t j m : ℕ) → cond (ltb m j) [] (stored t m) ≡ []
+      → queue t j (suc m) ≡ queue t j m
+  queue_quiet t j m none_here =
+      ap (λ more. queue t j m ++ more) none_here ∙ append-nil (queue t j m)
+
+  -- what `m` adds to the queue: nothing, or one plain store
+  adds : (t j m : ℕ) → (cond (ltb m j) [] (stored t m) ≡ [])
+      ⊎ ((j ≤ m) × ((x.thread m ≡ t) × Queued m))
+  adds t j m = by_base t j m (either (ltb m j)) (either (eqb (x.thread m) t)) (shape (x.does m))
+    where
+    by_base : (t j m : ℕ) → (ltb m j ≡ true) ⊎ (ltb m j ≡ false)
+        → (eqb (x.thread m) t ≡ true) ⊎ (eqb (x.thread m) t ≡ false)
+        → (stored_op (x.does m) ≡ []) ⊎ Queued m
+        → (cond (ltb m j) [] (stored t m) ≡ []) ⊎ ((j ≤ m) × ((x.thread m ≡ t) × Queued m))
+    by_base t j m (inl low) _ _ = inl (pick_true (ltb m j) [] (stored t m) low)
+    by_base t j m (inr high) (inr other) _ =
+        inl (pick_false (ltb m j) [] (stored t m) high
+             ∙ pick_false (eqb (x.thread m) t) (stored_op (x.does m)) [] other)
+    by_base t j m (inr high) (inl own) (inl empty) =
+        inl (pick_false (ltb m j) [] (stored t m) high
+             ∙ pick_true (eqb (x.thread m) t) (stored_op (x.does m)) [] own ∙ empty)
+    by_base t j m (inr high) (inl own) (inr plain) =
+        inr ((ltb-eq-false_iff m j).0 high, ((eqb-eq-true_iff (x.thread m) t).0 own, plain))
+
+  -- the queue grows by nothing where no plain store of `t` is
+  none_between : (t j from to : ℕ) → from ≤ to
+      → ((m : ℕ) → from ≤ m → m < to → j ≤ m → x.thread m ≡ t → ¬ Queued m)
+      → queue t j to ≡ queue t j from
+  none_between t j from to le absent =
+      steady (queue t j) from to le
+        (λ m low high. queue_quiet t j m (quiet_by t j m (adds t j m) (absent m low high)))
+    where
+    quiet_by : (t j m : ℕ)
+        → (cond (ltb m j) [] (stored t m) ≡ []) ⊎ ((j ≤ m) × ((x.thread m ≡ t) × Queued m))
+        → (j ≤ m → x.thread m ≡ t → ¬ Queued m) → cond (ltb m j) [] (stored t m) ≡ []
+    quiet_by _ _ _ (inl h) _ = h
+    quiet_by _ _ _ (inr it) gone = absurd (gone it.0 it.1.0 it.1.1)
+
+  queue_start : (t j n : ℕ) → n ≤ j → queue t j n ≡ []
+  queue_start t j n le =
+      steady (queue t j) zero n (grind_qf)
+        (λ m _ high. queue_quiet t j m
+          (pick_true (ltb m j) [] (stored t m) ((ltb-eq-true_iff m j).1 (omega only (high, le)))))
+
+  queue_none : (t j n : ℕ)
+      → ((m : ℕ) → m < n → j ≤ m → x.thread m ≡ t → ¬ Queued m) → queue t j n ≡ []
+  queue_none t j n absent = by_order t j n absent (order_of n j)
+    where
+    by_order : (t j n : ℕ) → ((m : ℕ) → m < n → j ≤ m → x.thread m ≡ t → ¬ Queued m)
+        → (n < j) ⊎ (j ≤ n) → queue t j n ≡ []
+    by_order t j n _ (inl low) = queue_start t j n (omega only (low))
+    by_order t j n absent (inr le) =
+        none_between t j j n le (λ m _ high. absent m high)
+        ∙ queue_start t j j (grind_qf)
+
+  queue_push : (t j n : ℕ) → j ≤ n → queue t j (suc n) ≡ queue t j n ++ stored t n
+  queue_push t j n le =
+      ap (λ more. queue t j n ++ more)
+        (pick_false (ltb n j) [] (stored t n) ((ltb-eq-false_iff n j).1 le))
+
+  queue_pop : (t j v k : ℕ) → j ≤ v → suc v ≤ k
+      → ((m : ℕ) → m < v → j ≤ m → x.thread m ≡ t → ¬ Queued m)
+      → queue t j k ≡ stored t v ++ queue t (suc v) k
+  queue_pop t j v zero _ above_v _ = absurd (omega only (above_v))
+  queue_pop t j v (suc k) le above_v absent =
+      pop_by t j v k le above_v absent
+        (λ more. queue_pop t j v k le more absent) (order_of k v)
+    where
+    pop_at : (t j v k : ℕ) → j ≤ v
+        → ((m : ℕ) → m < v → j ≤ m → x.thread m ≡ t → ¬ Queued m)
+        → v ≤ k → (suc v ≤ k → queue t j k ≡ stored t v ++ queue t (suc v) k)
+        → (v < k) ⊎ (k ≤ v)
+        → queue t j (suc k) ≡ stored t v ++ queue t (suc v) (suc k)
+    pop_at t j v k le absent high _ (inr low) =
+        subst (λ n. queue t j (suc n) ≡ stored t v ++ queue t (suc v) (suc n))
+          (equal_le v k high low)
+          (queue_push t j v le
+           ∙ ap (λ front. front ++ stored t v) (queue_none t j v absent)
+           ∙ sym (append-nil (stored t v))
+           ∙ ap (λ back. stored t v ++ back) (sym (queue_start t (suc v) (suc v) (grind_qf))))
+    pop_at t j v k le absent _ before (inl low) =
+        ap₂ (λ front more. front ++ more)
+          (before (omega only (low)))
+          (pick_false (ltb k j) [] (stored t k) ((ltb-eq-false_iff k j).1 (omega only (le, low))))
+        ∙ append_assoc (stored t v) (queue t (suc v) k) (stored t k)
+        ∙ ap (λ back. stored t v ++ back) (sym (queue_push t (suc v) k (omega only (low))))
+    pop_by : (t j v k : ℕ) → j ≤ v → suc v ≤ suc k
+        → ((m : ℕ) → m < v → j ≤ m → x.thread m ≡ t → ¬ Queued m)
+        → (suc v ≤ k → queue t j k ≡ stored t v ++ queue t (suc v) k)
+        → (k < v) ⊎ (v ≤ k)
+        → queue t j (suc k) ≡ stored t v ++ queue t (suc v) (suc k)
+    pop_by t j v k _ above_v _ _ (inl low) = absurd (omega only (above_v, low))
+    pop_by t j v k le above_v absent before (inr high) =
+        pop_at t j v k le absent high before (order_of v k)
+
+  may_write : (n at v : ℕ) → n < x.count → written x n ≡ some (at, v) → cells.writable at ≡ true
+  may_write n at v lt h =
+      op_writable cells (x.does n) (x.got n) at v
+        (subst (CellFits cells) (sym (follows n lt).0)
+          (words.stored (x.thread n) (done_before x (x.thread n) n) (loads_before x (x.thread n) n)))
+        h
+
+  plain_writable : (m : ℕ) → m < x.count → (plain : Queued m) → cells.writable plain.0 ≡ true
+  plain_writable m lt plain =
+      may_write m plain.0 plain.1.0 lt
+        (ap (λ o. written_of o (x.got m)) plain.1.1.1.1)
+
+  -- ### What a thread's buffer shows at a byte
+
+  -- `a` is a byte of cell `at`.
+  abbrev Under : (at a : ℕ) → Type 0
+  Under at a = (u : ℕ) × ((n : ℕ) × (cells.patch at u a ≡ some n))
+
+  through_quiet : (t j m at a : ℕ) (ram : ℕ → ℕ) → m < x.count → Under at a
+      → (j ≤ m → x.thread m ≡ t → (plain : Queued m) → ¬ (at ≡ plain.0))
+      → through (queue t j (suc m)) ram a ≡ through (queue t j m) ram a
+  through_quiet t j m at a ram lt under other =
+      quiet_by t j m at a ram lt under (adds t j m) other
+    where
+    added : (t j m : ℕ) → j ≤ m → x.thread m ≡ t → (plain : Queued m)
+        → queue t j (suc m) ≡ queue t j m ++ (entry plain.0 plain.1.0 ∷ [])
+    added t j m le own plain =
+        queue_push t j m le
+        ∙ ap (λ more. queue t j m ++ more)
+            (pick_true (eqb (x.thread m) t) (stored_op (x.does m)) [] (same_yes (x.thread m) t own)
+             ∙ ap stored_op plain.1.1.1.1)
+    quiet_by : (t j m at a : ℕ) (ram : ℕ → ℕ) → m < x.count → Under at a
+        → (cond (ltb m j) [] (stored t m) ≡ []) ⊎ ((j ≤ m) × ((x.thread m ≡ t) × Queued m))
+        → (j ≤ m → x.thread m ≡ t → (plain : Queued m) → ¬ (at ≡ plain.0))
+        → through (queue t j (suc m)) ram a ≡ through (queue t j m) ram a
+    quiet_by t j m at a ram _ _ (inl h) _ = ap (λ q. through q ram a) (queue_quiet t j m h)
+    quiet_by t j m at a ram lt under (inr it) other =
+        ap (λ q. through q ram a) (added t j m it.0 it.1.0 it.1.1)
+        ∙ ap (λ view. view a)
+            (through_last (queue t j m) (entry it.1.1.0 it.1.1.1.0) ram)
+        ∙ patched_miss (cells.patch it.1.1.0 it.1.1.1.0) a (through (queue t j m) ram)
+            (cells.apart it.1.1.0 at it.1.1.1.0 under.0 a under.1.0 (plain_writable m lt it.1.1)
+              (other it.0 it.1.0 it.1.1) under.1.1)
+
+  through_other : (t j n at a : ℕ) (ram : ℕ → ℕ) → n ≤ x.count → Under at a
+      → ((m : ℕ) → m < n → j ≤ m → x.thread m ≡ t → (plain : Queued m) → ¬ (at ≡ plain.0))
+      → through (queue t j n) ram a ≡ ram a
+  through_other t j n at a ram bound under other =
+      by_order t j n at a ram bound under other (order_of n j)
+    where
+    by_order : (t j n at a : ℕ) (ram : ℕ → ℕ) → n ≤ x.count → Under at a
+        → ((m : ℕ) → m < n → j ≤ m → x.thread m ≡ t → (plain : Queued m) → ¬ (at ≡ plain.0))
+        → (n < j) ⊎ (j ≤ n) → through (queue t j n) ram a ≡ ram a
+    by_order t j n at a ram _ _ _ (inl low) =
+        ap (λ q. through q ram a) (queue_start t j n (omega only (low)))
+    by_order t j n at a ram bound under other (inr le) =
+        steady (λ k. through (queue t j k) ram a) j n le
+          (λ m _ high. through_quiet t j m at a ram (omega only (high, bound)) under (other m high))
+        ∙ ap (λ q. through q ram a) (queue_start t j j (grind_qf))
+
+  through_has : (t j w n at value a byte : ℕ) (ram : ℕ → ℕ) → cells.patch at value a ≡ some byte
+      → j ≤ w → w < n → n ≤ x.count → x.thread w ≡ t
+      → (plain : Queued w) → plain.0 ≡ at → plain.1.0 ≡ value
+      → ((m : ℕ) → w < m → m < n → x.thread m ≡ t → (later : Queued m) → ¬ (at ≡ later.0))
+      → through (queue t j n) ram a ≡ byte
+  through_has t j w n at value a byte ram hit le lt bound own plain here is other =
+      steady (λ k. through (queue t j k) ram a) (suc w) n (omega only (lt))
+        (λ m low high. through_quiet t j m at a ram (omega only (high, bound)) (value, (byte, hit))
+          (λ _ mine later. other m (omega only (low)) high mine later))
+      ∙ ap (λ q. through q ram a) (queue_push t j w le)
+      ∙ ap (λ more. through (queue t j w ++ more) ram a)
+          (pick_true (eqb (x.thread w) t) (stored_op (x.does w)) [] (same_yes (x.thread w) t own)
+           ∙ ap stored_op plain.1.1.1.1)
+      ∙ ap (λ view. view a) (through_last (queue t j w) (entry plain.0 plain.1.0) ram)
+      ∙ holds_patched (cells.patch plain.0 plain.1.0) (through (queue t j w) ram) a byte
+          (ap₂ (λ b v. cells.patch b v a) here is ∙ hit)
+
+  -- ### Schedules
+
+  written_plain : (m : ℕ) → (plain : Queued m) → written x m ≡ some (plain.0, plain.1.0)
+  written_plain m plain = ap (λ o. written_of o (x.got m)) plain.1.1.1.1
+
+  plain_stores : (m : ℕ) → m < x.count → (plain : Queued m) → Stores x m plain.0
+  plain_stores m lt plain =
+      (lt, (plain.1.0, written_plain m plain))
+
+  plain_later : (m : ℕ) → m < x.count → (plain : Queued m) → s.times.runs m < s.times.lands m
+  plain_later m lt plain =
+      s.later m plain.0 (plain_stores m lt plain) (ap is_swap plain.1.1.1.1)
+
+  kind : (m at : ℕ) → Stores x m at → Queued m ⊎ (is_swap (x.does m) ≡ true)
+  kind m at it = kind_of (x.does m) (x.got m) at it.1.0 it.1.1
+
+  not_yet : (m at : ℕ) → Stores x m at → ¬ (s.times.lands m < s.times.runs m)
+  not_yet m at it early = by_kind m at it early (kind m at it)
+    where
+    by_kind : (m at : ℕ) → Stores x m at → s.times.lands m < s.times.runs m
+        → Queued m ⊎ (is_swap (x.does m) ≡ true) → ⊥
+    by_kind m at it early (inl plain) =
+        absurd (omega only (early, plain_later m it.0 plain))
+    by_kind m at it early (inr swapped) =
+        absurd (omega only (early, s.at_once m at it swapped))
+
+  runs_same : (m n : ℕ) → m ≡ n → s.times.runs m ≡ s.times.runs n
+  runs_same _ _ h = ap s.times.runs h
+
+  lands_same : (m n : ℕ) → m ≡ n → s.times.lands m ≡ s.times.lands n
+  lands_same _ _ h = ap s.times.lands h
+
+  -- ### The invariant
+
+  record Cursor (now t done : ℕ) (seen : List ℕ) (buffer : List Store) : Type 0 where
+    k : ℕ
+    j : ℕ
+    ordered : j ≤ k
+    bounded : k ≤ x.count
+    ran : (m : ℕ) → m < k → x.thread m ≡ t → s.times.runs m < now
+    waits : (m : ℕ) → k ≤ m → m < x.count → x.thread m ≡ t → now ≤ s.times.runs m
+    done_is : done ≡ done_before x t k
+    seen_is : seen ≡ loads_before x t k
+    buffer_is : buffer ≡ queue t j k
+    landed : (m : ℕ) → m < j → x.thread m ≡ t → Queued m → s.times.lands m < now
+    pending : (m : ℕ) → j ≤ m → m < k → x.thread m ≡ t → Queued m → now ≤ s.times.lands m
+
+  data Latest (now at v : ℕ) : Type 0 where
+    untouched : ((m : ℕ) → Stores x m at → ¬ (s.times.lands m < now)) → v ≡ start at
+        → Latest now at v
+    newest : (w : ℕ) → Stores x w at → written x w ≡ some (at, v) → s.times.lands w < now
+        → ((m : ℕ) → Stores x m at → s.times.lands m < now → ¬ (s.times.lands w < s.times.lands m))
+        → Latest now at v
+
+  -- Memory spells, at cell `at`, the store that came last.
+  abbrev Held : (now : ℕ) (ram : ℕ → ℕ) (at : ℕ) → Type 0
+  Held now ram at = (v : ℕ) × (Latest now at v × Holds ram (cells.patch at v))
+
+  -- A patch of another cell leaves this one's bytes.
+  elsewhere : (at b v u : ℕ) (old : ℕ → ℕ) → cells.writable at ≡ true → ¬ (b ≡ at) → Holds old (cells.patch b u)
+      → Holds (patched (cells.patch at v) old) (cells.patch b u)
+  elsewhere at b v u old may other held a n h =
+      patched_miss (cells.patch at v) a old (cells.apart at b v u a n may other h) ∙ held a n h
+
+  record Inv (now : ℕ) (c : Config) : Type 0 where
+    run : CellRun cells p (first_of words.memory) c
+    cursors : (t : ℕ) → Cursor now t (c.done t) (c.seen t) (c.memory.buffers t)
+    memory : (at : ℕ) → Held now c.memory.ram at
+
+  fits_latest : (now at v : ℕ) → Latest now at v → v < cells.limit at
+  fits_latest now at v (untouched _ is) =
+      subst (λ k. k < cells.limit at) (sym is) (words.at_first at)
+  fits_latest now at v (newest w it is _ _) = written_fits w at v it.0 is
+
+  at_start : Inv zero (first_of words.memory)
+  at_start = record {
+    run = cell_none;
+    cursors = λ t. record {
+      k = zero;
+      j = zero;
+      ordered = grind_qf;
+      bounded = grind_qf;
+      ran = λ m h _. absurd (omega only (h));
+      waits = λ m _ _ _. grind_qf;
+      done_is = refl;
+      seen_is = refl;
+      buffer_is = refl;
+      landed = λ m h _ _. absurd (omega only (h));
+      pending = λ m _ h _ _. absurd (omega only (h));
+    };
+    memory = λ at. (start at, (untouched (λ m _ h. absurd (omega only (h))) refl, words.spells at));
+  }
+
+  later_cursor : (now t done : ℕ) (seen : List ℕ) (buffer : List Store)
+      → Cursor now t done seen buffer
+      → ((m : ℕ) → m < x.count → x.thread m ≡ t → ¬ (s.times.runs m ≡ now))
+      → ((m : ℕ) → m < x.count → x.thread m ≡ t → Queued m → ¬ (s.times.lands m ≡ now))
+      → Cursor (suc now) t done seen buffer
+  later_cursor now t done seen buffer it no_run no_land = record {
+    k = it.k;
+    j = it.j;
+    ordered = it.ordered;
+    bounded = it.bounded;
+    ran = λ m h own. omega only (it.ran m h own);
+    waits = λ m from lt own. above now (s.times.runs m) (it.waits m from lt own) (no_run m lt own);
+    done_is = it.done_is;
+    seen_is = it.seen_is;
+    buffer_is = it.buffer_is;
+    landed = λ m h own plain. omega only (it.landed m h own plain);
+    pending = λ m from below own plain.
+      above now (s.times.lands m) (it.pending m from below own plain)
+        (no_land m (omega only (below, it.bounded)) own plain);
+  }
+
+  settle : (now at v : ℕ) → ((m : ℕ) → Stores x m at → ¬ (s.times.lands m ≡ now))
+      → Latest now at v → Latest (suc now) at v
+  settle now at v quiet (untouched none_yet_here is) =
+      untouched (λ m it h. none_yet_here m it (before now at quiet m it h)) is
+    where
+    lower : (now r : ℕ) → r < suc now → ¬ (r ≡ now) → (r < now) ⊎ (now ≤ r) → r < now
+    lower _ _ _ _ (inl low) = low
+    lower now r high other (inr low) = absurd (other (omega only (high, low)))
+    before : (now at : ℕ) → ((m : ℕ) → Stores x m at → ¬ (s.times.lands m ≡ now))
+        → (m : ℕ) → Stores x m at → s.times.lands m < suc now → s.times.lands m < now
+    before now at quiet m it h =
+        lower now (s.times.lands m) h (quiet m it) (order_of (s.times.lands m) now)
+  settle now at v quiet (newest w it is low most) =
+      newest w it is (omega only (low))
+        (λ m other h. most m other (lower now (s.times.lands m) h (quiet m other)
+          (order_of (s.times.lands m) now)))
+    where
+    lower : (now r : ℕ) → r < suc now → ¬ (r ≡ now) → (r < now) ⊎ (now ≤ r) → r < now
+    lower _ _ _ _ (inl low) = low
+    lower now r high other (inr low) = absurd (other (omega only (high, low)))
+
+  -- ### A moment at which event `n` runs
+
+  -- A moment that stores nothing in `at` keeps what it holds.
+  still_held : (now : ℕ) (ram : ℕ → ℕ) (at : ℕ)
+      → ((m : ℕ) → Stores x m at → ¬ (s.times.lands m ≡ now))
+      → Held now ram at → Held (suc now) ram at
+  still_held now ram at quiet it = (it.0, (settle now at it.0 quiet it.1.0, it.1.1))
+
+  mod _ (now : ℕ) (c : Config) (inv : Inv now c) (n : ℕ) (lt : n < x.count)
+      (due : s.times.runs n ≡ now) where
+
+    abbrev me : ℕ
+    me = x.thread n
+
+    mine : Cursor now me (c.done me) (c.seen me) (c.memory.buffers me)
+    mine = inv.cursors me
+
+    reached : mine.k ≤ n
+    reached = by_order (order_of n mine.k)
+      where
+      by_order : (n < mine.k) ⊎ (mine.k ≤ n) → mine.k ≤ n
+      by_order (inl low) = absurd (omega only (mine.ran n low refl, due))
+      by_order (inr h) = h
+
+    skipped : (m : ℕ) → mine.k ≤ m → m < n → ¬ (x.thread m ≡ me)
+    skipped m from below own =
+        absurd (omega only (
+          mine.waits m from (omega only (below, lt)) own,
+          s.in_order m n lt below own,
+          due))
+
+    before_n : (m : ℕ) → m < n → x.thread m ≡ me → m < mine.k
+    before_n m below own = by_order (order_of m mine.k)
+      where
+      by_order : (m < mine.k) ⊎ (mine.k ≤ m) → m < mine.k
+      by_order (inl low) = low
+      by_order (inr high) = absurd (skipped m high below own)
+
+    done_now : c.done me ≡ done_before x me n
+    done_now =
+        mine.done_is
+        ∙ sym (steady (done_before x me) mine.k n reached
+                 (λ m from below. done_idle me m (skipped m from below)))
+
+    seen_now : c.seen me ≡ loads_before x me n
+    seen_now =
+        mine.seen_is
+        ∙ sym (steady (loads_before x me) mine.k n reached
+                 (λ m from below. loads_idle me m (skipped m from below)))
+
+    buffer_now : c.memory.buffers me ≡ queue me mine.j n
+    buffer_now =
+        mine.buffer_is
+        ∙ sym (none_between me mine.j mine.k n reached
+                 (λ m from below _ own _. skipped m from below own))
+
+    next_op : p me (c.done me) (c.seen me) ≡ x.does n
+    next_op = ap₂ (λ d l. p me d l) done_now seen_now ∙ sym (follows n lt).0
+
+    no_landing : (m at : ℕ) → Stores x m at → s.times.lands m ≡ now → m ≡ n
+    no_landing m at it h = s.both_apart m n at it lt (h ∙ sym due)
+
+    -- the cursors, after the step
+    moved : (got : List ℕ) (buffers : ℕ → List Store)
+        → got ≡ got_of (reads (x.does n)) (x.got n)
+        → buffers me ≡ c.memory.buffers me ++ stored_op (x.does n)
+        → ((u : ℕ) → ¬ (u ≡ me) → buffers u ≡ c.memory.buffers u)
+        → (u : ℕ)
+        → Cursor (suc now) u
+            (cond (eqb u me) (suc (c.done me)) (c.done u))
+            (cond (eqb u me) (c.seen me ++ got) (c.seen u))
+            (buffers u)
+    moved got buffers got_is own_buffer others u =
+        by_thread u (either (eqb u me))
+      where
+      after : Cursor (suc now) me (suc (c.done me)) (c.seen me ++ got) (buffers me)
+      after = record {
+        k = suc n;
+        j = mine.j;
+        ordered = omega only (mine.ordered, reached);
+        bounded = omega only (lt);
+        ran = λ m h own. ran_by m h own (order_of m n);
+        waits = λ m from high own.
+          omega only (s.in_order n m high (omega only (from)) (sym own), due);
+        done_is = ap suc done_now ∙ sym (done_mine me n refl);
+        seen_is =
+          ap₂ (λ front more. front ++ more) seen_now got_is ∙ sym (loads_mine me n refl);
+        buffer_is =
+          own_buffer
+          ∙ ap (λ front. front ++ stored_op (x.does n)) buffer_now
+          ∙ ap (λ more. queue me mine.j n ++ more)
+              (sym (pick_true (eqb (x.thread n) me) (stored_op (x.does n)) []
+                      (same_yes (x.thread n) me refl)))
+          ∙ sym (queue_push me mine.j n (omega only (mine.ordered, reached)));
+        landed = λ m h own plain. omega only (mine.landed m h own plain);
+        pending = λ m from below own plain. pending_by m from below own plain (order_of m n);
+      }
+        where
+        ran_by : (m : ℕ) → m < suc n → x.thread m ≡ me → (m < n) ⊎ (n ≤ m)
+            → s.times.runs m < suc now
+        ran_by m _ own (inl low) = omega only (mine.ran m (before_n m low own) own)
+        ran_by m high _ (inr low) =
+            omega only (runs_same m n (omega only (high, low)), due)
+        pending_by : (m : ℕ) → mine.j ≤ m → m < suc n → x.thread m ≡ me → Queued m
+            → (m < n) ⊎ (n ≤ m) → suc now ≤ s.times.lands m
+        pending_by m from _ own plain (inl low) =
+            above now (s.times.lands m) (mine.pending m from (before_n m low own) own plain)
+              (λ h. absurd (omega only (
+                ap (λ k. k) (no_landing m plain.0 (plain_stores m (omega only (low, lt)) plain) h),
+                low)))
+        pending_by m _ high _ plain (inr low) =
+            subst (λ k. suc now ≤ s.times.lands k) (equal_suc n m low high)
+              (omega only (
+                plain_later n lt
+                  (subst (λ k. Queued k) (omega only (high, low)) plain),
+                due))
+      other_one : (u : ℕ) → ¬ (u ≡ me)
+          → Cursor (suc now) u (c.done u) (c.seen u) (buffers u)
+      other_one u differs =
+          subst (λ b. Cursor (suc now) u (c.done u) (c.seen u) b) (sym (others u differs))
+            (later_cursor now u (c.done u) (c.seen u) (c.memory.buffers u) (inv.cursors u)
+              (λ m high own h. differs (sym own ∙ ap x.thread (s.runs_apart m n high lt (h ∙ sym due))))
+              (λ m high own plain h.
+                differs (sym own ∙ ap x.thread (no_landing m plain.0 (plain_stores m high plain) h))))
+      by_thread : (u : ℕ) → (eqb u me ≡ true) ⊎ (eqb u me ≡ false)
+          → Cursor (suc now) u
+              (cond (eqb u me) (suc (c.done me)) (c.done u))
+              (cond (eqb u me) (c.seen me ++ got) (c.seen u))
+              (buffers u)
+      by_thread u (inl hit) =
+          subst (λ w. Cursor (suc now) w
+                        (cond (eqb u me) (suc (c.done me)) (c.done u))
+                        (cond (eqb u me) (c.seen me ++ got) (c.seen u))
+                        (buffers w))
+            (sym ((eqb-eq-true_iff u me).0 hit))
+            (subst (λ d. Cursor (suc now) me d
+                           (cond (eqb u me) (c.seen me ++ got) (c.seen u)) (buffers me))
+              (sym (pick_true (eqb u me) (suc (c.done me)) (c.done u) hit))
+              (subst (λ l. Cursor (suc now) me (suc (c.done me)) l (buffers me))
+                (sym (pick_true (eqb u me) (c.seen me ++ got) (c.seen u) hit))
+                after))
+      by_thread u (inr miss) =
+          subst (λ d. Cursor (suc now) u d
+                        (cond (eqb u me) (c.seen me ++ got) (c.seen u)) (buffers u))
+            (sym (pick_false (eqb u me) (suc (c.done me)) (c.done u) miss))
+            (subst (λ l. Cursor (suc now) u (c.done u) l (buffers u))
+              (sym (pick_false (eqb u me) (c.seen me ++ got) (c.seen u) miss))
+              (other_one u ((eqb-eq-false_iff u me).0 miss)))
+
+    -- What a read finds, in the buffer or in memory.
+    shows : (at : ℕ) → reads (x.does n) ≡ some at
+        → Holds (through (queue me mine.j n) c.memory.ram) (cells.patch at (x.got n))
+    shows at is_read a byte hit =
+        by_source at hit (x.source n) (allowed.gives n at lt is_read) (s.gets n at lt is_read)
+      where
+      -- own plain stores still in the buffer
+      still : (m : ℕ) → m < n → mine.j ≤ m → x.thread m ≡ me → Queued m
+          → now ≤ s.times.lands m
+      still m below from own plain = mine.pending m from (before_n m below own) own plain
+
+      n_not_before : (w at : ℕ) → Stores x w at → s.times.lands w < now → ¬ (w ≡ n)
+      n_not_before w at it low same =
+          not_yet n at (subst (λ k. Stores x k at) same it)
+            (subst (λ r. s.times.lands n < r) (sym due)
+              (subst (λ k. s.times.lands k < now) same low))
+
+      -- Memory has the byte, once the last store there is known to be the one read.
+      from_memory : (at : ℕ) → cells.patch at (x.got n) a ≡ some byte
+          → ((v : ℕ) → Latest now at v → v ≡ x.got n) → c.memory.ram a ≡ byte
+      from_memory at hit same =
+          (inv.memory at).1.1 a byte
+            (subst (λ v. cells.patch at v a ≡ some byte)
+              (sym (same (inv.memory at).0 (inv.memory at).1.0)) hit)
+
+      by_source : (at : ℕ) → cells.patch at (x.got n) a ≡ some byte → (source : Option ℕ)
+          → elim source [
+              | none ↦ x.got n ≡ start at
+              | some w ↦ (w < x.count) × (written x w ≡ some (at, x.got n))
+            ]
+          → elim source [
+              | none ↦ Unwritten x s.times n at
+              | some w ↦ Forwarded x s.times w n at ⊎ Landed x s.times w n at
+            ]
+          → through (queue me mine.j n) c.memory.ram a ≡ byte
+      by_source at hit none first quiet =
+          through_other me mine.j n at a c.memory.ram (omega only (lt)) (x.got n, (byte, hit))
+            (λ m below _ own plain same.
+              absurd ((quiet m
+                        (subst (λ b. Stores x m b) (sym same)
+                          (plain_stores m (omega only (below, lt)) plain))
+                        (λ h. absurd (omega only (ap (λ k. k) h, below)))).1 (own, below)))
+          ∙ from_memory at hit memory_at
+        where
+        memory_at : (v : ℕ) → Latest now at v → v ≡ x.got n
+        memory_at v (untouched _ is) = is ∙ sym first
+        memory_at v (newest w it _ low _) =
+            absurd (omega only ((quiet w it (n_not_before w at it low)).0, low, due))
+      by_source at hit (some w) from_w way = by_way way
+        where
+        w_stores : Stores x w at
+        w_stores = (from_w.0, (x.got n, from_w.1))
+
+        by_way : Forwarded x s.times w n at ⊎ Landed x s.times w n at
+            → through (queue me mine.j n) c.memory.ram a ≡ byte
+        by_way (inr landed) =
+            through_other me mine.j n at a c.memory.ram (omega only (lt)) (x.got n, (byte, hit))
+              (λ m below from own plain same.
+                absurd (omega only (
+                  still m below from own plain,
+                  landed.2 m
+                    (subst (λ b. Stores x m b) (sym same)
+                      (plain_stores m (omega only (below, lt)) plain))
+                    own below,
+                  due)))
+            ∙ from_memory at hit memory_at
+          where
+          w_low : s.times.lands w < now
+          w_low = omega only (landed.0, due)
+          memory_at : (v : ℕ) → Latest now at v → v ≡ x.got n
+          memory_at v (untouched none_here _) = absurd (none_here w w_stores w_low)
+          memory_at v (newest u it is low most) =
+              by_order (order_of (s.times.lands w) (s.times.lands u))
+            where
+            equal : s.times.lands u ≡ s.times.lands w → v ≡ x.got n
+            equal h =
+                cc only (is, from_w.1, ap (λ k. written x k) (s.lands_apart u w at at it w_stores h))
+            by_order : (s.times.lands w < s.times.lands u) ⊎ (s.times.lands u ≤ s.times.lands w)
+                → v ≡ x.got n
+            by_order (inl after_w) =
+                absurd (omega only (
+                  landed.1 u it (n_not_before u at it low) after_w, low, due))
+            by_order (inr not_after) = by_most (order_of (s.times.lands u) (s.times.lands w))
+              where
+              by_most : (s.times.lands u < s.times.lands w) ⊎ (s.times.lands w ≤ s.times.lands u)
+                  → v ≡ x.got n
+              by_most (inl older) = absurd (most w w_stores w_low older)
+              by_most (inr newer) = equal (omega only (not_after, newer))
+        by_way (inl buffered) = by_kind (kind w at w_stores)
+          where
+          w_late : now < s.times.lands w
+          w_late = omega only (buffered.2, due)
+          by_kind : Queued w ⊎ (is_swap (x.does w) ≡ true)
+              → through (queue me mine.j n) c.memory.ram a ≡ byte
+          by_kind (inr swapped) =
+              absurd (omega only (
+                s.at_once w at w_stores swapped,
+                s.in_order w n lt buffered.1 buffered.0,
+                w_late, due))
+          by_kind (inl plain) =
+              through_has me mine.j w n at (x.got n) a byte c.memory.ram hit base buffered.1
+                (omega only (lt)) buffered.0 plain
+                (cc only (ap (λ o. written_of o (x.got w)) plain.1.1.1.1, from_w.1))
+                (cc only (ap (λ o. written_of o (x.got w)) plain.1.1.1.1, from_w.1))
+                (λ m above_w below own later same.
+                  buffered.3 m
+                    (subst (λ b. Stores x m b) (sym same)
+                      (plain_stores m (omega only (below, lt)) later))
+                    own above_w below)
+            where
+            base : mine.j ≤ w
+            base = by_order (order_of w mine.j)
+              where
+              by_order : (w < mine.j) ⊎ (mine.j ≤ w) → mine.j ≤ w
+              by_order (inl low) =
+                  absurd (omega only (mine.landed w low buffered.0 plain, w_late))
+              by_order (inr h) = h
+
+    drained_now : drains (x.does n) ≡ true → queue me mine.j n ≡ []
+    drained_now full =
+        queue_none me mine.j n
+          (λ m below from own plain.
+            absurd (omega only (
+              mine.pending m from (before_n m below own) own plain,
+              s.drained m n plain.0 (plain_stores m (omega only (below, lt)) plain) lt below own full,
+              due)))
+
+    quiet_at : (at : ℕ) → ((v : ℕ) → ¬ (written x n ≡ some (at, v)))
+        → (m : ℕ) → Stores x m at → ¬ (s.times.lands m ≡ now)
+    quiet_at at none_here m it h =
+        none_here it.1.0 (subst (λ k. written x k ≡ some (at, it.1.0)) (no_landing m at it h) it.1.1)
+
+    -- the step, by what `n` does
+    ran_op : (o : Op) → x.does n ≡ o → (d : Config) × Inv (suc now) d
+    ran_op halt is = absurd ((follows n lt).1 is)
+    ran_op (load at mark) is = (advanced c me (x.got n ∷ []) action, after)
+      where
+      action : Action
+      action = loads (cells.patch at (x.got n))
+      is_read : reads (x.does n) ≡ some at
+      is_read = ap reads is
+      can : CanAct c.memory me action
+      can = record {
+        finds = subst (λ q. Holds (through q c.memory.ram) (cells.patch at (x.got n)))
+          (sym buffer_now) (shows at is_read);
+        writes_bytes = λ a v h. absurd (cc only (h));
+        is_drained = λ never. absurd never;
+      }
+      no_write : (b v : ℕ) → ¬ (written x n ≡ some (b, v))
+      no_write b v h = absurd (cc only (ap (λ o. written_of o (x.got n)) is, h))
+      after : Inv (suc now) (advanced c me (x.got n ∷ []) action)
+      after = record {
+        run = cell_then inv.run (cell_loads c me at (x.got n) mark (got_fits n at lt is_read) (next_op ∙ is) can);
+        cursors = moved (x.got n ∷ []) c.memory.buffers
+          (sym (ap (λ r. got_of r (x.got n)) is_read))
+          (sym (append-nil (c.memory.buffers me))
+           ∙ ap (λ o. c.memory.buffers me ++ stored_op o) (sym is))
+          (λ _ _. refl);
+        memory = λ b. still_held now c.memory.ram b (quiet_at b (no_write b)) (inv.memory b);
+      }
+    ran_op (store at value mark needs) is = (advanced c me [] action, after)
+      where
+      action : Action
+      action = stores (entry at value)
+      low : value < cells.limit at
+      low = written_fits n at value lt (ap (λ o. written_of o (x.got n)) is)
+      can : CanAct c.memory me action
+      can = record {
+        finds = holds_nothing (through (c.memory.buffers me) c.memory.ram);
+        writes_bytes = λ a v h. cells.small at value a v low h;
+        is_drained = λ never. absurd never;
+      }
+      buffers : ℕ → List Store
+      buffers = assigned c.memory.buffers me (c.memory.buffers me ++ (entry at value ∷ []))
+      after : Inv (suc now) (advanced c me [] action)
+      after = record {
+        run = cell_then inv.run (cell_stores c me at value mark needs (next_op ∙ is) can);
+        cursors = moved [] buffers
+          (sym (ap (λ o. got_of (reads o) (x.got n)) is))
+          (pick_true (eqb me me) (c.memory.buffers me ++ (entry at value ∷ []))
+             (c.memory.buffers me) (same_yes me me refl)
+           ∙ ap (λ o. c.memory.buffers me ++ stored_op o) (sym is))
+          (λ u differs. pick_false (eqb u me) (c.memory.buffers me ++ (entry at value ∷ []))
+             (c.memory.buffers u) (same_no u me differs));
+        memory = λ b. still_held now c.memory.ram b (not_now b) (inv.memory b);
+      }
+        where
+        not_now : (b m : ℕ) → Stores x m b → ¬ (s.times.lands m ≡ now)
+        not_now b m it h =
+            absurd (omega only (
+              subst (λ k. s.times.runs n < s.times.lands k) (sym (no_landing m b it h))
+                (plain_later n lt (at, (value, (mark, (needs, is))))),
+              h, due))
+    ran_op barrier is = (advanced c me [] action, after)
+      where
+      action : Action
+      action = locks no_patch no_patch
+      can : CanAct c.memory me action
+      can = record {
+        finds = holds_nothing (through (c.memory.buffers me) c.memory.ram);
+        writes_bytes = λ a v h. absurd (cc only (h));
+        is_drained = λ _. buffer_now ∙ drained_now (ap drains is);
+      }
+      no_write : (b v : ℕ) → ¬ (written x n ≡ some (b, v))
+      no_write b v h = absurd (cc only (ap (λ o. written_of o (x.got n)) is, h))
+      after : Inv (suc now) (advanced c me [] action)
+      after = record {
+        run = cell_then inv.run (cell_fences c me (next_op ∙ is) can);
+        cursors = moved [] c.memory.buffers
+          (sym (ap (λ o. got_of (reads o) (x.got n)) is))
+          (sym (append-nil (c.memory.buffers me))
+           ∙ ap (λ o. c.memory.buffers me ++ stored_op o) (sym is))
+          (λ _ _. refl);
+        memory = λ b. still_held now c.memory.ram b (quiet_at b (no_write b)) (inv.memory b);
+      }
+    ran_op (swap at new needs) is = (advanced c me (x.got n ∷ []) action, after)
+      where
+      value : ℕ
+      value = written_over (x.got n) (new (x.got n))
+      action : Action
+      action = locks (cells.patch at (x.got n)) (cells.patch at value)
+      is_read : reads (x.does n) ≡ some at
+      is_read = ap reads is
+      empty : c.memory.buffers me ≡ []
+      empty = buffer_now ∙ drained_now (ap drains is)
+      in_memory : Holds c.memory.ram (cells.patch at (x.got n))
+      in_memory = subst (λ q. Holds (through q c.memory.ram) (cells.patch at (x.got n)))
+        (drained_now (ap drains is)) (shows at is_read)
+      may : cells.writable at ≡ true
+      may = from_program (subst (CellFits cells) (sym (sym is ∙ (follows n lt).0)) 
+          (words.stored (x.thread n) (done_before x (x.thread n) n) (loads_before x (x.thread n) n)))
+        where
+        from_program : CellFits cells (swap at new needs) → cells.writable at ≡ true
+        from_program fits = fits.0
+      low : value < cells.limit at
+      low = over (new (x.got n)) refl
+        where
+        over : (result : Option ℕ) → new (x.got n) ≡ result
+            → written_over (x.got n) result < cells.limit at
+        over none _ = got_fits n at lt is_read
+        over (some v) h =
+            written_fits n at v lt
+              (ap (λ o. written_of o (x.got n)) is
+               ∙ ap (λ r. as_write at r) h)
+      can : CanAct c.memory me action
+      can = record {
+        finds = subst (λ q. Holds (through q c.memory.ram) (cells.patch at (x.got n)))
+          (sym empty) in_memory;
+        writes_bytes = λ a v h. cells.small at value a v low h;
+        is_drained = λ _. empty;
+      }
+      ram : ℕ → ℕ
+      ram = patched (cells.patch at value) c.memory.ram
+      memory_after : (result : Option ℕ) → new (x.got n) ≡ result → (b : ℕ)
+          → Held (suc now) ram b
+      memory_after none h b = by_byte (either (eqb b at))
+        where
+        no_write : (a v : ℕ) → ¬ (written x n ≡ some (a, v))
+        no_write a v w =
+            absurd (cc only (
+              ap (λ o. written_of o (x.got n)) is
+              ∙ ap (λ r. as_write at r) h, w))
+        -- The bytes it writes are the ones already there.
+        same : (a byte : ℕ) → cells.patch at (inv.memory at).0 a ≡ some byte → ram a ≡ byte
+        same a byte hit =
+            let got = cells.covers at (inv.memory at).0 (x.got n) a byte hit in
+            holds_patched (cells.patch at value) c.memory.ram a got.0
+              (ap (λ v. cells.patch at v a) (ap (written_over (x.got n)) h) ∙ got.1)
+            ∙ sym (in_memory a got.0 got.1)
+            ∙ (inv.memory at).1.1 a byte hit
+        by_byte : (eqb b at ≡ true) ⊎ (eqb b at ≡ false) → Held (suc now) ram b
+        by_byte (inl hit) =
+            subst (λ a. Held (suc now) ram a) (sym ((eqb-eq-true_iff b at).0 hit))
+              ((inv.memory at).0,
+               (settle now at (inv.memory at).0 (quiet_at at (no_write at)) (inv.memory at).1.0,
+                same))
+        by_byte (inr miss) =
+            ((inv.memory b).0,
+             (settle now b (inv.memory b).0 (quiet_at b (no_write b)) (inv.memory b).1.0,
+              elsewhere at b value (inv.memory b).0 c.memory.ram may ((eqb-eq-false_iff b at).0 miss)
+                (inv.memory b).1.1))
+      memory_after (some v) h b = by_byte (either (eqb b at))
+        where
+        writes : written x n ≡ some (at, v)
+        writes =
+            ap (λ o. written_of o (x.got n)) is
+            ∙ ap (λ r. as_write at r) h
+        lands_now : s.times.lands n ≡ now
+        lands_now = s.at_once n at (lt, (v, writes)) (ap is_swap is) ∙ due
+        by_byte : (eqb b at ≡ true) ⊎ (eqb b at ≡ false) → Held (suc now) ram b
+        by_byte (inl hit) =
+            subst (λ a. Held (suc now) ram a) (sym ((eqb-eq-true_iff b at).0 hit))
+              (v,
+               (newest n (lt, (v, writes)) writes (omega only (lands_now))
+                  (λ m _ low more. absurd (omega only (low, more, lands_now))),
+                subst (λ u. Holds ram (cells.patch at u)) (ap (written_over (x.got n)) h)
+                  (holds_patched (cells.patch at value) c.memory.ram)))
+        by_byte (inr miss) =
+            ((inv.memory b).0,
+             (settle now b (inv.memory b).0
+                (quiet_at b (λ u w. absurd ((eqb-eq-false_iff b at).0 miss (cc only (w, writes)))))
+                (inv.memory b).1.0,
+              elsewhere at b value (inv.memory b).0 c.memory.ram may ((eqb-eq-false_iff b at).0 miss)
+                (inv.memory b).1.1))
+      after : Inv (suc now) (advanced c me (x.got n ∷ []) action)
+      after = record {
+        run = cell_then inv.run (cell_swaps c me at (x.got n) new needs (got_fits n at lt is_read) (next_op ∙ is) can);
+        cursors = moved (x.got n ∷ []) c.memory.buffers
+          (sym (ap (λ r. got_of r (x.got n)) is_read))
+          (sym (append-nil (c.memory.buffers me))
+           ∙ ap (λ o. c.memory.buffers me ++ stored_op o) (sym is))
+          (λ _ _. refl);
+        memory = memory_after (new (x.got n)) refl;
+      }
+
+  -- ### A moment at which the plain store of event `v` lands
+
+  mod _ (now : ℕ) (c : Config) (inv : Inv now c) (v : ℕ) (lt : v < x.count) (plain : Queued v)
+      (due : s.times.lands v ≡ now)
+      (no_run : (m : ℕ) → m < x.count → ¬ (s.times.runs m ≡ now)) where
+
+    abbrev owner : ℕ
+    owner = x.thread v
+
+    its : Cursor now owner (c.done owner) (c.seen owner) (c.memory.buffers owner)
+    its = inv.cursors owner
+
+    from_base : its.j ≤ v
+    from_base = by_order (order_of v its.j)
+      where
+      by_order : (v < its.j) ⊎ (its.j ≤ v) → its.j ≤ v
+      by_order (inl low) = absurd (omega only (its.landed v low refl plain, due))
+      by_order (inr h) = h
+
+    has_run : v < its.k
+    has_run = by_order (order_of v its.k)
+      where
+      by_order : (v < its.k) ⊎ (its.k ≤ v) → v < its.k
+      by_order (inl low) = low
+      by_order (inr high) =
+          absurd (omega only (its.waits v high lt refl, plain_later v lt plain, due))
+
+    none_older : (m : ℕ) → m < v → its.j ≤ m → x.thread m ≡ owner → ¬ Queued m
+    none_older m below from own older =
+        absurd (omega only (
+          its.pending m from (omega only (below, has_run)) own older,
+          s.fifo m v older.0 plain.0 (plain_stores m (omega only (below, lt)) older)
+            (plain_stores v lt plain) below own,
+          due))
+
+    abbrev head : Store
+    head = entry plain.0 plain.1.0
+
+    abbrev rest : List Store
+    rest = queue owner (suc v) its.k
+
+    splits : c.memory.buffers owner ≡ head ∷ rest
+    splits =
+        its.buffer_is
+        ∙ queue_pop owner its.j v its.k from_base (omega only (has_run)) none_older
+        ∙ ap (λ front. front ++ rest)
+            (pick_true (eqb (x.thread v) owner) (stored_op (x.does v)) []
+               (same_yes (x.thread v) owner refl)
+             ∙ ap stored_op plain.1.1.1.1)
+
+    abbrev flushed : Config
+    flushed = record c {
+      memory = record {
+        ram = patched head.patch c.memory.ram;
+        buffers = assigned c.memory.buffers owner rest;
+      };
+    }
+
+    only_v : (m at : ℕ) → Stores x m at → s.times.lands m ≡ now → m ≡ v
+    only_v m at it h =
+        s.lands_apart m v at plain.0 it (plain_stores v lt plain) (h ∙ sym due)
+
+    mine_after : Cursor (suc now) owner (c.done owner) (c.seen owner) rest
+    mine_after = record {
+      k = its.k;
+      j = suc v;
+      ordered = omega only (has_run);
+      bounded = its.bounded;
+      ran = λ m h own. omega only (its.ran m h own);
+      waits = λ m from high own.
+        above now (s.times.runs m) (its.waits m from high own) (no_run m high);
+      done_is = its.done_is;
+      seen_is = its.seen_is;
+      buffer_is = refl;
+      landed = λ m h own older. landed_by m h own older (order_of m v);
+      pending = λ m from below own younger.
+        above now (s.times.lands m)
+          (its.pending m (omega only (from, from_base)) below own younger)
+          (λ h. absurd (omega only (
+            ap (λ k. k)
+              (only_v m younger.0
+                (plain_stores m (omega only (below, its.bounded)) younger) h),
+            from)));
+    }
+      where
+      landed_by : (m : ℕ) → m < suc v → x.thread m ≡ owner → Queued m → (m < v) ⊎ (v ≤ m)
+          → s.times.lands m < suc now
+      landed_by m _ own older (inl low) = by_base (order_of m its.j)
+        where
+        by_base : (m < its.j) ⊎ (its.j ≤ m) → s.times.lands m < suc now
+        by_base (inl early) = omega only (its.landed m early own older)
+        by_base (inr late) = absurd (none_older m low late own older)
+      landed_by m high _ _ (inr low) =
+          omega only (lands_same m v (omega only (high, low)), due)
+
+    cursor_after : (u : ℕ) → (eqb u owner ≡ true) ⊎ (eqb u owner ≡ false)
+        → Cursor (suc now) u (c.done u) (c.seen u) (assigned c.memory.buffers owner rest u)
+    cursor_after u (inl hit) =
+        subst (λ b. Cursor (suc now) u (c.done u) (c.seen u) b)
+          (sym (pick_true (eqb u owner) rest (c.memory.buffers u) hit))
+          (subst (λ w. Cursor (suc now) w (c.done w) (c.seen w) rest)
+            (sym ((eqb-eq-true_iff u owner).0 hit))
+            mine_after)
+    cursor_after u (inr miss) =
+        subst (λ b. Cursor (suc now) u (c.done u) (c.seen u) b)
+          (sym (pick_false (eqb u owner) rest (c.memory.buffers u) miss))
+          (later_cursor now u (c.done u) (c.seen u) (c.memory.buffers u) (inv.cursors u)
+            (λ m high _. no_run m high)
+            (λ m high own other h.
+              (eqb-eq-false_iff u owner).0 miss
+                (sym own ∙ ap x.thread (only_v m other.0 (plain_stores m high other) h))))
+
+    memory_after : (b : ℕ) → (eqb b plain.0 ≡ true) ⊎ (eqb b plain.0 ≡ false)
+        → Held (suc now) (patched head.patch c.memory.ram) b
+    memory_after b (inl hit) =
+        subst (λ a. Held (suc now) (patched head.patch c.memory.ram) a)
+          (sym ((eqb-eq-true_iff b plain.0).0 hit))
+          (plain.1.0,
+           (newest v (plain_stores v lt plain) (written_plain v plain) (omega only (due))
+              (λ m _ low more. absurd (omega only (low, more, due))),
+            holds_patched (cells.patch plain.0 plain.1.0) c.memory.ram))
+    memory_after b (inr miss) =
+        ((inv.memory b).0,
+         (settle now b (inv.memory b).0 not_here (inv.memory b).1.0,
+          elsewhere plain.0 b plain.1.0 (inv.memory b).0 c.memory.ram (plain_writable v lt plain)
+            ((eqb-eq-false_iff b plain.0).0 miss) (inv.memory b).1.1))
+      where
+      not_here : (m : ℕ) → Stores x m b → ¬ (s.times.lands m ≡ now)
+      not_here m it h =
+          absurd ((eqb-eq-false_iff b plain.0).0 miss
+            (cc only (
+              subst (λ k. written x k ≡ some (b, it.1.0)) (only_v m b it h) it.1.1,
+              written_plain v plain)))
+
+    landing : (d : Config) × Inv (suc now) d
+    landing = (flushed, record {
+      run = cell_then inv.run (cell_flushes c owner head rest splits);
+      cursors = λ u. cursor_after u (either (eqb u owner));
+      memory = λ b. memory_after b (either (eqb b plain.0));
+    })
+
+  -- ### Every moment
+
+  one_moment : (now : ℕ) (c : Config) → Inv now c → (d : Config) × Inv (suc now) d
+  one_moment now c inv = by_run (found (λ n. eqb (s.times.runs n) now) x.count)
+    where
+    by_land : ((m : ℕ) → m < x.count → ¬ (s.times.runs m ≡ now))
+        → ((v : ℕ) × ((v < x.count) × (eqb (s.times.lands v) now && queued_op (x.does v) ≡ true)))
+          ⊎ ((v : ℕ) → v < x.count → eqb (s.times.lands v) now && queued_op (x.does v) ≡ false)
+        → (d : Config) × Inv (suc now) d
+    by_land no_run (inl it) =
+        let parts = both_true (eqb (s.times.lands it.0) now) (queued_op (x.does it.0)) it.1.1 in
+        landing now c inv it.0 it.1.0 (plain_of (x.does it.0) parts.1)
+          ((eqb-eq-true_iff (s.times.lands it.0) now).0 parts.0) no_run
+    by_land no_run (inr no_land) = (c, record {
+      run = inv.run;
+      cursors = λ u. later_cursor now u (c.done u) (c.seen u) (c.memory.buffers u) (inv.cursors u)
+        (λ m high _. no_run m high)
+        (λ m high _ plain h. absurd (not_queued m high plain h));
+      memory = λ b. still_held now c.memory.ram b (not_stored b) (inv.memory b);
+    })
+      where
+      not_queued : (m : ℕ) → m < x.count → Queued m → ¬ (s.times.lands m ≡ now)
+      not_queued m high plain h =
+          absurd (cc only (
+            no_land m high,
+            same_yes (s.times.lands m) now h,
+            ap queued_op plain.1.1.1.1))
+      not_stored : (b m : ℕ) → Stores x m b → ¬ (s.times.lands m ≡ now)
+      not_stored b m it h = by_kind (kind m b it)
+        where
+        by_kind : Queued m ⊎ (is_swap (x.does m) ≡ true) → ⊥
+        by_kind (inl plain) = not_queued m it.0 plain h
+        by_kind (inr swapped) =
+            no_run m it.0 (sym (s.at_once m b it swapped) ∙ h)
+    by_run : ((n : ℕ) × ((n < x.count) × (eqb (s.times.runs n) now ≡ true)))
+          ⊎ ((n : ℕ) → n < x.count → eqb (s.times.runs n) now ≡ false)
+        → (d : Config) × Inv (suc now) d
+    by_run (inl it) =
+        ran_op now c inv it.0 it.1.0 ((eqb-eq-true_iff (s.times.runs it.0) now).0 it.1.1)
+          (x.does it.0) refl
+    by_run (inr none_due) =
+        by_land (λ m high. (eqb-eq-false_iff (s.times.runs m) now).0 (none_due m high))
+          (found (λ v. eqb (s.times.lands v) now && queued_op (x.does v)) x.count)
+
+  after_moments : (now : ℕ) → (c : Config) × Inv now c
+  after_moments zero = (first_of words.memory, at_start)
+  after_moments (suc now) =
+      one_moment now (after_moments now).0 (after_moments now).1
+
+  horizon : (k : ℕ) → (top : ℕ) × ((m : ℕ) → m < k → (s.times.runs m < top) × (s.times.lands m < top))
+  horizon zero = (zero, λ m h. absurd (omega only (h)))
+  horizon (suc k) = wider k (horizon k)
+    where
+    wider : (k : ℕ)
+        → (top : ℕ) × ((m : ℕ) → m < k → (s.times.runs m < top) × (s.times.lands m < top))
+        → (top : ℕ) × ((m : ℕ) → m < suc k → (s.times.runs m < top) × (s.times.lands m < top))
+    wider k before =
+        (suc (before.0 + s.times.runs k + s.times.lands k),
+         λ m h. by_order m h (order_of m k))
+      where
+      by_order : (m : ℕ) → m < suc k → (m < k) ⊎ (k ≤ m)
+          → (s.times.runs m < suc (before.0 + s.times.runs k + s.times.lands k))
+            × (s.times.lands m < suc (before.0 + s.times.runs k + s.times.lands k))
+      by_order m _ (inl low) =
+          (omega only ((before.1 m low).0), omega only ((before.1 m low).1))
+      by_order m high (inr low) =
+          (omega only (runs_same m k (omega only (high, low))),
+           omega only (lands_same m k (omega only (high, low))))
+
+  at_end : (top : ℕ)
+      → ((m : ℕ) → m < x.count → (s.times.runs m < top) × (s.times.lands m < top))
+      → (c : Config) → Inv top c → SameCells cells p start words.memory x c
+  at_end top all c inv = record {
+    run = inv.run;
+    landed = λ t.
+      (inv.cursors t).buffer_is
+      ∙ queue_none t (inv.cursors t).j (inv.cursors t).k
+          (λ m below from own plain.
+            absurd (omega only (
+              (inv.cursors t).pending m from below own plain,
+              (all m (omega only (below, (inv.cursors t).bounded))).1)));
+    same_way = λ t.
+      (inv.cursors t).done_is
+      ∙ sym (steady (done_before x t) (inv.cursors t).k x.count (inv.cursors t).bounded
+               (λ m from below. done_idle t m (gone t m from below)));
+    same_loads = λ t.
+      (inv.cursors t).seen_is
+      ∙ sym (steady (loads_before x t) (inv.cursors t).k x.count (inv.cursors t).bounded
+               (λ m from below. loads_idle t m (gone t m from below)));
+    last_store = λ n at value lt is nothing_after.
+      subst (λ v. Holds c.memory.ram (cells.patch at v))
+        (last n at value lt is nothing_after (inv.memory at).0 (inv.memory at).1.0)
+        (inv.memory at).1.1;
+    untouched = λ at never.
+      subst (λ v. Holds c.memory.ram (cells.patch at v))
+        (first at never (inv.memory at).0 (inv.memory at).1.0) (inv.memory at).1.1;
+  }
+    where
+    gone : (t m : ℕ) → (inv.cursors t).k ≤ m → m < x.count → ¬ (x.thread m ≡ t)
+    gone t m from below own =
+        absurd (omega only ((inv.cursors t).waits m from below own, (all m below).0))
+    last : (n at value : ℕ) → n < x.count → written x n ≡ some (at, value)
+        → ((m other : ℕ) → m < x.count → written x m ≡ some (at, other) → ¬ (x.place n < x.place m))
+        → (v : ℕ) → Latest top at v → v ≡ value
+    last n at value lt is _ v (untouched none_here _) =
+        absurd (none_here n (lt, (value, is)) (all n lt).1)
+    last n at value lt is nothing_after v (newest w it w_is low most) =
+        by_place (order_of (x.place w) (x.place n))
+      where
+      equal : w ≡ n → v ≡ value
+      equal h = cc only (w_is, is, ap (λ k. written x k) h)
+      by_place : (x.place w < x.place n) ⊎ (x.place n ≤ x.place w) → v ≡ value
+      by_place (inl older) =
+          absurd (most n (lt, (value, is)) (all n lt).1
+            (s.coherent w n at it (lt, (value, is)) older))
+      by_place (inr not_older) = by_after (order_of (x.place n) (x.place w))
+        where
+        by_after : (x.place n < x.place w) ⊎ (x.place w ≤ x.place n) → v ≡ value
+        by_after (inl newer) = absurd (nothing_after w v it.0 w_is newer)
+        by_after (inr not_newer) =
+            equal (allowed.one_by_one w n at v value it.0 lt w_is is
+              (omega only (not_older, not_newer)))
+    first : (at : ℕ) → ((n value : ℕ) → n < x.count → ¬ (written x n ≡ some (at, value)))
+        → (v : ℕ) → Latest top at v → v ≡ start at
+    first at _ v (untouched _ is) = is
+    first at never v (newest w it w_is _ _) = absurd (never w v it.0 w_is)
+
+  finished : (c : Config) × SameCells cells p start words.memory x c
+  finished =
+      ((after_moments (horizon x.count).0).0,
+       at_end (horizon x.count).0 (horizon x.count).1 (after_moments (horizon x.count).0).0
+         (after_moments (horizon x.count).0).1)
+
+-- A schedule runs on the machine over cells.
+pub cell_schedule_runs : (cells : Cells) (p : Program) (start : ℕ → ℕ)
+    (words : IsWords cells p start) (x : Execution) → Follows p x → IsAllowed start x → Schedule x
+    → (c : Config) × SameCells cells p start words.memory x c
+cell_schedule_runs cells p start words x follows allowed s =
+    finished cells p start words x follows allowed s
+
+-- ## One byte for each cell is the machine of `Suffices.antt`
+
+pub byte_of : (c : Bool) (v n : ℕ) → cond c (some v) none ≡ some n → (c ≡ true) × (v ≡ n)
+byte_of true v n h = (refl, cc only (h))
+byte_of false _ _ h = absurd (cc only (h))
+
+pub miss_of : (c : Bool) (v : ℕ) → ¬ (c ≡ true) → cond c (some v) none ≡ none
+miss_of true _ h = absurd (h refl)
+miss_of false _ _ = refl
+
+abbrev pub byte_cells : Cells
+byte_cells = record {
+  patch = one_byte;
+  limit = λ _. 256;
+  small = λ at v a n low h.
+    subst (λ k. k < 256) (byte_of (eqb a at) v n h).1 low;
+  covers = λ at v u a n h.
+    (u, subst (λ c. cond c (some u) none ≡ some u) (sym (byte_of (eqb a at) v n h).0) refl);
+  writable = λ _. true;
+  apart = λ at b v u a n _ other h.
+    miss_of (eqb a at) v (λ hit. other
+      (sym ((eqb-eq-true_iff a b).0 (byte_of (eqb a b) u n h).0) ∙ (eqb-eq-true_iff a at).0 hit));
+}
+
+own_byte : (at v : ℕ) → one_byte at v at ≡ some v
+own_byte at v = subst (λ c. cond c (some v) none ≡ some v) (sym (same_yes at at refl)) refl
+
+byte_fit : (o : Op) → Fits o → CellFits byte_cells o
+byte_fit (store _ _ _ _) h = (refl, h)
+byte_fit (swap _ _ _) h = (refl, h)
+byte_fit (load _ _) _ = tt
+byte_fit barrier _ = tt
+byte_fit halt _ = tt
+
+byte_words : (p : Program) (start : ℕ → ℕ) → IsBytes p start → IsWords byte_cells p start
+byte_words p start bytes = record {
+  memory = start;
+  spells = λ at a n h.
+    ap start ((eqb-eq-true_iff a at).0 (byte_of (eqb a at) (start at) n h).0)
+    ∙ (byte_of (eqb a at) (start at) n h).1;
+  at_first = bytes.at_first;
+  stored = λ t done seen. byte_fit (p t done seen) (bytes.stored t done seen);
+}
+
+byte_step : (p : Program) (c d : Config) → CellStep byte_cells p c d → Step p c d
+byte_step p _ _ (cell_loads c t at value mark _ is can) = loads_it c t at value mark is can
+byte_step p _ _ (cell_stores c t at value mark needs is can) =
+    stores_it c t at value mark needs is can
+byte_step p _ _ (cell_swaps c t at old new needs _ is can) = swaps_it c t at old new needs is can
+byte_step p _ _ (cell_fences c t is can) = fences c t is can
+byte_step p _ _ (cell_flushes c t oldest rest is) = flushes c t oldest rest is
+
+byte_run : (p : Program) (start : ℕ → ℕ) (c : Config) → CellRun byte_cells p (first_of start) c
+    → Run p (initial start) c
+byte_run p start _ cell_none = none_yet
+byte_run p start _ (cell_then before step) =
+    and_then (byte_run p start _ before) (byte_step p _ _ step)
+
+pub schedule_runs : ScheduleRuns
+unfolding byte_words
+schedule_runs p start bytes x follows allowed s =
+    let it = cell_schedule_runs byte_cells p start (byte_words p start bytes) x follows allowed s in
+    (it.0, record {
+      run = byte_run p start it.0 it.1.run;
+      landed = it.1.landed;
+      same_way = it.1.same_way;
+      same_loads = it.1.same_loads;
+      last_store = λ n at value lt is nothing_after.
+        it.1.last_store n at value lt is nothing_after at value (own_byte at value);
+      untouched = λ at never. it.1.untouched at never at (start at) (own_byte at (start at));
+    })

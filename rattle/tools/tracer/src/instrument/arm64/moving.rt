@@ -1,0 +1,105 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moves a function's first instruction, to make room for a jump.
+
+#![dialect(Rust)]
+
+use super::code::Code;
+use crate::format::read;
+
+#[derive(Clone, Copy)]
+enum Form {
+    /// It means the same anywhere.
+    Plain,
+    /// `b`, and `bl`.
+    Jump,
+    Call,
+    /// A branch on a condition, with the bits of its distance.
+    JumpIf(u32),
+    Adr,
+    Adrp,
+    Literal,
+}
+
+fn form(word: u32) -> Form {
+    if word & 0xfc00_0000 == 0x1400_0000 {
+        Form::Jump
+    } else if word & 0xfc00_0000 == 0x9400_0000 {
+        Form::Call
+    } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+        Form::JumpIf(19)
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        Form::JumpIf(14)
+    } else if word & 0x9f00_0000 == 0x1000_0000 {
+        Form::Adr
+    } else if word & 0x9f00_0000 == 0x9000_0000 {
+        Form::Adrp
+    } else if word & 0x3b00_0000 == 0x1800_0000 {
+        Form::Literal
+    } else {
+        Form::Plain
+    }
+}
+
+/// The low `bits` of `number`, as a signed number that may have wrapped.
+fn signed(number: u32, bits: u32) -> usize {
+    ((number << (32 - bits)) as i32 >> (32 - bits)) as usize
+}
+
+/// Where a branch at `at` leads, if `word` is one that may go there and not come back.
+fn target(word: u32, at: usize) -> Option<usize> {
+    match form(word) {
+        Form::Jump => Some(at.wrapping_add(signed(word, 26) << 2)),
+        Form::JumpIf(bits) => Some(at.wrapping_add(signed(word >> 5, bits) << 2)),
+        _ => None,
+    }
+}
+
+/// The most that `veneer` and `move_start` write together.
+pub const NEAR_BYTES: usize = 32;
+
+/// Writes a jump to a probe, which may be 4 GiB away. Its register is `x16`, which no function reads
+/// as it starts.
+pub fn veneer(code: &mut Code, probe: usize) {
+    code.far_jump(16, probe);
+}
+
+/// Writes code that does what the function at `address` does, once a jump has replaced its first
+/// instruction. It lies within 128 MiB of the function, so it changes no register to get back, and a
+/// probe may reach it through `x16`, as at the function's start.
+pub fn move_start(code: &mut Code, body: &[u8], address: usize) -> Result<(), &'static str> {
+    let word = read(body, 0, 4).ok_or("it is too short")? as u32;
+    let mut at = 4;
+    while let Some(other) = read(body, at, 4) {
+        if target(other as u32, at) == Some(0) {
+            return Err("it may jump to its first instruction");
+        }
+        at += 4;
+    }
+
+    let rd = word & 31;
+    match form(word) {
+        Form::Plain => code.word(word),
+        Form::Jump => code.jump(address.wrapping_add(signed(word, 26) << 2)),
+        Form::Call => code.call(address.wrapping_add(signed(word, 26) << 2)),
+        Form::JumpIf(bits) => {
+            // The same condition, to the second of two jumps.
+            let field = ((1u32 << bits) - 1) << 5;
+            code.word(word & !field | 2 << 5);
+            code.jump(address + 4);
+            code.jump(address.wrapping_add(signed(word >> 5, bits) << 2));
+        }
+        Form::Adr => {
+            let distance = signed((word >> 5 & 0x7ffff) << 2 | word >> 29 & 3, 21);
+            code.address(rd, address.wrapping_add(distance));
+        }
+        Form::Adrp => {
+            let pages = signed((word >> 5 & 0x7ffff) << 2 | word >> 29 & 3, 21);
+            code.address(rd, (address & !0xfff).wrapping_add(pages << 12));
+        }
+        Form::Literal => return Err("it starts with a load of a literal"),
+    }
+    code.jump(address + 4);
+    Ok(())
+}

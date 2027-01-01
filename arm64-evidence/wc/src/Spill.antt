@@ -1,0 +1,575 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A u64 argument goes to a 16-byte frame, its register is cleared, and
+-- the result is read back from memory. Each step may go any way that the
+-- processor allows, and may touch no byte outside the frame.
+from A64.Base use load, stored, update, wrap
+from A64.Insn.Mem use stack_ok
+from A64.Proofs.Frame use load_same, stored_outside
+from A64.Registers use effective, read_zr
+use A64.State as A
+from A64.State use stepped
+from A64.Step use access_of, decode, exec
+use Darwin.Arithmetic as Arithmetic
+from Darwin.Base use Aligned
+use Darwin.Calling as C
+use Darwin.Control as Control
+use Darwin.DarwinStep as D
+use Darwin.Memory as Memory
+from Darwin.Processor use darwin
+use Darwin.Sequence as S
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use access, encode, encode_word, reg_field, scaled, word
+from Rattle.a64_assembler.specs.Instructions use
+    Add, Address, AluImm, Bits64, Instruction, Load, MovZero, Register, Ret, Sp, Store, Sub, X0
+from Rattle.a64_native.specs.Chip64 use AllPass, Allows
+from Rattle.a64_processor.specs.Fetch use Fetches
+from Rattle.a64_processor.specs.Instruction use seen_access
+from Rattle.a64_processor.specs.Registers use Registers
+from RattleFunction.Processor use Cpu, Encoding, Image, Rights, Routine, Setting, plain
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Value use Value
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or
+from native.Nat use div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- sub sp, sp, #16; str x0, [sp, #8]; mov x0, #0;
+-- ldr x0, [sp, #8]; add sp, sp, #16; ret
+abbrev pub words : List ℕ
+words = [ 0xD10043FF, 0xF90007E0, 0xD2800000, 0xF94007E0, 0x910043FF, 0xD65F03C0 ]
+
+abbrev pub code : List Instruction
+code = [ AluImm Sub Sp Sp 16 false, Store Bits64 (record { base = Sp; offset = pos 8 }) X0,
+    MovZero X0 0 0, Load Bits64 X0 (record { base = Sp; offset = pos 8 }),
+    AluImm Add Sp Sp 16 false, Ret ]
+
+-- The words are what Rattle's assembler gives for those instructions.
+pub encoded : map encode code ≡ map word words
+unfolding encode encode_word access scaled
+encoded = refl
+
+-- ## A word in memory
+
+low_bytes : (count n : ℕ) → n % 256 ^ suc count ≡ n % 256 + 256 * (n / 256 % 256 ^ count)
+low_bytes count n = rw (pow-succ' 256 count) (split (256 ^ count))
+  where
+    split : (m : ℕ) → n % (256 * m) ≡ n % 256 + 256 * (n / 256 % m)
+    split m =
+        let whole = rw (mul_assoc, ← div-div-eq-div-mul n 256 m) at (div-add-mod n (256 * m)) in
+        omega only (whole, div-add-mod (n / 256) m)
+
+pub load_stored : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → load count address (stored count address word bytes) ≡ word % 256 ^ count
+unfolding load stored
+load_stored zero address word bytes = omega
+load_stored (suc count) address word bytes =
+    let high = stored count (address + 1) (word / 256) bytes in
+    let rest =
+      load_same (stored (suc count) address word bytes) high count (address + 1) λ k _. grind_qf in
+    grind_qf only (rest, load_stored count (address + 1) (word / 256) bytes, low_bytes count word)
+
+abbrev state_or : A.State → A.Outcome → A.State
+state_or _ (stepped s) = s
+state_or other _ = other
+
+-- Any 64-bit store and a later load of the same eight bytes, whatever the
+-- registers, the addressing and the instructions between them. They may
+-- change all but those bytes.
+pub recovered : (a b : Address) (r d : Register) (s t u v : A.State)
+    → exec (Store Bits64 a r) s ≡ stepped t
+    → ((k : ℕ) → k < 8 → u.bytes (effective a s + k) ≡ t.bytes (effective a s + k))
+    → effective b u ≡ effective a s
+    → exec (Load Bits64 d b) u ≡ stepped v
+    → eqb (reg_field d) 31 ≡ false
+    → v.x (reg_field d) ≡ read_zr r s % 2 ^ 64
+recovered a b r d s t u v store same there reload named =
+    let from_store = into (stack_ok a.base s) refl in
+    let from_load = back (stack_ok b.base u) refl in
+    from_load
+    ∙ ap (λ p. wrap (load 8 p u.bytes)) there
+    ∙ ap wrap (load_same u.bytes t.bytes 8 (effective a s) same)
+    ∙ ap (λ m. wrap (load 8 (effective a s) m)) from_store
+    ∙ ap wrap (load_stored 8 (effective a s) (read_zr r s) s.bytes)
+    ∙ omega
+  where
+    into : (ok : Bool)
+        → stack_ok a.base s ≡ ok
+        → t.bytes ≡ stored 8 (effective a s) (read_zr r s) s.bytes
+    into true test = ap (λ o. (state_or s o).bytes) (sym (rw test at store))
+    into false test = absurd (cc only (rw test at store))
+
+    back : (ok : Bool)
+        → stack_ok b.base u ≡ ok
+        → v.x (reg_field d) ≡ wrap (load 8 (effective b u) u.bytes)
+    back true test =
+        ap (λ o. (state_or u o).x (reg_field d)) (sym (rw test at reload))
+        ∙ rw (named, (eqb-eq-true_iff (reg_field d) (reg_field d)).1 refl) refl
+    back false test = absurd (cc only (rw test at reload))
+
+-- ## Running a fixed number of steps
+
+-- Every state on the way is as it should be and can go on, and the goal
+-- holds after this many steps, whichever ones the processor takes. The
+-- number that `Kept` takes is that of the steps still to come.
+abbrev pub Runs :
+    (image : Image) (rights : Rights) (Kept : ℕ → Cpu Registers → Type 0)
+    (Goal : Cpu Registers → Type 0)
+    → ℕ
+    → Cpu Registers
+    → Type 0
+Runs image rights Kept Goal zero s = Kept 0 s × Goal s
+Runs image rights Kept Goal (suc n) s =
+    Kept (suc n) s
+    × darwin.MayRun image rights s
+    × ((t : Cpu Registers) → darwin.Step image rights s t → Runs image rights Kept Goal n t)
+
+-- Two processors may still differ in their proofs of the registers' sizes.
+abbrev pub Same : Cpu Registers → Cpu Registers → Type 0
+Same s t = D.state_of s ≡ D.state_of t
+
+abbrev allowed_in : Rights → Instruction → A.State → Type 0
+allowed_in rights i a = Allows rights (seen_access (D.access (access_of i a)))
+
+same_word : (image : Image) (pc v w : ℕ) → Fetches image pc v → Fetches image pc w → v ≡ w
+same_word image pc v w one two =
+    let b0 : one.byte0 ≡ two.byte0 = cc only (one.has0, two.has0) in
+    let b1 : one.byte1 ≡ two.byte1 = cc only (one.has1, two.has1) in
+    let b2 : one.byte2 ≡ two.byte2 = cc only (one.has2, two.has2) in
+    let b3 : one.byte3 ≡ two.byte3 = cc only (one.has3, two.has3) in
+    omega only (one.is_word, two.is_word, b0, b1, b2, b3)
+
+mod _ {image : Image} {rights : Rights} where
+  -- A step reads nothing of a processor but its state.
+  moved : (s t u : Cpu Registers) → Same t s → D.Step image rights s u → D.Step image rights t u
+  moved s t u same step = record {
+    word = step.word;
+    fetches = subst (λ (a : A.State). Fetches image a.pc step.word) (sym same) step.fetches;
+    instruction = step.instruction;
+    decodes = step.decodes;
+    supported = step.supported;
+    aligned = subst Aligned (sym same) step.aligned;
+    suitable = step.suitable;
+    allowed = subst (allowed_in rights step.instruction) (sym same) step.allowed;
+    executed = ap (exec step.instruction) same ∙ step.executed;
+  }
+
+  -- The image and the model leave one way to go.
+  only_way : (s t u : Cpu Registers) → D.Step image rights s t → D.Step image rights s u → Same t u
+  only_way s t u one two =
+      let word = same_word image s.registers.pc one.word two.word one.fetches two.fetches in
+      let found : some one.instruction ≡ some two.instruction =
+        sym one.decodes ∙ ap decode word ∙ two.decodes in
+      let instruction : one.instruction ≡ two.instruction = cc only found in
+      let states : stepped (D.state_of t) ≡ stepped (D.state_of u) =
+        sym one.executed ∙ ap (λ i. exec i (D.state_of s)) instruction ∙ two.executed in
+      cc only states
+
+  mod _ (Kept : ℕ → Cpu Registers → Type 0) (Goal : Cpu Registers → Type 0) where
+    onward : (n : ℕ) (s t u : Cpu Registers)
+        → Same t s
+        → Kept (suc n) t
+        → D.Step image rights s u
+        → ((v : Cpu Registers) → Same v u → Runs image rights Kept Goal n v)
+        → Runs image rights Kept Goal (suc n) t
+    onward n s t u same kept step rest =
+        let here = moved s t u same step in
+        (kept, (u, here), λ v other. rest v (only_way t v u other here))
+
+-- ## The six states after the entry
+
+updated : (x : ℕ → ℕ) (index value : ℕ)
+    → ((i : ℕ) → x i < 2 ^ 64)
+    → value < 2 ^ 64
+    → (i : ℕ) → update x index value i < 2 ^ 64
+updated x index value small fits i = split (eqb i index)
+  where
+    split : (b : Bool) → cond b value (x i) < 2 ^ 64
+    split true = fits
+    split false = small i
+
+abbrev pub frame : Cpu Registers → Range
+frame s = range (s.registers.sp - 16) 16
+
+abbrev pub slot : Cpu Registers → Range
+slot s = range (s.registers.sp - 16 + 8) 8
+
+mod _ (s : Cpu Registers) where
+  abbrev reserved : Cpu Registers
+  reserved = record s {
+    registers.sp = s.registers.sp - 16;
+    registers.sp_small = omega only s.registers.sp_small;
+    registers.pc = s.registers.pc + 4;
+  }
+
+  abbrev spilled : Cpu Registers
+  spilled = record reserved {
+    registers.pc = s.registers.pc + 8;
+    bytes = stored 8 (slot s).start (s.registers.x 0) s.bytes;
+  }
+
+  abbrev cleared : Cpu Registers
+  cleared = record spilled {
+    registers.x = update s.registers.x 0 0;
+    registers.x_small = updated s.registers.x 0 0 s.registers.x_small omega;
+    registers.pc = s.registers.pc + 12;
+  }
+
+  abbrev reloaded : Cpu Registers
+  reloaded = record cleared {
+    registers.x = update cleared.registers.x 0 (s.registers.x 0);
+    registers.x_small =
+        updated cleared.registers.x 0 (s.registers.x 0) cleared.registers.x_small
+          (s.registers.x_small 0);
+    registers.pc = s.registers.pc + 16;
+  }
+
+  abbrev released : Cpu Registers
+  released = record reloaded {
+    registers.sp = s.registers.sp;
+    registers.sp_small = s.registers.sp_small;
+    registers.pc = s.registers.pc + 20;
+  }
+
+  abbrev left : Cpu Registers
+  left = record released { registers.pc = s.registers.x 30 }
+
+at : (a : A.State) {sp sp2 pc pc2 : ℕ}
+    → sp ≡ sp2
+    → pc ≡ pc2
+    → stepped (record a { sp = sp; pc = pc }) ≡ stepped (record a { sp = sp2; pc = pc2 })
+at a {sp} {sp2} {pc} {pc2} one two =
+    ap (λ n. stepped (record a { sp = n; pc = pc })) one
+    ∙ ap (λ n. stepped (record a { sp = sp2; pc = n })) two
+
+-- ## What holds of the frame
+
+-- What the caller, the linker and the loader have to give.
+pub record Ready (setting : Setting) (s : Cpu Registers) : Type 0 where
+  pub fetches : (i : ℕ) → i < 6 → Fetches setting.image (s.registers.pc + 4 * i) (get_or words i 0)
+  pub code_fits : s.registers.pc + 24 ≤ 2 ^ 64
+  pub room : setting.stack.start + 16 ≤ s.registers.sp
+  pub stack_fits : end_of setting.stack ≤ 2 ^ 48
+
+-- As the reload begins, x0 is zero and the slot has the value. So the
+-- result comes from memory.
+abbrev pub InMemory : Cpu Registers → ℕ → A.State → Type 0
+InMemory s (suc (suc (suc zero))) a =
+    (a.x 0 ≡ 0) × (load 8 (slot s).start a.bytes ≡ s.registers.x 0)
+InMemory _ _ _ = Unit
+
+-- Every state on the way, from the entry in `s` to the return.
+pub record Kept (setting : Setting) (s : Cpu Registers) (left_over : ℕ) (t : Cpu Registers)
+    : Type 0 where
+  pub reserved : t.registers.x 18 ≡ s.registers.x 18
+  pub stack : C.Stack setting t.registers.sp
+  pub in_frame : (s.registers.sp - 16 ≤ t.registers.sp) × (t.registers.sp ≤ s.registers.sp)
+  pub outside : (p : ℕ) → in_range (frame s) p ≡ false → t.bytes p ≡ s.bytes p
+  pub in_memory : InMemory s left_over (D.state_of t)
+
+-- ## The six steps
+
+mod _ (setting : Setting) (s : Cpu Registers) (ready : Ready setting s)
+    (aligned : s.registers.sp % 16 ≡ 0) (inside : s.registers.sp ≤ end_of setting.stack)
+    (readable writable : ℕ → Bool) (may_read : AllPass readable (slot s))
+    (may_write : AllPass writable (slot s)) where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  abbrev Next : Cpu Registers → Cpu Registers → Type 0
+  Next = D.Step setting.image rights
+
+  code_at :
+      (i pc : ℕ) → i < 6 → s.registers.pc + 4 * i ≡ pc → Fetches setting.image pc (get_or words i 0)
+  code_at i pc few here =
+      subst (λ n. Fetches setting.image n (get_or words i 0)) here (ready.fetches i few)
+
+  lower : (s.registers.sp - 16) % 16 ≡ 0
+  lower = omega only (aligned, ready.room)
+
+  place : wrap (s.registers.sp - 16 + wrap 8) ≡ (slot s).start
+  place = omega only (inside, ready.stack_fits)
+
+  sp_ok : eqb ((s.registers.sp - 16) % 16) 0 ≡ true
+  sp_ok = (eqb-eq-true_iff ((s.registers.sp - 16) % 16) 0).1 lower
+
+  step1 : Next s (reserved s)
+  unfolding A64.Insn.Atomic.first
+  step1 = record {
+    word = 0xD10043FF;
+    fetches = code_at 0 s.registers.pc omega omega;
+    instruction = AluImm Sub Sp Sp 16 false;
+    decodes = refl;
+    supported = S.arithmetic (Arithmetic.sub_sp 16 false refl);
+    aligned = aligned;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        at (D.state_of s) (omega only (ready.room, s.registers.sp_small))
+          (omega only ready.code_fits);
+  }
+
+  step2 : Next (reserved s) (spilled s)
+  unfolding A64.Insn.Atomic.first
+  step2 = record {
+    word = 0xF90007E0;
+    fetches = code_at 1 (s.registers.pc + 4) omega omega;
+    instruction = Store Bits64 (record { base = Sp; offset = pos 8 }) X0;
+    decodes = refl;
+    supported = S.transfer (Memory.str Bits64 (record { base = Sp; offset = pos 8 }) X0);
+    aligned = lower;
+    suitable = tt;
+    allowed = subst (λ n. AllPass writable (range n 8)) (sym place) may_write;
+    executed = rw (sp_ok, place) (at (D.state_of (spilled s)) refl (omega only ready.code_fits));
+  }
+
+  step3 : Next (spilled s) (cleared s)
+  unfolding A64.Insn.Atomic.first
+  step3 = record {
+    word = 0xD2800000;
+    fetches = code_at 2 (s.registers.pc + 8) omega omega;
+    instruction = MovZero X0 0 0;
+    decodes = refl;
+    supported = S.arithmetic (Arithmetic.mov_zero X0 0 0 refl);
+    aligned = lower;
+    suitable = tt;
+    allowed = tt;
+    executed = at (D.state_of (cleared s)) refl (omega only ready.code_fits);
+  }
+
+  read_back : load 8 (slot s).start (spilled s).bytes ≡ s.registers.x 0
+  read_back =
+      load_stored 8 (slot s).start (s.registers.x 0) s.bytes ∙ mod-eq_of_lt (s.registers.x_small 0)
+
+  step4 : Next (cleared s) (reloaded s)
+  unfolding A64.Insn.Atomic.first
+  step4 = record {
+    word = 0xF94007E0;
+    fetches = code_at 3 (s.registers.pc + 12) omega omega;
+    instruction = Load Bits64 X0 (record { base = Sp; offset = pos 8 });
+    decodes = refl;
+    supported = S.transfer (Memory.ldr Bits64 X0 (record { base = Sp; offset = pos 8 }) refl);
+    aligned = lower;
+    suitable = tt;
+    allowed = subst (λ n. AllPass readable (range n 8)) (sym place) may_read;
+    executed =
+        rw (sp_ok, place, read_back, mod-eq_of_lt (s.registers.x_small 0))
+          (at (D.state_of (reloaded s)) refl (omega only ready.code_fits));
+  }
+
+  step5 : Next (reloaded s) (released s)
+  unfolding A64.Insn.Atomic.first
+  step5 = record {
+    word = 0x910043FF;
+    fetches = code_at 4 (s.registers.pc + 16) omega omega;
+    instruction = AluImm Add Sp Sp 16 false;
+    decodes = refl;
+    supported = S.arithmetic (Arithmetic.add_sp 16 false refl);
+    aligned = lower;
+    suitable = tt;
+    allowed = tt;
+    executed =
+        at (D.state_of (released s)) (omega only (ready.room, s.registers.sp_small))
+          (omega only ready.code_fits);
+  }
+
+  step6 : Next (released s) (left s)
+  unfolding A64.Insn.Atomic.first
+  step6 = record {
+    word = 0xD65F03C0;
+    fetches = code_at 5 (s.registers.pc + 20) omega omega;
+    instruction = Ret;
+    decodes = refl;
+    supported = S.control Control.ret;
+    aligned = aligned;
+    suitable = tt;
+    allowed = tt;
+    executed = at (D.state_of (left s)) refl (mod-eq_of_lt (s.registers.x_small 30));
+  }
+
+  -- ## Each state on the way
+
+  outside_slot : (p : ℕ)
+      → in_range (frame s) p ≡ false
+      → stored 8 (slot s).start (s.registers.x 0) s.bytes p ≡ s.bytes p
+  outside_slot p out = stored_outside s.bytes 8 (slot s).start (s.registers.x 0) p (apart p out)
+    where
+      apart :
+          (q : ℕ) → in_range (frame s) q ≡ false → (q < (slot s).start) ⊎ ((slot s).start + 8 ≤ q)
+      apart q out = grind_qf
+
+  full : C.Stack setting s.registers.sp
+  full = record { lower = omega only ready.room; upper = inside; aligned = aligned }
+
+  taken : C.Stack setting (s.registers.sp - 16)
+  taken = record { lower = omega only ready.room; upper = omega only inside; aligned = lower }
+
+  -- A state is one of these if it has the same registers and memory.
+  carried : (n : ℕ) (t u : Cpu Registers) → Same t u → Kept setting s n u → Kept setting s n t
+  carried n t u same kept = record {
+    reserved = subst (λ (a : A.State). a.x 18 ≡ s.registers.x 18) (sym same) kept.reserved;
+    stack = subst (λ (a : A.State). C.Stack setting a.sp) (sym same) kept.stack;
+    in_frame =
+        subst (λ (a : A.State). (s.registers.sp - 16 ≤ a.sp) × (a.sp ≤ s.registers.sp)) (sym same)
+          kept.in_frame;
+    outside =
+        subst (λ (a : A.State). (p : ℕ) → in_range (frame s) p ≡ false → a.bytes p ≡ s.bytes p)
+          (sym same) kept.outside;
+    in_memory = subst (InMemory s n) (sym same) kept.in_memory;
+  }
+
+  kept6 : Kept setting s 6 s
+  kept6 = record {
+    reserved = refl;
+    stack = full;
+    in_frame = (omega, omega);
+    outside = λ _ _. refl;
+    in_memory = tt;
+  }
+
+  kept5 : Kept setting s 5 (reserved s)
+  kept5 = record {
+    reserved = refl;
+    stack = taken;
+    in_frame = (omega, omega);
+    outside = λ _ _. refl;
+    in_memory = tt;
+  }
+
+  kept4 : Kept setting s 4 (spilled s)
+  kept4 = record {
+    reserved = refl;
+    stack = taken;
+    in_frame = (omega, omega);
+    outside = outside_slot;
+    in_memory = tt;
+  }
+
+  kept3 : Kept setting s 3 (cleared s)
+  kept3 = record {
+    reserved = refl;
+    stack = taken;
+    in_frame = (omega, omega);
+    outside = outside_slot;
+    in_memory = (refl, read_back);
+  }
+
+  kept2 : Kept setting s 2 (reloaded s)
+  kept2 = record {
+    reserved = refl;
+    stack = taken;
+    in_frame = (omega, omega);
+    outside = outside_slot;
+    in_memory = tt;
+  }
+
+  kept1 : Kept setting s 1 (released s)
+  kept1 = record {
+    reserved = refl;
+    stack = full;
+    in_frame = (omega, omega);
+    outside = outside_slot;
+    in_memory = tt;
+  }
+
+  kept0 : Kept setting s 0 (left s)
+  kept0 = record {
+    reserved = refl;
+    stack = full;
+    in_frame = (omega, omega);
+    outside = outside_slot;
+    in_memory = tt;
+  }
+
+  all_steps : (Goal : Cpu Registers → Type 0)
+      → ((t : Cpu Registers) → Same t (left s) → Goal t)
+      → Runs setting.image rights (Kept setting s) Goal 6 s
+  all_steps Goal done = next 5 s s (reserved s) refl kept6 step1 λ t1 is1.
+      next 4 (reserved s) t1 (spilled s) is1 (carried 5 t1 (reserved s) is1 kept5) step2 λ t2 is2.
+        next 3 (spilled s) t2 (cleared s) is2 (carried 4 t2 (spilled s) is2 kept4) step3 λ t3 is3.
+          next 2 (cleared s) t3 (reloaded s) is3 (carried 3 t3 (cleared s) is3 kept3) step4
+            λ t4 is4.
+              next 1 (reloaded s) t4 (released s) is4 (carried 2 t4 (reloaded s) is4 kept2) step5
+                λ t5 is5.
+                  next 0 (released s) t5 (left s) is5 (carried 1 t5 (released s) is5 kept1) step6
+                    λ t6 is6. (carried 0 t6 (left s) is6 kept0, done t6 is6)
+    where
+      next : (n : ℕ) (a t b : Cpu Registers)
+          → Same t a
+          → Kept setting s (suc n) t
+          → Next a b
+          → ((v : Cpu Registers) → Same v b → Runs setting.image rights (Kept setting s) Goal n v)
+          → Runs setting.image rights (Kept setting s) Goal (suc n) t
+      next = onward (Kept setting s) Goal
+
+-- ## The theorem
+
+mod _ (setting : Setting) (enc : Encoding) (private : ℕ → Bool) (routine : Routine) (value : Value)
+    (s : Cpu Registers) (passed : darwin.Passes setting tt enc private routine [ value ] s)
+    (ready : Ready setting s) where
+  returned :
+      (t : Cpu Registers) → Same t (left s) → darwin.Returns setting enc routine [ value ] s value t
+  returned t same = record {
+    called = passed;
+    result = passed.registers.0 ∙ ap (λ (a : A.State). C.word (a.x 0)) (sym same);
+    link = ap (λ (a : A.State). a.pc) same;
+    restored = ap (λ (a : A.State). a.sp) same;
+    reserved = ap (λ (a : A.State). a.x 18) same;
+    saved = λ i low _. ap (λ (a : A.State). a.x i) same ∙ untouched i low;
+    vectors = λ i _ _. ap (λ (a : A.State). a.vec i % 2 ^ 64) same;
+  }
+    where
+      untouched : (i : ℕ) → 19 ≤ i → (left s).registers.x i ≡ s.registers.x i
+      untouched i low = grind_qf
+
+  -- For every u64 the code returns what it was given, by way of memory,
+  -- if it may read and write the eight bytes of the slot. `Kept` holds
+  -- at the entry, after each instruction and at the return.
+  pub round_trip : (readable writable : ℕ → Bool)
+      → AllPass readable (slot s)
+      → AllPass writable (slot s)
+      → Runs setting.image
+          (plain readable writable)
+          (Kept setting s)
+          (darwin.Returns setting enc routine [ value ] s value)
+          6 s
+  round_trip readable writable may_read may_write =
+      all_steps setting s ready passed.stack.aligned passed.stack.upper readable writable may_read
+        may_write (darwin.Returns setting enc routine [ value ] s value) returned
+
+  -- Its own frame is all the memory that it needs.
+  pub least_rights :
+      let own = in_range (frame s) in
+      Runs setting.image
+        (plain own own)
+        (Kept setting s)
+        (darwin.Returns setting enc routine [ value ] s value)
+        6 s
+  least_rights = round_trip (in_range (frame s)) (in_range (frame s)) inside inside
+    where
+      inside : AllPass (in_range (frame s)) (slot s)
+      inside = record {
+        each = λ address low high. grind_qf only (low, high);
+        is_low = omega only (ready.room, ready.stack_fits, passed.stack.upper);
+      }
+
+  -- What the interface has a callee keep: all from its frame's top up.
+  pub callers_memory : (n : ℕ) (t : Cpu Registers)
+      → Kept setting s n t
+      → (p : ℕ) → darwin.frame_top setting routine [ value ] s ≤ p
+      → t.bytes p ≡ s.bytes p
+  callers_memory n t kept p above = kept.outside p (grind_qf only (above, ready.room))
+
+  -- The frame is in the thread's stack, and the slot in the frame. Both
+  -- addresses are as aligned as their sizes ask.
+  pub frame_facts :
+      (is_inside (frame s) setting.stack ≡ true)
+      × (is_inside (slot s) (frame s) ≡ true)
+      × ((frame s).start % 16 ≡ 0)
+      × ((slot s).start % 8 ≡ 0)
+  frame_facts = (grind_qf only (ready.room, passed.stack.upper), grind_qf,
+      omega only (ready.room, passed.stack.aligned), omega only (ready.room, passed.stack.aligned))

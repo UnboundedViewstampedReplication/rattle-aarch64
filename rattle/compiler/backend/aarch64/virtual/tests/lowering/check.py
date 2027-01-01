@@ -20,7 +20,9 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, '../../../baseline/tests/lowering'))
 import lowering_model as model  # noqa: E402
 
-for _name, _test in (('carry', 'hs'), ('nocarry', 'lo'), ('floatequal', 'eq'), ('floatnotequal', 'ne')):
+for _name, _test in (('carry', 'hs'), ('nocarry', 'lo'), ('floatequal', 'eq'), ('floatnotequal', 'ne'),
+                    ('overflow', 'vs'), ('nooverflow', 'vc'),
+                    ('negative', 'mi'), ('notnegative', 'pl')):
     model.COND.setdefault(_name, _test)
 M = (1 << 64) - 1
 random.seed(7)
@@ -83,6 +85,10 @@ def cases():
             [('mem', 'rsi', o) for o in OFFSETS[:12]]:
         out.append(('imul', 'rax', s))
         out.append(('imul', 'r12', s))
+    for w in (2, 3):
+        for to, left in [('rax', 'rax'), ('r12', 'rcx'), ('rcx', 'rcx'), ('rdx', 'rcx')]:
+            for s in [('reg', 'rcx'), ('reg', 'rsp'), ('imm', 3), ('imm', -7), ('imm', 0x12345678)]:
+                out.append(('imulchecked', w, to, left, s))
     out.append(('cqo',))
     for r in ['rcx', 'r8', 'rax', 'rdx', 'rbx']:
         out += [('mul', r), ('div', r), ('idiv', r)]
@@ -189,7 +195,8 @@ def quick_cases():
             out.append(('storevector', 'rsi', o, x))
     out += [('movevector', 15, 0), ('movevector', 3, 12), ('fence',)]
     for c in ('floatless', 'floatlessorequal', 'floatgreater', 'floatgreaterorequal', 'floatequal', 'floatnotequal',
-              'carry', 'nocarry'):
+              'carry', 'nocarry', 'overflow', 'nooverflow',
+              'negative', 'notnegative'):
         out += [('set', c, 'rax'), ('cmov', c, 'rdx', 'r8')]
     for c in ('equal', 'below', 'floatless'):
         out += [('cmov', c, 'rsp', 'r8'), ('cmov', c, 'rax', 'rsp'), ('cmov', c, 'rsp', 'rsp')]
@@ -200,7 +207,7 @@ REG = {r: r.capitalize() for r in ROLES}
 WIDTH = {0: 'Bits8', 1: 'Bits16', 2: 'Bits32', 3: 'Bits64'}
 CND = {'floatless': 'FloatLess', 'floatlessorequal': 'FloatLessOrEqual', 'floatgreater': 'FloatGreater',
        'floatgreaterorequal': 'FloatGreaterOrEqual', 'floatequal': 'FloatEqual', 'floatnotequal': 'FloatNotEqual',
-       'carry': 'Carry', 'nocarry': 'NoCarry', 'below': 'Below', 'aboveorequal': 'AboveOrEqual', 'equal': 'Equal', 'notequal': 'NotEqual',
+       'carry': 'Carry', 'nocarry': 'NoCarry', 'overflow': 'Overflow', 'nooverflow': 'NoOverflow', 'negative': 'Negative', 'notnegative': 'NotNegative', 'below': 'Below', 'aboveorequal': 'AboveOrEqual', 'equal': 'Equal', 'notequal': 'NotEqual',
        'beloworequal': 'BelowOrEqual', 'above': 'Above', 'parity': 'Parity', 'noparity': 'NoParity',
        'less': 'Less', 'greaterorequal': 'GreaterOrEqual', 'lessorequal': 'LessOrEqual', 'greater': 'Greater'}
 ALU = {'add': 'Add', 'or': 'Or', 'adc': 'Adc', 'sbb': 'Sbb', 'and': 'And', 'sub': 'Sub', 'xor': 'Xor', 'cmp': 'Cmp'}
@@ -257,6 +264,8 @@ def antt(ins):
         return f'Alu {ALU[ins[1]]} {REG[ins[2]]} {source(ins[3])}'
     if k == 'imul':
         return f'Imul {REG[ins[1]]} {source(ins[2])}'
+    if k == 'imulchecked':
+        return f'ImulChecked {WIDTH[ins[1]]} {REG[ins[2]]} {REG[ins[3]]} {source(ins[4])}'
     if k == 'cqo':
         return 'Cqo'
     if k in ('mul', 'div', 'idiv'):
@@ -353,6 +362,7 @@ EXTRA = [
     ('Float (FloatOp.Round TowardPositive) Double Xmm1 Xmm2', 'frintp d1, d2'),
     ('Float (FloatOp.Round TowardZero) Single Xmm1 Xmm2', 'frintz s1, s2'),
     ('MulAdd Double Xmm1 Xmm2 Xmm3', 'fmadd d1, d2, d3, d1'),
+    ('FloatThree FloatOp.Sub Double Xmm1 Xmm2 Xmm3', 'fsub d1, d2, d3'),
     ('IntToFloat Double Xmm1 Rax', 'scvtf d1, x9'),
     ('IntToFloat Single Xmm1 Rcx', 'scvtf s1, x3'),
     ('FloatToFloat Single Xmm1 Xmm2', 'fcvt s1, d2'),
@@ -431,9 +441,25 @@ EXTRA = [
     ('StoreImm Bits64 (record { base = Rsi; offset = pos 8 }) (pos 5)', 'movz x16, #5\n    str x16, [x1, #8]'),
     ('StoreImm Bits32 (record { base = Rsi; offset = pos 0 }) (negsuc 0)', 'movn x16, #0\n    str w16, [x1]'),
     ('StoreImm Bits16 (record { base = Rsi; offset = negsuc 7 }) (pos 1)', 'movz x16, #1\n    sturh w16, [x1, #-8]'),
-    ('StoreImm Bits8 (record { base = Rsp; offset = pos 3 }) (pos 0)', 'movz x16, #0\n    strb w16, [sp, #3]'),
+    ('StoreImm Bits8 (record { base = Rsp; offset = pos 3 }) (pos 0)', 'strb wzr, [sp, #3]'),
     ('StoreImm Bits64 (record { base = Rsi; offset = pos 100000 }) (pos 7)', 'add x17, x1, #0x18, lsl #12\n    add x17, x17, #0x6a0\n    movz x16, #7\n    str x16, [x17]'),
+    ('AluNarrow Add Bits8 Rax (Reg Rcx)', 'lsl w16, w9, #24\n    lsl w17, w3, #24\n    adds w16, w16, w17\n    lsr w16, w16, #24\n    bfi x9, x16, #0, #8'),
+    ('AluNarrow Sub Bits8 Rax (Reg Rcx)', 'lsl w16, w9, #24\n    lsl w17, w3, #24\n    subs w16, w16, w17\n    lsr w16, w16, #24\n    bfi x9, x16, #0, #8'),
+    ('AluNarrow Cmp Bits8 Rax (Reg Rcx)', 'lsl w16, w9, #24\n    lsl w17, w3, #24\n    subs wzr, w16, w17'),
+    ('AluNarrow And Bits8 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    and w16, w9, w17\n    bfi x9, x16, #0, #8\n    lsl w16, w16, #24\n    tst w16, w16'),
+    ('AluNarrow Or Bits8 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    orr w16, w9, w17\n    bfi x9, x16, #0, #8\n    lsl w16, w16, #24\n    tst w16, w16'),
+    ('AluNarrow Xor Bits8 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    eor w16, w9, w17\n    bfi x9, x16, #0, #8\n    lsl w16, w16, #24\n    tst w16, w16'),
+    ('AluNarrow Add Bits16 Rax (Reg Rcx)', 'lsl w16, w9, #16\n    lsl w17, w3, #16\n    adds w16, w16, w17\n    lsr w16, w16, #16\n    bfi x9, x16, #0, #16'),
+    ('AluNarrow Sub Bits16 Rax (Reg Rcx)', 'lsl w16, w9, #16\n    lsl w17, w3, #16\n    subs w16, w16, w17\n    lsr w16, w16, #16\n    bfi x9, x16, #0, #16'),
+    ('AluNarrow Cmp Bits16 Rax (Reg Rcx)', 'lsl w16, w9, #16\n    lsl w17, w3, #16\n    subs wzr, w16, w17'),
+    ('AluNarrow And Bits16 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    and w16, w9, w17\n    bfi x9, x16, #0, #16\n    lsl w16, w16, #16\n    tst w16, w16'),
+    ('AluNarrow Or Bits16 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    orr w16, w9, w17\n    bfi x9, x16, #0, #16\n    lsl w16, w16, #16\n    tst w16, w16'),
+    ('AluNarrow Xor Bits16 Rax (Imm (negsuc 4))', 'movz x17, #65531\n    eor w16, w9, w17\n    bfi x9, x16, #0, #16\n    lsl w16, w16, #16\n    tst w16, w16'),
     ('Test Bits64 Rax (Reg Rcx)', 'tst x9, x3'),
+    ('Combine And Bits64 Rax (Reg Rcx)', 'and x9, x9, x3'),
+    ('Combine Or Bits32 Rax (Reg Rcx)', 'orr w9, w9, w3'),
+    ('Combine Xor Bits32 Rax (Reg Rax)', 'eor w9, w9, w9'),
+    ('Combine Or Bits64 Rbx (Imm (pos 5))', 'movz x16, #5\n    orr x19, x19, x16'),
     ('Test Bits32 Rax (Reg Rcx)', 'tst w9, w3'),
     ('Test Bits64 Rbx (Reg Rsp)', 'mov x16, sp\n    tst x19, x16'),
     ('Test Bits32 Rax (Imm (pos 5))', 'movz x16, #5\n    tst w9, w16'),
@@ -441,6 +467,86 @@ EXTRA = [
     ('Test Bits8 Rax (Reg Rcx)', 'and w16, w9, w3\n    lsl w16, w16, #24\n    tst w16, w16'),
     ('Test Bits16 Rcx (Imm (pos 1))', 'movz x16, #1\n    and w16, w3, w16\n    lsl w16, w16, #16\n    tst w16, w16'),
 ]
+
+
+def compare_memory_cases():
+    """`CompareMemory` at every width, with a register and with numbers, at addresses that take each form."""
+    out = []
+    for op, name in (('Cmp', 'subs'), ('And', 'ands')):
+        for width in range(4):
+            up = 32 - (8 << width)
+            for offset in (0, -8, 3, -257, 1 << 20, -(1 << 20)):
+                for number in (None, 0, 5, -5, 0x12345678):
+                    a = model.Asm()
+                    model.lower(a, ('load', 'rcx', width, 'rbx', offset))
+                    t = 'x16' if width < 2 else 'x17'
+                    lines = [l.replace('w3,', f'w{t[1:]},').replace('x3,', f'x{t[1:]},') for l in a.lines]
+                    if width < 2:
+                        if number is not None:
+                            lines.append(f'movz x17, #{number % 65536}')
+                        right = 'w3' if number is None else 'w17'
+                        if op == 'Cmp':
+                            lines += [f'lsl w16, w16, #{up}', f'lsl w17, {right}, #{up}', 'subs wzr, w16, w17']
+                        else:
+                            lines += [f'and w16, w16, {right}', f'lsl w16, w16, #{up}', 'tst w16, w16']
+                    else:
+                        b = model.Asm()
+                        if number is not None:
+                            model.load_word(b, 'x16', number)
+                        r = 'w' if width == 2 else 'x'
+                        right = f'{r}3' if number is None else f'{r}16'
+                        lines += b.lines + [f"{'cmp' if op == 'Cmp' else 'tst'} {r}17, {right}"]
+                    source_text = '(Reg Rcx)' if number is None else f'(Imm {z(number)})'
+                    out.append((f'CompareMemory {op} {WIDTH[width]} {addr("rbx", offset)} {source_text}',
+                                '\n    '.join(lines)))
+    return out
+
+
+EXTRA += compare_memory_cases()
+
+
+EXTRA += [(f'SetWhole {c} Rcx', f'cset x3, {m}') for c, m in (('Equal', 'eq'), ('NotEqual', 'ne'), ('Below', 'lo'), ('Greater', 'gt'))]
+def compare_imm_cases():
+    """`CompareImm` of a register and of memory: each width, both signs, and the narrow `test`."""
+    out = []
+    for width in range(4):
+        up = 32 - (8 << width)
+        ops = ('Cmp',) if width >= 2 else ('Cmp', 'And')
+        numbers = (0, 1, 5, -1, -5, 4095, -4095) if width >= 2 else (0, 5, -1, 0x7f, 0x80, 0x1234, -0x8000)
+        for op in ops:
+            for number in numbers:
+                for offset in (None, 0, -257, 1 << 20, ('ix', 0, 0), ('ix', width, 0), ('ix', 0, -9)):
+                    if offset is None:
+                        lines, t, left = [], '3', '(Reg Rcx)'
+                    else:
+                        a = model.Asm()
+                        t = '16' if width < 2 else '17'
+                        if isinstance(offset, tuple):
+                            _, scale, o = offset
+                            model.lower(a, ('loadix', 'rcx', width, 'rbx', 'rdx', scale, o))
+                            left = f'(Indexed {indexed("rbx", "rdx", scale, o)})'
+                        else:
+                            model.lower(a, ('load', 'rcx', width, 'rbx', offset))
+                            left = f'(Mem {addr("rbx", offset)})'
+                        lines = [l.replace('w3,', f'w{t},').replace('x3,', f'x{t},') for l in a.lines]
+                    if width < 2:
+                        word = (number % (1 << (8 << width))) << up
+                        b = model.Asm()
+                        model.load_word(b, 'x17', word)
+                        lines = lines + [f'lsl w16, w{t}, #{up}'] + b.lines + [
+                            f"{'subs' if op == 'Cmp' else 'ands'} wzr, w16, w17"]
+                    else:
+                        r = 'w' if width == 2 else 'x'
+                        lines = lines + [f"{'subs' if number >= 0 else 'adds'} {r}zr, {r}{t}, #{abs(number)}"]
+                    out.append((f'CompareImm {op} {WIDTH[width]} {left} {z(number)}', '\n    '.join(lines)))
+    return out
+
+
+EXTRA += compare_imm_cases()
+EXTRA += [('MulChecked Rcx', 'umulh x16, x9, x3; mul x9, x9, x3; mov x2, x16; cmp x2, #0'),
+          ('MulSignedChecked Rcx', 'smulh x16, x9, x3; mul x9, x9, x3; mov x2, x16; asr x15, x9, #63; cmp x2, x15')]
+EXTRA += [('Mulx Bits64 Rcx Rbx Rsi', 'umulh x16, x2, x1; mul x19, x2, x1; mov x3, x16'),
+          ('Mulx Bits32 Rcx Rbx Rsi', 'mov w16, w2; mov w15, w1; mul x16, x16, x15; mov w19, w16; lsr x3, x16, #32')]
 
 
 def words(text):
@@ -454,6 +560,22 @@ def words(text):
     subprocess.run([cc('ld'), '-Ttext=0', '-e', '0', f'{work}/want.o', '-o', f'{work}/want.elf'], check=True)
     subprocess.run([cc('objcopy'), '-O', 'binary', '-j', '.text', f'{work}/want.elf', f'{work}/want.bin'], check=True)
     return list(open(f'{work}/want.bin', 'rb').read())
+
+
+def imul_checked(a, width, to, left, source):
+    """The virtual machine's own form, which the emit layer's model has no case for."""
+    d, n = model.REAL[to], model.REAL[left]
+    high, low = model.ADDRESS, model.SCRATCH
+    if width == 3:
+        right = model.operand(a, source)
+        for line in (f'smulh {high}, {n}, {right}', f'mul {d}, {n}, {right}', f'asr {low}, {d}, #63',
+                     f'cmp {high}, {low}'):
+            a.e(line)
+        return
+    right = model.operand32(a, source)
+    for line in (f'sxtw {high}, {model.w(n)}', f'sxtw {low}, {model.w(right)}', f'mul {high}, {high}, {low}',
+                 f'sxtw {low}, {model.w(high)}', f'cmp {high}, {low}', f'mov {model.w(d)}, {model.w(high)}'):
+        a.e(line)
 
 
 def instruction_names():
@@ -471,7 +593,10 @@ def main():
     model_text, counts = [], []
     for ins in cs:
         a = model.Asm()
-        model.lower(a, ins)
+        if ins[0] == 'imulchecked':
+            imul_checked(a, *ins[1:])
+        else:
+            model.lower(a, ins)
         # The model picks the unscaled form of a vector access from the offset before it was added to
         # the base, and `lower.rt` from the offset that is left, which is 0: `ldr q, [x17]`.
         a.lines = [re.sub(r'^(ld|st)ur (q\d+), \[x17\]$', r'\1r \2, [x17]', l) for l in a.lines]

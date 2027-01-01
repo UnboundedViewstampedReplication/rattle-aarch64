@@ -4,11 +4,9 @@
 
 # check.sh: plain `antt check` of the virtual crate, and of the proofs that rest on it. No Bazel.
 #
-#   AGENT=<name> aarch64/virtual/check.sh [TARGET[:PATH]...]
+#   aarch64/virtual/check.sh [TARGET[:PATH]...]
 #
-# Run it in the container, in the tree that `rattle-sync` has written, as
-#   docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/virtual && AGENT=<name> ./check.sh'
-# It needs build/mounts of that tree (rattle-sync writes it, or run bootstrap/mounts/generate.sh), and uses
+# Run it on ARM64 Linux in a checkout. It needs build/mounts (bootstrap/mounts/generate.sh writes it), and uses
 # build/mounts-proofs instead where there is one (MOUNTS_OUT=build/mounts-proofs MOUNTS_EXTRA=modules-proofs
 # bootstrap/mounts/generate.sh), which has the modules of the AArch64 proofs too. MOUNTS=build/mounts says which.
 #
@@ -19,22 +17,24 @@
 #   tables      the specs and lemmas of the AArch64 table runtime (`tables/`), mounted as `Rattle.tables`
 #   refinement  `Rattle.x64_refinement` as the overlay gives it, over this crate: the files of
 #               `codegen/baseline/refinement`, and in place of those of the same path the files of
-#               `baseline/refinement`, whose `lemmas/` map to `specs/Lemmas/`
+#               `baseline/refinement`, whose `lemmas/` map to `specs/Lemmas/`. Not part of `all`: build/mounts
+#               holds only the bootstrap's part of the compiler's crates, so some modules don't load here. Its
+#               check is Bazel's: bazel test //compiler/backend/aarch64/proofs/x64_refinement:x64_refinement_test
 #   lowering    `lower_spec` against the emit layer's lowering, in GNU assembler (needs python3, as, ld, objcopy)
 #   prepare     only the scratch folder, with no antt: for a library of proofs that mounts this crate. It
 #               mounts $CHECK_DIR/mounts/assembler (this crate, as `Rattle.assembler`), $CHECK_DIR/mounts/a64_assembler
 #               and $CHECK_DIR/ext/A64Small and the other libraries of the AArch64 proofs, which are the copies
 #               that name them, and the other crates of $CHECK_DIR/mounts: take every mount from there, never
 #               one of build/mounts-proofs besides, or antt refuses two libraries of one name
-#   all         types, virtual, refinement and lowering
+#   all         types, virtual and lowering
 # PATH, after a colon, is a file or folder of that project's `src/`, as in `virtual:src/specs/Lowering.antt`
 # or `refinement:src/specs/Internal/Prologue.antt`: only it is checked, with what it imports.
 #
-# The scratch tree is $CHECK_DIR (default /home/dev/agents/$AGENT/check): links to the files above, so
+# The scratch tree is $CHECK_DIR (default build/check in rattle/): links to the files above, so
 # that nothing is copied that is not generated, and nothing in it is committed. Its logs are in logs/.
 #
-# Environment: AGENT (needed), CHECK_DIR, ANTT (default the release build in /work/rattle, which is
-# only read), ANTT_CACHE_DIR (default the shared cache, /home/dev/agents/proof-shared/cache), JOBS (4),
+# Environment: CHECK_DIR, ANTT (default the release build in antt/target), ANTT_CACHE_DIR (default
+# build/antt-cache in rattle/), JOBS (4),
 # NO_CACHE=1 (reads and writes no cache: what the evidence of a finished unit is), WARN=1 (also the
 # warnings about unused names). Everything runs under `nice -n 19`.
 #
@@ -47,10 +47,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
 a64=$root/compiler/backend/aarch64
-: "${AGENT:?set AGENT=<your name>, which names the scratch folder /home/dev/agents/<name>/check}"
-scratch=${CHECK_DIR:-/home/dev/agents/$AGENT/check}
-antt=${ANTT:-/work/rattle/rattle/build/cargo/release/antt}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/proof-shared/cache}
+scratch=${CHECK_DIR:-$root/build/check}
+antt=${ANTT:-$root/../antt/target/release/antt}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$root/build/antt-cache}
 jobs=${JOBS:-4}
 export LC_ALL=C
 
@@ -58,8 +57,9 @@ failed=0
 fail() { echo "FAIL: $*" >&2; failed=1; }
 
 targets=("$@")
+all=
 [ ${#targets[@]} -gt 0 ] || targets=(types virtual)
-if [ "${targets[0]}" = all ]; then targets=(types virtual refinement lowering); fi
+if [ "${targets[0]}" = all ]; then targets=(types virtual lowering); all=1; fi
 for t in "${targets[@]}"; do
   case ${t%%:*} in types | virtual | tables | refinement | lowering | prepare) ;; *) echo "check.sh: no target ${t%%:*}" >&2; exit 2 ;; esac
 done
@@ -69,18 +69,18 @@ if [ -z "${MOUNTS:-}" ]; then
   if [ -d "$root/build/mounts-proofs/a64_assembler" ]; then MOUNTS=build/mounts-proofs; else MOUNTS=build/mounts; fi
 fi
 [ -d "$root/$MOUNTS/assembler" ] || {
-  echo "check.sh: $root/$MOUNTS is missing: run rattle-sync, or bootstrap/mounts/generate.sh" >&2; exit 2; }
+  echo "check.sh: $root/$MOUNTS is missing: run bootstrap/mounts/generate.sh" >&2; exit 2; }
 # The mounts follow the native assembler's types and what bootstrap/mounts says about types: they are out of
 # date if one of those is newer. A change of the lists of modules matters less, and is only said.
 newer() { (cd "$root" && find "$@" -type f -newer "$MOUNTS/a64_assembler/src/types.antt" | head -3); }
 stale=$(newer compiler/backend/aarch64/assembler/src bootstrap/mounts/sources bootstrap/mounts/types.awk bootstrap/mounts/stand-ins)
 [ -z "$stale" ] || {
-  echo "check.sh: $MOUNTS is older than $(echo $stale | cut -d' ' -f1): run rattle-sync, or bootstrap/mounts/generate.sh" >&2; exit 2; }
+  echo "check.sh: $MOUNTS is older than $(echo $stale | cut -d' ' -f1): run bootstrap/mounts/generate.sh" >&2; exit 2; }
 later=$(newer bootstrap/mounts)
 [ -z "$later" ] || echo "note: $MOUNTS is older than $(echo $later | cut -d' ' -f1), which lists modules: a module that it adds may be missing" >&2
 mkdir -p "$scratch/logs"
 exec 9> "$scratch/lock"
-flock -n 9 || { echo "check.sh: another run of AGENT=$AGENT has $scratch" >&2; exit 2; }
+flock -n 9 || { echo "check.sh: another run has $scratch" >&2; exit 2; }
 
 # ---- The lists of names
 
@@ -317,9 +317,14 @@ run() {
   local others
   others=$(grep -vE '^(src/|[[:space:]])' "$log" | grep -vE '^$' | tail -4 || true)
   [ -z "$others" ] || { echo "-- antt, beyond the project's own files:"; echo "$others" | cut -c1-600; }
-  if grep -E '^src/[^ ]*: [0-9]+ declaration.* [1-9][0-9]* (rejected|with holes)' "$log" > /dev/null ||
-     grep -E '^src/[^ :]*:[0-9]+:[0-9]+: [A-Za-z]+:' "$log" | grep -v warning > /dev/null; then
+  if grep -E '^src/[^ ]*: [0-9]+ declaration.* [1-9][0-9]* (rejected|with holes)' "$log" > /dev/null; then
     fail "$label: a declaration is refused or has a hole (see $log)"
+  elif grep -E '^src/[^ :]*:[0-9]+:[0-9]+: Scope: module .*(not found|has no|has errors)' "$log" > /dev/null; then
+    local unloaded
+    unloaded=$(grep -E '^src/[^ :]*:[0-9]+:[0-9]+: Scope: module .*(not found|has no|has errors)' "$log" | cut -d: -f1 | sort -u | wc -l)
+    fail "$label: $((unloaded)) modules don't load, and what rests on them wasn't checked (see $log)"
+  elif grep -E '^src/[^ :]*:[0-9]+:[0-9]+: [A-Za-z]+:' "$log" | grep -v warning > /dev/null; then
+    fail "$label: antt reports an error (see $log)"
   elif [ "$status" != 0 ]; then
     echo "note: $label: antt ended with status $status, and no file of the project is refused: the modules it imports are (see $log)"
   else
@@ -364,4 +369,5 @@ END
 done
 
 if [ "$failed" = 0 ]; then echo "check.sh: clean"; else echo "check.sh: FAILED" >&2; fi
+[ -z "$all" ] || echo "not checked here: refinement; run bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/x64_refinement:x64_refinement_test"
 exit "$failed"

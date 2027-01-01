@@ -1,0 +1,793 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the encoder holds, and what the emitter puts there. A line is spelled by virtual instructions, or is a
+-- reference to a symbol, or is one of the encoder's jumps. x86-64 has the same facts over bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_encode.specs.Adding use added, after_address_of, test_of
+from Rattle.a64_encode.specs.Jumping use IsKept, cleared, is_used_in
+from Rattle.a64_encode.types use Encoder, Flags, Item, Jump, Point
+from Rattle.assembler.types use instruction-Instruction as V
+from Rattle.flat.specs.Leaving use after_line
+from Rattle.flat.specs.Placed use layout
+from Rattle.flat.specs.Swept use swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.types use allocate-Allocator as Allocator, builder-Builder as Builder
+from Rattle.flat_join.specs.Knowing use enter, is_call, is_entered, known_at, leave, pick
+from Rattle.flat_join.specs.Testing use Tests
+from Rattle.flat_machine.specs.Internal.Selected use IsSelected, condition_of, register
+from Rattle.flat_machine.specs.Internal.Shows use Setup
+from Rattle.flat_machine.specs.Internal.Spelling use IsSpelling, referent_of, stands_alone
+from Rattle.flat_machine.specs.Lines use
+    Line, address_of, branch, branch_to, call_to, calls_register, calls_through, divides, entry, exchanges, sets,
+    here, jump, jump_to, measured, plain, pops, pops_pair, pushes, pushes_pair, releases, spreads,
+    through, trap
+from Rattle.o3_bytes.specs.Behaves use Setter, Translates
+from Rattle.x64.types use Cond
+from Rattle.assembler.types use instruction-Condition as Condition
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.types use Inst
+from RattleIntegers.Integer use pos
+from native.Nat use le_trans
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A jump to it has been written, or it is bound.
+abbrev pub is_used : Encoder → (label : ℕ) → Bool
+is_used out label = is_used_in out.labels label
+
+pub record IsClear (out : Encoder) : Type 0 where
+  pub is_empty : (out.items ≡ []) × (out.jumps ≡ [])
+  pub none_used : (label : ℕ) → is_used out label ≡ false
+  pub is_kept : IsKept out
+
+cleared_unused : (label : ℕ) → is_used_in [] label ≡ false
+cleared_unused label = let none : ltb label 0 ≡ false = grind_qf only in rw none refl
+
+-- What `Encoder::clear` leaves.
+pub cleared_is_clear : {old new : Encoder} → new ≡ cleared old → IsKept new → IsClear new
+cleared_is_clear same good = record {
+  is_empty = rw same (refl, refl);
+  none_used = λ label. rw same (cleared_unused label);
+  is_kept = good;
+}
+
+abbrev pub jump_at : (items label condition : ℕ) → Jump
+jump_at items label condition = record { bytes = items; label = label; condition = condition }
+
+-- What a line that names a symbol leaves in the encoder.
+abbrev pub after_reference : Encoder → Line → Encoder
+after_reference e (address_of register symbol) = after_address_of e register symbol
+after_reference e line = after_line e line
+
+-- The codes of the jumps that a condition's test takes: none if it never holds, two if it takes two. A
+-- condition without a test gives the function up and jumps always.
+abbrev pub branch_codes : Option ℕ × Option ℕ → List ℕ
+branch_codes (none, _) = [ 16 ]
+branch_codes (some first, second) =
+    cond (eqb first 18) [] (first ∷ elim second [
+      | some other ↦ [ other ]
+      | none ↦ []
+    ])
+
+-- What a line that names a symbol has to satisfy where it is written: an address goes to a register of
+-- the generator's, and the stack check follows a comparison that its condition reads.
+abbrev pub IsFitting : Line → Setter → Type 0
+IsFitting (address_of register _) _ = (register < 16) × ¬ (register ≡ 4)
+IsFitting (branch_to _ _) known = Translates known Cond.L Condition.Less
+IsFitting _ _ = Unit
+
+-- Each step that gave these lines, items and jumps.
+pub data Steps (labels : List Point) : List Line → List Item → List Jump → Type 1 where
+  nothing_yet : Steps labels [] [] []
+  a_line :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (line : Line) (code : List V) (before after : Setter)
+      → Steps labels lines items jumps
+      → 0 < length code
+      → IsSpelling line before code after
+      → Steps labels (lines ++ [ line ]) (items ++ map Item.One code) jumps
+  a_reference :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (line : Line) (symbol : Symbol) (own : List Item)
+      → Steps labels lines items jumps
+      → referent_of line ≡ some symbol
+      → ((e : Encoder) → after_reference e line ≡ added e own)
+      → Steps labels (lines ++ [ line ]) (items ++ own) jumps
+  a_jump :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (label : ℕ)
+      → Steps labels lines items jumps
+      → Steps labels (lines ++ [ jump label ]) items (jumps ++ [ jump_at (length items) label 16 ])
+  an_entry :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (label : ℕ)
+      → Steps labels lines items jumps
+      → Steps labels (lines ++ [ entry label ]) items (jumps ++ [ jump_at (length items) label 17 ])
+  a_branch :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (label condition : ℕ) (flags : Flags)
+      → Steps labels lines items jumps
+      → condition < 16
+      → Steps labels
+          (lines ++ [ branch (condition_of condition) label ])
+          items
+          (jumps ++ map (λ code. jump_at (length items) label code)
+              (branch_codes (test_of flags condition)))
+  a_label :
+      {lines : List Line} {items : List Item} {jumps : List Jump}
+      (label : ℕ)
+      → Steps labels lines items jumps
+      → get_elem? labels label ≡ some (record { bytes = length items; jumps = length jumps })
+      → Steps labels (lines ++ [ here label ]) items jumps
+
+-- ## What is known after the lines
+
+-- Nothing after a label or an entry of a table, nor after a call. A jump or a branch keeps it.
+abbrev pub known_after : {labels : List Point} {lines : List Line} {items : List Item}
+    {jumps : List Jump} → Steps labels lines items jumps → Setter
+known_after Steps.nothing_yet = Setter.nothing
+known_after (Steps.a_line _ _ _ after _ _ _) = after
+known_after (Steps.a_reference line _ _ earlier _ _) = pick (is_call line) (known_after earlier)
+known_after (Steps.a_jump _ earlier) = known_after earlier
+known_after (Steps.an_entry _ _) = Setter.nothing
+known_after (Steps.a_branch _ _ _ earlier _) = known_after earlier
+known_after (Steps.a_label _ _ _) = Setter.nothing
+
+-- Each line that is spelled starts from what the lines before it leave.
+abbrev pub IsChained : {labels : List Point} {lines : List Line} {items : List Item}
+    {jumps : List Jump} → Steps labels lines items jumps → Type 0
+IsChained Steps.nothing_yet = Setter.nothing ≡ Setter.nothing
+IsChained (Steps.a_line line _ before after earlier _ _) =
+    IsChained earlier × (before ≡ enter (some line) (known_after earlier))
+    × (pick (is_call line) after ≡ after)
+IsChained (Steps.a_reference line _ _ earlier _ _) =
+    IsChained earlier × IsFitting line (known_after earlier)
+IsChained (Steps.a_jump _ earlier) = IsChained earlier
+IsChained (Steps.an_entry _ earlier) = IsChained earlier
+-- A branch's jumps answer its condition from what is known there.
+IsChained (Steps.a_branch _ condition flags earlier _) =
+    IsChained earlier
+    × Tests (known_after earlier) (condition_of condition) (branch_codes (test_of flags condition))
+IsChained (Steps.a_label _ earlier _) = IsChained earlier
+
+-- The lines so far gave these items and jumps, each line from what was known before it.
+pub record Wrote (labels : List Point) (lines : List Line) (items : List Item)
+    (jumps : List Jump) : Type 1 where
+  pub steps : Steps labels lines items jumps
+  pub chained : IsChained steps
+
+pub nothing_written : (labels : List Point) → Wrote labels [] [] []
+nothing_written _ = record { steps = Steps.nothing_yet; chained = refl }
+
+abbrev pub Spells : Encoder → List Line → Type 1
+Spells out lines = Wrote out.labels lines out.items out.jumps
+
+-- More items, and the same jumps and labels, leave the encoder in shape.
+pub kept_longer : {old new : Encoder}
+    → new.labels ≡ old.labels → new.jumps ≡ old.jumps → length old.items ≤ length new.items
+    → IsKept old → IsKept new
+kept_longer labels jumps longer good = record {
+  shaped = rw (labels, jumps) (record {
+      ordered = λ index inside.
+        let it = good.shaped.ordered index inside in (it.0, le_trans it.1 longer, it.2, it.3);
+      follow = good.shaped.follow;
+      aimed = λ index inside.
+        let it = good.shaped.aimed index inside in (it.0, le_trans it.1 longer);
+      between = good.shaped.between;
+    });
+  within = rw labels (λ label point found used. le_trans (good.within label point found used) longer);
+}
+
+-- More lines, of which none binds a label or jumps to one.
+pub record Adds (old new : Encoder) (lines : List Line) : Type 1 where
+  pub labels : new.labels ≡ old.labels
+  pub jumps : new.jumps ≡ old.jumps
+  pub grows : length old.items ≤ length new.items
+  pub enters_none : (label : ℕ) → ¬ IsIn (entry label) lines
+  pub wrote : (labels : List Point) (before : List Line)
+      → Wrote labels before old.items old.jumps
+      → Wrote labels (before ++ lines) new.items new.jumps
+
+-- `Adds`, for lines that read the flags of what was before them: `known` is what they take.
+pub record AddsAfter (known : Setter) (old new : Encoder) (lines : List Line) : Type 1 where
+  pub labels : new.labels ≡ old.labels
+  pub jumps : new.jumps ≡ old.jumps
+  pub grows : length old.items ≤ length new.items
+  pub enters_none : (label : ℕ) → ¬ IsIn (entry label) lines
+  pub wrote : (labels : List Point) (before : List Line)
+      → (so_far : Wrote labels before old.items old.jumps)
+      → known_after so_far.steps ≡ known
+      → Wrote labels (before ++ lines) new.items new.jumps
+
+-- What a stretch that hands over its flags states: `known`, whatever was before.
+abbrev pub Leaves : (known : Setter) {old new : Encoder} {lines : List Line}
+    → Adds old new lines → Type 1
+Leaves known {old} adds =
+    (labels : List Point) (before : List Line) (so_far : Wrote labels before old.items old.jumps)
+    → known_after (adds.wrote labels before so_far).steps ≡ known
+
+abbrev pub line_for : (condition label : ℕ) → Line
+line_for condition label =
+    cond (eqb condition 16) (jump label)
+      (cond (eqb condition 17) (entry label) (branch (condition_of condition) label))
+
+pub record Jumps (old new : Encoder) (condition label : ℕ) : Type 1 where
+  pub uses : is_used new label ≡ true
+  pub labels : (other : ℕ)
+      → is_used old other ≡ true
+      → get_elem? new.labels other ≡ get_elem? old.labels other
+  pub items : new.items ≡ old.items
+  -- quick: `kept_after_jump`.
+  pub kept : IsKept old → IsKept new
+  pub wrote : (labels : List Point) (before : List Line)
+      → Wrote labels before old.items old.jumps
+      → Wrote labels (before ++ [ line_for condition label ]) new.items new.jumps
+
+-- `Jumps` for a condition: a branch's jumps answer it from what is known there, so this takes `known`.
+-- `Jumps` itself can be given only for the jumps that test nothing, 16 and 17.
+pub record JumpsKnown (known : Setter) (old new : Encoder) (condition label : ℕ) : Type 1 where
+  pub uses : is_used new label ≡ true
+  pub labels : (other : ℕ)
+      → is_used old other ≡ true
+      → get_elem? new.labels other ≡ get_elem? old.labels other
+  pub items : new.items ≡ old.items
+  -- quick: `kept_after_jump`.
+  pub kept : IsKept old → IsKept new
+  pub wrote : (labels : List Point) (before : List Line)
+      → (so_far : Wrote labels before old.items old.jumps)
+      → known_after so_far.steps ≡ known
+      → Wrote labels (before ++ [ line_for condition label ]) new.items new.jumps
+
+pub record Binds (old new : Encoder) (label : ℕ) : Type 1 where
+  pub uses : length old.items < 0xffffffff → is_used new label ≡ true
+  pub labels : (other : ℕ)
+      → ¬ (other ≡ label) × (is_used old other ≡ true)
+      → get_elem? new.labels other ≡ get_elem? old.labels other
+  pub items : new.items ≡ old.items
+  -- quick: `kept_after_bind`.
+  pub kept : IsKept old → IsKept new
+  pub wrote : (labels : List Point) (before : List Line)
+      → get_elem? labels label ≡ get_elem? new.labels label
+      → Wrote labels before old.items old.jumps
+      → Wrote labels (before ++ [ here label ]) new.items new.jumps
+
+pub record IsChosenFor (b : Builder) (s : Sweeper) (a : Allocator) (size : ℕ) (out : Encoder)
+    : Type 1 where
+  pub setup : Setup
+  pub has_program : setup.program ≡ swept b s
+  pub has_layout : (setup.layout ≡ layout b s a) × (size ≡ setup.layout.size)
+  pub lines : List Line
+  pub is_selected : IsSelected setup lines
+  pub is_spelled : Spells out lines
+  pub has_items : 0 < length out.items
+  pub is_kept : IsKept out
+
+-- ## What each line in order is spelled with
+
+-- What the lines of the steps leave, by their place.
+abbrev pub said : {labels : List Point} {lines : List Line} {items : List Item}
+    {jumps : List Jump} → Steps labels lines items jumps → ℕ → Option Setter
+said Steps.nothing_yet _ = none
+said (Steps.a_line {lines} _ _ _ after earlier _ _) i =
+    cond (eqb i (length lines)) (some after) (said earlier i)
+said (Steps.a_reference _ _ _ earlier _ _) i = said earlier i
+said (Steps.a_jump _ earlier) i = said earlier i
+said (Steps.an_entry _ earlier) i = said earlier i
+said (Steps.a_branch _ _ _ earlier _) i = said earlier i
+said (Steps.a_label _ earlier _) i = said earlier i
+
+abbrev pub or_kept : Option Setter → Setter → Setter
+or_kept none known = known
+or_kept (some after) _ = after
+
+abbrev pub step_of : {labels : List Point} {lines : List Line} {items : List Item}
+    {jumps : List Jump} → Steps labels lines items jumps → ℕ → Line → Setter → Setter
+step_of steps i _ known = or_kept (said steps i) known
+
+pub data SpelledAt (lines : List Line) (step : ℕ → Line → Setter → Setter) (i : ℕ) (line : Line)
+    : Type 1 where
+  by_code : (code : List V)
+      → IsSpelling line (known_at step lines i) code
+          (leave (step i) (get_elem? lines i) (known_at step lines i))
+      → SpelledAt lines step i line
+
+pub at_length : (lines : List Line) (next : Line) (rest : List Line)
+    → get_elem? (lines ++ (next ∷ rest)) (length lines) ≡ some next
+at_length [] _ _ = refl
+at_length (_ ∷ lines) next rest = at_length lines next rest
+
+found_before : (lines more : List Line) (i : ℕ) (line : Line)
+    → get_elem? lines i ≡ some line → get_elem? (lines ++ more) i ≡ some line
+found_before [] _ _ _ found = let never : ⊥ = grind_qf only found in absurd never
+found_before (_ ∷ _) _ zero _ found = found
+found_before (_ ∷ rest) more (suc i) line found = found_before rest more i line found
+
+found_previous : (lines : List Line) (j : ℕ) (line : Line) → get_elem? lines (suc j) ≡ some line
+    → (previous : Line) × (get_elem? lines j ≡ some previous)
+found_previous [] _ _ found = let never : ⊥ = grind_qf only found in absurd never
+found_previous (first ∷ _) zero _ _ = (first, refl)
+found_previous (_ ∷ rest) (suc j) line found = found_previous rest j line found
+
+leave_same : (s t : Line → Setter → Setter) → ((line : Line) (known : Setter) → s line known ≡ t line known)
+    → (it : Option Line) (known : Setter) → leave s it known ≡ leave t it known
+leave_same _ _ _ none _ = refl
+leave_same _ _ same (some line) known = ap (pick (is_call line)) (same line known)
+
+-- What is known at a line hangs only on the lines and steps before it.
+pub known_same : (s t : ℕ → Line → Setter → Setter) (lines more : List Line) (i : ℕ) (line : Line)
+    → get_elem? lines i ≡ some line
+    → ((j : ℕ) → j < i → (it : Line) (known : Setter) → s j it known ≡ t j it known)
+    → known_at s (lines ++ more) i ≡ known_at t lines i
+unfolding known_at
+known_same _ _ _ _ zero _ _ _ = refl
+known_same s t lines more (suc j) line found same =
+    let previous = found_previous lines j line found in
+    let at_line = found_before lines more (suc j) line found in
+    let at_previous = found_before lines more j previous.0 previous.1 in
+    let stays = known_same s t lines more j previous.0 previous.1
+        (λ k below. same k (omega only (below))) in
+    ap (λ next. enter next (leave (s j) (get_elem? (lines ++ more) j)
+          (known_at s (lines ++ more) j))) (at_line ∙ sym found)
+    ∙ ap (λ it. enter (get_elem? lines (suc j)) (leave (s j) it (known_at s (lines ++ more) j)))
+        (at_previous ∙ sym previous.1)
+    ∙ ap (λ (known : Setter). enter (get_elem? lines (suc j))
+          (leave (s j) (get_elem? lines j) known)) stays
+    ∙ ap (enter (get_elem? lines (suc j)))
+        (leave_same (s j) (t j) (same j (omega only)) (get_elem? lines j) (known_at t lines j))
+
+pub said_none : {labels : List Point} {lines : List Line} {items : List Item} {jumps : List Jump}
+    → (steps : Steps labels lines items jumps) → (i : ℕ) → length lines ≤ i → said steps i ≡ none
+said_none Steps.nothing_yet _ _ = refl
+said_none (Steps.a_line {lines} last _ _ _ earlier _ _) i past =
+    let differs : eqb i (length lines) ≡ false =
+        grind_qf only (past, length-append lines [ last ]) in
+    rw differs (said_none earlier i (omega only (past, length-append lines [ last ])))
+said_none (Steps.a_reference {lines} last _ _ earlier _ _) i past =
+    said_none earlier i (omega only (past, length-append lines [ last ]))
+said_none (Steps.a_jump {lines} label earlier) i past =
+    said_none earlier i (omega only (past, length-append lines [ jump label ]))
+said_none (Steps.an_entry {lines} label earlier) i past =
+    said_none earlier i (omega only (past, length-append lines [ entry label ]))
+said_none (Steps.a_branch {lines} label condition _ earlier _) i past =
+    said_none earlier i
+      (omega only (past, length-append lines [ branch (condition_of condition) label ]))
+said_none (Steps.a_label {lines} label earlier _) i past =
+    said_none earlier i (omega only (past, length-append lines [ here label ]))
+
+-- A line that names a symbol is no label.
+not_entered : (line : Line) (symbol : Symbol) → referent_of line ≡ some symbol
+    → is_entered line ≡ false
+not_entered (here _) _ found = let never : ⊥ = grind_qf only found in absurd never
+not_entered (entry _) _ found = let never : ⊥ = grind_qf only found in absurd never
+not_entered (plain _) _ _ = refl
+not_entered (releases _ _ _) _ _ = refl
+not_entered (measured _ _) _ _ = refl
+not_entered (through _) _ _ = refl
+not_entered (pushes _) _ _ = refl
+not_entered (pops _) _ _ = refl
+not_entered (exchanges _ _) _ _ = refl
+not_entered (sets _ _) _ _ = refl
+not_entered (divides _ _ _) _ _ = refl
+not_entered (calls_register _) _ _ = refl
+not_entered (calls_through _) _ _ = refl
+not_entered (pushes_pair _ _) _ _ = refl
+not_entered (pops_pair _ _) _ _ = refl
+not_entered trap _ _ = refl
+not_entered (spreads _ _ _) _ _ = refl
+not_entered (jump _) _ _ = refl
+not_entered (branch _ _) _ _ = refl
+not_entered (call_to _) _ _ = refl
+not_entered (jump_to _) _ _ = refl
+not_entered (branch_to _ _) _ _ = refl
+not_entered (address_of _ _) _ _ = refl
+
+-- A line that stands alone is no label.
+alone_not_entered : (line : Line) → stands_alone line ≡ true → is_entered line ≡ false
+alone_not_entered (here _) alone = let never : ⊥ = grind_qf only alone in absurd never
+alone_not_entered (entry _) alone = let never : ⊥ = grind_qf only alone in absurd never
+alone_not_entered (plain _) _ = refl
+alone_not_entered (releases _ _ _) _ = refl
+alone_not_entered (measured _ _) _ = refl
+alone_not_entered (through _) _ = refl
+alone_not_entered (pushes _) _ = refl
+alone_not_entered (pops _) _ = refl
+alone_not_entered (exchanges _ _) _ = refl
+alone_not_entered (sets _ _) _ = refl
+alone_not_entered (divides _ _ _) _ = refl
+alone_not_entered (calls_register _) _ = refl
+alone_not_entered (calls_through _) _ = refl
+alone_not_entered (pushes_pair _ _) _ = refl
+alone_not_entered (pops_pair _ _) _ = refl
+alone_not_entered trap _ = refl
+alone_not_entered (spreads _ _ _) _ = refl
+alone_not_entered (jump _) _ = refl
+alone_not_entered (branch _ _) _ = refl
+alone_not_entered (call_to _) _ = refl
+alone_not_entered (jump_to _) _ = refl
+alone_not_entered (branch_to _ _) _ = refl
+alone_not_entered (address_of _ _) _ = refl
+
+entered_as : (line : Line) (known : Setter) → is_entered line ≡ false
+    → enter (some line) known ≡ known
+entered_as line known not = ap (λ b. pick b known) not
+
+-- One line more: what is known at the line that follows it.
+one_more : (s t : ℕ → Line → Setter → Setter) (lines : List Line) (last next : Line)
+    (known left_by : Setter)
+    → known_at t (lines ++ [ last ]) (length lines) ≡ enter (some last) known
+    → ((j : ℕ) → j < length lines → (it : Line) (before : Setter) → s j it before ≡ t j it before)
+    → leave (s (length lines)) (some last) (enter (some last) known) ≡ left_by
+    → known_at s ((lines ++ [ last ]) ++ [ next ]) (length (lines ++ [ last ]))
+      ≡ enter (some next) left_by
+unfolding known_at
+one_more s t lines last next known left_by earlier same leaves =
+    let here_last = at_length lines last [] in
+    let here_next = at_length (lines ++ [ last ]) next [] in
+    let at_last = found_before (lines ++ [ last ]) [ next ] (length lines) last here_last in
+    let before = known_same s t (lines ++ [ last ]) [ next ] (length lines) last here_last same
+        ∙ earlier in
+    let size : length (lines ++ [ last ]) ≡ suc (length lines) =
+        omega only (length-append lines [ last ]) in
+    rw size (
+      ap (λ it. enter it (leave (s (length lines))
+            (get_elem? ((lines ++ [ last ]) ++ [ next ]) (length lines))
+            (known_at s ((lines ++ [ last ]) ++ [ next ]) (length lines))))
+        (rw size at here_next)
+      ∙ ap (λ it. enter (some next) (leave (s (length lines)) it
+            (known_at s ((lines ++ [ last ]) ++ [ next ]) (length lines)))) at_last
+      ∙ ap (λ (it : Setter). enter (some next) (leave (s (length lines)) (some last) it)) before
+      ∙ ap (enter (some next)) leaves)
+
+-- What is known at a line that follows the steps is what they leave.
+pub ends : {labels : List Point} {lines : List Line} {items : List Item} {jumps : List Jump}
+    → (steps : Steps labels lines items jumps) → IsChained steps → (next : Line)
+    → known_at (step_of steps) (lines ++ [ next ]) (length lines)
+      ≡ enter (some next) (known_after steps)
+unfolding known_at
+ends Steps.nothing_yet _ next = sym (blank next)
+  where
+    blank : (line : Line) → enter (some line) Setter.nothing ≡ Setter.nothing
+    blank line = either (is_entered line)
+      where
+        either : (b : Bool) → pick b Setter.nothing ≡ Setter.nothing
+        either true = refl
+        either false = refl
+ends (Steps.a_line {lines} last _ _ after earlier _ _) chained next =
+    let at : eqb (length lines) (length lines) ≡ true = grind_qf only in
+    one_more _ (step_of earlier) lines last next (known_after earlier) after
+      (ends earlier chained.0 last)
+      (λ j below _ known.
+        let differs : eqb j (length lines) ≡ false = grind_qf only (below) in
+        rw differs refl)
+      (rw at chained.2)
+ends (Steps.a_reference {lines} last symbol _ earlier names _) chained next =
+    let off = not_entered last symbol names in
+    one_more _ (step_of earlier) lines last next (known_after earlier)
+      (pick (is_call last) (known_after earlier))
+      (ends earlier chained.0 last) (λ _ _ _ _. refl)
+      (rw (said_none earlier (length lines) (omega only),
+            entered_as last (known_after earlier) off) refl)
+ends (Steps.a_jump {lines} label earlier) chained next =
+    one_more _ (step_of earlier) lines (jump label) next (known_after earlier)
+      (known_after earlier) (ends earlier chained (jump label)) (λ _ _ _ _. refl)
+      (rw (said_none earlier (length lines) (omega only)) refl)
+ends (Steps.an_entry {lines} label earlier) chained next =
+    one_more _ (step_of earlier) lines (entry label) next (known_after earlier) Setter.nothing
+      (ends earlier chained (entry label)) (λ _ _ _ _. refl)
+      (rw (said_none earlier (length lines) (omega only)) refl)
+ends (Steps.a_branch {lines} label condition _ earlier _) chained next =
+    one_more _ (step_of earlier) lines (branch (condition_of condition) label) next
+      (known_after earlier) (known_after earlier)
+      (ends earlier chained.0 (branch (condition_of condition) label)) (λ _ _ _ _. refl)
+      (rw (said_none earlier (length lines) (omega only)) refl)
+ends (Steps.a_label {lines} label earlier _) chained next =
+    one_more _ (step_of earlier) lines (here label) next (known_after earlier) Setter.nothing
+      (ends earlier chained (here label)) (λ _ _ _ _. refl)
+      (rw (said_none earlier (length lines) (omega only)) refl)
+
+found_is_in : (lines : List Line) (i : ℕ) (line : Line) → get_elem? lines i ≡ some line
+    → IsIn line lines
+found_is_in [] _ _ found = let never : ⊥ = grind_qf only found in absurd never
+found_is_in (_ ∷ _) zero _ found = inl (grind_qf only found)
+found_is_in (_ ∷ rest) (suc i) line found = inr (found_is_in rest i line found)
+
+pub inside : (lines : List Line) (i : ℕ) (line : Line) → get_elem? lines i ≡ some line
+    → i < length lines
+inside [] _ _ found = let never : ⊥ = grind_qf only found in absurd never
+inside (_ ∷ _) zero _ _ = omega
+inside (_ ∷ rest) (suc i) line found = omega only (inside rest i line found)
+
+-- A line that names a symbol has none of virtual's instructions alone.
+refers : (line : Line) (symbol : Symbol) → referent_of line ≡ some symbol
+    → stands_alone line ≡ false
+refers (plain _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (releases _ _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (measured _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (through _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (pushes _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (pops _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (exchanges _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (sets _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (divides _ _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (calls_register _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (calls_through _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (pushes_pair _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (pops_pair _ _) _ found = let never : ⊥ = grind_qf only found in absurd never
+refers trap _ found = let never : ⊥ = grind_qf only found in absurd never
+refers (spreads _ _ _) _ _ = refl
+refers (here _) _ _ = refl
+refers (jump _) _ _ = refl
+refers (entry _) _ _ = refl
+refers (branch _ _) _ _ = refl
+refers (call_to _) _ _ = refl
+refers (jump_to _) _ _ = refl
+refers (branch_to _ _) _ _ = refl
+refers (address_of _ _) _ _ = refl
+
+not_alone : {P : Type 1} (line last : Line) → line ≡ last → stands_alone last ≡ false
+    → stands_alone line ≡ true → P
+not_alone _ _ same other alone =
+    let never : ⊥ = grind_qf only (ap stands_alone same, other, alone) in absurd never
+
+pub at_end : (lines more : List Line) (i : ℕ) (line : Line)
+    → get_elem? (lines ++ more) i ≡ some line
+    → (get_elem? lines i ≡ some line) ⊎ (IsIn line more × (length lines ≤ i))
+at_end [] more i line found = inr (found_is_in more i line found, omega only)
+at_end (_ ∷ _) _ zero _ found = inl found
+at_end (_ ∷ rest) more (suc i) line found = elim (at_end rest more i line found) [
+  | inl early ↦ inl early
+  | inr late ↦ inr (late.0, omega only (late.1))
+]
+
+-- The one line added, if the place is past the lines before it.
+pub the_last : (lines : List Line) (last : Line) (i : ℕ) (line : Line)
+    → get_elem? (lines ++ [ last ]) i ≡ some line → length lines ≤ i
+    → (line ≡ last) × (i ≡ length lines)
+the_last [] _ zero _ found _ = (grind_qf only found, refl)
+the_last [] _ (suc _) _ found _ = let never : ⊥ = grind_qf only found in absurd never
+the_last (_ ∷ _) _ zero _ _ past = let never : ⊥ = omega only (past) in absurd never
+the_last (_ ∷ rest) last (suc i) line found past =
+    let below = the_last rest last i line found (omega only (past)) in
+    (below.0, ap suc below.1)
+
+-- A line of the lines before, after more steps.
+carried : (s t : ℕ → Line → Setter → Setter) (lines more : List Line) (i : ℕ) (line : Line)
+    → get_elem? lines i ≡ some line
+    → ((j : ℕ) → j ≤ i → (it : Line) (known : Setter) → s j it known ≡ t j it known)
+    → SpelledAt lines t i line → SpelledAt (lines ++ more) s i line
+carried s t lines more i line found same spelled =
+    let at = found_before lines more i line found ∙ sym found in
+    let known = known_same s t lines more i line found (λ j below. same j (omega only (below))) in
+    let after : leave (s i) (get_elem? (lines ++ more) i) (known_at s (lines ++ more) i)
+        ≡ leave (t i) (get_elem? lines i) (known_at t lines i) =
+      ap (λ it. leave (s i) it (known_at s (lines ++ more) i)) at
+      ∙ ap (leave (s i) (get_elem? lines i)) known
+      ∙ leave_same (s i) (t i) (same i (omega only)) (get_elem? lines i) (known_at t lines i) in
+    elim spelled [
+      | by_code code spelling ↦
+          SpelledAt.by_code code (rw (← after, ← known) at spelling)
+    ]
+
+-- The last line stands as it was spelled, from what is known at it to what its step leaves.
+last_spelled : (step : ℕ → Line → Setter → Setter) (lines : List Line) (last : Line)
+    (code : List V) (before after : Setter)
+    → known_at step (lines ++ [ last ]) (length lines) ≡ before
+    → leave (step (length lines)) (some last) before ≡ after
+    → IsSpelling last before code after
+    → SpelledAt (lines ++ [ last ]) step (length lines) last
+last_spelled step lines last code before after known left spelled =
+    let leaves : leave (step (length lines)) (get_elem? (lines ++ [ last ]) (length lines))
+          (known_at step (lines ++ [ last ]) (length lines))
+        ≡ after =
+      ap (λ it. leave (step (length lines)) it (known_at step (lines ++ [ last ]) (length lines)))
+        (at_length lines last [])
+      ∙ ap (λ (it : Setter). leave (step (length lines)) (some last) it) known
+      ∙ left in
+    SpelledAt.by_code code
+      (subst (λ (it : Setter).
+          IsSpelling last (known_at step (lines ++ [ last ]) (length lines)) code it) (sym leaves)
+        (subst (λ (it : Setter). IsSpelling last it code after) (sym known) spelled))
+
+pub in_order : {labels : List Point} {lines : List Line} {items : List Item} {jumps : List Jump}
+    → (steps : Steps labels lines items jumps) → IsChained steps
+    → (i : ℕ) (line : Line) → get_elem? lines i ≡ some line → stands_alone line ≡ true
+    → SpelledAt lines (step_of steps) i line
+in_order Steps.nothing_yet _ i line found _ =
+    let never : ⊥ = grind_qf only found in absurd never
+in_order (Steps.a_line {lines} last code before after earlier there spelled) chained i line found
+    alone =
+    elim (at_end lines [ last ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ last ] i line early
+            (λ j upto _ known.
+              let differs : eqb j (length lines) ≡ false =
+                  grind_qf only (upto, inside lines i line early) in
+              rw differs refl)
+            (in_order earlier chained.0 i line early alone)
+      | inr late ↦
+          let is = the_last lines last i line found late.1 in
+          let at : eqb (length lines) (length lines) ≡ true = grind_qf only in
+          let known : known_at (step_of (Steps.a_line last code before after earlier there spelled))
+              (lines ++ [ last ]) (length lines) ≡ before =
+            ap (λ (all : List Line).
+                known_at (step_of (Steps.a_line last code before after earlier there spelled)) all
+                  (length lines))
+              (sym (append-nil (lines ++ [ last ])))
+            ∙ known_same (step_of (Steps.a_line last code before after earlier there spelled))
+              (step_of earlier) (lines ++ [ last ]) [] (length lines) last
+              (at_length lines last [])
+              (λ j below _ known.
+                let differs : eqb j (length lines) ≡ false = grind_qf only (below) in
+                rw differs refl)
+            ∙ ends earlier chained.0 last ∙ sym chained.1 in
+          rw (is.0, is.1) (last_spelled (step_of (Steps.a_line last code before after earlier there spelled))
+            lines last code before after known (rw at chained.2) spelled)
+    ]
+in_order (Steps.a_reference {lines} last symbol _ earlier names _) chained i line found alone =
+    elim (at_end lines [ last ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ last ] i line early (λ _ _ _ _. refl)
+            (in_order earlier chained.0 i line early alone)
+      | inr late ↦
+          not_alone line (last) (the_last lines (last) i line found late.1).0 (refers last symbol names) alone
+    ]
+in_order (Steps.a_jump {lines} label earlier) chained i line found alone =
+    elim (at_end lines [ jump label ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ jump label ] i line early (λ _ _ _ _. refl)
+            (in_order earlier chained i line early alone)
+      | inr late ↦
+          not_alone line (jump label) (the_last lines (jump label) i line found late.1).0 refl alone
+    ]
+in_order (Steps.an_entry {lines} label earlier) chained i line found alone =
+    elim (at_end lines [ entry label ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ entry label ] i line early (λ _ _ _ _. refl)
+            (in_order earlier chained i line early alone)
+      | inr late ↦
+          not_alone line (entry label) (the_last lines (entry label) i line found late.1).0 refl alone
+    ]
+in_order (Steps.a_branch {lines} label condition _ earlier _) chained i line found alone =
+    elim (at_end lines [ branch (condition_of condition) label ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ branch (condition_of condition) label ] i line early (λ _ _ _ _. refl)
+            (in_order earlier chained.0 i line early alone)
+      | inr late ↦
+          not_alone line (branch (condition_of condition) label) (the_last lines (branch (condition_of condition) label) i line found late.1).0 refl alone
+    ]
+in_order (Steps.a_label {lines} label earlier _) chained i line found alone =
+    elim (at_end lines [ here label ] i line found) [
+      | inl early ↦
+          carried _ (step_of earlier) lines [ here label ] i line early (λ _ _ _ _. refl)
+            (in_order earlier chained i line early alone)
+      | inr late ↦
+          not_alone line (here label) (the_last lines (here label) i line found late.1).0 refl alone
+    ]
+
+-- ## What the join asks of the lines
+
+-- Each line with code or an item of its own was spelled from what is known at its place, and leaves
+-- what is known after it.
+abbrev pub IsSpelledBy : (known after : ℕ → Setter) {labels : List Point} {lines : List Line}
+    {items : List Item} {jumps : List Jump} → Steps labels lines items jumps → Type 0
+IsSpelledBy _ _ Steps.nothing_yet = Setter.nothing ≡ Setter.nothing
+IsSpelledBy known after (Steps.a_line {lines} _ _ before behind earlier _ _) =
+    IsSpelledBy known after earlier
+    × (before ≡ known (length lines))
+    × (behind ≡ after (length lines))
+IsSpelledBy known after (Steps.a_reference {lines} _ _ _ earlier _ _) =
+    IsSpelledBy known after earlier × (known (length lines) ≡ known_after earlier)
+IsSpelledBy known after (Steps.a_jump _ earlier) = IsSpelledBy known after earlier
+IsSpelledBy known after (Steps.an_entry _ earlier) = IsSpelledBy known after earlier
+IsSpelledBy known after (Steps.a_branch {lines} _ condition flags earlier _) =
+    (IsSpelledBy known after earlier × (known (length lines) ≡ known_after earlier))
+    × Tests (known (length lines)) (condition_of condition) (branch_codes (test_of flags condition))
+IsSpelledBy known after (Steps.a_label _ earlier _) = IsSpelledBy known after earlier
+
+abbrev pub leaves_at : (step : ℕ → Line → Setter → Setter) → List Line → ℕ → Setter
+leaves_at step lines i = leave (step i) (get_elem? lines i) (known_at step lines i)
+
+abbrev pub Agrees : (step : ℕ → Line → Setter → Setter) {labels : List Point} {lines : List Line}
+    {items : List Item} {jumps : List Jump} → Steps labels lines items jumps → Type 0
+Agrees step {lines = lines} steps =
+    (j : ℕ) → j < length lines → (it : Line) (known : Setter)
+    → step j it known ≡ step_of steps j it known
+
+-- What is known at the last line, and after it, when more lines follow.
+at_last : (step : ℕ → Line → Setter → Setter) (lines more : List Line) (last : Line)
+    {labels : List Point} {items : List Item} {jumps : List Jump}
+    → (earlier : Steps labels lines items jumps) → IsChained earlier
+    → ((j : ℕ) → j < length lines → (it : Line) (known : Setter)
+        → step j it known ≡ step_of earlier j it known)
+    → known_at step ((lines ++ [ last ]) ++ more) (length lines)
+      ≡ enter (some last) (known_after earlier)
+at_last step lines more last earlier chained same =
+    let here_last = at_length lines last [] in
+    known_same step (step_of earlier) (lines ++ [ last ]) more (length lines) last here_last same
+    ∙ ends earlier chained last
+
+spelled_under : (step : ℕ → Line → Setter → Setter)
+    {labels : List Point} (more : List Line) {lines : List Line} {items : List Item} {jumps : List Jump}
+    → (steps : Steps labels lines items jumps) → IsChained steps → Agrees step steps
+    → IsSpelledBy (known_at step (lines ++ more)) (leaves_at step (lines ++ more)) steps
+spelled_under _ _ Steps.nothing_yet _ _ = refl
+spelled_under step more (Steps.a_line {lines} last _ before after earlier _ _) chained agrees =
+    let at : eqb (length lines) (length lines) ≡ true = grind_qf only in
+    let size : length lines < length (lines ++ [ last ]) =
+        omega only (length-append lines [ last ]) in
+    let same : (j : ℕ) → j < length lines → (it : Line) (known : Setter)
+        → step j it known ≡ step_of earlier j it known =
+      λ j below it known.
+        let differs : eqb j (length lines) ≡ false = grind_qf only (below) in
+        agrees j (omega only (below, size)) it known ∙ rw differs refl in
+    let known = at_last step lines more last earlier chained.0 same in
+    let found = found_before (lines ++ [ last ]) more (length lines) last
+        (at_length lines last []) in
+    let under = spelled_under step ([ last ] ++ more) earlier chained.0 same in
+    (rw (← append_assoc lines [ last ] more) at under,
+     sym (known ∙ sym chained.1),
+     sym (ap (λ it. leave (step (length lines)) it
+            (known_at step ((lines ++ [ last ]) ++ more) (length lines))) found
+        ∙ ap (λ it. pick (is_call last) it) (agrees (length lines) size last
+            (known_at step ((lines ++ [ last ]) ++ more) (length lines)))
+        ∙ rw (at, chained.2) refl))
+spelled_under step more (Steps.a_reference {lines} last _ _ earlier names _) chained agrees =
+    let size : length (lines ++ [ last ]) ≡ suc (length lines) =
+        omega only (length-append lines [ last ]) in
+    let same : (j : ℕ) → j < length lines → (it : Line) (known : Setter)
+        → step j it known ≡ step_of earlier j it known =
+      λ j below it known. agrees j (omega only (below, size)) it known in
+    let under = spelled_under step ([ last ] ++ more) earlier chained.0 same in
+    let known = at_last step lines more last earlier chained.0 same in
+    (rw (← append_assoc lines [ last ] more) at under,
+     known ∙ ap (λ b. pick b (known_after earlier)) (not_entered last _ names))
+spelled_under step more (Steps.a_jump {lines} label earlier) chained agrees =
+    let size : length (lines ++ [ jump label ]) ≡ suc (length lines) =
+        omega only (length-append lines [ jump label ]) in
+    let under = spelled_under step ([ jump label ] ++ more) earlier chained
+        (λ j below it known. agrees j (omega only (below, size)) it known) in
+    rw (← append_assoc lines [ jump label ] more) at under
+spelled_under step more (Steps.an_entry {lines} label earlier) chained agrees =
+    let size : length (lines ++ [ entry label ]) ≡ suc (length lines) =
+        omega only (length-append lines [ entry label ]) in
+    let under = spelled_under step ([ entry label ] ++ more) earlier chained
+        (λ j below it known. agrees j (omega only (below, size)) it known) in
+    rw (← append_assoc lines [ entry label ] more) at under
+spelled_under step more (Steps.a_branch {lines} label condition flags earlier _) chained agrees =
+    let size : length (lines ++ [ branch (condition_of condition) label ]) ≡ suc (length lines) =
+        omega only (length-append lines [ branch (condition_of condition) label ]) in
+    let same : (j : ℕ) → j < length lines → (it : Line) (known : Setter)
+        → step j it known ≡ step_of earlier j it known =
+      λ j below it known. agrees j (omega only (below, size)) it known in
+    let under = spelled_under step ([ branch (condition_of condition) label ] ++ more) earlier
+        chained.0 same in
+    let known =
+        at_last step lines more (branch (condition_of condition) label) earlier chained.0 same in
+    let tests =
+        subst
+          (λ before. Tests before (condition_of condition) (branch_codes (test_of flags condition)))
+          (sym known) chained.1 in
+    ((rw (← append_assoc lines [ branch (condition_of condition) label ] more) at under, known),
+      tests)
+spelled_under step more (Steps.a_label {lines} label earlier _) chained agrees =
+    let size : length (lines ++ [ here label ]) ≡ suc (length lines) =
+        omega only (length-append lines [ here label ]) in
+    let under = spelled_under step ([ here label ] ++ more) earlier chained
+        (λ j below it known. agrees j (omega only (below, size)) it known) in
+    rw (← append_assoc lines [ here label ] more) at under
+
+-- With `knows_by (step_of steps) lines`, this is what the join asks.
+pub spelled_by : {labels : List Point} {lines : List Line} {items : List Item}
+    {jumps : List Jump} → (steps : Steps labels lines items jumps) → IsChained steps
+    → IsSpelledBy (known_at (step_of steps) lines) (leaves_at (step_of steps) lines) steps
+spelled_by {lines = lines} steps chained =
+    rw (append-nil lines) at
+      (spelled_under (step_of steps) [] steps chained (λ _ _ _ _. refl))

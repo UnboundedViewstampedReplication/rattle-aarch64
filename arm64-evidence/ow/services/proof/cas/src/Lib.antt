@@ -1,0 +1,155 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A guarded CAS and the backend's CAS have the same architectural effect.
+-- A completed execution of the longer sequence has PC advanced one more word.
+use A64.Insn.Atomic as Rmw
+use A64.Step as Step
+use Rattle.assembler.specs.Instructions as V
+use Rattle.a64_assembler.specs.Instructions as A
+from A64.Registers use effective, read_zr, write_zr
+from A64.State use
+    Outcome, State, advance, faulted, misaligned_access, misaligned_stack, stepped,
+    store_bytes, trapped
+from OrderedAtoms use at, low, old
+from OrderedFragment.Bridge use Dependent, dependency
+from OrderedFragment.Lower use guard, guarded_cas
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Lowering use base_code, base_only, lower_spec, real, width_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub stock : A.Width → A.Register → A.Register → A.Register → A.Instruction
+stock w base expected desired = A.Atomic A.CompareSwap w expected desired (at base)
+
+abbrev pub branch : A.Register → A.Instruction
+branch expected = A.Relative (A.BranchIfZero expected) 4
+
+abbrev pub shifted : Outcome → Outcome
+shifted (stepped s) = stepped (advance s)
+shifted (trapped t s) = trapped t s
+shifted (faulted why) = faulted why
+
+-- Both outcomes of CBZ point at the next instruction. There is no memory
+-- access and the target, expected and desired registers are unchanged.
+pub guard_step : (expected : A.Register) (s : State)
+    → Step.exec (branch expected) s ≡ stepped (advance s)
+guard_step expected s = rw (guard expected s) refl
+
+pub operands : (w : A.Width) (b r t : A.Register) (s : State)
+    → Dependent r (guarded_cas w b r t)
+      × (Step.access_of (branch r) s ≡ none)
+      × (effective (at b) (advance s) ≡ effective (at b) s)
+      × (read_zr r (advance s) ≡ read_zr r s)
+      × (read_zr t (advance s) ≡ read_zr t s)
+      × (Step.access_of (stock w b r t) (advance s) ≡ Step.access_of (stock w b r t) s)
+operands w b r t _ = (dependency w b r t, refl, refl, refl, refl, refl)
+
+-- Moving the PC commutes with the register write, including register 31.
+write_shift : (r : A.Register) (x : ℕ) (s : State)
+    → write_zr r x (advance s) ≡ advance (write_zr r x s)
+write_shift r x s = by_field (Rmw.is_31 r) refl
+  where
+    by_field : (b : Bool) → Rmw.is_31 r ≡ b
+        → write_zr r x (advance s) ≡ advance (write_zr r x s)
+    by_field false h = rw h refl
+    by_field true h = rw h refl
+
+memory_shift : (hit : Bool) (n addr value : ℕ) (s : State)
+    → cond hit (store_bytes n addr value (advance s)) (advance s)
+        ≡ advance (cond hit (store_bytes n addr value s) s)
+memory_shift false _ _ _ _ = refl
+memory_shift true _ _ _ _ = refl
+
+pub update_shift : (w : A.Width) (b r t : A.Register) (s : State)
+    → Rmw.update A.CompareSwap w r t (effective (at b) s) (advance s)
+      ≡ advance (Rmw.update A.CompareSwap w r t (effective (at b) s) s)
+update_shift w b r t s =
+    let addr = effective (at b) s in
+    let n = Rmw.width_bytes w in
+    let hit = eqb (old w b s) (low w (read_zr r s)) in
+    let value = read_zr t s in
+    ap (write_zr r (old w b s)) (memory_shift hit n addr value s)
+    ∙ write_shift r (old w b s) (cond hit (store_bytes n addr value s) s)
+
+-- Keep both fault cases. The stack check precedes the address check.
+abbrev checked : Bool → Bool → State → Outcome
+checked stack address s =
+    cond stack (faulted misaligned_stack)
+      (cond address (faulted misaligned_access) (stepped (advance s)))
+
+checked_shift : (stack address : Bool) (x y : State) → y ≡ advance x
+    → checked stack address y ≡ shifted (checked stack address x)
+checked_shift true _ _ _ _ = refl
+checked_shift false true _ _ _ = refl
+checked_shift false false _ _ same = rw same refl
+
+pub cas_shift : (w : A.Width) (b r t : A.Register) (s : State)
+    → Step.exec (stock w b r t) (advance s) ≡ shifted (Step.exec (stock w b r t) s)
+cas_shift w b r t s =
+    let addr = effective (at b) s in
+    checked_shift (Rmw.is_31 b && Rmw.not_multiple s.sp 16)
+      (Rmw.not_multiple addr (Rmw.width_bytes w))
+      (Rmw.update A.CompareSwap w r t addr s) (Rmw.update A.CompareSwap w r t addr (advance s))
+      (update_shift w b r t s)
+
+-- Fold the actual ISA step function over a straight-line block. Preserve
+-- a trap or fault without executing the remaining instructions.
+abbrev pub issue : A.Instruction → Outcome → Outcome
+issue i (stepped s) = Step.exec i s
+issue _ (trapped t s) = trapped t s
+issue _ (faulted f) = faulted f
+
+abbrev pub run : List A.Instruction → Outcome → Outcome
+run [] prior = prior
+run (i ∷ rest) prior = run rest (issue i prior)
+
+pub guarded : (w : A.Width) (b r t : A.Register) (prior : Outcome)
+    → run (guarded_cas w b r t) prior ≡ shifted (issue (stock w b r t) prior)
+guarded w b r t (stepped s) =
+    ap (issue (stock w b r t)) (guard_step r s) ∙ cas_shift w b r t s
+guarded _ _ _ _ (trapped _ _) = refl
+guarded _ _ _ _ (faulted _) = refl
+
+-- The direct sync lowerer names X9. The virtual backend compares X16
+-- then computes NZCV and moves the observed old value into X9.
+pub direct : (w : A.Width) (b t : A.Register) (s : State)
+    → run (guarded_cas w b A.X9 t) (stepped s)
+      ≡ shifted (Step.exec (stock w b A.X9 t) s)
+direct w b t s = guarded w b A.X9 t (stepped s)
+
+abbrev pub finish : A.Width → List A.Instruction
+finish w =
+    [ A.ZeroExtend A.X17 A.X9 w, A.Alu A.SubFlags A.Zr A.X16 A.X17, A.Mov A.X9 A.X16 ]
+
+pub finish_shift : (w : A.Width) (prior : Outcome)
+    → run (finish w) (shifted prior) ≡ shifted (run (finish w) prior)
+finish_shift _ (stepped _) = refl
+finish_shift _ (trapped _ _) = refl
+finish_shift _ (faulted _) = refl
+
+split : (xs ys : List A.Instruction) (prior : Outcome)
+    → run (xs ++ ys) prior ≡ run ys (run xs prior)
+split [] _ _ = refl
+split (i ∷ rest) ys prior = split rest ys (issue i prior)
+
+abbrev pub with_guard : V.Width → V.Address → V.Register → List A.Instruction
+with_guard w a r =
+    base_code a ++ (A.ZeroExtend A.X16 A.X9 (width_of w)
+      ∷ (guarded_cas (width_of w) (base_only a) A.X16 (real r) ++ finish (width_of w)))
+
+pub virtual_cas : (w : V.Width) (a : V.Address) (r : V.Register) (s : State)
+    → run (with_guard w a r) (stepped s)
+      ≡ shifted (run (lower_spec (V.Locked V.CompareSwap w a r)) (stepped s))
+unfolding lower_spec
+virtual_cas w a r s =
+    let n = width_of w in
+    let b = base_only a in
+    let prep = A.ZeroExtend A.X16 A.X9 n in
+    let start = issue prep (run (base_code a) (stepped s)) in
+    let one = stock n b A.X16 (real r) in
+    split (base_code a) (prep ∷ (guarded_cas n b A.X16 (real r) ++ finish n)) (stepped s)
+    ∙ ap (run (finish n)) (guarded n b A.X16 (real r) start)
+    ∙ finish_shift n (issue one start)
+    ∙ ap shifted (sym (split (base_code a) (prep ∷ one ∷ finish n) (stepped s)))

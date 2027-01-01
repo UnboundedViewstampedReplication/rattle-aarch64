@@ -1,0 +1,304 @@
+name: Test the independent Mac compiler
+on:
+  workflow_run:
+    workflows: ['Build the Apple Silicon bootstrap compiler']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      linux_run:
+        description: Run ID of a trusted bootstrap in this repository
+        required: true
+        type: string
+
+# Never check out a workflow_run head or accept a handoff from a fork or a PR.
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  source:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      id: ${{ steps.verify.outputs.id }}
+    steps:
+      - name: Require this repository's trusted ARM64 bootstrap workflow
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.linux_run || github.event.workflow_run.id }}
+        run: |
+          set -eu
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          gh api "$run" > run.json
+          sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.head_repository.full_name == $repo and
+                   .path == ".github/workflows/mac-bootstrap.yml" and
+                   (.event == "push" or .event == "workflow_dispatch") and
+                   .head_branch == "main")
+            | .head_sha' run.json)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "$run/jobs" | jq -e 'any(.jobs[]; .name == "bootstrap" and .conclusion == "success")'
+          gh api "$run/artifacts" | jq -e --arg label "mac-bootstrap-$sha" \
+            'any(.artifacts[]; .name == $label and .expired == false)'
+          echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  recover:
+    needs: source
+    if: needs.source.outputs.sha == '770aa00d271383e63fdb1323cd566a56c395f8bb'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mac-bootstrap-${{ needs.source.outputs.sha }}
+          run-id: ${{ needs.source.outputs.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/handoff
+      - name: Recover compiler inputs from the original source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          bundle="$RUNNER_TEMP/generated"
+          expected=a9ee8ed91a6ad64d4bfa53f94a1e9d451816ecefb46f0decf63a5c707a59e7f7
+          if ! gh run download 52089214322 --repo "$GITHUB_REPOSITORY" -n "mac-inputs-$SOURCE_SHA" -D "$bundle"; then
+            bundle="$RUNNER_TEMP/regenerated"
+            rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+            bash macos/rebuild/regenerate.sh prepare "$PWD" "$SOURCE_SHA" "$bundle"
+          fi
+          bash macos/rebuild/regenerate.sh attach "$PWD" "$bundle" "$expected" "$RUNNER_TEMP/handoff" --optimizer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recovered-inputs-${{ needs.source.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/handoff/rebuild
+            ${{ runner.temp }}/handoff/optimizer
+          if-no-files-found: error
+          retention-days: 5
+
+  mac:
+    needs: [source, recover]
+    if: "!cancelled() && needs.source.result == 'success'"
+    runs-on: macos-latest
+    timeout-minutes: 340
+    outputs:
+      archive_sha: ${{ steps.package.outputs.sha }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      RATTLE_LINKER: lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mac-bootstrap-${{ needs.source.outputs.sha }}
+          run-id: ${{ needs.source.outputs.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/handoff
+      - name: Compile hello on the Mac and compare with Linux
+        id: compiler
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -eu
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          test "$(uname -m)" = arm64
+          test "$(cat "$RUNNER_TEMP/handoff/SOURCE")" = "$SOURCE_SHA"
+          shasum -a 256 "$RUNNER_TEMP/handoff/SHA256SUMS"
+          python3 -B macos/bootstrap/mac.py "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/native"
+          python3 -B macos/bootstrap/build.py "$RUNNER_TEMP/native" macos/hello.crates -o "$RUNNER_TEMP/project"
+          test "$("$RUNNER_TEMP/project")" = 'Hello from ARM64'
+          python3 -B macos/compare.py --triple "$RUNNER_TEMP/project"
+          echo 'PASS P01 P02 P03'
+      - name: Check incremental builds, crash recovery and Rust parity
+        run: python3 -B macos/checks/developer.py "$RUNNER_TEMP/native"
+      - name: Run a native live application
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_LIVE_NATIVE: ${{ runner.temp }}/native
+        run: python3 -B macos/test_live.py -v
+      - name: Check native calls from Python and install a self-contained wheel
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_PY_NATIVE: ${{ runner.temp }}/native
+        run: python3 -B macos/python/test_python.py -v
+      - name: Link to the real Rattle guest and exercise host callbacks
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: python3 -B macos/ffi/test.py --native "$RUNNER_TEMP/native"
+      - name: Verify native identity calls
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          RATTLE_NATIVE_PREFIX: ${{ runner.temp }}/native
+        run: python3 -B macos/darwin/test_bind.py -v
+      - name: Follow the programming lesson with an offline installation
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: python3 -B macos/tutorial/tutorial.py native "$RUNNER_TEMP/native" --handoff "$RUNNER_TEMP/handoff"
+      - name: Package native compiler, library, installer and build inputs
+        id: package
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        env:
+          BOOTSTRAP_RUN: ${{ needs.source.outputs.id }}
+        run: |
+          set -eu
+          python3 -B macos/package/preview.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/preview"
+          echo "sha=$(shasum -a 256 "$RUNNER_TEMP/preview/rattle-arm64.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload the checked offline preview
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rattle-arm64-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/preview/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Install a local bottle with one command
+        id: bottle
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/package/bottle.py "$RUNNER_TEMP/preview/rattle-arm64.tar.gz" --version 0.1.0 -o "$RUNNER_TEMP/homebrew"
+      - name: Upload the tested Homebrew bottle
+        if: "!cancelled() && steps.bottle.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rattle-arm64-homebrew-${{ github.sha }}
+          path: ${{ runner.temp }}/homebrew/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Build and verify a local Boolean contract with a negative control
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -eu
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt
+          (cd antt && cargo fetch --locked)
+          export RATTLE_CORE="$RUNNER_TEMP/antt-core" RATTLE_NATIVE_PREFIX="$RUNNER_TEMP/native"
+          python3 -B macos/proofs/install.py "$RATTLE_CORE"
+          python3 -B macos/contracts/test_contracts.py -v
+          python3 -B macos/contracts/test_build_llvm.py -v
+      - name: Install twice offline and test a private copy of Homebrew
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: python3 -B macos/package/lifecycle.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" --brew
+      - name: Compare one sieve with Rust and Blood on the same machine
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/bench/test_bench.py
+          python3 -B macos/bench/bench.py --native "$RUNNER_TEMP/native" --fetch-blood -o "$RUNNER_TEMP/sieve.json"
+          cat "$RUNNER_TEMP/sieve.json"
+      - name: Get the extra source trees for the first handoff
+        if: "!cancelled() && steps.compiler.outcome == 'success' && needs.recover.result == 'success'"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: recovered-inputs-${{ needs.source.outputs.sha }}
+          path: ${{ runner.temp }}/handoff
+      - name: Rebuild twice on the Mac and compare both stages
+        id: rebuild
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/rebuild/native.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/rebuilt" --keep-first
+      - name: Inspect source, MIR and assembly and verify native symbols
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        run: |
+          set -eu
+          export RATTLE_NATIVE_PREFIX="$RUNNER_TEMP/native"
+          export RATTLE_REBUILT_PREFIX="$RUNNER_TEMP/rebuilt" RATTLE_HANDOFF="$RUNNER_TEMP/handoff"
+          python3 -B macos/inspect/test_show.py -v
+          python3 -B macos/darwin/test_bind.py -v
+      - name: Build the native optimizer and run Quick and O3
+        id: optimizer
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/optimizer/stages.py "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/handoff" "$RUNNER_TEMP/opt" --keep-first
+          for mode in quick o3; do
+            python3 -B macos/optimizer/compile.py "$RUNNER_TEMP/opt" macos/hello.crates --mode "$mode" -o "$RUNNER_TEMP/$mode"
+            test "$("$RUNNER_TEMP/$mode")" = 'Hello from ARM64'
+          done
+      - name: Compare native Rattle O3, LLVM O3 and rustc on identical inputs
+        if: "!cancelled() && steps.optimizer.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/llvm/run.py macos/llvm/example.rt --optimizer "$RUNNER_TEMP/opt" -o "$RUNNER_TEMP/llvm-compare"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && steps.rebuild.outcome == 'success'"
+        with:
+          name: native-comparisons-${{ needs.source.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/rebuilt/comparison.json
+            ${{ runner.temp }}/opt/optimizer.json
+            ${{ runner.temp }}/opt/stages.json
+            ${{ runner.temp }}/sieve.json
+            ${{ runner.temp }}/llvm-compare/results.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Exercise the hosted CLI with the complete crate set
+        if: "!cancelled() && steps.optimizer.outcome == 'success'"
+        run: |
+          set -eu
+          python3 -B macos/hosted/test_hosted.py -v
+          python3 -B macos/hosted/test_reproduce.py -v
+          python3 -B macos/hosted/reproduce.py "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/opt" "$RUNNER_TEMP/hosted"
+      - name: Save the hosted reproducibility report
+        if: "!cancelled() && steps.optimizer.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hosted-comparison-${{ needs.source.outputs.sha }}
+          path: ${{ runner.temp }}/hosted/hosted.json
+          retention-days: 30
+          if-no-files-found: error
+
+  consumer:
+    needs: mac
+    if: "!cancelled() && needs.mac.outputs.archive_sha != ''"
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [15, 26]
+    runs-on: macos-${{ matrix.version }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rattle-arm64-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/preview
+      - name: Compile on another Mac without checking out the repository
+        env:
+          EXPECTED_SHA256: ${{ needs.mac.outputs.archive_sha }}
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = "${{ matrix.version }}"
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          if ! rustup run stable rustc --version; then
+            rustup toolchain install stable --profile minimal
+          fi
+          cd "$RUNNER_TEMP/preview"
+          shasum -a 256 -c SHA256SUMS
+          prefix="$RUNNER_TEMP/installed"
+          python3 -IB install.py rattle-arm64.tar.gz "$prefix" --sha256 "$EXPECTED_SHA256"
+          shasum -a 256 "$prefix/bin/rattle-bootstrap"
+          "$prefix/bin/rattle-mac" --doctor
+          "$prefix/bin/rattle-mac" "$prefix/examples/hello.crates" -o "$RUNNER_TEMP/hello"
+          test "$("$RUNNER_TEMP/hello")" = 'Hello from ARM64'
+          echo 'PASS same prebuilt compiler and library without a checkout'

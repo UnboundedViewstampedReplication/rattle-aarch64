@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Unit E1. Data movement: what the lowered code of `Mov`, `MovAbs`, `Lea`, `Load`, `Store`, `ZeroExtend`,
+-- Data movement: what the lowered code of `Mov`, `MovAbs`, `Lea`, `Load`, `Store`, `ZeroExtend`,
 -- `SignExtend` and `LoadAcquire` does on the small machine, against what `Machine.antt` says.
 --
 -- A virtual state `s` and a native one `n` match if the native register of each virtual register has its
@@ -10,6 +10,7 @@
 -- no register but the destination, `x16` and `x17` (`Outside`), nor the vector registers, `TPIDR_EL0` or
 -- the flags.
 
+from VirtualTheory.Addressing use vectors
 from A64.Base use load as base_load, sign_extend as base_sign_extend, stored as base_stored
 from A64Small.Core64 use Core64, StackOk, read_sp, read_zr, set_register, wrap
 use A64Small.Core64 as C
@@ -66,7 +67,7 @@ pub record Matches (s : V.Core) (n : Core64) : Type 0 where
 -- A native state and what the native code did to it: nothing but these registers, and no memory.
 pub record Outside (touched : ℕ → Bool) (n n' : Core64) : Type 0 where
   pub registers : (r : A.Register) → touched (number r) ≡ false → n'.register r ≡ n.register r
-  pub vector : n'.vector ≡ n.vector
+  pub vector : vectors n' ≡ vectors n
   pub tpidr : n'.tpidr ≡ n.tpidr
   pub flags : n'.flags ≡ n.flags
 
@@ -450,6 +451,34 @@ load_acquire_lowered to w a s n m ws h e =
           (acquire_address a n n1 bc.has_value ∙ address_agrees a m h)
           (bc.keeps.bytes ∙ m.bytes)))
 
+-- `stlr` writes what `str` writes.
+pub store_release_lowered : (w : Width) (a : Address) (from : Register) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → is_sp (real from) ≡ false
+    → Lowered (touch A.X17) (V.set_bytes (V.byte_count w) (V.effective a s) (s.register from) s) n
+        (run_code (base_code a ++ (A.StoreRelease (L.width_of w) (record { base = base_only a; offset = pos 0 }) (real from) ∷ [])) n)
+store_release_lowered w a from s n m ws h e =
+    let bc = base_code_runs a n (words_read {n = n} ws a.base) in
+    let n1 = run_code (base_code a) n in
+    let at : A.Address = record { base = base_only a; offset = pos 0 } in
+    let kept : Keeps (touch A.X17) n n1 = keeps_widen (λ x hx. grind_qf) bc.keeps in
+    rw (run_append _ _ n, run_cons _ _ _, run_nil)
+      (record {
+        matches = record {
+          registers = λ x. kept.registers (real x) (real_is_free x) ∙ m.registers x;
+          bytes = fun_ext
+            (stored_alike _ _ _ _ _ _ _ _ (byte_count_agrees w)
+              (acquire_address a n n1 bc.has_value ∙ address_agrees a m h)
+              (read_zr_of_real from n1 e ∙ kept.registers (real from) (real_is_free from) ∙ m.registers from)
+              (kept.bytes ∙ m.bytes))
+        };
+        outside = record {
+          registers = λ x hx. kept.registers x hx;
+          vector = kept.vector;
+          tpidr = kept.tpidr;
+          flags = kept.flags
+        }
+      })
+
 -- ## The native instructions of these lowerings go straight on
 
 pub straight_load : (w : A.Width) (t : A.Register) (a : A.Address) → Straight (A.Load w t a)
@@ -618,6 +647,20 @@ pub ready_store : (virtual : Rights) (w : A.Width) (at : A.Address) (t : A.Regis
     → Ready virtual (A.Store w at t ∷ []) from n
 unfolding Ready
 ready_store virtual w at t from n ok allows = (ok, allows, suits_store virtual w at t, tt)
+
+pub straight_store_release : (w : A.Width) (a : A.Address) (t : A.Register)
+    → Straight (A.StoreRelease w a t)
+unfolding base_stored
+straight_store_release w a t = record {
+  ignores = λ next result s. refl;
+  goes_on = λ next s. refl;
+  keeps_bytes = λ s small address. grind (small address, stored_small);
+}
+
+pub suits_release : (rights : Rights) (w : A.Width) (at : A.Address) (t : A.Register)
+    → Suits rights (A.StoreRelease w at t)
+suits_release (plain _ _) w at t = tt
+suits_release (atomic _) w at t = tt
 
 pub straight_one : (j : A.Instruction) → Straight j → AllStraight (j ∷ [])
 unfolding AllStraight
@@ -801,6 +844,35 @@ pub ready_acquire : (virtual : Rights) (w : A.Width) (t : A.Register) (at : A.Ad
 unfolding Ready
 ready_acquire virtual w t at from n ok aligned allows =
     ((ok, aligned), allows, suits_acquire virtual w t at, tt)
+
+pub ready_release : (virtual : Rights) (w : A.Width) (t : A.Register) (at : A.Address) (from : ℕ) (n : Core64)
+    → StackOk at.base n → C.effective at n % C.byte_count w ≡ 0
+    → Allows virtual (some (writes (range (C.effective at n) (C.byte_count w))))
+    → Ready virtual (A.StoreRelease w at t ∷ []) from n
+unfolding Ready
+ready_release virtual w t at from n ok aligned allows =
+    ((ok, aligned), allows, suits_release virtual w at t, tt)
+
+pub store_release_straight : (w : Width) (a : Address) (reg : Register)
+    → AllStraight (base_code a ++ (A.StoreRelease (L.width_of w) (record { base = base_only a; offset = pos 0 }) (real reg) ∷ []))
+store_release_straight w a reg =
+    straight_append _ (base_code_straight a) (straight_one _ (straight_store_release _ _ _))
+
+pub store_release_ready : (virtual : Rights) (w : Width) (a : Address) (reg : Register) (from : ℕ) (s : V.Core) (n : Core64)
+    → Matches s n → Words n → Small a.offset → BaseOk a n
+    → V.effective a s % V.byte_count w ≡ 0
+    → Allows virtual (some (writes (range (V.effective a s) (V.byte_count w))))
+    → Ready virtual (base_code a ++ (A.StoreRelease (L.width_of w) (record { base = base_only a; offset = pos 0 }) (real reg) ∷ [])) from n
+store_release_ready virtual w a reg from s n m ws h ok aligned allows =
+    let bc = base_code_runs a n (words_read {n = n} ws a.base) in
+    let n1 = run_code (base_code a) n in
+    let at : A.Address = record { base = base_only a; offset = pos 0 } in
+    let same : C.effective at n1 ≡ V.effective a s = acquire_address a n n1 bc.has_value ∙ address_agrees a m h in
+    ready_after_plain virtual _ (base_code_plain a) from n
+      (λ later. ready_release virtual _ (real reg) at later n1
+        (base_only_stack a n n1 ok (bc.keeps.registers A.Sp grind_qf))
+        (rw (same, byte_count_agrees w) aligned)
+        (rw (same, byte_count_agrees w) allows))
 
 pub load_acquire_ready : (virtual : Rights) (to : Register) (w : Width) (a : Address) (from : ℕ) (s : V.Core) (n : Core64)
     → Matches s n → Words n → Small a.offset → BaseOk a n

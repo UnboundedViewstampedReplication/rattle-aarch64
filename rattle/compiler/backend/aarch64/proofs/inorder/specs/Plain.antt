@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the tree of an instruction asks, more exactly than `Covered`: a plain store, a `dmb`, and a
+-- fetch whose tree stops if the code had changed. Under every answer.
+
+from Prim.Native.Nat use ℕ
+from Rattle.a64_linux_chip.specs.Base.Bits use Bits, Byte
+from Rattle.a64_linux_chip.specs.Base.Address use Bytes, Loc, Loc-Value
+from Rattle.a64_linux_chip.specs.State.Regs use Regs
+from Rattle.a64_linux_chip.specs.State.Translation use Access, AccessKind, Translation
+from Rattle.a64_linux_chip.specs.Init use if◌then◌else◌
+from Rattle.a64_linux_chip.specs.Isa use
+    UserRegs-toState, execute, fault, fetched, finish, instruction, locate, perform, store as stored,
+    translated, unknown
+from Rattle.a64_linux_chip.specs.Machine.Memory use Fence, RmwKind, StoreKind
+from Rattle.a64_linux_chip.specs.State.Interrupt use Exception
+from Rattle.a64_linux_chip.specs.Machine.Prog use Exit, Prog, Unmodelled, bind, mapM, request
+from Rattle.a64_linux_chip.specs.Machine.Request use Req
+from Rattle.a64_model.specs.State use Access as Touched, Outcome, Trap
+from Rattle.a64_model.specs.Step use access_of, decode
+from std.Bool use Bool, false, true
+use Rattle.a64_linux_chip.specs.Base.Bits
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub data Plain {α : Type 0} : Prog α → Type 0 where
+  done : (a : α) → Plain (Prog.ret a)
+  out : (x : Exit) → Plain (Prog.exit x)
+  translate : (la : Bits 64) (acc : Access) (k : Translation → Prog α)
+      → ((a : Translation) → Plain (k a)) → Plain (Prog.ask (Req.translate la acc) k)
+  fetch : (loc : Loc) (k : Option (List Byte) → Prog α)
+      → ((code : List Byte) → Plain (k (some code))) → (x : Exit) → k none ≡ Prog.exit x
+      → Plain (Prog.ask (Req.fetch loc) k)
+  load : (loc : Loc) (k : Loc-Value loc → Prog α) → ((v : Loc-Value loc) → Plain (k v))
+      → Plain (Prog.ask (Req.load loc) k)
+  store : (b : Bytes) (k : Unit → Prog α) → Plain (k tt)
+      → Plain (Prog.ask (Req.store StoreKind.plain b) k)
+  rmw : (loc : Loc) (f : Loc-Value loc → Loc-Value loc) (k : Loc-Value loc → Prog α)
+      → ((old : Loc-Value loc) → Plain (k old)) → Plain (Prog.ask (Req.rmw RmwKind.lock loc f) k)
+  fence : (k : Unit → Prog α) → Plain (k tt) → Plain (Prog.ask (Req.fence Fence.drain) k)
+
+unfoldable pub plain_bind : {α β : Type 0} {p : Prog α} (f : α → Prog β) → Plain p
+    → ((a : α) → Plain (f a)) → Plain (bind p f)
+unfolding bind
+plain_bind f (Plain.done a) g = g a
+plain_bind f (Plain.out x) _ = Plain.out x
+plain_bind f (Plain.translate la acc k c) g =
+    Plain.translate la acc _ (λ a. plain_bind f (c a) g)
+plain_bind f (Plain.fetch loc k c x stale) g =
+    Plain.fetch loc _ (λ code. plain_bind f (c code) g) x (ap (λ p. bind p f) stale)
+plain_bind f (Plain.load loc k c) g = Plain.load loc _ (λ a. plain_bind f (c a) g)
+plain_bind f (Plain.store b k c) g = Plain.store b _ (plain_bind f c g)
+plain_bind f (Plain.rmw loc h k c) g = Plain.rmw loc h _ (λ a. plain_bind f (c a) g)
+plain_bind f (Plain.fence k c) g = Plain.fence _ (plain_bind f c g)
+
+unfoldable pub plain_mapM : {α β : Type 0} {f : α → Prog β} → ((a : α) → Plain (f a)) → (l : List α)
+    → Plain (mapM f l)
+unfolding mapM
+plain_mapM _ [] = Plain.done _
+plain_mapM each (a ∷ rest) =
+    plain_bind _ (each a) (λ _. plain_bind _ (plain_mapM each rest) (λ _. Plain.done _))
+
+unfoldable pub plain_translated : (la : Bits 64) (acc : Access) (t : Translation)
+    → Plain (translated la acc t)
+unfolding translated fault unknown
+plain_translated _ _ (Translation.ok a) = Plain.done _
+plain_translated _ _ (Translation.pageFault _) = Plain.out _
+plain_translated _ _ Translation.unmodelled = Plain.out _
+
+unfoldable pub plain_locate : (kind : AccessKind) (address size : ℕ)
+    → Plain (locate kind address size)
+unfolding locate request
+plain_locate _ _ _ =
+    plain_mapM (λ k. plain_bind _ (Plain.translate _ _ _ (λ t. Plain.done _))
+      (λ t. plain_translated _ _ t)) _
+
+unfoldable pub plain_finish : (r : Regs) (o : Outcome) → Plain (finish r o)
+unfolding finish fault unknown
+plain_finish _ (Outcome.stepped _) = Plain.done _
+plain_finish _ (Outcome.trapped Trap.syscall _) = Plain.done _
+plain_finish _ (Outcome.trapped (Trap.named _) _) = Plain.done _
+plain_finish _ (Outcome.trapped Trap.breakpoint _) = Plain.out _
+plain_finish _ (Outcome.trapped Trap.undefined _) = Plain.out _
+plain_finish _ (Outcome.faulted _) = Plain.out _
+
+unfoldable pub plain_store : (r : Regs) (loc : Loc) (address : ℕ) (o : Outcome)
+    → Plain (stored r loc address o)
+unfolding stored request
+plain_store r _ _ (Outcome.stepped s) =
+    plain_bind _ (Plain.store _ _ (Plain.done _)) (λ _. plain_finish r _)
+plain_store r _ _ (Outcome.trapped t s) = plain_finish r _
+plain_store r _ _ (Outcome.faulted f) = plain_finish r _
+
+unfoldable pub plain_perform : (r : Regs) (word : ℕ) (a : Option Touched)
+    → Plain (perform r word a)
+unfolding perform request
+plain_perform r _ none = plain_finish r _
+plain_perform r _ (some Touched.fence) =
+    plain_bind _ (Plain.fence _ (Plain.done _)) (λ _. plain_finish r _)
+plain_perform r _ (some (Touched.reads _ _ _)) =
+    plain_bind _ (plain_locate _ _ _)
+      (λ _. plain_bind _ (Plain.load _ _ (λ _. Plain.done _)) (λ _. plain_finish r _))
+plain_perform r _ (some (Touched.writes _ _ _)) =
+    plain_bind _ (plain_locate _ _ _) (λ _. plain_store r _ _ _)
+plain_perform r _ (some (Touched.updates _ _ _)) =
+    plain_bind _ (plain_locate _ _ _) (λ _. plain_bind _ (plain_locate _ _ _)
+      (λ _. plain_bind _ (Plain.rmw _ _ _ (λ _. Plain.done _)) (λ _. plain_finish r _)))
+
+unfoldable pub plain_execute : (r : Regs) (word : ℕ) → Plain (execute r word)
+unfolding execute unknown
+plain_execute r word =
+    elim (decode word) as (λ d. Plain (elim d [
+      | some i ↦ perform r word (access_of i (UserRegs-toState r.user (λ _. 0)))
+      | none ↦ unknown Unmodelled.instruction
+    ])) [
+      | some _ ↦ plain_perform r word _
+      | none ↦ Plain.out _
+    ]
+
+unfoldable pub plain_fetched : (r : Regs) (code : Option (List Byte)) → Plain (fetched r code)
+unfolding fetched unknown
+plain_fetched r (some code) = plain_execute r _
+plain_fetched _ none = Plain.out _
+
+unfoldable pub plain_if : (b : Bool) (e : Exception) {x : Prog Regs} → Plain x
+    → Plain (if b then fault e else x)
+unfolding fault
+plain_if true _ _ = Plain.out _
+plain_if false _ y = y
+
+unfoldable pub instruction_is_plain : (r : Regs) → Plain (instruction r)
+unfolding instruction request bind fetched unknown
+instruction_is_plain r =
+    plain_if _ _ (plain_bind _ (plain_locate _ _ _)
+      (λ loc. Plain.fetch loc _ (λ code. plain_fetched r (some code))
+        (Exit.stuck Unmodelled.staleCode) refl))

@@ -1,0 +1,492 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A signed macOS executable with one code section, for any list of words.
+-- The loader takes the file, starts at the first word, and the processor
+-- fetches each word at its index.
+use Darwin.MachO as M
+from Darwin.MachO use
+    Command, Loaded, Segment, command_size, commands_bytes, commands_size, digits, entries,
+    entry_of, fields, header_bytes, image_of, load, main, number, other, page, plan, segment,
+    segments
+use Darwin.MachOFetch as F
+from Darwin.MachOFetch use word_at
+use Darwin.MachORead as R
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_processor.specs.Fetch use Fetches
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use ◌>>=◌
+from native.Bool use leb
+from native.List use
+    drop, drop-drop, drop_left, get_or, length, length-append, length-replicate, replicate
+from native.Nat use mod-eq_of_lt, zero-add
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The file
+
+unfoldable pub code_bytes : (words : List ℕ) → List ℕ
+code_bytes [] = []
+code_bytes (w ∷ rest) = digits 4 w ++ code_bytes rest
+
+-- Where macOS puts an executable, before the slide: past 4 GiB that no
+-- access may touch.
+abbrev pub base : ℕ
+base = 0x100000000
+
+unfoldable pub to_page : ℕ → ℕ
+to_page n = page * ((n + (page - 1)) / page)
+
+pub record Small : Type 0 where
+  pub words : List ℕ
+  pub offset : ℕ  -- of the first word, in the file
+  pub before : List Command  -- those that the loader ignores, such as the dynamic linker's name
+  pub after : List Command
+  pub stack_size : ℕ
+  pub flags : ℕ
+  pub tail : List ℕ  -- symbols and signature
+
+mod _ (s : Small) where
+  unfoldable pub code_end : ℕ
+  code_end = s.offset + 4 * length s.words
+
+  unfoldable pub text_size : ℕ
+  text_size = to_page code_end
+
+  abbrev pub zero_page : Segment
+  zero_page = record {
+    address = 0;
+    size = base;
+    offset = 0;
+    file_size = 0;
+    most_rights = 0;
+    rights = 0;
+    flags = 0;
+  }
+
+  -- Header, load commands and code, which can be read and executed.
+  abbrev pub text : Segment
+  text = record {
+    address = base;
+    size = text_size;
+    offset = 0;
+    file_size = text_size;
+    most_rights = 5;
+    rights = 5;
+    flags = 0;
+  }
+
+  abbrev pub link_edit : Segment
+  link_edit = record {
+    address = base + text_size;
+    size = length s.tail;
+    offset = text_size;
+    file_size = length s.tail;
+    most_rights = 1;
+    rights = 1;
+    flags = 0;
+  }
+
+  -- A name is the number of its ASCII bytes: here __text and __TEXT.
+  abbrev pub code_section : M.Section
+  code_section = record {
+    name = 0x747865745F5F;
+    segment_name = 0x545845545F5F;
+    address = base + s.offset;
+    size = 4 * length s.words;
+    offset = s.offset;
+    align = 2;
+    flags = 0x80000400;
+  }
+
+  -- __PAGEZERO, __TEXT and __LINKEDIT.
+  unfoldable pub commands : List Command
+  commands =
+      segment 0x4F52455A454741505F5F zero_page []
+        ∷ segment 0x545845545F5F text [ code_section ]
+        ∷ segment 0x544944454B4E494C5F5F link_edit []
+        ∷ s.before
+      ++ main s.offset s.stack_size ∷ s.after
+
+  unfoldable pub header_size : ℕ
+  header_size = 32 + commands_size commands
+
+  unfoldable pub file : List ℕ
+  file =
+      header_bytes commands s.flags
+      ++ (replicate (s.offset - header_size) 0
+          ++ (code_bytes s.words ++ (replicate (text_size - code_end) 0 ++ s.tail)))
+
+  abbrev pub loaded : Loaded
+  loaded = record {
+    segments = [ zero_page, text, link_edit ];
+    text = text;
+    entry_offset = s.offset;
+  }
+
+-- ## What the writer needs
+
+abbrev pub Ignored : List Command → Type 0
+Ignored [] = Unit
+Ignored (other k bytes ∷ rest) = R.Fits (other k bytes) × Ignored rest
+Ignored (_ ∷ _) = ⊥
+
+pub record Fine (s : Small) : Type 0 where
+  pub before : Ignored s.before
+  pub after : Ignored s.after
+  pub words : (i : ℕ) → i < length s.words → get_or s.words i 0 < 2 ^ 32
+  pub some_code : 0 < length s.words
+  pub aligned : s.offset % 4 ≡ 0
+  pub room : header_size s ≤ s.offset
+  pub text_fits : text_size s < 2 ^ 32
+  pub tail_fits : length s.tail < 2 ^ 32
+  pub stack_fits : s.stack_size < 2 ^ 64
+  pub flags_fit : s.flags < 2 ^ 32
+
+-- ## Sizes
+
+pub length_commands : (all : List Command) → length (commands_bytes all) ≡ commands_size all
+unfolding commands_bytes commands_size M.command_bytes command_size
+length_commands [] = refl
+length_commands (c ∷ rest) =
+    let first : List (ℕ × ℕ) = [ (4, M.kind c), (4, command_size c) ] in
+    length-append (M.command_bytes c) (commands_bytes rest)
+    ∙ omega only
+        (length-append (fields first) (M.body c), R.length_fields first, length_commands rest)
+
+pub length_header :
+    (all : List Command) (flags : ℕ) → length (header_bytes all flags) ≡ 32 + commands_size all
+unfolding header_bytes M.header_fields
+length_header all flags =
+    let first = M.header_fields (length all) (commands_size all) flags in
+    length-append (fields first) (commands_bytes all)
+    ∙ omega only (R.length_fields first, length_commands all)
+
+pub length_code : (words : List ℕ) → length (code_bytes words) ≡ 4 * length words
+unfolding code_bytes
+length_code [] = refl
+length_code (w ∷ rest) =
+    length-append (digits 4 w) (code_bytes rest)
+    ∙ omega only (R.length_digits 4 w, length_code rest)
+
+code_end_is : (s : Small) → code_end s ≡ s.offset + 4 * length s.words
+unfolding code_end
+code_end_is s = refl
+
+to_page_facts : (n : ℕ) → (n ≤ to_page n) × (to_page n < n + page) × (to_page n % page ≡ 0)
+unfolding to_page
+to_page_facts n = (omega, omega, omega)
+
+-- Each command takes at least eight bytes.
+count_small : (all : List Command) → 8 * length all ≤ commands_size all
+unfolding commands_size command_size
+count_small [] = omega
+count_small (c ∷ rest) = omega only (count_small rest)
+
+-- ## The loader takes it
+
+ignored_fit : (all : List Command) → Ignored all → R.AllFit all
+ignored_fit [] _ = tt
+ignored_fit (other k bytes ∷ rest) (one, more) = (one, ignored_fit rest more)
+ignored_fit (segment _ _ _ ∷ _) bad = absurd bad
+ignored_fit (main _ _ ∷ _) bad = absurd bad
+
+fit_append : (one two : List Command) → R.AllFit one → R.AllFit two → R.AllFit (one ++ two)
+fit_append [] two _ fits = fits
+fit_append (c ∷ rest) two (fit, more) fits = (fit, fit_append rest two more fits)
+
+map-both :
+    (f : Command → M.Item) (one two : List Command) → map f (one ++ two) ≡ map f one ++ map f two
+map-both f [] two = refl
+map-both f (c ∷ rest) two = ap (λ more. f c ∷ more) (map-both f rest two)
+
+-- An ignored command adds no segment and no entry.
+no_segments : (all : List Command) (rest : List M.Item)
+    → Ignored all
+    → segments (map R.meaning all ++ rest) ≡ segments rest
+unfolding segments
+no_segments [] rest _ = refl
+no_segments (other _ _ ∷ others) rest (_, more) = no_segments others rest more
+no_segments (segment _ _ _ ∷ _) rest bad = absurd bad
+no_segments (main _ _ ∷ _) rest bad = absurd bad
+
+no_entries : (all : List Command) (rest : List M.Item)
+    → Ignored all
+    → entries (map R.meaning all ++ rest) ≡ entries rest
+unfolding entries
+no_entries [] rest _ = refl
+no_entries (other _ _ ∷ others) rest (_, more) = no_entries others rest more
+no_entries (segment _ _ _ ∷ _) rest bad = absurd bad
+no_entries (main _ _ ∷ _) rest bad = absurd bad
+
+mod _ (s : Small) (fine : Fine s) where
+  sizes :
+      (header_size s ≤ s.offset)
+      × (s.offset < code_end s)
+      × (code_end s ≤ text_size s)
+      × (text_size s % page ≡ 0)
+      × (length (commands s) < 2 ^ 32)
+      × (commands_size (commands s) < 2 ^ 32)
+  unfolding header_size text_size code_end
+  sizes =
+      let p = to_page_facts (code_end s) in
+      let room : 32 + commands_size (commands s) ≤ s.offset = fine.room in
+      let fits : to_page (s.offset + 4 * length s.words) < 2 ^ 32 = fine.text_fits in
+      (room, omega only fine.some_code, p.0, p.2,
+        omega only (count_small (commands s), room, fits, p.0), omega only (room, fits, p.0))
+
+  pub file_size : length (file s) ≡ text_size s + length s.tail
+  unfolding file header_size
+  file_size =
+      let head = header_bytes (commands s) s.flags in
+      let gap = replicate (s.offset - header_size s) 0 in
+      let code = code_bytes s.words in
+      let fill = replicate (text_size s - code_end s) 0 in
+      length-append head (gap ++ (code ++ (fill ++ s.tail)))
+      ∙ omega only (length_header (commands s) s.flags,
+          length-append gap (code ++ (fill ++ s.tail)), length-append code (fill ++ s.tail),
+          length-append fill s.tail, length-replicate {A = ℕ} (s.offset - header_size s) 0,
+          length-replicate {A = ℕ} (text_size s - code_end s) 0, length_code s.words, sizes,
+          code_end_is s)
+
+  found_segments : segments (map R.meaning (commands s)) ≡ (loaded s).segments
+  unfolding commands segments
+  found_segments = ap (λ others. zero_page s ∷ text s ∷ link_edit s ∷ others) others
+    where
+      others : segments (map R.meaning (s.before ++ main s.offset s.stack_size ∷ s.after)) ≡ []
+      others =
+          ap segments (map-both R.meaning s.before (main s.offset s.stack_size ∷ s.after))
+          ∙ no_segments s.before (M.starts s.offset ∷ map R.meaning s.after) fine.before
+          ∙ ap segments (sym (append-nil (map R.meaning s.after)))
+          ∙ no_segments s.after [] fine.after
+
+  found_entries : entries (map R.meaning (commands s)) ≡ [ s.offset ]
+  unfolding commands entries
+  found_entries =
+      ap entries (map-both R.meaning s.before (main s.offset s.stack_size ∷ s.after))
+      ∙ no_entries s.before (M.starts s.offset ∷ map R.meaning s.after) fine.before
+      ∙ ap (λ others. s.offset ∷ entries others) (sym (append-nil (map R.meaning s.after)))
+      ∙ ap (λ others. s.offset ∷ others) (no_entries s.after [] fine.after)
+
+  all_fit : R.AllFit (commands s)
+  unfolding commands M.segment_fields
+  all_fit =
+      let small : text_size s < 2 ^ 32 = fine.text_fits in
+      let tail : length s.tail < 2 ^ 32 = fine.tail_fits in
+      let size : (name : ℕ) (g : Segment) (sections : List M.Section)
+          → length sections < 2
+          → command_size (segment name g sections) < 256 ^ 4 =
+        λ name g sections few.
+          unfold command_size in omega only (R.segment_size name g sections, few) in
+      let start = sizes in
+      ((omega only, (size _ _ _ omega, tt)), ((omega only small, (size _ _ _ omega, tt)),
+        ((omega only (small, tail), (size _ _ _ omega, tt)),
+        fit_append s.before (main s.offset s.stack_size ∷ s.after)
+          (ignored_fit s.before fine.before)
+          ((omega only (start, small), (fine.stack_fits, tt)), ignored_fit s.after fine.after))))
+
+  begins :
+      M.start (length (file s)) (header_size s) (loaded s).segments [ s.offset ] ≡ some (loaded s)
+  unfolding M.start M.with_header M.all_mappable M.mappable M.can_read M.can_write M.can_execute
+  begins =
+      let z = sizes in
+      let past : leb (header_size s) 0 ≡ false = unfold header_size in grind_qf only in
+      let room : leb (header_size s) (text_size s) ≡ true = grind_qf only z in
+      let first : leb (s.offset + 4) (text_size s) ≡ true =
+        grind_qf only (z, code_end_is s, fine.some_code) in
+      let four = fine.aligned in
+      let all : M.all_mappable (length (file s)) 0 (loaded s).segments ≡ true =
+        grind_qf only (z, file_size) in
+      rw (past, room, all, first) (grind_qf only (z, four))
+
+  pub loads : load (file s) ≡ some (loaded s)
+  unfolding load
+  loads =
+      let z = sizes in
+      let size = file_size in
+      let head : header_size s ≡ 32 + commands_size (commands s) = unfold header_size in refl in
+      let read : plan (length (file s)) (file s)
+          ≡ M.start (length (file s)) (header_size s) (segments (map R.meaning (commands s)))
+              (entries (map R.meaning (commands s))) =
+        unfold file header_size in
+        R.plan_read (length (file s)) s.flags (commands s) _ all_fit z.4 z.5 fine.flags_fit
+          (omega only (z, size, head)) in
+      read
+      ∙ ap
+          (λ all.
+            M.start (length (file s)) (header_size s) all (entries (map R.meaning (commands s))))
+          found_segments
+      ∙ ap (M.start (length (file s)) (header_size s) (loaded s).segments) found_entries
+      ∙ begins
+
+-- ## Each index has its word
+
+four_on : (n w : ℕ) (rest : List ℕ) → drop (4 + n) (digits 4 w ++ rest) ≡ drop n rest
+unfolding digits
+four_on n w rest =
+    sym (drop-drop n 4 (digits 4 w ++ rest)) ∙ ap (drop n) (drop_left (digits 4 w) rest)
+
+word_in_code : (words rest : List ℕ) (i : ℕ)
+    → i < length words
+    → get_or words i 0 < 2 ^ 32
+    → word_at (code_bytes words ++ rest) (4 * i) ≡ some (get_or words i 0)
+unfolding word_at code_bytes
+word_in_code [] rest i few _ = absurd (omega only few)
+word_in_code (w ∷ others) rest zero few small =
+    rw (append_assoc (digits 4 w) (code_bytes others) rest,
+        R.number_digits 4 w (code_bytes others ++ rest), mod-eq_of_lt small)
+      refl
+word_in_code (w ∷ others) rest (suc i) few small =
+    let step : 4 * suc i ≡ 4 + 4 * i = omega only in
+    rw (append_assoc (digits 4 w) (code_bytes others) rest, step,
+        four_on (4 * i) w (code_bytes others ++ rest))
+      (word_in_code others rest i (omega only few) small)
+
+mod _ (s : Small) (fine : Fine s) where
+  -- The word at an index, in the file.
+  pub word_in_file :
+      (i : ℕ) → i < length s.words → word_at (file s) (s.offset + 4 * i) ≡ some (get_or s.words i 0)
+  unfolding file word_at
+  word_in_file i few =
+      let head = header_bytes (commands s) s.flags in
+      let gap : List ℕ = replicate (s.offset - header_size s) 0 in
+      let code = code_bytes s.words in
+      let more = replicate (text_size s - code_end s) 0 ++ s.tail in
+      let size : header_size s ≡ 32 + commands_size (commands s) = unfold header_size in refl in
+      let start : length (head ++ gap) ≡ s.offset =
+        length-append head gap
+        ∙ omega only (length_header (commands s) s.flags,
+            length-replicate {A = ℕ} (s.offset - header_size s) 0, size, sizes s fine) in
+      let there : drop (s.offset + 4 * i) (head ++ (gap ++ (code ++ more)))
+          ≡ drop (4 * i) (code ++ more) =
+        ap (drop (s.offset + 4 * i)) (sym (append_assoc head gap (code ++ more)))
+        ∙ sym (drop-drop (4 * i) s.offset ((head ++ gap) ++ (code ++ more)))
+        ∙ ap (λ n. drop (4 * i) (drop n ((head ++ gap) ++ (code ++ more)))) (sym start)
+        ∙ ap (drop (4 * i)) (drop_left (head ++ gap) (code ++ more)) in
+      ap (λ bytes. number 4 bytes >>= λ read. some read.0) there
+      ∙ word_in_code s.words more i few (fine.words i few)
+
+  -- The same, as the processor fetches it, at any slide.
+  pub fetches : (slide : ℕ) (rest : Image)
+      → slide % page ≡ 0
+      → (i : ℕ) → i < length s.words
+      → Fetches
+          (image_of (file s) slide (loaded s) (text s) rest)
+          (entry_of slide (loaded s) + 4 * i)
+          (get_or s.words i 0)
+  fetches slide rest slid i few =
+      let z = sizes s fine in
+      let end = code_end_is s in
+      subst
+        (λ pc. Fetches (image_of (file s) slide (loaded s) (text s) rest) pc (get_or s.words i 0))
+        (unfold entry_of in omega only)
+        (F.fetched (file s) slide (loaded s) rest [ zero_page s ] [ link_edit s ] (text s)
+          (s.offset + 4 * i) (get_or s.words i 0) (loads s fine) refl (unfold M.can_read in refl)
+          (unfold M.can_execute in refl) slid (omega only fine.aligned) (omega only (few, z, end))
+          (ap (word_at (file s)) (zero-add (s.offset + 4 * i)) ∙ word_in_file i few))
+
+  -- And no other word.
+  pub no_other : (slide : ℕ) (rest : Image)
+      → slide % page ≡ 0
+      → (i w : ℕ) → i < length s.words
+      → Fetches
+          (image_of (file s) slide (loaded s) (text s) rest)
+          (entry_of slide (loaded s) + 4 * i)
+          w
+      → w ≡ get_or s.words i 0
+  no_other slide rest slid i w few same =
+      F.one_word (image_of (file s) slide (loaded s) (text s) rest)
+        (entry_of slide (loaded s) + 4 * i) w (get_or s.words i 0) same
+        (fetches slide rest slid i few)
+
+  -- The entry is the first word, on a multiple of four, and the words
+  -- lie in the one segment that can be executed. The section says the
+  -- same place as the segment does.
+  pub placement : (slide : ℕ)
+      → slide % page ≡ 0
+      → (entry_of slide (loaded s) ≡ base + slide + s.offset)
+        × (entry_of slide (loaded s) % 4 ≡ 0)
+        × (entry_of slide (loaded s) + 4 * length s.words ≤ base + slide + text_size s)
+        × ((text s).address % page ≡ 0)
+        × ((link_edit s).address % page ≡ 0)
+        × ((code_section s).address ≡ (text s).address + (code_section s).offset)
+        × ((code_section s).address % 2 ^ (code_section s).align ≡ 0)
+  unfolding entry_of
+  placement slide slid =
+      let z = sizes s fine in
+      let end = code_end_is s in
+      (refl, omega only (slid, fine.aligned), omega only (z, end), refl, omega only z, refl,
+        omega only fine.aligned)
+
+-- ## The file is a list of bytes
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = Unit
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+bytes_append : (one two : List ℕ) → Bytes one → Bytes two → Bytes (one ++ two)
+bytes_append [] two _ more = more
+bytes_append (b ∷ rest) two (small, others) more = (small, bytes_append rest two others more)
+
+bytes_digits : (width n : ℕ) → Bytes (digits width n)
+unfolding digits
+bytes_digits zero n = tt
+bytes_digits (suc width) n = (omega only, bytes_digits width (n / 256))
+
+bytes_fields : (all : List (ℕ × ℕ)) → Bytes (fields all)
+unfolding fields
+bytes_fields [] = tt
+bytes_fields (f ∷ rest) =
+    bytes_append (digits f.0 f.1) (fields rest) (bytes_digits f.0 f.1) (bytes_fields rest)
+
+bytes_zeros : (n : ℕ) → Bytes (replicate n 0)
+unfolding replicate
+bytes_zeros zero = tt
+bytes_zeros (suc n) = (omega only, bytes_zeros n)
+
+bytes_code : (words : List ℕ) → Bytes (code_bytes words)
+unfolding code_bytes
+bytes_code [] = tt
+bytes_code (w ∷ rest) =
+    bytes_append (digits 4 w) (code_bytes rest) (bytes_digits 4 w) (bytes_code rest)
+
+bytes_sections : (all : List M.Section) → Bytes (M.all_sections all)
+unfolding M.all_sections
+bytes_sections [] = tt
+bytes_sections (one ∷ rest) =
+    bytes_append (fields (M.section_fields one)) (M.all_sections rest)
+      (bytes_fields (M.section_fields one)) (bytes_sections rest)
+
+abbrev pub Bodies : List Command → Type 0
+Bodies [] = Unit
+Bodies (c ∷ rest) = Bytes (M.body c) × Bodies rest
+
+bodies_append : (one two : List Command) → Bodies one → Bodies two → Bodies (one ++ two)
+bodies_append [] two _ more = more
+bodies_append (c ∷ rest) two (first, others) more = (first, bodies_append rest two others more)
+
+bytes_commands : (all : List Command) → Bodies all → Bytes (commands_bytes all)
+unfolding commands_bytes M.command_bytes
+bytes_commands [] _ = tt
+bytes_commands (c ∷ rest) (first, others) =
+    let start : List (ℕ × ℕ) = [ (4, M.kind c), (4, command_size c) ] in
+    bytes_append (fields start ++ M.body c) (commands_bytes rest)
+      (bytes_append (fields start) (M.body c) (bytes_fields start) first)
+      (bytes_commands rest others)
+
+pub all_bytes : (s : Small) → Bodies s.before → Bodies s.after → Bytes s.tail → Bytes (file s)
+unfolding file header_bytes commands M.body
+all_bytes s before after tail =
+    let named : (name : ℕ) (g : Segment) (sections : List M.Section)
+        → Bytes (M.body (segment name g sections)) =
+      λ name g sections.
+        bytes_append (fields (M.segment_fields name g (length sections))) (M.all_sections sections)
+          (bytes_fields _) (bytes_sections sections) in
+    bytes_append (header_bytes (commands s) s.flags) _
+      (bytes_append (fields _) (commands_bytes (commands s)) (bytes_fields _) (
+        bytes_commands (commands s) (named _ _ [], (named _ _ [ code_section s ], (named _ _ [],
+          bodies_append s.before (main s.offset s.stack_size ∷ s.after) before
+            (bytes_fields [ (8, s.offset), (8, s.stack_size) ], after))))))
+      (bytes_append (replicate _ 0) _ (bytes_zeros _) (
+        bytes_append (code_bytes s.words) _ (bytes_code s.words)
+          (bytes_append (replicate _ 0) s.tail (bytes_zeros _) tail)))

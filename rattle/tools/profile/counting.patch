@@ -1,30 +1,265 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
+diff --git a/compiler/backend/aarch64/link/src/counting.rt b/compiler/backend/aarch64/link/src/counting.rt
+new file mode 100644
+index 0000000..d6ca476
+--- /dev/null
++++ b/compiler/backend/aarch64/link/src/counting.rt
+@@ -0,0 +1,104 @@
++//! Turns O3's marks into counters, in a program that has `base::counts`.
++
++use base::{ItemId, Name};
++use object::{Code, Contents, Data, Declaration, Definition, Field, Object, Relocation, Symbol};
++
++/// Adds one to a counter. Flags may be live, so they stay, and `x16` and `x17` wait well below `sp`:
++/// `stp x16, x17, [sp, #-144]!`, `adrp x16`, `add x16`, `ldr x17`, `add x17, #1`, `str x17` and
++/// `ldp x16, x17, [sp], #144`.
++const COUNT: [u32; 7] = [
++    0xA9B7_47F0, 0x9000_0010, 0x9100_0210, 0xF940_0211, 0x9100_0631, 0xF900_0211, 0xA8C9_47F0,
++];
++
++/// The first and last words of a mark, `movz xzr, #0xc07a` and `movz xzr, #0x4e75`.
++const OPENING: u32 = 0xD280_001F | 0xC07A << 5;
++const CLOSING: u32 = 0xD280_001F | 0x4E75 << 5;
++
++const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
++
++fn counter(index: u64) -> Symbol {
++    Symbol::Static(ItemId::from_bits((1 << 40) + index))
++}
++
++pub fn with_counters(objects: &[Object]) -> Option<Vec<Object>> {
++    let (mut all, mut imports, mut first, mut table) = (Vec::new(), Vec::new(), None, None);
++    let (mut blocks, mut text) = (0u64, String::new());
++    for object in objects {
++        for batch in object.batches() {
++            for it in batch.definitions() {
++                match (it.symbol(), it.contents(), it.declaration().name().as_str()) {
++                    (Symbol::Static(_), _, "base::counts::FIRST") => first = Some(it.declaration().clone()),
++                    (Symbol::Static(_), _, "base::counts::TABLE") => table = Some(it.declaration().clone()),
++                    (Symbol::Function(id), Contents::Code(code), name) => {
++                        let code = counting(id, name, code, &mut blocks, &mut text);
++                        all.push(Definition::new(it.declaration().clone(), Contents::Code(code)));
++                    }
++                    _ => all.push(it.clone()),
++                }
++            }
++        }
++        imports.extend(object.imports().iter().map(|it| it.clone()));
++    }
++
++    text.push('\0');
++    let bytes = Data::new(text.into_bytes(), Vec::new(), 1);
++    all.push(Definition::new(table?, Contents::Variable(bytes)));
++    all.push(Definition::new(first?, Contents::Zeroed(16, 1)));
++    let plain = Declaration::new(counter(0), Name::new("counter"), vec![1]);
++    for index in 0..blocks {
++        all.push(Definition::new(plain.with_symbol(counter(index)), Contents::Zeroed(16, 1)));
++    }
++    all.push(Definition::new(plain.with_symbol(counter(blocks)), Contents::Zeroed(64 << 20, 1)));
++    Some(vec![Object::new(all, imports)])
++}
++
++fn word(bytes: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
++}
++
++fn counting(id: ItemId, name: &str, code: &Code, blocks: &mut u64, text: &mut String) -> Code {
++    let (mut bytes, mut relocations) = (code.bytes().to_vec(), code.relocations().to_vec());
++    let (mut at, mut count, mut shape, mut marks) = (0usize, 0u64, 0u32, Vec::new());
++    let mut kinds = Vec::new();
++    while at + 4 * COUNT.len() <= bytes.len() {
++        if word(&bytes, at) != OPENING || word(&bytes, at + 24) != CLOSING {
++            at += 4;
++            continue;
++        }
++        let half = |which: usize| (word(&bytes, at + 4 * which) >> 5) & 0xFFFF;
++        let label = (half(3) | half(4) << 16) as u64;
++        shape = if label == 0 { half(1) | half(2) << 16 } else { shape };
++        let kind = half(5) as usize;
++        count = count.max(label + 1);
++        marks.push((at as u32, *blocks + label));
++        kinds.resize(count as usize, 0usize);
++        kinds[label as usize] = kind;
++        for (index, new) in COUNT.iter().enumerate() {
++            bytes[at + 4 * index..at + 4 * index + 4].copy_from_slice(&new.to_le_bytes());
++        }
++        relocations.push(Relocation::new(at as u32 + 4, Field::Page21, counter(*blocks + label)));
++        relocations.push(Relocation::new(at as u32 + 8, Field::Low12, counter(*blocks + label)));
++        at += 4 * COUNT.len();
++    }
++    if count > 0 {
++        text.push_str(&format!("f {:016x} {shape:08x} {count} {name} ", id.to_bits()));
++        for kind in kinds {
++            text.push(DIGITS[kind / 10] as char);
++            text.push(DIGITS[kind % 10] as char);
++        }
++        text.push('\n');
++    }
++    for call in code.relocations() {
++        let before = marks.partition_point(|it| it.0 < call.offset());
++        if let Symbol::Function(callee) = call.target()
++            && before > 0
++            // `bl` or `b`.
++            && matches!(word(&bytes, call.offset() as usize) >> 26, 0b100101 | 0b000101)
++        {
++            let (caller, block) = (id.to_bits(), marks[before - 1].1);
++            text.push_str(&format!("c {caller:016x} {:016x} {block}\n", callee.to_bits()));
++        }
++    }
++    *blocks += count;
++    Code::new(bytes, relocations)
++}
+diff --git a/compiler/backend/aarch64/link/src/lib.rt b/compiler/backend/aarch64/link/src/lib.rt
+index 4e36fa4..7dc9e3e 100644
+--- a/compiler/backend/aarch64/link/src/lib.rt
++++ b/compiler/backend/aarch64/link/src/lib.rt
+@@ -30,6 +30,7 @@ ghost { from RattleLemmas.Results use IfOk, IsOk };
+ 
+ mod align;
+ mod contents;
++mod counting;
+ mod elf;
+ mod far;
+ mod layout;
+@@ -88,6 +89,15 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+     ensures size { IfOk result (FitsIn (image_size (as_linked objects.now))) }
+     ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram (as_linked objects.now))) }
+ {
++    if let Some(counted) = counting::with_counters(objects) {
++        let layout = Layout::new_in(&counted, pool)?;
++        if reach::is_small(&layout) {
++            return write(&counted, &layout, pool);
++        }
++        let larger = stubs::added(&counted, pool);
++        return write(&larger, &Layout::new_in(&larger, pool)?, pool);
++    }
++
+     let layout = Layout::new_in(objects, pool)?;
+     if reach::is_small(&layout) {
+         return write(objects, &layout, pool);
+diff --git a/compiler/backend/aarch64/o3/assemble/src/lib.rt b/compiler/backend/aarch64/o3/assemble/src/lib.rt
+index dfdafb0..cb5cc60 100644
+--- a/compiler/backend/aarch64/o3/assemble/src/lib.rt
++++ b/compiler/backend/aarch64/o3/assemble/src/lib.rt
+@@ -80,6 +80,32 @@ fn wrong_item(k: usize) -> Outcome
+     }
+ }
+ 
++/// Names each block for the link, in words that write `xzr`: two marks around the shape, the label and
++/// the kind.
++fn write_marks(code: &Code, p: &Places, bytes: &mut [u8]) {
++    let mut at = 0;
++    for k in 0..code.nitems {
++        if let Item::Here { label } = code.items[k]
++            && (label.id as usize) < p.marked
++            && at + 4 * walk::MARK_WORDS <= bytes.len()
++        {
++            let halves = [
++                0xC07A,
++                p.shape & 0xFFFF,
++                p.shape >> 16,
++                label.id & 0xFFFF,
++                label.id >> 16,
++                p.marks[label.id as usize] as u32,
++                0x4E75,
++            ];
++            for word in 0..walk::MARK_WORDS {
++                put32(bytes, at + 4 * word, 0xD280_001F | halves[word] << 5);
++            }
++        }
++        at += p.sizes[k].len as usize;
++    }
++}
++
+ /// Writes the distance of each entry of a jump table, from the table's label to its target's.
+ fn write_entries(code: &Code, p: &Places, bytes: &mut [u8]) -> Result<(), usize>
+     requires items { code.now.nitems ≤ 4194304 }
+@@ -176,6 +202,7 @@ pub fn assemble(
+     };
+     image.place(id, row, FILL, bytes);
+     bytes[start..end].copy_from_slice(finished.bytes());
++    write_marks(code, p, &mut bytes[start..end]);
+     match write_entries(code, p, &mut bytes[start..end]) {
+         Ok(()) => Outcome::Ok,
+         Err(k) => wrong_item(k),
+diff --git a/compiler/backend/aarch64/o3/assemble/src/places.rt b/compiler/backend/aarch64/o3/assemble/src/places.rt
+index 82d70cf..a222f3f 100644
+--- a/compiler/backend/aarch64/o3/assemble/src/places.rt
++++ b/compiler/backend/aarch64/o3/assemble/src/places.rt
+@@ -31,6 +31,10 @@ pub struct Places {
+     /// Of the function in hand: how many labels it has, and the length of its bytes.
+     pub nlabels: usize,
+     pub len: u32,
++    /// For counting: the function's shape, how many of its labels are blocks, and each block's kind.
++    pub shape: u32,
++    pub marked: usize,
++    pub marks: [u16; 1 << 19],
+ }
+ 
+ impl Places {
+diff --git a/compiler/backend/aarch64/o3/assemble/src/walk.rt b/compiler/backend/aarch64/o3/assemble/src/walk.rt
+index 68223bb..77da80e 100644
+--- a/compiler/backend/aarch64/o3/assemble/src/walk.rt
++++ b/compiler/backend/aarch64/o3/assemble/src/walk.rt
+@@ -42,6 +42,9 @@ const MAX_ROUNDS: u32 = 64;
+ /// A conditional jump reaches this far, with some to spare for the words of a jump of two or three.
+ const NEAR: i64 = (1 << 20) - 64;
+ 
++/// The words of a block's mark, as many as the counter that takes its place.
++pub const MARK_WORDS: usize = 7;
++
+ /// The longest that an item may be.
+ const LONGEST_ITEM: usize = 255;
+ 
+@@ -299,6 +302,12 @@ fn round(
+                         Some(it) => asm.bind(it),
+                         None => return Err(k),
+                     }
++                    // Room for the block's mark, which `assemble` writes.
++                    if at < p.marked {
++                        for _ in 0..MARK_WORDS {
++                            asm.emit(a64_assembler::Instruction::Undefined);
++                        }
++                    }
+                 }
+                 Item::Jmp { to } => {
+                     let at = to.id as usize;
 diff --git a/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel b/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
-index 063e70ab4..56fbbc214 100644
+index 2436a87..46bf8b0 100644
 --- a/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
 +++ b/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
-@@ -13,2 +13,3 @@ rattle_library(
+@@ -15,6 +15,7 @@ rattle_library(
+         "//compiler/backend/codegen/optimizing/emission/given:o3_given",
+         "//compiler/backend/codegen/optimizing/emit:o3_emit",
          "//compiler/backend/codegen/optimizing/passes:o3_passes",
 +        "//compiler/backend/codegen/optimizing/x86/assemble:x64_assemble",
          "//compiler/backend/codegen/optimizing/x86/layout:x64_layout",
+         "//compiler/backend/codegen/optimizing/x86/theory/select:x64_select_theory",
+         "//compiler/backend/object",
 diff --git a/compiler/backend/codegen/optimizing/pipeline/src/lib.rt b/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
-index bd07cb228..59c61366c 100644
+index f1b8c93..cf62319 100644
 --- a/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
 +++ b/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
-@@ -68,2 +68,6 @@ where
+@@ -69,6 +69,10 @@ where
+         Err(pass) => return Err(Declined::Pass(pass)),
+     };
      tables.emitter.layout.take_counts(&counts);
 +    tables.emitter.places.shape = o3_passes::counts::shape(&tables.passes.back);
 +    let marks = o3_passes::counts::marks(&tables.passes.back, graph);
 +    tables.emitter.places.marks[..marks.len()].copy_from_slice(&marks);
 +    tables.emitter.places.marked = tables.passes.back.selected.nblocks;
      let emitted = o3_emit::emit(
+         graph,
+         tables.passes.back.allocated,
 diff --git a/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt b/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
-index 26eaff1a1..d4b1217b8 100644
+index 83289fc..5d9000e 100644
 --- a/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
 +++ b/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
-@@ -101,2 +101,12 @@ fn item(p: &Places, item: &Item, short: bool, end: u32, bytes: &mut [u8], at: us
+@@ -104,6 +104,16 @@ fn item(p: &Places, item: &Item, short: bool, end: u32, bytes: &mut [u8], at: us
+     match item {
+         Item::Inst { inst } => instruction(inst, bytes, at),
          Item::Here { label } => {
 +            // A long no-op names the block, or for the first one the shape. The link makes it a counter.
 +            if (label.id as usize) < p.marked {
@@ -37,17 +272,25 @@ index 26eaff1a1..d4b1217b8 100644
 +                return Wrote::Until { end: at + 34 };
 +            }
              if distance(p, end, *label) != 0 {
+                 return Wrote::Wrong;
+             }
 diff --git a/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt b/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
-index 11aa6907f..236765c11 100644
+index 592573e..fa8b7e9 100644
 --- a/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
 +++ b/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
-@@ -30,2 +30,5 @@ pub struct Places {
+@@ -31,6 +31,9 @@ pub struct Places {
+     /// Of the function in hand: how many labels it has, and the length of its bytes.
+     pub nlabels: usize,
      pub len: u32,
 +    pub shape: u32,
 +    pub marked: usize,
 +    pub marks: [u16; 1 << 19],
  }
-@@ -92,3 +95,6 @@ fn measure(code: &Code, p: &mut Places)
+ 
+ const SHORT: ItemSize = ItemSize {
+@@ -93,7 +96,10 @@ fn measure(code: &Code, p: &mut Places)
+     p.nlabels = code.nlabels;
+     for k in 0..code.nitems {
          p.sizes[k] = ItemSize {
 -            len: near_len(&code.items[k]) as u8,
 +            len: match code.items[k] {
@@ -55,18 +298,24 @@ index 11aa6907f..236765c11 100644
 +                _ => near_len(&code.items[k]) as u8,
 +            },
              short: false,
+         };
+     }
 diff --git a/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt b/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
-index 333fe2fe1..429614e7d 100644
+index 5a93ce3..ae6c032 100644
 --- a/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
 +++ b/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
-@@ -223,3 +223,3 @@ fn body_and_copies(cx: &LayoutCx, block: Label, next: Link, out: &mut Code)
+@@ -226,7 +226,7 @@ fn body_and_copies(cx: &LayoutCx, block: Label, next: Link, out: &mut Code)
+                 (code_of cx.now.f.now block.id))
+     }
  {
 -    let (mut at, mut copies) = (block, duplication_depth(cx, block));
 +    let (mut at, mut copies) = (block, 0 * duplication_depth(cx, block));
      while let Some(to) = body(cx, at, next, out) {
+         if falls_into(next, to) {
+             return;
 diff --git a/compiler/backend/link/src/counting.rt b/compiler/backend/link/src/counting.rt
 new file mode 100644
-index 000000000..3ff7d3ba5
+index 0000000..889437e
 --- /dev/null
 +++ b/compiler/backend/link/src/counting.rt
 @@ -0,0 +1,93 @@
@@ -164,22 +413,30 @@ index 000000000..3ff7d3ba5
 +    Code::new(bytes, relocations)
 +}
 diff --git a/compiler/backend/link/src/lib.rt b/compiler/backend/link/src/lib.rt
-index 46accd84b..141454079 100644
+index 39c5ef1..400155b 100644
 --- a/compiler/backend/link/src/lib.rt
 +++ b/compiler/backend/link/src/lib.rt
-@@ -20,2 +20,3 @@ mod align;
+@@ -22,6 +22,7 @@ ghost { from RattleLemmas.Results use IfOk, IsOk };
+ 
+ mod align;
  mod contents;
 +mod counting;
  mod elf;
-@@ -74,2 +75,5 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+ mod layout;
+ mod locals;
+@@ -77,6 +78,9 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+     ensures size { IfOk result (FitsIn (image_size (as_linked objects.now))) }
+     ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram (as_linked objects.now))) }
  {
 +    if let Some(counted) = counting::with_counters(objects) {
 +        return write(&counted, &Layout::new_in(&counted, pool)?, pool);
 +    }
      let layout = Layout::new_in(objects, pool)?;
+     if reach::is_small(&layout) {
+         return write(objects, &layout, pool);
 diff --git a/compiler/base/src/counts.rt b/compiler/base/src/counts.rt
 new file mode 100644
-index 000000000..2b9272c55
+index 0000000..2b9272c
 --- /dev/null
 +++ b/compiler/base/src/counts.rt
 @@ -0,0 +1,106 @@
@@ -290,18 +547,24 @@ index 000000000..2b9272c55
 +    lines
 +}
 diff --git a/compiler/base/src/lib.rt b/compiler/base/src/lib.rt
-index da9cf2f62..d8dfd907d 100644
+index e9fea80..fea3ff8 100644
 --- a/compiler/base/src/lib.rt
 +++ b/compiler/base/src/lib.rt
-@@ -8,2 +8,3 @@ mod buckets;
+@@ -9,6 +9,7 @@
+ mod boxed;
+ mod buckets;
  pub mod checked;
 +pub mod counts;
  mod diagnostics;
+ mod id;
+ mod item;
 diff --git a/compiler/cli/rattle/src/main.rt b/compiler/cli/rattle/src/main.rt
-index f444e945b..448bf41b6 100644
+index 7f67de4..e541a32 100644
 --- a/compiler/cli/rattle/src/main.rt
 +++ b/compiler/cli/rattle/src/main.rt
-@@ -62,2 +62,33 @@ fn run() -> Result<(), String>
+@@ -63,6 +63,37 @@ fn run() -> Result<(), String>
+         return Err(String::from("error: can't read the arguments as UTF-8"));
+     };
      let words: Vec<String> = words.skip(1).collect();
 +    counted(words)
 +}
@@ -335,3 +598,5 @@ index f444e945b..448bf41b6 100644
 +#[unconfined]
 +fn run_with(words: Vec<String>) -> Result<(), String> {
      if asks_for_help(&words) {
+         return print_usage();
+     }

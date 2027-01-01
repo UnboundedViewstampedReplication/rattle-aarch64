@@ -1,0 +1,559 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the first thread of a process fetches, whatever the machine does meanwhile.
+from ClosedImage.Unwritten use Unwritten, fetch_is, nothing_lands, prefetch_keeps, with_copies
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from Rattle.a64_linux_chip.specs.Base.Address use Contents, PAddr
+from Rattle.a64_linux_chip.specs.Base.Bits use ofBytes, ofNat, toNat
+use Rattle.a64_linux_chip.specs.Base.Table as Table
+from Rattle.a64_linux_chip.specs.Init use eqNat
+from Rattle.a64_linux_chip.specs.Isa use
+    a64Isa, execute, fault, fetched, instruction, locate, translated, userAccess
+use Rattle.a64_linux_chip.specs.Machine.Memory as Memory
+from Rattle.a64_linux_chip.specs.Machine.Memory use MemEvent, Memory
+from Rattle.a64_linux_chip.specs.Machine.Prog use Prog, bind, mapM, request
+from Rattle.a64_linux_chip.specs.Machine.Request use Req, Req-Ans
+from Rattle.a64_linux_chip.specs.State.Interrupt use Exception
+from Rattle.a64_linux_chip.specs.State.Regs use HiddenRegs-initial, Regs, UserRegs
+from Rattle.a64_linux_chip.specs.State.Translation use AccessKind, PageFaultCause, Translation
+use Rattle.a64_linux_chip.specs.Std.BitVec as BitVec
+use Rattle.a64_linux_chip.specs.Std.List as List
+use Rattle.a64_linux_user.specs.Machine.AddressSpace as AddressSpace
+from Rattle.a64_linux_user.specs.Machine.Entry use NothingPending
+from Rattle.a64_linux_user.specs.Machine.Interface use Interface, U64
+use Rattle.a64_linux_user.specs.Machine.Kernel as Kernels
+from Rattle.a64_linux_user.specs.Machine.Kernel use Kernel, Unpromised
+from Rattle.a64_linux_user.specs.Machine.Pins use Thread-pinned
+from Rattle.a64_linux_user.specs.Machine.Step use Activity, Step, StepLabel, UserAnswer, UserStep
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig, UserMode
+from Rattle.a64_linux_user.specs.Machine.UserMachine use
+    Agent-thread, Serves, Thread, Threads-get, Threads-set, UserMachine, seenBy, setThread, space
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) where
+  -- A run in which the first thread takes this many steps of its own. Between them the machine may
+  -- do anything that shows no event: fetch code early, forget it, or let a waiting store land. No
+  -- page fault or interrupt stops the thread.
+  pub data Undisturbed : ℕ → UserMachine I κ → UserMachine I κ → Type 0 where
+    here : {a : UserMachine I κ} → Undisturbed zero a a
+    advance :
+        {count : ℕ} {a b c : UserMachine I κ}
+        (step : Step a64Isa h K a (Activity.progress 0, none) b) (rest : Undisturbed count b c)
+        → Undisturbed (suc count) a c
+    aside :
+        {count : ℕ} {a b c : UserMachine I κ}
+        (step : Step a64Isa h K a (Activity.background, none) b) (rest : Undisturbed count b c)
+        → Undisturbed count a c
+
+  -- ## What a step can be
+
+  who : Activity → ℕ
+  who (Activity.progress i) = i
+  who (Activity.commit i) = i
+  who (Activity.delay i) = i
+  who (Activity.signal i) = i
+  who Activity.background = 0
+
+  is_background : Activity → Bool
+  is_background Activity.background = true
+  is_background _ = false
+
+  by_whom : {s : UserMachine I κ} {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+      → UserStep a64Isa h K s i old l new m
+      → (who l.0 ≡ i) × (is_background l.0 ≡ false)
+  unfolding who is_background
+  by_whom (UserStep.start _ _ _) = (refl, refl)
+  by_whom (UserStep.answer _) = (refl, refl)
+  by_whom (UserStep.sample _) = (refl, refl)
+  by_whom (UserStep.pageFault _) = (refl, refl)
+  by_whom (UserStep.commit _) = (refl, refl)
+  by_whom (UserStep.syscall _) = (refl, refl)
+  by_whom UserStep.fault = (refl, refl)
+  by_whom UserStep.delayedFault = (refl, refl)
+  by_whom UserStep.interrupt = (refl, refl)
+  by_whom (UserStep.signal _) = (refl, refl)
+
+  -- The registers with which user code runs.
+  pub record Runs (u : UserRegs) (r : Regs) : Type 0 where
+    pub same_user : r.user ≡ u
+    pub in_user_mode : UserMode h r.system
+    pub nothing_pending : NothingPending r.hidden
+
+  -- What a thread becomes by a step of its own that shows no event.
+  abbrev Becomes :
+      (s : UserMachine I κ) (i : ℕ) → Thread I κ → StepLabel I → Thread I κ → Memory ℕ → Type 0
+  Becomes s i (Thread.running r d (Prog.ask q k)) (Activity.progress _, none) new m =
+      (r' : Regs) × (a : Req-Ans q) × UserAnswer h K s i r q a r' m
+      × (new ≡ Thread.running r' d (k a))
+  Becomes s i (Thread.ready u) (Activity.progress _, none) new m =
+      (r : Regs) × Runs u r × (m ≡ s.mem) × (new ≡ Thread.running r false (instruction r))
+  Becomes _ _ _ _ _ _ = Unit
+
+  becomes : {s : UserMachine I κ} {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+      → UserStep a64Isa h K s i old l new m
+      → Becomes s i old l new m
+  unfolding a64Isa
+  becomes (UserStep.start _ mode settled) =
+      (_, record { same_user = refl; in_user_mode = mode; nothing_pending = settled }, refl, refl)
+  becomes (UserStep.answer answer) = (_, _, answer, refl)
+  becomes _ = tt
+
+  -- A thread in its own code.
+  abbrev pub is_outside : Thread I κ → Bool
+  is_outside (Thread.ready _) = true
+  is_outside (Thread.running _ _ _) = true
+  is_outside _ = false
+
+  not_inside : (thread : Thread I κ)
+      → is_outside thread ≡ true
+      → (i : ℕ) {pins rest : _} → Threads-get [ thread ] i ≢ Thread.inKernel pins rest
+  unfolding Threads-get
+  not_inside thread outside zero inside = absurd (false≢true (sym (ap is_outside inside) ∙ outside))
+  not_inside thread outside (suc i) inside = absurd (cc only inside)
+
+  has_no_pin : (thread : Thread I κ)
+      → is_outside thread ≡ true
+      → (i : ℕ) → Thread-pinned (Threads-get [ thread ] i) ≡ []
+  unfolding Threads-get Thread-pinned
+  has_no_pin (Thread.ready _) outside zero = refl
+  has_no_pin (Thread.running _ _ _) outside zero = refl
+  has_no_pin (Thread.inKernel _ _) outside zero = absurd (false≢true outside)
+  has_no_pin Thread.absent outside zero = absurd (false≢true outside)
+  has_no_pin thread outside (suc i) = refl
+
+  -- ## What an answer can be
+
+  -- An answer to a lookup or to a fetch. The other requests are not used here.
+  abbrev Shows :
+      (s : UserMachine I κ) (i : ℕ) (r : Regs) (q : Req) → Req-Ans q → Regs → Memory ℕ → Type 0
+  Shows s i r (Req.translate la access) answer after m =
+      (after ≡ r)
+      × (m ≡ s.mem)
+      × ((answer ≡ AddressSpace.translate (space K s) la access)
+          ⊎ ((a : PAddr) × Kernels.MayReach K s.kernel access.kind la a
+              × (answer ≡ Translation.ok a)))
+  Shows s i r (Req.fetch loc) answer after m =
+      (after ≡ r) × Serves h s i (MemEvent.fetch loc answer) m
+  Shows _ _ _ _ _ _ _ = Unit
+
+  shown :
+      {s : UserMachine I κ} {i : ℕ} {r after : Regs} {q : Req} {answer : Req-Ans q} {m : Memory ℕ}
+      → UserAnswer h K s i r q answer after m
+      → Shows s i r q answer after m
+  shown UserAnswer.translate = (refl, refl, inl refl)
+  shown (UserAnswer.unpromised strays) = (refl, refl, inr (_, strays, refl))
+  shown (UserAnswer.fetch served) = (refl, served)
+  shown _ = tt
+
+  abbrev look : (kind : AccessKind) (address k : ℕ) → Prog PAddr
+  look kind address k =
+      let la = ofNat 64 (address + k) in
+      bind (request (Req.translate la (userAccess kind))) (translated la (userAccess kind))
+
+  bind_assoc : {A B C : Type 0} (p : Prog A) (f : A → Prog B) (g : B → Prog C)
+      → bind (bind p f) g ≡ bind p λ a. bind (f a) g
+  unfolding bind
+  bind_assoc (Prog.ret a) f g = refl
+  bind_assoc (Prog.exit x) f g = refl
+  bind_assoc (Prog.ask q k) f g = ap (Prog.ask q) (fun_ext λ a. bind_assoc (k a) f g)
+
+  mod _ (kernel : κ) (contents : Contents) where
+    -- The machine with one thread.
+    abbrev pub now : Thread I κ → Memory ℕ → UserMachine I κ
+    now thread m = record { threads = [ thread ]; kernel = kernel; mem = m; status = none }
+
+    -- What the machine does by itself changes neither the thread nor the bytes of memory.
+    aside_keeps : {thread : Thread I κ} {m : Memory ℕ} {l : StepLabel I} {b : UserMachine I κ}
+        → is_outside thread ≡ true
+        → Unwritten contents m
+        → Step a64Isa h K (now thread m) l b
+        → l ≡ (Activity.background, none)
+        → (m' : Memory ℕ) × Unwritten contents m' × (b ≡ now thread m')
+    unfolding is_background
+    aside_keeps outside unwritten (Step.user _ step) is =
+        absurd (false≢true (sym (by_whom step).1 ∙ ap (λ l. is_background l.0) is))
+    aside_keeps outside unwritten (Step.kernel {i} inside _ _) is =
+        absurd (not_inside _ outside i inside)
+    aside_keeps outside unwritten (Step.act _ _ _ _) is = absurd (cc only is)
+    aside_keeps outside unwritten (Step.contest {i} a other race) is =
+        absurd (false≢true (rw (has_no_pin _ outside i) at race))
+    aside_keeps outside unwritten (Step.reread _ _ _) is = absurd (cc only is)
+    aside_keeps outside unwritten (Step.memory {i} step) is =
+        absurd (nothing_lands contents unwritten (Agent-thread i) step)
+    aside_keeps outside unwritten (Step.prefetch i la {a} _ _) is =
+        (_, prefetch_keeps contents unwritten (Agent-thread i) a, refl)
+    aside_keeps outside unwritten (Step.forget i) is =
+        (_, with_copies contents unwritten (Agent-thread i) [] λ _ held. elim held [ ], refl)
+    aside_keeps outside unwritten Step.stutter is = (_, unwritten, refl)
+
+    -- A step of the thread is one that it can take in its state.
+    own_step : {thread : Thread I κ} {m : Memory ℕ} {l : StepLabel I} {b : UserMachine I κ}
+        → is_outside thread ≡ true
+        → Step a64Isa h K (now thread m) l b
+        → l ≡ (Activity.progress 0, none)
+        → (new : Thread I κ) × (m' : Memory ℕ) × Becomes
+            (seenBy K (now thread m) 0)
+            0 thread
+            (Activity.progress 0, none)
+            new m'
+          × (b ≡ now new m')
+    unfolding is_background who Threads-get Threads-set setThread
+    own_step outside (Step.user {i = zero} same step) is =
+        (_, _, subst (λ l. Becomes _ 0 _ l _ _) is (rw (← same) at (becomes step)), refl)
+    own_step outside (Step.user {i = suc i} _ step) is =
+        absurd (cc only (sym (by_whom step).0 ∙ ap (λ l. who l.0) is))
+    own_step outside (Step.kernel {i} inside _ _) is = absurd (not_inside _ outside i inside)
+    own_step outside (Step.act _ _ _ _) is = absurd (cc only is)
+    own_step outside (Step.contest _ _ _) is = absurd (cc only is)
+    own_step outside (Step.reread _ _ _) is = absurd (cc only is)
+    own_step outside (Step.memory _) is = absurd (cc only is)
+    own_step outside (Step.prefetch _ _ _ _) is = absurd (cc only is)
+    own_step outside (Step.forget _) is = absurd (cc only is)
+    own_step outside Step.stutter is = absurd (cc only is)
+
+    -- Before a step of the thread, only the copies that were fetched early can have changed.
+    next_is : {count : ℕ} {thread : Thread I κ} {m : Memory ℕ} {b : UserMachine I κ}
+        → is_outside thread ≡ true
+        → Unwritten contents m
+        → Undisturbed (suc count) (now thread m) b
+        → (m₁ : Memory ℕ) × Unwritten contents m₁
+          × (new : Thread I κ) × (m₂ : Memory ℕ) × Becomes
+              (seenBy K (now thread m₁) 0)
+              0 thread
+              (Activity.progress 0, none)
+              new m₂
+          × Undisturbed count (now new m₂) b
+    next_is {count} {thread} outside unwritten run = go run refl refl unwritten
+      where
+        go : {steps : ℕ} {a b : UserMachine I κ} {m : Memory ℕ}
+            → Undisturbed steps a b
+            → steps ≡ suc count
+            → a ≡ now thread m
+            → Unwritten contents m
+            → (m₁ : Memory ℕ) × Unwritten contents m₁
+              × (new : Thread I κ) × (m₂ : Memory ℕ) × Becomes
+                  (seenBy K (now thread m₁) 0)
+                  0 thread
+                  (Activity.progress 0, none)
+                  new m₂
+              × Undisturbed count (now new m₂) b
+        go Undisturbed.here never _ _ = absurd (cc only never)
+        go (Undisturbed.advance {count = n} step rest) steps is unwritten =
+            let fewer : n ≡ count = cc only steps in
+            let (new, m₂, how, next) = own_step outside (rw is at step) refl in
+            (_, unwritten, new, m₂, how, rw (next, fewer) at rest)
+        go (Undisturbed.aside step rest) steps is unwritten =
+            let (_, still, next) = aside_keeps outside unwritten (rw is at step) refl in
+            go rest steps next still
+
+    -- After the last of the steps the thread is as it was.
+    rests : {thread : Thread I κ} {m : Memory ℕ} {b : UserMachine I κ}
+        → is_outside thread ≡ true
+        → Unwritten contents m
+        → Undisturbed zero (now thread m) b
+        → (m' : Memory ℕ) × Unwritten contents m' × (b ≡ now thread m')
+    rests {thread} outside unwritten run = go run refl refl unwritten
+      where
+        go : {steps : ℕ} {a b : UserMachine I κ} {m : Memory ℕ}
+            → Undisturbed steps a b
+            → steps ≡ zero
+            → a ≡ now thread m
+            → Unwritten contents m
+            → (m' : Memory ℕ) × Unwritten contents m' × (b ≡ now thread m')
+        go Undisturbed.here _ is unwritten = (_, unwritten, is)
+        go (Undisturbed.advance _ _) never _ _ = absurd (cc only never)
+        go (Undisturbed.aside step rest) steps is unwritten =
+            let (_, still, next) = aside_keeps outside unwritten (rw is at step) refl in
+            go rest steps next still
+
+    -- The thread can go on by any answer.
+    by_answer :
+        {count : ℕ} {r r' : Regs} {d : Bool} {m m' : Memory ℕ} {q : Req} {k : Req-Ans q → Prog Regs}
+        {a : Req-Ans q} {b : UserMachine I κ}
+        → UserAnswer h K (seenBy K (now (Thread.running r d (Prog.ask q k)) m) 0) 0 r q a r' m'
+        → Undisturbed count (now (Thread.running r' d (k a)) m') b
+        → Undisturbed (suc count) (now (Thread.running r d (Prog.ask q k)) m) b
+    unfolding Threads-get Threads-set setThread
+    by_answer answer rest =
+        Undisturbed.advance (Step.user {i = zero} refl (UserStep.answer answer)) rest
+
+    -- ## Looking up some bytes
+
+    -- What the thread may use.
+    abbrev pub sees : AddressSpace.AddressSpace
+    sees = K.space (K.viewOf 0 kernel)
+
+    -- The thread may use each of these bytes, and finds it at `at`.
+    abbrev pub Granted : (kind : AccessKind) (address : ℕ) (at : ℕ → PAddr) → List ℕ → Type 0
+    Granted _ _ _ [] = Unit
+    Granted kind address at (k ∷ rest) =
+        (AddressSpace.lookup sees kind (toNat (ofNat 64 (address + k))) ≡ some (at k))
+        × Granted kind address at rest
+
+    abbrev over : List ℕ → ℕ → ℕ
+    over [] count = count
+    over (_ ∷ rest) count = suc (over rest count)
+
+    mod _ (kind : AccessKind) (address : ℕ) (at : ℕ → PAddr) where
+      translates : (k : ℕ)
+          → AddressSpace.lookup sees kind (toNat (ofNat 64 (address + k))) ≡ some (at k)
+          → AddressSpace.translate sees (ofNat 64 (address + k)) (userAccess kind)
+            ≡ Translation.ok (at k)
+      unfolding AddressSpace.translate userAccess
+      translates k granted = rw granted refl
+
+      -- The only answer to a lookup that the thread may make.
+      found_there : {m m' : Memory ℕ} {thread : Thread I κ} {r r' : Regs} {t : Translation} (k : ℕ)
+          → AddressSpace.lookup sees kind (toNat (ofNat 64 (address + k))) ≡ some (at k)
+          → UserAnswer h K
+              (seenBy K (now thread m) 0)
+              0 r
+              (Req.translate (ofNat 64 (address + k)) (userAccess kind))
+              t r' m'
+          → (r' ≡ r) × (m' ≡ m) × (t ≡ Translation.ok (at k))
+      unfolding userAccess space seenBy
+      found_there k granted answer =
+          let (same_registers, same_memory, which) = shown answer in
+          (same_registers, same_memory,
+            elim which [
+              | inl is ↦ is ∙ translates k granted
+              | inr (_, strays, _) ↦ absurd (cc only (granted, strays.0.refused))
+            ])
+
+      go_past :
+          {A : Type 0} {count : ℕ} {r r' : Regs} {d : Bool} {m m' : Memory ℕ} {b : UserMachine I κ}
+          {t : Translation} (k : ℕ) (then : PAddr → Prog A) (go_on : A → Prog Regs)
+          → r' ≡ r
+          → m' ≡ m
+          → t ≡ Translation.ok (at k)
+          → Undisturbed count
+              (now
+                (Thread.running r' d (
+                  bind (bind (translated (ofNat 64 (address + k)) (userAccess kind) t) then) go_on))
+                m')
+              b
+          → Undisturbed count (now (Thread.running r d (bind (then (at k)) go_on)) m) b
+      unfolding translated bind
+      go_past k then go_on same_registers same_memory is_there rest =
+          rw (is_there, same_registers, same_memory) at rest
+
+      finds_only :
+          (ks : List ℕ) (go_on : List PAddr → Prog Regs) {count : ℕ} {r : Regs} {d : Bool}
+          {m : Memory ℕ} {b : UserMachine I κ}
+          → Granted kind address at ks
+          → Unwritten contents m
+          → Undisturbed
+              (over ks count)
+              (now (Thread.running r d (bind (mapM (look kind address) ks) go_on)) m)
+              b
+          → (m' : Memory ℕ) × Unwritten contents m'
+            × Undisturbed count (now (Thread.running r d (go_on (map at ks))) m') b
+      unfolding mapM bind request
+      finds_only [] go_on _ unwritten run = (_, unwritten, run)
+      finds_only (k ∷ ks) go_on granted unwritten run =
+          let (_, still, _, _, (_, t, answer, is), rest) = next_is refl unwritten run in
+          let (same_registers, same_memory, is_there) = found_there k granted.0 answer in
+          finds_only ks (λ more. go_on (at k ∷ more)) granted.1 still
+            (rw bind_assoc at (
+              go_past k (λ a. bind (mapM (look kind address) ks) λ more. Prog.ret (a ∷ more)) go_on
+                same_registers same_memory is_there (rw is at rest)))
+
+      -- The other way round: the thread can find them.
+      finds :
+          (ks : List ℕ) (go_on : List PAddr → Prog Regs) {count : ℕ} {r : Regs} {d : Bool}
+          {m : Memory ℕ} {b : UserMachine I κ}
+          → Granted kind address at ks
+          → Undisturbed count (now (Thread.running r d (go_on (map at ks))) m) b
+          → Undisturbed
+              (over ks count)
+              (now (Thread.running r d (bind (mapM (look kind address) ks) go_on)) m)
+              b
+      unfolding mapM bind request translated space seenBy
+      finds [] go_on _ rest = rest
+      finds (k ∷ ks) go_on {r} {d} {m} granted rest =
+          let la = ofNat 64 (address + k) in
+          let seen =
+            seenBy K (now (Thread.running r d (bind (mapM (look kind address) (k ∷ ks)) go_on)) m)
+              0 in
+          let answer : UserAnswer h K seen 0 r (Req.translate la (userAccess kind))
+              (Translation.ok (at k)) r m =
+            subst (λ t. UserAnswer h K seen 0 r (Req.translate la (userAccess kind)) t r m)
+              (translates k granted.0) UserAnswer.translate in
+          by_answer answer (rw bind_assoc (finds ks (λ more. go_on (at k ∷ more)) granted.1 rest))
+
+    -- ## Fetching an instruction
+
+    -- The number that the four bytes at these places make.
+    unfoldable pub word_at : (at : ℕ → PAddr) → ℕ
+    word_at at = toNat (ofBytes 32 (List.map (Table.get contents) (map at (List.range' 0 4))))
+
+    mod _ (at : ℕ → PAddr) (r : Regs) (aligned : toNat r.user.pc % 4 ≡ 0)
+        (granted : Granted AccessKind.execute (toNat r.user.pc) at (List.range' 0 4)) where
+      begins :
+          instruction r
+          ≡ bind
+              (mapM (look AccessKind.execute (toNat r.user.pc)) (List.range' 0 4))
+              λ loc. bind (request (Req.fetch loc)) (fetched r)
+      unfolding instruction locate
+      begins = rw aligned refl
+
+      fetches_only : {d : Bool} {m : Memory ℕ} {b : UserMachine I κ}
+          → Unwritten contents m
+          → Undisturbed 5 (now (Thread.running r d (instruction r)) m) b
+          → (m' : Memory ℕ) × Unwritten contents m'
+            × (b ≡ now (Thread.running r d (execute r (word_at at))) m')
+      unfolding word_at fetched bind request seenBy
+      fetches_only unwritten run =
+          let (_, still, last) =
+            finds_only AccessKind.execute (toNat r.user.pc) at (List.range' 0 4)
+              (λ loc. bind (request (Req.fetch loc)) (fetched r)) granted unwritten
+              (rw begins at run) in
+          let (_, this, _, _, (_, bytes, answer, is), rest) = next_is refl still last in
+          let (same_registers, serves) = shown answer in
+          let (these, after) = fetch_is contents this (Agent-thread 0) serves in
+          rests refl after (rw (is, same_registers, these) at rest)
+
+      fetches : {d : Bool} (m : Memory ℕ)
+          → Unwritten contents m
+          → (m' : Memory ℕ) × Unwritten contents m'
+            × Undisturbed 5
+                (now (Thread.running r d (instruction r)) m)
+                (now (Thread.running r d (execute r (word_at at))) m')
+      unfolding word_at fetched bind request seenBy
+      fetches {d} m unwritten =
+          let places = map at (List.range' 0 4) in
+          let served = Memory.Serve.fetch places in
+          let after =
+            Memory.afterFetch m (Agent-thread 0) [] (Table.get m.prefetched (Agent-thread 0)) in
+          let (is, still) =
+            fetch_is contents {m = m} unwritten (Agent-thread 0) {p = h.cfg.profile} served in
+          let answer : UserAnswer h K
+              (seenBy K (now (Thread.running r d (Prog.ask (Req.fetch places) (fetched r))) m) 0) 0
+              r (Req.fetch places) (Memory.fetched m (Agent-thread 0) places) r after =
+            UserAnswer.fetch served in
+          (after, still,
+            rw begins (
+              finds AccessKind.execute (toNat r.user.pc) at (List.range' 0 4)
+                (λ loc. bind (request (Req.fetch loc)) (fetched r)) granted
+                (by_answer (rw is at answer) Undisturbed.here)))
+
+    -- The instruction that the thread runs first, if it starts with these registers.
+    mod _ (u : UserRegs) (at : ℕ → PAddr) (aligned : toNat u.pc % 4 ≡ 0)
+        (granted : Granted AccessKind.execute (toNat u.pc) at (List.range' 0 4)) where
+      -- Whatever happens, once the thread has taken six steps it has fetched the word at its program
+      -- counter and is about to run it.
+      pub runs_only : {m : Memory ℕ} {b : UserMachine I κ}
+          → Unwritten contents m
+          → Undisturbed 6 (now (Thread.ready u) m) b
+          → (r : Regs) × (m' : Memory ℕ) × Runs u r
+            × Unwritten contents m'
+            × (b ≡ now (Thread.running r false (execute r (word_at at))) m')
+      unfolding seenBy
+      runs_only unwritten run =
+          let (_, this, _, _, (r, starts, same_memory, is), rest) = next_is refl unwritten run in
+          let same = ap (λ (u : UserRegs). toNat u.pc) starts.same_user in
+          let (after, still, final) =
+            fetches_only at r (ap (λ pc. pc % 4) same ∙ aligned)
+              (subst⁻¹ (λ pc. Granted AccessKind.execute pc at (List.range' 0 4)) same granted) this
+              (rw (is, same_memory) at rest) in
+          (r, after, starts, still, final)
+
+      -- And it can take these steps.
+      pub can_run : (m : Memory ℕ)
+          → Unwritten contents m
+          → (r : Regs) × (m' : Memory ℕ) × Runs u r
+            × Unwritten contents m'
+            × Undisturbed 6
+                (now (Thread.ready u) m)
+                (now (Thread.running r false (execute r (word_at at))) m')
+      unfolding Threads-get Threads-set setThread a64Isa seenBy
+      can_run m unwritten =
+          let r : Regs = record {
+            user = u;
+            system = record { el = ofNat 2 0; svc = ofNat 16 0 };
+            hidden = HiddenRegs-initial;
+          } in
+          let (after, still, run) = fetches at r aligned granted {d = false} m unwritten in
+          (r, after,
+            record {
+              same_user = refl;
+              in_user_mode = record { level = refl };
+              nothing_pending = refl;
+            },
+            still,
+            Undisturbed.advance
+              (Step.user {i = zero} refl
+                (UserStep.start (record { val = 0; isLt = omega }) (record { level = refl }) refl))
+              run)
+
+    -- ## Accesses that the kernel refuses
+
+    -- An access that may not go through, however the kernel and the processor choose.
+    pub record Refuses (kind : AccessKind) (la : U64) : Type 0 where
+      pub faults :
+          AddressSpace.translate sees la (userAccess kind)
+          ≡ Translation.pageFault PageFaultCause.notPresent
+      pub for_sure : K.unpromised (K.viewOf 0 kernel) kind la ≢ Unpromised.unspecified
+
+    pub only_faults :
+        {kind : AccessKind} {la : U64} {thread : Thread I κ} {m m' : Memory ℕ} {r r' : Regs}
+        {t : Translation}
+        → Refuses kind la
+        → UserAnswer h K
+            (seenBy K (now thread m) 0)
+            0 r
+            (Req.translate la (userAccess kind))
+            t r' m'
+        → t ≡ Translation.pageFault PageFaultCause.notPresent
+    unfolding userAccess space seenBy
+    only_faults refuses answer = elim (shown answer).2 [
+      | inl is ↦ is ∙ refuses.faults
+      | inr (_, strays, _) ↦ absurd (refuses.for_sure strays.1)
+    ]
+
+    abbrev pub no_code : (pc : U64) → Prog Regs
+    no_code pc =
+        fault (Exception.accessFault pc (userAccess AccessKind.execute) PageFaultCause.notPresent)
+
+    fetches_nothing : {r : Regs} {d : Bool} {m : Memory ℕ} {b : UserMachine I κ}
+        → toNat r.user.pc % 4 ≡ 0
+        → Refuses AccessKind.execute r.user.pc
+        → Unwritten contents m
+        → Undisturbed 1 (now (Thread.running r d (instruction r)) m) b
+        → (m' : Memory ℕ) × Unwritten contents m'
+          × (b ≡ now (Thread.running r d (no_code r.user.pc)) m')
+    unfolding seenBy instruction locate mapM bind request translated fault
+    fetches_nothing {r} {d} aligned refuses unwritten run =
+        let pc = r.user.pc in
+        let first : ofNat 64 (toNat pc + 0) ≡ pc =
+          BitVec.ext _ _ (omega (BitVec.toNat_ofNat 64 (toNat pc + 0), BitVec.toNat_lt pc)) in
+        let (_, this, _, _, (_, t, answer, is), rest) =
+          next_is refl unwritten (rw aligned at run) in
+        let answered = rw first at answer in
+        let (same_registers, same_memory, _) = shown answered in
+        let is_fault = only_faults refuses answered in
+        let last = rw (is, same_registers, same_memory, is_fault, first) at rest in
+        rests refl this last
+
+    -- With such a program counter the thread fetches nothing: it raises a fault.
+    pub never_runs : {u : UserRegs} {m : Memory ℕ} {b : UserMachine I κ}
+        → toNat u.pc % 4 ≡ 0
+        → Refuses AccessKind.execute u.pc
+        → Unwritten contents m
+        → Undisturbed 2 (now (Thread.ready u) m) b
+        → (r : Regs) × (m' : Memory ℕ) × Runs u r
+          × Unwritten contents m'
+          × (b ≡ now (Thread.running r false (no_code u.pc)) m')
+    unfolding seenBy
+    never_runs {u} aligned refuses unwritten run =
+        let (_, this, _, _, (r, starts, same_memory, is), rest) = next_is refl unwritten run in
+        let same = ap (λ (u : UserRegs). u.pc) starts.same_user in
+        let (after, still, final) =
+          fetches_nothing (ap (λ pc. toNat pc % 4) same ∙ aligned)
+            (subst⁻¹ (Refuses AccessKind.execute) same refuses) this
+            (rw (is, same_memory) at rest) in
+        (r, after, starts, still,
+          final ∙ ap (λ pc. now (Thread.running r false (no_code pc)) after) same)

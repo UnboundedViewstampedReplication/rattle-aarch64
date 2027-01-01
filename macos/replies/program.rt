@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The four calls of guest.c as a compiled Rattle program makes them, through
+//! std::os::linux. program.txt has its lines, for Linux and for the Mac. Each
+//! destination has 16 bytes on either side that no call may write. A status has
+//! 144 bytes here, since the runtime turns Linux's 128 into x86-64's layout.
+
+use std::io::{self, Read, Write};
+use std::os::linux;
+
+const READ: u32 = 0;
+const FSTAT: u32 = 1;
+const NAME: u32 = 2;
+
+const GUARD: usize = 16;
+const BLOCK: usize = 192;
+const O_NONBLOCK: u32 = 0o4000;
+const HERE: u32 = 0xffff_ff9c;
+
+#[unconfined]
+fn ask(call: u32, file: u32, out: &mut [u8], length: &mut [u8]) -> isize {
+    if call == READ {
+        linux::read(file, out)
+    } else if call == FSTAT {
+        linux::fstat(file, out)
+    } else {
+        linux::getsockname(file, out, length)
+    }
+}
+
+/// Prints the answer and which bytes were written, by two calls with two fills.
+#[unconfined]
+fn check(what: &str, call: u32, file: u32, size: usize, writer: Option<u32>) {
+    let mut written = [false; BLOCK];
+    let mut answers = [0isize; 2];
+    let mut lengths = [0u8; 2];
+    let mut outside = false;
+    for round in 0..2 {
+        if let Some(writer) = writer {
+            linux::write(writer, b"hello");
+        }
+        let fill = if round == 0 { 0xa5u8 } else { 0x5au8 };
+        let mut block = [fill; BLOCK];
+        let mut length = [fill; 12];
+        length[4] = 128;
+        length[5] = 0;
+        length[6] = 0;
+        length[7] = 0;
+        answers[round] = ask(call, file, &mut block[GUARD..GUARD + size], &mut length[4..8]);
+        for at in 0..BLOCK {
+            if block[at] != fill {
+                written[at] = true;
+                outside = outside || at < GUARD || at >= GUARD + size;
+            }
+        }
+        for at in 0..12 {
+            if at < 4 || at >= 8 {
+                outside = outside || length[at] != fill;
+            } else if at > 4 {
+                outside = outside || length[at] != 0;
+            }
+        }
+        lengths[round] = length[4];
+    }
+    let mut count = 0;
+    let mut end = 0;
+    for at in 0..size {
+        if written[GUARD + at] {
+            count += 1;
+            end = at + 1;
+        }
+    }
+    print!("{what}: {}", answers[0]);
+    if answers[1] != answers[0] || lengths[1] != lengths[0] {
+        print!(", then {}", answers[1]);
+    }
+    print!(", wrote {count} bytes up to {end}");
+    if call == NAME {
+        print!(", length {}", lengths[0]);
+    }
+    println!("{}", if outside { ", OUTSIDE" } else { "" });
+}
+
+#[unconfined]
+fn pair_of(bytes: &[u8; 8]) -> (u32, u32) {
+    (bytes[0] as u32 | (bytes[1] as u32) << 8, bytes[4] as u32 | (bytes[5] as u32) << 8)
+}
+
+/// The library passes all the room of a vector as the count, here more than an i32.
+#[unconfined]
+fn read_with_much_room() -> io::Result<usize> {
+    let (mut reader, mut writer) = io::pipe()?;
+    writer.write_all(b"hello")?;
+    drop(writer);
+    let mut bytes = Vec::with_capacity((1 << 31) + 64);
+    reader.read_to_end(&mut bytes)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut ends = [0u8; 8];
+    if linux::pipe2(&mut ends, O_NONBLOCK) != 0 {
+        return 2;
+    }
+    let (reader, writer) = pair_of(&ends);
+    let folder = linux::openat(HERE, b".\0", 0, 0) as u32;
+    let socket = linux::socket(1, 1, 0) as u32;
+    if linux::bind(socket, Some(&[1, 0, b'n', b'a', b'm', b'e', 0]), 7) != 0 {
+        return 2;
+    }
+
+    check("read a pipe", READ, reader, 64, Some(writer));
+    check("read an empty pipe", READ, reader, 64, None);
+    check("read a folder", READ, folder, 64, None);
+    check("fstat a folder", FSTAT, folder, 144, None);
+    check("getsockname of a path", NAME, socket, 128, None);
+    check("getsockname of a pipe", NAME, reader, 128, None);
+
+    for file in [reader, folder, socket] {
+        let first = unsafe { linux::close(file) };
+        let second = unsafe { linux::close(file) };
+        println!("close: {first}, again: {second}");
+    }
+    check("read a closed pipe", READ, reader, 64, None);
+    check("read more from a closed pipe", READ, reader, 128, None);
+    check("fstat a closed folder", FSTAT, folder, 144, None);
+    check("getsockname of a closed socket", NAME, socket, 128, None);
+    match read_with_much_room() {
+        Ok(count) => println!("read_to_end with room for more than 2 GiB: {count}"),
+        Err(error) => println!("read_to_end with room for more than 2 GiB: {error}"),
+    }
+    0
+}

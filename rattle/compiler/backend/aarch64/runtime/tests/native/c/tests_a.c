@@ -401,6 +401,19 @@ static void test_time(void) {
   CHECK_EQ(r, store);
   CHECK(store >= t);
 
+  // `time` gives the second of the coarse clock, as on x86-64. The finer clock is a second ahead for
+  // the last few milliseconds of each second, so reads over three seconds tell the two apart.
+  struct timespec before, after;
+  long outside = 0;
+  clock_gettime(CLOCK_REALTIME_COARSE, &before);
+  for (time_t end = before.tv_sec + 3; before.tv_sec < end;) {
+    r = call_rt(rt_time, 0, 0, 0, 0, 0, 0);
+    clock_gettime(CLOCK_REALTIME_COARSE, &after);
+    outside += r < before.tv_sec || r > after.tv_sec;
+    before = after;
+  }
+  CHECK_EQ(outside, 0);
+
   const char *path = "/tmp/a64rt_times";
   int fd = open(path, O_CREAT | O_RDWR, 0600);
   close(fd);
@@ -655,10 +668,10 @@ static void test_x86_rules(void) {
   close(pipes[0]);
   close(pipes[1]);
 
-  // select(n, ..., tv): `kern_select` of fs/select.c passes `tv_sec + tv_usec / 1000000` and
-  // `(tv_usec % 1000000) * 1000`, in signed 64 bits with C's division, to `poll_select_set_timeout`,
-  // which refuses (-EINVAL) a time with a negative part before it looks at the descriptors, and then
-  // the timeval is not written. Otherwise the time left is written (`poll_select_finish`).
+  // select(n, ..., tv): below 10^9 microseconds, unsigned, the routine passes `tv_sec + tv_usec /
+  // 1000000` seconds and less than a microsecond more than x86-64 does, and else the two words as they
+  // are, which `poll_select_set_timeout` of fs/select.c refuses (-EINVAL), as it does a negative part,
+  // before it looks at the descriptors. Then the timeval is not written.
   CHECK(pipe(pipes) == 0);
   CHECK_EQ(write(pipes[1], "s", 1), 1);
   fd_set rd;
@@ -678,9 +691,18 @@ static void test_x86_rules(void) {
   CHECK(early.tv_sec == -5 && early.tv_usec == 2500000);
   FD_ZERO(&rd);
   FD_SET(pipes[0], &rd);
-  struct timeval huge = {0, 3000000000000000000L};  // 3 * 10^12 seconds, and a product that wraps
-  CHECK_EQ(call_rt(rt_select, pipes[0] + 1, (long)&rd, 0, 0, (long)&huge, 0), 1);
-  CHECK(huge.tv_sec >= 3000000000000L - 10 && huge.tv_sec <= 3000000000000L);
+  FD_ZERO(&rd);
+  FD_SET(pipes[0], &rd);
+  struct timeval carried = {1, 2500000};  // 3 seconds and a half
+  CHECK_EQ(call_rt(rt_select, pipes[0] + 1, (long)&rd, 0, 0, (long)&carried, 0), 1);
+  CHECK_EQ(carried.tv_sec, 3);
+  CHECK(carried.tv_usec > 400000 && carried.tv_usec <= 500000);
+  struct timeval huge = {0, 3000000000000000000L};  // 10^9 microseconds and more are refused here
+  CHECK_EQ(call_rt(rt_select, pipes[0] + 1, (long)&rd, 0, 0, (long)&huge, 0), -EINVAL);
+  CHECK(huge.tv_sec == 0 && huge.tv_usec == 3000000000000000000L);
+  struct timeval bound = {0, 1000000000L};
+  CHECK_EQ(call_rt(rt_select, pipes[0] + 1, (long)&rd, 0, 0, (long)&bound, 0), -EINVAL);
+  CHECK(bound.tv_sec == 0 && bound.tv_usec == 1000000000L);
   close(pipes[0]);
   close(pipes[1]);
 

@@ -1,0 +1,1038 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program with one thread that takes no input and asks nothing of the system is verified by running it: if it returns a
+-- byte within some number of steps, wherever its variables are, then whatever holds of that byte is a postcondition of every
+-- run. The proof follows `RattleLoop.Exits`, which does this by hand for one loop without variables.
+
+from BoundImage.Contract use claim_with
+from BoundImage.Scripts use
+    Script, choose_script, if_script, op_script, ret_script, scripted_enter, tree_of
+from BoundImage.Stored use
+    Cell, Heap, IsCalm, IsMade, Matches, Places, allocates, are_places, frees, loaded, loads, made, named, new_cell,
+    no_room, not_ours, nothing_to_free, places_of, same_length, starts_calm, starts_matching, stores
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehaviorTests.Starting use apart, no_inputs, starts_fresh
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Operations use
+    Call, Invocation, Op, for_frame, for_scope, for_tables, on_world, plain, reserve
+from RattleDenotation.Platform use calls_in
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use CrateCode, all_code, link
+from RattleGuarantees.Guarantee use
+    Assumptions, Claim, IsUnfinished, MayEndAs, Meets, NeverReturns, main_call, may_block
+from RattleGuarantees.Typed use ProgramIsTyped
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified, LoadsAlone, with_statics
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, end_of, number_bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, free_stack, load, store
+from RattleLanguage.Options use all, any, bind, is_some, only_if
+from RattleLanguage.Syntax use AbortKind, FunctionId, Static, u8, user_abort
+from RattleLanguage.Target use Target, address_space, x86_64
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Pointer, Value, ptr, to_block, uninit
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, input_statics, linux_loader
+from RattleMachine.Fairness use IsFair, MayHang, NeverHalts, Run, is_runnable, mover
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, StepBy, Steps, aborted, cleans_up, ending, exhausts, first_step, halted, halts,
+    has_ended, has_returned, is_asleep, is_blocked, moves, no_steps, pauses, performs, returned, running, runs_out,
+    schedules, start, trace_of, violates, wakes_up
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use Sleeper, World, perform
+from RattleMachineTests.Build use usual_limits
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, allocate, block_id, holds_static, is_clear_of, new_block,
+    pointer_into, static
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use Choice, Node, choose, fault, fin, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb, leb, ltb
+from native.Bridge use le_prop
+from native.List use get_elem?, length, length-append, length-set, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub byte : ℕ → Value
+byte n = Value.int u8 (pos n)
+
+pub if_byte : (n : ℕ) → ltb n 256 ≡ true → n < 256
+if_byte _ is_small = grind_qf only is_small
+
+-- ## Running a script
+
+abbrev pub ScriptCaller : Type 0
+ScriptCaller = Value → Script Value
+
+-- The checker runs a script for all addresses at once: `place` gives each variable's, and nothing is known of it. So what
+-- the program does with an address can't be decided. It is noted, beside what it has to be, and compared at the end.
+pub data Note : Type 0 where
+  address : ℕ → Note
+  test : Bool → Note
+
+pub record Ending : Type 0 where
+  pub value : Value
+  pub seen : List Note
+  pub wanted : List Note
+
+-- How many blocks a program is started with. They hold its inputs, and come first.
+abbrev pub given_blocks : ℕ
+given_blocks = 3
+
+abbrev pub cell_at : Heap → Pointer → (size : ℕ) → Option (ℕ × Cell)
+cell_at heap pointer size =
+    bind (block_id pointer) λ id. bind (get_elem? heap id) λ cell. only_if (cell.live && eqb cell.size size) (id, cell)
+
+mod _ (place : ℕ → ℕ) where
+  -- Whether the address of a variable fits into a pointer that isn't null.
+  abbrev pub fits_pointer : ℕ → Bool
+  fits_pointer id = is_some ((pointer_layout x86_64 1).encode 0 (ptr (pointer_into id (place id))))
+
+  mod _ (program : Program) where
+    abbrev pub outcome : (steps : ℕ) → Heap → Script Value → List ScriptCaller → (seen wanted : List Note) → Option Ending
+    outcome zero _ _ _ _ _ = none
+    outcome (suc n) heap (op_script (inr invocation) next) callers seen wanted =
+        outcome n heap (scripted_enter program invocation).script (next ∷ callers) seen wanted
+    outcome (suc n) heap (op_script (inl (reserve _)) next) callers seen wanted =
+        outcome n heap (next tt) callers seen wanted
+    outcome (suc n) heap (op_script (inl (on_world (plain (load pointer size align)))) next) callers seen wanted =
+        bind (cell_at heap pointer size) λ at.
+          cond (eqb at.1.align align)
+            (outcome n heap (next (loaded at.1)) callers (address pointer.address ∷ seen) (address (place at.0) ∷ wanted))
+            none
+    outcome (suc n) heap (op_script (inl (on_world (plain (store pointer size align bytes)))) next) callers seen wanted =
+        bind (cell_at heap pointer size) λ at.
+          cond (eqb at.1.align align)
+            (outcome n (set heap at.0 (record at.1 { contents = bytes })) (next tt) callers
+              (address pointer.address ∷ seen) (address (place at.0) ∷ wanted))
+            none
+    outcome (suc n) heap (op_script (inl (on_world (plain (free_stack pointer size)))) next) callers seen wanted =
+        bind (cell_at heap pointer size) λ at.
+          outcome n (set heap at.0 (record at.1 { live = false })) (next tt) callers
+            (address pointer.address ∷ seen) (address (place at.0) ∷ wanted)
+    outcome (suc n) heap (op_script (inl (on_world (plain (allocate_stack size align)))) next) callers seen wanted =
+        outcome n (heap ++ [ new_cell size align ]) (next (pointer_into (length heap) (place (length heap)))) callers
+          seen wanted
+    outcome (suc n) heap (choose_script (fin zero) next) callers seen wanted =
+        outcome n heap (next (0, omega)) callers seen wanted
+    outcome (suc n) heap (if_script passes pointer next) callers seen wanted =
+        bind (block_id pointer) λ id.
+          cond (leb given_blocks id && ltb id (length heap))
+            (outcome (suc n) heap next callers (test passes ∷ seen) (test (fits_pointer id) ∷ wanted))
+            none
+    outcome (suc n) heap (ret_script value) (caller ∷ callers) seen wanted =
+        outcome n heap (caller value) callers seen wanted
+    outcome (suc _) _ (ret_script value) [] seen wanted = some (record { value = value; seen = seen; wanted = wanted })
+    outcome (suc _) _ _ _ _ _ = none
+
+-- The first call of a program.
+abbrev pub outcome_of : (place : ℕ → ℕ) → Program → (steps : ℕ) → Invocation → Option Ending
+outcome_of place program steps invocation =
+    outcome place program steps [ not_ours, not_ours, not_ours ] (op_script (inr invocation) ret_script) [] [] []
+
+abbrev pub Returns : (status : ℕ) → Option Ending → Type 0
+Returns status (some it) = (it.value ≡ byte status) × (it.seen ≡ it.wanted)
+Returns _ none = ⊥
+
+-- ## What a thread does
+
+abbrev callers_of : List ScriptCaller → List Caller
+callers_of = map λ (caller : ScriptCaller) value. tree_of (caller value)
+
+abbrev thread_of : Script Value × List ScriptCaller → Thread
+thread_of thread = at_node (root (tree_of thread.0)) (callers_of thread.1)
+
+at_root : (P : Thread → Type 0) (n : Node (Op ⊕ Call) Value Computation) (callers : List Caller)
+    → P (at_node n callers) → P (at_node (root (node n)) callers)
+at_root P n callers = subst⁻¹ (λ m. P (at_node m callers)) (root-node n)
+
+-- What holds of the variable that a pointer names, if it names one of this size.
+abbrev With : Option (ℕ × Cell) → (ℕ × Cell → Type 0) → Type 0
+With (some at) Holds = Holds at
+With none _ = ⊥
+
+there : (found : Option (ℕ × Cell)) (Holds : ℕ × Cell → Type 0) → With found Holds
+    → (at : ℕ × Cell) × (found ≡ some at) × Holds at
+there (some at) _ holds = (at, refl, holds)
+there none _ never = absurd never
+
+mod _ (whole : Program) (status : ℕ) where
+  mod _ (place : ℕ → ℕ) where
+    -- This thread returns the status within this many steps, if all that it does is to compute, to call, to reserve room and
+    -- to use its variables.
+    abbrev Gives : (steps : ℕ) → Heap → Thread → Type 0
+    Gives zero _ _ = ⊥
+    Gives (suc n) heap (at_node (op (inr invocation) next) callers) =
+        Gives n heap (at_node (root (enter whole invocation)) (next ∷ callers))
+    Gives (suc n) heap (at_node (op (inl (reserve _)) next) callers) = Gives n heap (at_node (root (next tt)) callers)
+    Gives (suc n) heap (at_node (op (inl (on_world (plain (load pointer size align)))) next) callers) =
+        With (cell_at heap pointer size) λ at.
+          (at.1.align ≡ align) × (pointer.address ≡ place at.0)
+          × Gives n heap (at_node (root (next (loaded at.1))) callers)
+    Gives (suc n) heap (at_node (op (inl (on_world (plain (store pointer size align bytes)))) next) callers) =
+        With (cell_at heap pointer size) λ at.
+          (at.1.align ≡ align) × (pointer.address ≡ place at.0)
+          × Gives n (set heap at.0 (record at.1 { contents = bytes })) (at_node (root (next tt)) callers)
+    Gives (suc n) heap (at_node (op (inl (on_world (plain (free_stack pointer size)))) next) callers) =
+        With (cell_at heap pointer size) λ at.
+          (pointer.address ≡ place at.0)
+          × Gives n (set heap at.0 (record at.1 { live = false })) (at_node (root (next tt)) callers)
+    Gives (suc n) heap (at_node (op (inl (on_world (plain (allocate_stack size align)))) next) callers) =
+        0 < place (length heap) → place (length heap) < 256 ^ 8
+        → Gives n (heap ++ [ new_cell size align ])
+            (at_node (root (next (pointer_into (length heap) (place (length heap))))) callers)
+    Gives (suc n) heap (at_node (choose (fin zero) next) callers) =
+        Gives n heap (at_node (root (next (0, omega))) callers)
+    Gives (suc n) heap (at_node (ret value) (caller ∷ callers)) = Gives n heap (at_node (root (caller value)) callers)
+    Gives (suc _) _ (at_node (ret value) []) = value ≡ byte status
+    Gives (suc _) _ _ = ⊥
+
+    abbrev IsGood : Heap → Type 0
+    IsGood heap = (id : ℕ) → given_blocks ≤ id → id < length heap → (0 < place id) × (place id < 256 ^ 8)
+
+  length_only : (place : ℕ → ℕ) (before after : Heap) → length before ≡ length after → IsGood place before → IsGood place after
+  length_only place before after same good id is_ours less = good id is_ours (omega only (same, less))
+
+  mod _ {A : Type 0} where
+    found_first : (found : Option A) (run : A → Option Ending) → Returns status (bind found run)
+        → (a : A) × (found ≡ some a) × Returns status (run a)
+    found_first (some a) _ rest = (a, refl, rest)
+    found_first none _ never = absurd never
+
+  passed_first : (test : Bool) (run : Option Ending) → Returns status (cond test run none) → (test ≡ true) × Returns status run
+  passed_first true _ rest = (refl, rest)
+  passed_first false _ never = absurd never
+
+  abbrev others : List Note → List Note
+  others [] = []
+  others (_ ∷ rest) = rest
+
+  abbrev first_address : List Note → ℕ
+  first_address (address n ∷ _) = n
+  first_address _ = 0
+
+  abbrev first_test : List Note → Bool
+  first_test (test b ∷ _) = b
+  first_test _ = false
+
+  mod _ (place : ℕ → ℕ) where
+    abbrev run : (steps : ℕ) → Heap → Script Value → List ScriptCaller → (seen wanted : List Note) → Option Ending
+    run = outcome place whole
+
+    -- The notes at the end include all that came before.
+    notes_agree : (steps : ℕ) (heap : Heap) (script : Script Value) (callers : List ScriptCaller) (seen wanted : List Note)
+        → Returns status (run steps heap script callers seen wanted) → seen ≡ wanted
+    notes_agree zero _ _ _ _ _ never = absurd never
+    notes_agree (suc n) heap (op_script (inr invocation) next) callers seen wanted it =
+        notes_agree n heap (scripted_enter whole invocation).script (next ∷ callers) seen wanted it
+    notes_agree (suc n) heap (op_script (inl (reserve _)) next) callers seen wanted it =
+        notes_agree n heap (next tt) callers seen wanted it
+    notes_agree (suc n) heap (op_script (inl (on_world (plain (load pointer size align)))) next) callers seen wanted it =
+        let (at, _, rest) = found_first (cell_at heap pointer size) _ it in
+        let (_, later) = passed_first (eqb at.1.align align) _ rest in
+        ap others (notes_agree n heap (next (loaded at.1)) callers _ _ later)
+    notes_agree (suc n) heap (op_script (inl (on_world (plain (store pointer size align bytes)))) next) callers seen wanted
+          it =
+        let (at, _, rest) = found_first (cell_at heap pointer size) _ it in
+        let (_, later) = passed_first (eqb at.1.align align) _ rest in
+        ap others (notes_agree n (set heap at.0 (record at.1 { contents = bytes })) (next tt) callers _ _ later)
+    notes_agree (suc n) heap (op_script (inl (on_world (plain (free_stack pointer size)))) next) callers seen wanted it =
+        let (at, _, later) = found_first (cell_at heap pointer size) _ it in
+        ap others (notes_agree n (set heap at.0 (record at.1 { live = false })) (next tt) callers _ _ later)
+    notes_agree (suc n) heap (op_script (inl (on_world (plain (allocate_stack size align)))) next) callers seen wanted it =
+        notes_agree n (heap ++ [ new_cell size align ]) (next (pointer_into (length heap) (place (length heap)))) callers
+          seen wanted it
+    notes_agree (suc n) heap (choose_script (fin zero) next) callers seen wanted it =
+        notes_agree n heap (next (0, omega)) callers seen wanted it
+    notes_agree (suc n) heap (if_script passes pointer next) callers seen wanted it =
+        let (id, _, rest) = found_first (block_id pointer) _ it in
+        let (_, later) = passed_first (leb given_blocks id && ltb id (length heap)) _ rest in
+        ap others (notes_agree (suc n) heap next callers _ _ later)
+    notes_agree (suc n) heap (ret_script value) (caller ∷ callers) seen wanted it =
+        notes_agree n heap (caller value) callers seen wanted it
+    notes_agree (suc _) _ (ret_script value) [] seen wanted it = it.1
+    notes_agree (suc _) _ _ _ _ _ never = absurd never
+
+    fits : (heap : Heap) (id : ℕ) → IsGood place heap → leb given_blocks id && ltb id (length heap) ≡ true
+        → fits_pointer place id ≡ true
+    fits heap id good is_ours =
+        let (is_above, is_below) = good id (grind_qf only is_ours) (grind_qf only is_ours) in
+        let passes : leb 1 (place id) && ltb (place id) (256 ^ 8) ≡ true = grind_qf only (is_above, is_below) in
+        λ i. is_some (only_if (passes i) (number_bytes x86_64.endianness 8 (place id) (to_block id)))
+
+    by_script : (steps : ℕ) (heap : Heap) (script : Script Value) (callers : List ScriptCaller) (seen wanted : List Note)
+        → IsGood place heap
+        → Returns status (run steps heap script callers seen wanted)
+        → Gives place steps heap (thread_of (script, callers))
+    by_script zero _ _ _ _ _ _ never = absurd never
+    by_script (suc n) heap (op_script (inr invocation) next) callers seen wanted good it =
+        let callee = scripted_enter whole invocation in
+        at_root (Gives place (suc n) heap) (op (inr invocation) λ a. tree_of (next a)) (callers_of callers)
+          (subst (λ tree. Gives place n heap (at_node (root tree) (callers_of (next ∷ callers)))) (callee.denotes tt)
+            (by_script n heap callee.script (next ∷ callers) seen wanted good it))
+    by_script (suc n) heap (op_script (inl (reserve room)) next) callers seen wanted good it =
+        at_root (Gives place (suc n) heap) (op (inl (reserve room)) λ a. tree_of (next a)) (callers_of callers)
+          (by_script n heap (next tt) callers seen wanted good it)
+    by_script (suc n) heap (op_script (inl (on_world (plain (load pointer size align)))) next) callers seen wanted good it =
+        let (at, found, rest) = found_first (cell_at heap pointer size) _ it in
+        let (aligned, later) = passed_first (eqb at.1.align align) _ rest in
+        let notes = notes_agree n heap (next (loaded at.1)) callers _ _ later in
+        at_root (Gives place (suc n) heap)
+          (op (inl (on_world (plain (load pointer size align)))) λ a. tree_of (next a)) (callers_of callers)
+          (subst⁻¹
+            (λ it.
+              With it λ at.
+                (at.1.align ≡ align) × (pointer.address ≡ place at.0)
+                × Gives place n heap (at_node (root (tree_of (next (loaded at.1)))) (callers_of callers)))
+            found
+            (grind_qf only aligned, ap first_address notes, by_script n heap (next (loaded at.1)) callers _ _ good later))
+    by_script (suc n) heap (op_script (inl (on_world (plain (store pointer size align bytes)))) next) callers seen wanted
+          good it =
+        let (at, found, rest) = found_first (cell_at heap pointer size) _ it in
+        let (aligned, later) = passed_first (eqb at.1.align align) _ rest in
+        let now = set heap at.0 (record at.1 { contents = bytes }) in
+        let notes = notes_agree n now (next tt) callers _ _ later in
+        at_root (Gives place (suc n) heap)
+          (op (inl (on_world (plain (store pointer size align bytes)))) λ a. tree_of (next a)) (callers_of callers)
+          (subst⁻¹
+            (λ it.
+              With it λ at.
+                (at.1.align ≡ align) × (pointer.address ≡ place at.0)
+                × Gives place n (set heap at.0 (record at.1 { contents = bytes }))
+                    (at_node (root (tree_of (next tt))) (callers_of callers)))
+            found
+            (grind_qf only aligned, ap first_address notes,
+              by_script n now (next tt) callers _ _
+                (length_only place heap now (sym (length-set heap at.0 (record at.1 { contents = bytes }))) good) later))
+    by_script (suc n) heap (op_script (inl (on_world (plain (free_stack pointer size)))) next) callers seen wanted good it =
+        let (at, found, later) = found_first (cell_at heap pointer size) _ it in
+        let now = set heap at.0 (record at.1 { live = false }) in
+        let notes = notes_agree n now (next tt) callers _ _ later in
+        at_root (Gives place (suc n) heap)
+          (op (inl (on_world (plain (free_stack pointer size)))) λ a. tree_of (next a)) (callers_of callers)
+          (subst⁻¹
+            (λ it.
+              With it λ at.
+                (pointer.address ≡ place at.0)
+                × Gives place n (set heap at.0 (record at.1 { live = false }))
+                    (at_node (root (tree_of (next tt))) (callers_of callers)))
+            found
+            (ap first_address notes,
+              by_script n now (next tt) callers _ _
+                (length_only place heap now (sym (length-set heap at.0 (record at.1 { live = false }))) good) later))
+    by_script (suc n) heap (op_script (inl (on_world (plain (allocate_stack size align)))) next) callers seen wanted good
+          it =
+        at_root (Gives place (suc n) heap)
+          (op (inl (on_world (plain (allocate_stack size align)))) λ a. tree_of (next a)) (callers_of callers)
+          λ is_above is_below.
+            by_script n (heap ++ [ new_cell size align ]) (next (pointer_into (length heap) (place (length heap)))) callers
+              seen wanted (one_more is_above is_below) it
+        where
+          one_more : 0 < place (length heap) → place (length heap) < 256 ^ 8
+              → IsGood place (heap ++ [ new_cell size align ])
+          one_more is_above is_below id is_ours less =
+              by_test (ltb id (length heap)) refl
+            where
+              by_test : (is_old : Bool) → ltb id (length heap) ≡ is_old → (0 < place id) × (place id < 256 ^ 8)
+              by_test true is_old = good id is_ours (grind_qf only is_old)
+              by_test false is_new =
+                  let count = length-append heap [ new_cell size align ] in
+                  let same : length heap ≡ id = grind only (is_new, less, count) in
+                  subst (λ it. (0 < place it) × (place it < 256 ^ 8)) same (is_above, is_below)
+    by_script (suc n) heap (choose_script (fin zero) next) callers seen wanted good it =
+        at_root (Gives place (suc n) heap) (choose (fin zero) λ c. tree_of (next c)) (callers_of callers)
+          (by_script n heap (next (0, omega)) callers seen wanted good it)
+    by_script (suc n) heap (if_script passes pointer next) callers seen wanted good it =
+        let (id, _, rest) = found_first (block_id pointer) _ it in
+        let (is_ours, later) = passed_first (leb given_blocks id && ltb id (length heap)) _ rest in
+        let holds : passes ≡ true =
+          ap first_test (notes_agree (suc n) heap next callers _ _ later) ∙ fits heap id good is_ours in
+        subst⁻¹
+          (λ b. Gives place (suc n) heap (at_node (root (cond b (tree_of next) (node fault))) (callers_of callers))) holds
+          (by_script (suc n) heap next callers _ _ good later)
+    by_script (suc n) heap (ret_script a) (caller ∷ callers) seen wanted good it =
+        at_root (Gives place (suc n) heap) (ret a) (callers_of (caller ∷ callers))
+          (by_script n heap (caller a) callers seen wanted good it)
+    by_script (suc n) heap (ret_script a) [] _ _ _ it = at_root (Gives place (suc n) heap) (ret a) [] it.0
+    by_script (suc _) _ _ _ _ _ _ never = absurd never
+
+    -- For the first call of a program.
+    first_call : (steps : ℕ) (invocation : Invocation)
+        → Returns status (outcome_of place whole steps invocation)
+        → Gives place steps [ not_ours, not_ours, not_ours ] (new_thread invocation)
+    first_call steps invocation it =
+        subst (λ node. Gives place steps [ not_ours, not_ours, not_ours ] (at_node node []))
+          (root-node (op (inr invocation) pure))
+          (by_script steps [ not_ours, not_ours, not_ours ] (op_script (inr invocation) ret_script) [] [] []
+            (λ id is_ours less. absurd (omega only (is_ours, less))) it)
+
+  -- ## Each step of the machine keeps this
+
+  only_choice : (choice : Choice (fin 0)) → (0, omega) ≡ choice
+  only_choice (zero, less) = ap (λ (it : 0 < 1). (zero, it)) (le_prop _ _)
+  only_choice (suc _, less) = absurd (omega only less)
+
+  -- Every way to run out is one that no claim rules out.
+  abbrev IsLack : AbortKind → Type 0
+  IsLack user_abort = ⊥
+  IsLack _ = Unit
+
+  mod _ (place : ℕ → ℕ) where
+    at_ending : (steps : ℕ) (heap : Heap) (thread : Thread) (outcome : Outcome)
+        → Gives place steps heap thread
+        → ending 0 thread ≡ some outcome
+        → returned (byte status) ≡ outcome
+    at_ending zero _ _ _ stuck _ = absurd stuck
+    at_ending (suc _) _ (at_node (ret value) []) _ same ends = ap returned (sym same) ∙ some-injective _ _ ends
+    at_ending (suc _) _ (at_node (ret _) (_ ∷ _)) outcome _ none_yet = absurd (none-ne-some outcome none_yet)
+    at_ending (suc _) _ (at_node (op (inr _) _) _) outcome _ none_yet = absurd (none-ne-some outcome none_yet)
+    at_ending (suc _) _ (at_node (op (inl (reserve _)) _) _) outcome _ none_yet = absurd (none-ne-some outcome none_yet)
+    at_ending (suc _) _ (at_node (op (inl (on_world _)) _) _) outcome _ none_yet = absurd (none-ne-some outcome none_yet)
+    at_ending (suc _) _ (at_node (choose (fin zero) _) _) outcome _ none_yet = absurd (none-ne-some outcome none_yet)
+    at_ending (suc _) _ _ _ stuck _ = absurd stuck
+
+    only_lacks : (steps : ℕ) (heap : Heap) (thread : Thread) (kind : AbortKind)
+        → Gives place steps heap thread
+        → runs_out thread ≡ some kind
+        → IsLack kind
+    only_lacks zero _ _ _ stuck _ = absurd stuck
+    only_lacks (suc _) _ (at_node (op (inl (reserve for_frame)) _) _) _ _ same =
+        subst IsLack (some-injective _ _ same) tt
+    only_lacks (suc _) _ (at_node (op (inl (reserve (for_scope _))) _) _) _ _ same =
+        subst IsLack (some-injective _ _ same) tt
+    only_lacks (suc _) _ (at_node (op (inl (reserve for_tables)) _) _) _ _ same =
+        subst IsLack (some-injective _ _ same) tt
+    only_lacks (suc _) _ (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) _ _ same =
+        subst IsLack (some-injective _ _ same) tt
+    only_lacks (suc _) _ (at_node (op (inl (reserve _)) _) _) kind _ none_out = absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (op (inl (on_world (plain (load _ _ _)))) _) _) kind _ none_out =
+        absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (op (inl (on_world (plain (store _ _ _ _)))) _) _) kind _ none_out =
+        absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (op (inl (on_world (plain (free_stack _ _)))) _) _) kind _ none_out =
+        absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (ret _) _) kind _ none_out = absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (op (inr _) _) _) kind _ none_out = absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ (at_node (choose _ _) _) kind _ none_out = absurd (none-ne-some kind none_out)
+    only_lacks (suc _) _ _ _ stuck _ = absurd stuck
+
+    after_move : (n : ℕ) (heap : Heap) {before after : Thread}
+        → ThreadStep whole before after → Gives place (suc n) heap before → Gives place n heap after
+    after_move n heap (chooses (fin zero) next callers choice) later =
+        subst (λ it. Gives place n heap (at_node (root (next it)) callers)) (only_choice choice) later
+    after_move _ _ (chooses _ _ _ _) stuck = absurd stuck
+    after_move _ _ (calls _ _ _) later = later
+    after_move _ _ (reserves _ _ _) later = later
+    after_move _ _ (returns _ _ _) later = later
+
+  -- One thread that returns its status wherever its variables are, or an ending that the claim allows. Nothing has been asked
+  -- of the system.
+  abbrev Within : (steps : ℕ) → State → Type 0
+  Within steps (running [ thread ] world) =
+      IsCalm world × (heap : Heap) × Matches world.memory heap
+      × ((place : ℕ → ℕ) → Places place world.memory → Gives place steps heap thread)
+  Within _ (halted (aborted kind) trace) = ([] ≡ trace) × IsLack kind
+  Within _ (halted (returned value) trace) = ([] ≡ trace) × (byte status ≡ value)
+  Within _ _ = ⊥
+
+  abbrev Below : (steps : ℕ) → State → Type 0
+  Below steps state = (left : ℕ) × left < steps × Within left state
+
+  -- For the addresses that the blocks have.
+  here : (steps : ℕ) (thread : Thread) (world : World) (holds : Within steps (running [ thread ] world))
+      → Gives (places_of world.memory) steps holds.1 thread
+  here _ _ world holds = holds.3 (places_of world.memory) (are_places world.memory)
+
+  mod _ {A : Type 0} where
+    if_done : (default : A) → Result A → A
+    if_done _ (done a) = a
+    if_done default _ = default
+
+    done_once : {a b : A} → done a ≡ done b → a ≡ b
+    unfolding if_done
+    done_once {a} same = ap (if_done a) same
+
+    abbrev IsDone : Result A → Type 0
+    IsDone (done _) = Unit
+    IsDone _ = ⊥
+
+    abbrev IsImpossible : Result A → Type 0
+    IsImpossible impossible = Unit
+    IsImpossible _ = ⊥
+
+  cell_is : (heap : Heap) (pointer : Pointer) (size : ℕ) (at : ℕ × Cell)
+      → cell_at heap pointer size ≡ some at
+      → (block_id pointer ≡ some at.0) × (get_elem? heap at.0 ≡ some at.1) × (at.1.live ≡ true) × (at.1.size ≡ size)
+  cell_is heap pointer size at found = by_id (block_id pointer) found
+    where
+      by_test : (id : ℕ) (cell : Cell) (test : Bool) → cell.live && eqb cell.size size ≡ test
+          → only_if test (id, cell) ≡ some at
+          → (id ≡ at.0) × (cell ≡ at.1) × (cell.live ≡ true) × (cell.size ≡ size)
+      by_test id cell true passes same =
+          let it = some-injective (id, cell) at same in
+          (ap (λ (it : ℕ × Cell). it.0) it, ap (λ (it : ℕ × Cell). it.1) it, grind_qf only passes, grind_qf only passes)
+      by_test _ _ false _ no_such = absurd (none-ne-some at no_such)
+
+      by_cell : (id : ℕ) (cell : Option Cell)
+          → bind cell (λ cell. only_if (cell.live && eqb cell.size size) (id, cell)) ≡ some at
+          → (id ≡ at.0) × (cell ≡ some at.1) × (at.1.live ≡ true) × (at.1.size ≡ size)
+      by_cell id (some cell) same =
+          let (same_id, same_cell, is_live, has_size) = by_test id cell (cell.live && eqb cell.size size) refl same in
+          (same_id, ap some same_cell, subst (λ (it : Cell). it.live ≡ true) same_cell is_live,
+            subst (λ (it : Cell). it.size ≡ size) same_cell has_size)
+      by_cell _ none no_such = absurd (none-ne-some at no_such)
+
+      by_id : (id : Option ℕ)
+          → bind id (λ id. bind (get_elem? heap id) λ cell. only_if (cell.live && eqb cell.size size) (id, cell)) ≡ some at
+          → (id ≡ some at.0) × (get_elem? heap at.0 ≡ some at.1) × (at.1.live ≡ true) × (at.1.size ≡ size)
+      by_id (some id) same =
+          let (same_id, is_there, is_live, has_size) = by_cell id (get_elem? heap id) same in
+          (ap some same_id, ap (get_elem? heap) (sym same_id) ∙ is_there, is_live, has_size)
+      by_id none no_such = absurd (none-ne-some at no_such)
+
+  -- An access succeeds, and leaves the machine with one step less to go.
+  abbrev Performs : (n : ℕ) (world : World) (request : MemoryOp) → MemoryChoice request
+      → (next : MemoryAnswer request → Computation) (callers : List Caller) → Type 0
+  Performs n world request choice next callers =
+      (answer : MemoryAnswer request) × (now : World)
+      × (perform x86_64 0 (plain request) choice world ≡ done (answer, now))
+      × Within n (running [ at_node (root (next answer)) callers ] now)
+
+  mod _ (n : ℕ) (world : World) (callers : List Caller) where
+    -- What a thread that uses a variable asks of it.
+    abbrev Asks : Bool → (align : ℕ) → Pointer → (Later : (place : ℕ → ℕ) → ℕ × Cell → Type 0)
+        → (place : ℕ → ℕ) → ℕ × Cell → Type 0
+    Asks true align pointer Later place at = (at.1.align ≡ align) × (pointer.address ≡ place at.0) × Later place at
+    Asks false _ pointer Later place at = (pointer.address ≡ place at.0) × Later place at
+
+    loads_it : (pointer : Pointer) (size align : ℕ) (next : Bytes → Computation)
+        → Within (suc n) (running [ at_node (op (inl (on_world (plain (load pointer size align)))) next) callers ] world)
+        → Performs n world (load pointer size align) tt next callers
+    loads_it pointer size align next holds =
+        let (calm, heap, matches, gives) = holds in
+        let Holds : (ℕ → ℕ) → ℕ × Cell → Type 0 =
+          Asks true align pointer λ place at. Gives place n heap (at_node (root (next (loaded at.1))) callers) in
+        let first : With (cell_at heap pointer size) (Holds (places_of world.memory)) =
+          gives (places_of world.memory) (are_places world.memory) in
+        let (at, found, (same_align, same_address, _)) =
+          there (cell_at heap pointer size) (Holds (places_of world.memory)) first in
+        let (is_block, in_heap, is_live, has_size) = cell_is heap pointer size at found in
+        let (block, in_memory, quiet, keeps, same_pointer) =
+          named world.memory heap pointer at.0 at.1 matches is_block in_heap is_live same_address in
+        let (now, runs, follows) = loads world heap at.0 block at.1 calm matches in_memory quiet keeps in
+        (loaded at.1, now,
+          (λ i. perform x86_64 0 (plain (load (sym same_pointer i) (sym has_size i) (sym same_align i))) tt world) ∙ runs,
+          (follows.is_calm, heap, follows.matches, λ place each.
+            (subst (λ it. With it (Holds place)) found (gives place (follows.same_places place each))).2))
+
+    stores_it : (pointer : Pointer) (size align : ℕ) (bytes : Bytes) (next : Unit {0} → Computation)
+        → Within (suc n)
+            (running [ at_node (op (inl (on_world (plain (store pointer size align bytes)))) next) callers ] world)
+        → Performs n world (store pointer size align bytes) tt next callers
+    stores_it pointer size align bytes next holds =
+        let (calm, heap, matches, gives) = holds in
+        let Holds : (ℕ → ℕ) → ℕ × Cell → Type 0 =
+          Asks true align pointer λ place at.
+            Gives place n (set heap at.0 (record at.1 { contents = bytes })) (at_node (root (next tt)) callers) in
+        let first : With (cell_at heap pointer size) (Holds (places_of world.memory)) =
+          gives (places_of world.memory) (are_places world.memory) in
+        let (at, found, (same_align, same_address, _)) =
+          there (cell_at heap pointer size) (Holds (places_of world.memory)) first in
+        let (is_block, in_heap, is_live, has_size) = cell_is heap pointer size at found in
+        let (block, in_memory, quiet, keeps, same_pointer) =
+          named world.memory heap pointer at.0 at.1 matches is_block in_heap is_live same_address in
+        let (now, runs, follows) = stores world heap at.0 block at.1 calm matches in_memory quiet keeps bytes in
+        (tt, now,
+          (λ i. perform x86_64 0 (plain (store (sym same_pointer i) (sym has_size i) (sym same_align i) bytes)) tt world)
+            ∙ runs,
+          (follows.is_calm, set heap at.0 (record at.1 { contents = bytes }), follows.matches, λ place each.
+            (subst (λ it. With it (Holds place)) found (gives place (follows.same_places place each))).2))
+
+    frees_it : (pointer : Pointer) (size : ℕ) (next : Unit {0} → Computation)
+        → Within (suc n) (running [ at_node (op (inl (on_world (plain (free_stack pointer size)))) next) callers ] world)
+        → Performs n world (free_stack pointer size) tt next callers
+    frees_it pointer size next holds =
+        let (calm, heap, matches, gives) = holds in
+        let Holds : (ℕ → ℕ) → ℕ × Cell → Type 0 =
+          Asks false 0 pointer λ place at.
+            Gives place n (set heap at.0 (record at.1 { live = false })) (at_node (root (next tt)) callers) in
+        let first : With (cell_at heap pointer size) (Holds (places_of world.memory)) =
+          gives (places_of world.memory) (are_places world.memory) in
+        let (at, found, (same_address, _)) =
+          there (cell_at heap pointer size) (Holds (places_of world.memory)) first in
+        let (is_block, in_heap, is_live, has_size) = cell_is heap pointer size at found in
+        let (block, in_memory, quiet, keeps, same_pointer) =
+          named world.memory heap pointer at.0 at.1 matches is_block in_heap is_live same_address in
+        let (now, runs, follows) = frees world heap at.0 block at.1 calm matches in_memory quiet keeps in
+        (tt, now,
+          (λ i. perform x86_64 0 (plain (free_stack (sym same_pointer i) (sym has_size i))) tt world) ∙ runs,
+          (follows.is_calm, set heap at.0 (record at.1 { live = false }), follows.matches, λ place each.
+            (subst (λ it. With it (Holds place)) found (gives place (follows.same_places place each))).1))
+
+    -- The machine may have no room at the address that it chose. Then it has to choose another.
+    makes_it : (size align at : ℕ) (next : Pointer → Computation)
+        → Within (suc n) (running [ at_node (op (inl (on_world (plain (allocate_stack size align)))) next) callers ] world)
+        → (perform x86_64 0 (plain (allocate_stack size align)) at world ≡ impossible)
+          ⊎ Performs n world (allocate_stack size align) at next callers
+    makes_it size align at next holds =
+        by_result (perform x86_64 0 (plain (allocate_stack size align)) at world) refl
+          (allocates world holds.1 size align at holds.0 holds.2)
+      where
+        by_result : (result : Result (Pointer × World))
+            → perform x86_64 0 (plain (allocate_stack size align)) at world ≡ result
+            → IsMade world holds.1 size align at result
+            → (perform x86_64 0 (plain (allocate_stack size align)) at world ≡ impossible)
+              ⊎ Performs n world (allocate_stack size align) at next callers
+        by_result _ same no_room = inl same
+        by_result _ same (made now follows is_above is_below is_at) =
+            let count : length holds.1 ≡ length world.memory = sym (same_length world.memory holds.1 holds.2) in
+            inr (pointer_into (length world.memory) at, now, same,
+              (follows.is_calm, holds.1 ++ [ new_cell size align ], follows.matches, λ place each.
+                let there : place (length holds.1) ≡ at = ap place count ∙ is_at place each in
+                subst
+                  (λ it.
+                    Gives place n (holds.1 ++ [ new_cell size align ]) (at_node (root (next it)) callers))
+                  (λ i. pointer_into (count i) (there i))
+                  (holds.3 place (follows.same_places place each) (subst⁻¹ (λ it. 0 < it) there is_above)
+                    (subst⁻¹ (λ it. it < 256 ^ 8) there (omega only is_below)))))
+
+  -- The machine is `x86_64`'s, the name that the language's semantics gives its one 64-bit target.
+  mod _ (is_64 : whole.declarations.target ≡ x86_64) where
+    performed : (n : ℕ) (world : World) (callers : List Caller) (request : MemoryOp) (choice : MemoryChoice request)
+        (next : MemoryAnswer request → Computation) (answer : MemoryAnswer request) (now : World)
+        → perform whole.declarations.target 0 (plain request) choice world ≡ done (answer, now)
+        → Performs n world request choice next callers
+        → Within n (running [ at_node (root (next answer)) callers ] now)
+    performed n world callers request choice next answer now runs (_, _, same, holds) =
+        subst (λ (it : MemoryAnswer request × World). Within n (running [ at_node (root (next it.0)) callers ] it.1))
+          (done_once (sym same ∙ (λ i. perform (sym is_64 i) 0 (plain request) choice world) ∙ runs)) holds
+
+    not_violated : (n : ℕ) (world : World) (callers : List Caller) (request : MemoryOp) (choice : MemoryChoice request)
+        (next : MemoryAnswer request → Computation)
+        → perform whole.declarations.target 0 (plain request) choice world ≡ undefined
+        → ¬ (Performs n world request choice next callers)
+    not_violated n world callers request choice next runs (_, _, same, _) =
+        subst IsDone (sym same ∙ (λ i. perform (sym is_64 i) 0 (plain request) choice world) ∙ runs) tt
+
+    after_own_step : (steps : ℕ) (only : Thread) (world : World) {thread : Thread} {after : State}
+        → StepBy whole [ only ] world 0 thread after
+        → Within steps (running [ thread ] world)
+        → Below steps after
+    after_own_step zero _ world {thread} _ holds = absurd (here zero thread world holds)
+    after_own_step (suc n) _ _ (moves move) (calm, heap, matches, gives) =
+        (n, omega only, (calm, heap, matches, λ place each. after_move place n heap move (gives place each)))
+    after_own_step (suc n) _ world (halts thread outcome ends) holds =
+        (n, omega only,
+          subst (λ it. Within n (halted it world.trace))
+            (at_ending (places_of world.memory) (suc n) holds.1 thread outcome (here (suc n) thread world holds) ends)
+            (holds.0.is_silent, refl))
+    after_own_step (suc n) _ world (exhausts thread same) holds =
+        (n, omega only,
+          (holds.0.is_silent,
+            only_lacks (places_of world.memory) (suc n) holds.1 thread _ (here (suc n) thread world holds) same))
+    after_own_step (suc _) _ world (cleans_up _ id o found) holds =
+        absurd (none-ne-some o (nothing_to_free world.memory holds.1 holds.2 id id ∙ found))
+    after_own_step (suc n) _ world
+          (performs (plain (load pointer size align)) next callers choice answer now runs) holds =
+        (n, omega only,
+          performed n world callers (load pointer size align) choice next answer now runs
+            (loads_it n world callers pointer size align next holds))
+    after_own_step (suc n) _ world
+          (performs (plain (store pointer size align bytes)) next callers choice answer now runs) holds =
+        (n, omega only,
+          performed n world callers (store pointer size align bytes) choice next answer now runs
+            (stores_it n world callers pointer size align bytes next holds))
+    after_own_step (suc n) _ world (performs (plain (free_stack pointer size)) next callers choice answer now runs) holds =
+        (n, omega only,
+          performed n world callers (free_stack pointer size) choice next answer now runs
+            (frees_it n world callers pointer size next holds))
+    after_own_step (suc n) _ world
+          (performs (plain (allocate_stack size align)) next callers choice answer now runs) holds =
+        (n, omega only,
+          elim (makes_it n world callers size align choice next holds) [
+            | inl refused ↦ absurd (
+                subst IsDone (sym runs ∙ (λ i. perform (is_64 i) 0 (plain (allocate_stack size align)) choice world)
+                  ∙ refused) tt)
+            | inr made_it ↦ performed n world callers (allocate_stack size align) choice next answer now runs made_it
+          ])
+    after_own_step (suc n) _ world (violates (plain (load pointer size align)) next callers choice runs) holds =
+        absurd (
+          not_violated n world callers (load pointer size align) choice next runs
+            (loads_it n world callers pointer size align next holds))
+    after_own_step (suc n) _ world (violates (plain (store pointer size align bytes)) next callers choice runs) holds =
+        absurd (
+          not_violated n world callers (store pointer size align bytes) choice next runs
+            (stores_it n world callers pointer size align bytes next holds))
+    after_own_step (suc n) _ world (violates (plain (free_stack pointer size)) next callers choice runs) holds =
+        absurd (
+          not_violated n world callers (free_stack pointer size) choice next runs
+            (frees_it n world callers pointer size next holds))
+    after_own_step (suc n) _ world (violates (plain (allocate_stack size align)) next callers choice runs) holds =
+        elim (makes_it n world callers size align choice next holds) [
+          | inl refused ↦ absurd (
+              subst IsImpossible (sym refused ∙ (λ i. perform (sym is_64 i) 0 (plain (allocate_stack size align)) choice world)
+                ∙ runs) tt)
+          | inr made_it ↦ absurd (not_violated n world callers (allocate_stack size align) choice next runs made_it)
+        ]
+    after_own_step (suc n) _ world {thread} _ holds = absurd (here (suc n) thread world holds)
+    -- A step is a turn of the one thread, or it changes nothing.
+    after_step : (steps : ℕ) {before after : State} (move : Step whole before after)
+        → Within steps before
+        → Below steps after ⊎ (Within steps after × (none ≡ mover move))
+    after_step steps (schedules [ only ] world zero thread found _ move) holds =
+        inl (after_own_step steps only world move
+          (subst (λ it. Within steps (running [ it ] world)) (some-injective only thread found) holds))
+    after_step _ (schedules [ _ ] _ (suc _) thread missing _ _) _ = absurd (none-ne-some thread missing)
+    after_step _ (wakes_up [ _ ] _ id asleep) holds =
+        absurd (false≢true (ap (any λ (it : Sleeper). eqb it.thread id) holds.0.none_asleep ∙ asleep))
+    after_step _ (pauses _) holds = inr (holds, refl)
+    after_step _ _ no_such = absurd no_such
+
+    abbrev AtMost : (steps : ℕ) → State → Type 0
+    AtMost steps state = (left : ℕ) × left ≤ steps × Within left state
+
+    keeps : (steps : ℕ) {before after : State} → Step whole before after → Within steps before → AtMost steps after
+    keeps steps move holds = elim (after_step steps move holds) [
+      | inl (left, less, later) ↦ (left, omega only less, later)
+      | inr (later, _) ↦ (steps, omega, later)
+    ]
+
+    after_steps : (steps : ℕ) {before after : State} → Steps whole before after → Within steps before → AtMost steps after
+    after_steps steps (no_steps _) holds = (steps, omega, holds)
+    after_steps steps (first_step move rest) holds =
+        let (middle, less, now) = keeps steps move holds in
+        let (left, fewer, later) = after_steps middle rest now in
+        (left, omega only (less, fewer), later)
+
+    -- ## No fair run is endless
+
+    along : (run : Run whole) (wait time steps : ℕ) → Within steps (run.state time) → AtMost steps (run.state (wait + time))
+    along run zero time steps holds =
+        let same : time ≡ zero + time = omega in
+        subst (λ at. AtMost steps (run.state at)) same (steps, omega, holds)
+    along run (suc wait) time steps holds =
+        let (middle, less, now) = along run wait time steps holds in
+        let (left, fewer, later) = keeps middle (run.step (wait + time)) now in
+        let same : suc (wait + time) ≡ suc wait + time = omega in
+        subst (λ at. AtMost steps (run.state at)) same (left, omega only (less, fewer), later)
+
+    mod _ (hang : MayHang) (run : Run whole) (fair : IsFair hang run) (since : ℕ)
+        (awake : (time steps : ℕ) → since ≤ time → Within steps (run.state time)
+            → is_runnable hang (run.state time) 0 ≡ true) where
+      next_turn : (time steps : ℕ) → since ≤ time → Within steps (run.state time)
+          → (later : ℕ) × since ≤ later × Below steps (run.state later)
+      next_turn time steps from holds =
+          let (later, after, has_turn) = fair.to_threads 0 time in
+          let same : (later - time) + time ≡ later = omega only after in
+          let (left, less, now) = subst (λ at. AtMost steps (run.state at)) same (along run (later - time) time steps holds) in
+          let (thread, moved) = has_turn (awake later left (omega only (from, after)) now) in
+          elim (after_step left (run.step later) now) [
+            | inl (fewer, falls, next) ↦
+                (suc later, omega only (from, after), (fewer, omega only (falls, less), next))
+            | inr (_, still) ↦ absurd (none-ne-some (0, thread) (still ∙ moved))
+          ]
+
+      cannot_go_on : (fuel time steps : ℕ) → steps ≤ fuel → since ≤ time → Within steps (run.state time) → ⊥
+      cannot_go_on zero time steps enough from holds =
+          let (_, _, (_, less, _)) = next_turn time steps from holds in absurd (omega only (less, enough))
+      cannot_go_on (suc fuel) time steps enough from holds =
+          let (later, still, (left, less, now)) = next_turn time steps from holds in
+          cannot_go_on fuel later left (omega only (less, enough)) still now
+
+    -- A thread that has its result ahead is awake, and waits for no reply.
+    waits_for_nothing : (it : Assumptions) (place : ℕ → ℕ) (heap : Heap) (steps : ℕ) (thread : Thread)
+        → Gives place steps heap thread
+        → may_block it thread ≡ false
+    waits_for_nothing _ _ _ zero _ stuck = absurd stuck
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inr _) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inl (reserve _)) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inl (on_world (plain (load _ _ _)))) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inl (on_world (plain (store _ _ _ _)))) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inl (on_world (plain (free_stack _ _)))) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (choose _ _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) (at_node (ret _) _) _ = refl
+    waits_for_nothing _ _ _ (suc _) _ stuck = absurd stuck
+
+    is_free : (it : Assumptions) (steps : ℕ) (thread : Thread) (world : World)
+        → Within steps (running [ thread ] world)
+        → may_block it thread ≡ false
+    is_free it steps thread world holds =
+        waits_for_nothing it (places_of world.memory) holds.1 steps thread (here steps thread world holds)
+
+    is_awake : (hang : MayHang) (steps : ℕ) (threads : List Thread) (world : World)
+        → Within steps (running threads world)
+        → ((thread : Thread) → [ thread ] ≡ threads → Within steps (running [ thread ] world)
+            → hang thread ≡ false)
+        → is_runnable hang (running threads world) 0 ≡ true
+    is_awake hang steps [ thread ] world holds free =
+        let awake : false ≡ is_asleep world 0 = ap (any λ (it : Sleeper). eqb it.thread 0) holds.0.none_asleep in
+        let runs : hang thread ≡ false = free thread refl holds in
+        -- `main` never counts as a thread that has ended.
+        let goes_on : has_ended 0 thread ≡ false = grind_qf in
+        λ i. not (cond (sym awake i) (is_blocked world 0) (runs i || goes_on i))
+    is_awake _ _ [] _ no_such _ = absurd no_such
+    is_awake _ _ (_ ∷ _ ∷ _) _ no_such _ = absurd no_such
+
+    terminates : (it : Assumptions) (run : Run whole) (bound : ℕ)
+        → Within bound (run.state 0) → Meets it run → ¬ (NeverHalts run)
+    terminates it run bound begins meets endless =
+        cannot_go_on (may_block it) run meets.is_fair 0
+          (λ time steps _ holds.
+            let (threads, world, same) = endless time in
+            subst⁻¹ (λ state. is_runnable (may_block it) state 0 ≡ true) same
+              (is_awake (may_block it) steps threads world (subst (Within steps) same holds)
+                λ thread _ later. is_free it steps thread world later))
+          bound 0 bound (omega only) (omega only) begins
+
+    main_is_waiting : (id : ℕ) (thread : Thread) (world : World)
+        → IsUnfinished (running [ thread ] world) id → has_returned thread ≡ false
+    main_is_waiting zero thread _ (_, found, waits) =
+        subst⁻¹ (λ it. has_returned it ≡ false) (some-injective thread _ found) waits
+    main_is_waiting (suc _) _ _ (it, missing, _) = absurd (none-ne-some it missing)
+
+    -- `main` returns too, even if returning needn't end the program.
+    threads_return : (it : Assumptions) (run : Run whole) (bound since id : ℕ)
+        → Within bound (run.state 0)
+        → NeverHalts run
+        → IsFair (λ thread. has_returned thread || may_block it thread) run
+        → ¬ (NeverReturns run id)
+    threads_return it run bound _ id begins endless fair (since, unfinished) =
+        let hang = λ (thread : Thread). has_returned thread || may_block it thread in
+        let (steps, _, now) = along run since 0 bound begins in
+        let same : since + 0 ≡ since = omega in
+        cannot_go_on hang run fair since
+          (λ time left late holds.
+            let (threads, world, is_it) = endless time in
+            subst⁻¹ (λ state. is_runnable hang state 0 ≡ true) is_it
+              (is_awake hang left threads world (subst (Within left) is_it holds)
+                λ thread alone later.
+                  let still = subst (λ state. IsUnfinished state id) is_it (unfinished time late) in
+                  let waiting = main_is_waiting id thread world
+                    (subst⁻¹ (λ those. IsUnfinished (running those world) id) alone still) in
+                  λ i. waiting i || is_free it left thread world later i))
+          steps since steps (omega only) (omega only) (subst (λ at. Within steps (run.state at)) same now)
+
+    mod _ (Promise : ℕ → Type 0) (keeps_it : Promise status) (is_small : status < 256)
+        (may_panic is_total : Bool) where
+      ends_as_claimed : (steps : ℕ) (outcome : Outcome) (trace : _)
+          → Within steps (halted outcome trace)
+          → MayEndAs (claim_with Promise may_panic is_total) outcome trace
+      ends_as_claimed _ (returned _) _ (_, same) = (status, is_small, same, keeps_it)
+      ends_as_claimed _ (aborted user_abort) _ (_, no_such) = absurd no_such
+      ends_as_claimed _ (aborted AbortKind.stack_overflow) _ _ = tt
+      ends_as_claimed _ (aborted AbortKind.heap_overflow) _ _ = tt
+      ends_as_claimed _ (aborted AbortKind.type_overflow) _ _ = tt
+      ends_as_claimed _ (aborted AbortKind.table_overflow) _ _ = tt
+      ends_as_claimed _ _ _ no_such = absurd no_such
+
+      promises_silence : (trace : _) → [] ≡ trace
+          → ∥ (claim_with Promise may_panic is_total).always (calls_in trace) ∥₁
+      promises_silence trace is_silent =
+          subst (λ it. ∥ (claim_with Promise may_panic is_total).always (calls_in it) ∥₁) is_silent
+            ∣ by_mark may_panic ∣₁
+        where
+          by_mark : (mark : Bool) → (claim_with Promise mark is_total).always []
+          by_mark true = record { lower = refl }
+          by_mark false = record { lower = refl }
+
+    is_silent : (steps : ℕ) (state : State) → Within steps state → [] ≡ trace_of state
+    is_silent _ (running [ _ ] _) holds = holds.0.is_silent
+    is_silent _ (halted (returned _) _) holds = holds.0
+    is_silent _ (halted (aborted _) _) holds = holds.0
+    is_silent _ _ no_such = absurd no_such
+
+-- ## The blocks that a program starts with
+
+-- The memory has one block for each static when a program starts.
+mod _ (target : Target) (new : Block) (align : ℕ) (memory : Memory) where
+  abbrev IsOneMore : Memory → Type 0
+  IsOneMore after = length after ≡ suc (length memory)
+
+  adds_block : IfDone (allocate target new align memory) λ it. IsOneMore it.1
+  adds_block =
+      by_tests (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+        (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+    where
+      count : IsOneMore (memory ++ [ new ])
+      count = omega only (length-append memory [ new ])
+
+      by_tests : (is_even is_low is_clear : Bool)
+          → IfDone {A = Pointer × Memory}
+              (assume is_even >> (assume is_low >> (assume is_clear
+                >> done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))))
+              λ it. IsOneMore it.1
+      by_tests true true true = count
+      by_tests true true false = tt
+      by_tests true false _ = tt
+      by_tests false _ _ = tt
+
+in_order : {A B C D : Type 0} (P : D → Type 0) (ready : Result Unit) (a : Result A) (b : A → Result B)
+    (c : A → B → Result C) (rest : B → C → Result D)
+    → ((y : B) (z : C) → IfDone (rest y z) P)
+    → IfDone (ready >> (a >>= λ x. b x >>= λ y. c x y >>= λ z. rest y z)) P
+in_order P ready a b c rest holds =
+    if_done-bind P ready (λ _. a >>= λ x. b x >>= λ y. c x y >>= λ z. rest y z) λ _ _.
+      if_done-bind P a (λ x. b x >>= λ y. c x y >>= λ z. rest y z) λ x _.
+        if_done-bind P (b x) (λ y. c x y >>= λ z. rest y z) λ y _.
+          if_done-bind P (c x y) (λ z. rest y z) λ z _. holds y z
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    adds_static : (item : Static) (memory : Memory)
+        → IfDone (add_static program placement contents item memory) (λ after. length after ≡ suc (length memory))
+    adds_static item memory =
+        let target = program.declarations.target in
+        let Holds : Memory → Type 0 = λ after. length after ≡ suc (length memory) in
+        let inside : Environment → Context =
+          λ environment. record { declarations = program.declarations; environment = environment } in
+        let block : Layout → Bytes → Block = λ layout bytes.
+          let addresses = range (placement.of_static item.id) layout.size in
+          record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) { writable = item.writable } in
+        in_order Holds (require (all (λ old. not (holds_static item.id old)) memory))
+          (required (instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []))
+          (λ environment. required (type_layout (inside environment) item.type))
+          (λ environment layout. required (contents item (inside environment) layout))
+          (λ layout bytes. allocate target (block layout bytes) layout.align memory >>= λ (it : Pointer × Memory). done it.1)
+          λ layout bytes.
+            if_done-bind Holds (allocate target (block layout bytes) layout.align memory) (λ it. done it.1) λ it is_it.
+              subst (λ found. IfDone found λ (it : Pointer × Memory). Holds it.1) is_it
+                (adds_block target (block layout bytes) layout.align memory)
+
+    adds_statics : (statics : List Static) (memory : Memory)
+        → IfDone (add_statics program placement contents statics memory)
+            (λ after. length after ≡ length memory + length statics)
+    adds_statics [] memory = omega
+    adds_statics (item ∷ rest) memory =
+        let Holds : Memory → Type 0 = λ after. length after ≡ length memory + length (item ∷ rest) in
+        if_done-bind Holds (add_static program placement contents item memory)
+          (add_statics program placement contents rest) λ larger is_it.
+            let one_more : length larger ≡ suc (length memory) =
+              subst (λ found. IfDone found λ after. length after ≡ suc (length memory)) is_it (adds_static item memory) in
+            let same : length larger + length rest ≡ length memory + length (item ∷ rest) = omega only one_more in
+            subst (λ n. IfDone (add_statics program placement contents rest larger) λ after. length after ≡ n) same
+              (adds_statics rest larger)
+
+  abbrev filled : Static → Context → Layout → Option Bytes
+  filled item context layout =
+      bind (value_of_constant program placement item.id context item.initial) (layout.encode (placement.of_nans item.id))
+
+  one_each : IfDone (initial_memory program placement) λ memory. length memory ≡ length program.statics
+  one_each =
+      if_done-bind (λ memory. length memory ≡ length program.statics)
+        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
+        (λ _. add_statics program placement filled program.statics [])
+        λ _ _.
+          let same : length {A = Block} [] + length program.statics ≡ length program.statics = omega in
+          subst (λ n. IfDone (add_statics program placement filled program.statics []) λ memory. length memory ≡ n) same
+            (adds_statics filled program.statics [])
+
+abbrev memory_of : State → Memory
+memory_of (running _ world) = world.memory
+memory_of (halted _ _) = []
+
+abbrev IsRunning : State → Type 0
+IsRunning (running _ _) = Unit
+IsRunning (halted _ _) = ⊥
+
+block_count : (program : Program) (main : Invocation) (first : State)
+    → Starts program main first
+    → IsRunning first
+    → length (memory_of first) ≡ length program.statics
+block_count program main first (placement, starts) is_running =
+    by_found (initial_memory program placement) (one_each program placement) starts
+  where
+    by_found : (found : Result Memory) → IfDone found (λ memory. length memory ≡ length program.statics)
+        → start main found ≡ some first
+        → length (memory_of first) ≡ length program.statics
+    by_found (done memory) count same =
+        subst (λ it. length (memory_of it) ≡ length program.statics) 
+          (some-injective _ first same) count
+    by_found impossible _ no_such = absurd (none-ne-some first no_such)
+    by_found undefined _ same = absurd (subst⁻¹ IsRunning (some-injective _ first same) is_running)
+
+three_blocks : (memory : Memory) → length memory ≡ 3 → map (λ _. not_ours) memory ≡ [ not_ours, not_ours, not_ours ]
+three_blocks [ _, _, _ ] _ = refl
+three_blocks [] count = absurd (omega only count)
+three_blocks [ _ ] count = absurd (omega only count)
+three_blocks [ _, _ ] count = absurd (omega only count)
+three_blocks (_ ∷ _ ∷ _ ∷ _ ∷ _) count = absurd (omega only count)
+
+-- ## The verdict
+
+-- `x86_64` is the name that the language's semantics gives its one 64-bit target.
+abbrev pub program_of : List CrateCode → Program
+program_of = link x86_64 usual_limits linux_calls
+
+mod _ (crates : List CrateCode) (main : FunctionId) (Promise : ℕ → Type 0) (may_panic is_total : Bool)
+    (steps status : ℕ) (is_small : status < 256) (keeps_it : Promise status) where
+  abbrev claim : Inputs → Claim {0, 0}
+  claim _ = claim_with Promise may_panic is_total
+
+  abbrev alone : Program
+  alone = record (program_of crates) { statics = [] }
+
+  abbrev ReturnsIt : Program → Type 0
+  ReturnsIt program =
+      (place : ℕ → ℕ) (more : List Static)
+      → Returns status (outcome_of place (with_statics more program) steps (main_call main))
+
+  is_correct : ReturnsIt alone → IsCorrectForAllInputs linux_loader alone main claim
+  is_correct returns_it = record {
+    starts = (no_inputs, record { is_given = refl; starts = (_, (apart, refl)) });
+    given = λ inputs given.
+      let added = input_statics inputs in
+      let whole = with_statics added alone in
+      let begins : (first : State) → Starts whole (main_call main) first → Within whole status steps first =
+        λ first starts.
+          let (world, is_first, (is_fresh, is_quiet)) =
+            starts_fresh alone inputs given.is_given (main_call main) first starts in
+          let calm = starts_calm world (ap (λ (it : World). it.sleepers) is_fresh) (ap (λ (it : World). it.trace) is_fresh)
+            (ap (λ (it : World). it.history.accesses) is_fresh) in
+          let count : length world.memory ≡ 3 =
+            subst⁻¹ (λ it. length (memory_of it) ≡ 3) is_first
+                (block_count whole (main_call main) first starts (subst IsRunning is_first tt)) in
+          let matches : Matches world.memory [ not_ours, not_ours, not_ours ] =
+            subst (Matches world.memory) (three_blocks world.memory count)
+              (starts_matching world.memory (λ id. id) is_quiet) in
+          subst (Within whole status steps) is_first
+            (calm, [ not_ours, not_ours, not_ours ], matches, λ place _.
+              first_call whole status place steps (main_call main) (returns_it place added)) in
+      record {
+        starts = given.starts;
+        always = λ trace (first, last, starts, went, is_it).
+            let (left, _, now) = after_steps whole status refl steps went (begins first starts) in
+            promises_silence whole status refl Promise keeps_it is_small may_panic is_total trace
+              (is_silent whole status refl left last now ∙ is_it);
+        ends_well = λ outcome trace (first, starts, went).
+            let (left, _, now) = after_steps whole status refl steps went (begins first starts) in
+            ∣ ends_as_claimed whole status refl Promise keeps_it is_small may_panic is_total left outcome trace now ∣₁;
+        terminates = λ it _ run starts meets. terminates whole status refl it run steps (begins _ starts) meets;
+        keeps_limit = tt;
+        threads_return = λ it _ _ run since id starts endless fair _.
+            threads_return whole status refl it run steps since id (begins _ starts) endless fair;
+      };
+  }
+
+  -- Only for programs without statics, since only the inputs' statics are known to load at any address.
+  pub by_running :
+      ProgramIsTyped x86_64 usual_limits linux_loader.exports crates
+      → [] ≡ (all_code crates).statics
+      → ReturnsIt (program_of crates)
+      → IsVerified x86_64 usual_limits linux_calls linux_loader crates main claim
+  by_running typed no_statics returns_it =
+      let same : alone ≡ program_of crates = λ i. record (program_of crates) { statics = no_statics i } in
+      record {
+        typed = typed;
+        loads = subst LoadsAlone same (apart, [], refl);
+        correct = subst (λ it. IsCorrectForAllInputs linux_loader it main claim) same
+          (is_correct (subst⁻¹ ReturnsIt same returns_it));
+      }

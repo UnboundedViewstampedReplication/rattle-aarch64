@@ -18,7 +18,7 @@ It needs AArch64 Linux, `antt` on the path (or `ANTT`), python3, gcc and the GNU
 `results.tsv` (a line for each case: the verdict, and what differs), `cases.tsv` (the cases with the words that they lowered
 to). `results/` here has `report.txt` and `results.tsv` of the run below.
 
-## Results (21 December 2026, the specs of the last commit of `aarch64/virtual`)
+## Results
 
 3,180 cases of 117 forms in 7 groups (`move` 816, `alu` 384, `arith` 408, `test` 300, `jump` 192, `locked` 288, `float` 792), each run on
 the processor and on `Machine.antt`, and 17,806 probes of the flags.
@@ -38,8 +38,8 @@ the processor and on `Machine.antt`, and 17,806 probes of the flags.
   2. *The carry of an add* (364 probes in all, 254 after `Add` and `Adc`): `Machine.antt` says that `Below` after an `Add` is the carry (`carried`, x86-64's CF),
      and the lowering gives the opposite (`lo` is C clear, and `adds` leaves C set for a carry), so the case of `Cmov Below` and of `JumpIf` after an `Add`
      differs. The assembler refuses it, and the emit layer has `Carry` and `NoCarry` for it, which the virtual `Condition` does not have. `carried` is set
-     by `Add` (a carry) and by `Sub` (a borrow) with the opposite polarity on the chip, and `Below` is right for the second and wrong for the first. Three cases of the
-     first run of this check (`Cmov Below`, `JumpIf Below` and `JumpIf AboveOrEqual` after an `Add`) are what that looks like in registers and in the `pc`.
+     by `Add` (a carry) and by `Sub` (a borrow) with the opposite polarity on the chip, and `Below` is right for the second and wrong for the first. Three cases of a
+     run of this check (`Cmov Below`, `JumpIf Below` and `JumpIf AboveOrEqual` after an `Add`) are what that looks like in registers and in the `pc`.
   3. *The floats* (110 probes): after `Ucomis`, `Machine.antt` knows every condition (`compared_floats`), as x86-64's flags with a NaN counted as both equal and below. The processor agrees
      for `Parity` and `NoParity` (192 of 192) and differs on the other ten for some of the cases that have a NaN (the assembler refuses these ten, and has the
      `Float` conditions for them, which the virtual `Condition` does not have either).
@@ -91,7 +91,7 @@ Each probe is one of these:
 | `generous!=` | yes | no | no | the spec says what is false of the lowering (the assembler refuses it, so no generated code is wrong, but a proof of `Follows` for `is_known` would fail) |
 | `ignored` | no | no | | |
 
-`Carry`, `NoCarry` and the `Float` conditions of the emit layer (`types.rs`) are not conditions of the virtual machine yet, so they are not probed.
+`Carry`, `NoCarry` and the `Float` conditions of the emit layer (`types.rs`) are not probed.
 
 ## The forms
 
@@ -108,9 +108,9 @@ Each probe is one of these:
 Every instruction that does not set flags (all of `move`, most of `test`, `float`) comes after a flag setter and before probes, so that the
 case also checks that the lowering leaves the flags as they were.
 
-## Not here yet
+## Not covered
 
 - Calls and frames: `Call`, `CallIndirect`, `Ret`, `EnterFrame`, `LeaveFrame`, and
   the instructions that x86-64 does not have (`Fence`, `LoadAcquire`, `Trap`, the 32-bit and indexed forms of the quick generator, `Xmm8` to `Xmm15`).
-  A form for each is easy to add to `forms.py` when the virtual types have them.
-- The check does not look at the quick generator's forms (`Mov32`, `Alu32`, the indexed forms, and the others), because the virtual `Instruction` has none.
+  `forms.py` can take a form for each.
+- The check does not look at the quick generator's forms (`Mov32`, `Alu32`, the indexed forms, and the others).

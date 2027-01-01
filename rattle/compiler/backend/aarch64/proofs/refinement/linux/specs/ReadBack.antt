@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a translated call is read back. A translated routine makes another call than the program's,
+-- with `svc #n`, where n is x86-64's number for the program's call, and the model puts n last in the
+-- request's list. The trace names what the program asked for, which is not what `strace` shows.
+--
+-- This table is part of what a reader of the theorem believes: that Linux does for the request on the
+-- right what x86-64's call on the left does. A row checks each constant; where one differs, nothing
+-- is rewritten, and a request that no row fits is no ordinary request.
+--
+--   x86-64's call    its arguments       AArch64's request    its arguments, the label last
+--   access (21)      path mode           faccessat (48)       AT_FDCWD path mode
+--   open (2)         path flags mode     openat (56)          AT_FDCWD path flags' mode
+--   openat (257)     dir path flags mode openat (56)          dir path flags' mode
+--   openat2 (437)    dir path how size   openat2 (437)        dir path how' size
+--   select (23)      n r w e timeval     pselect6 (72)        n r w e timespec 0
+--   pipe (22)        fds                 pipe2 (59)           fds 0
+--   pipe2 (293)      fds flags           pipe2 (59)           fds flags'
+--   dup2 (33)        old new             dup3 (24)            old new 0, where old and new differ
+--   dup2 (33)        old old             fcntl (25)           old F_GETFD
+--   readlink (89)    path buffer size    readlinkat (78)      AT_FDCWD path buffer size
+--   fstat (5)        fd buffer           fstat (80)           fd buffer
+--   newfstatat (262) dir path buffer     newfstatat (79)      dir path buffer flags
+--                    flags
+--   poll (7)         fds count timeout    ppoll (73)           fds count time 0, where the 16 bytes at
+--                                                             time hold the timeout (`time_read`)
+--
+-- fstat and newfstatat give another structure on each processor (`stat_read`), and ppoll writes the
+-- time that is left, which poll doesn't give.
+--
+-- flags' is flags with the four bits of the open flags that the two processors place differently
+-- rotated (`swap_flags`).
+
+from Prim.Native.Nat use suc, zero, ◌<◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86User.Linux.Interface use Arg, input, label, value
+from X86User.Linux.Monad use u64At
+from native.Bool use eqb, leb, ltb
+from A64.Base use load, stored
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from RattleLists.Cases use by_test
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+from RattleIntegers.Integer use pos, ℤ
+
+-- O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW are bits 14 to 17 on both, in two orders that
+-- are each other's halves. It is the same turn both ways.
+abbrev pub swap_flags : ℕ → ℕ
+swap_flags flags =
+    flags % 0x4000 + (flags / 0x4000 % 16 % 4 * 4 + flags / 0x4000 % 16 / 4) * 0x4000
+    + flags / 0x40000 * 0x40000
+
+-- AT_FDCWD, -100, in the 32 bits that Linux reads of a directory.
+abbrev pub is_directory_here : ℕ → Bool
+is_directory_here directory = eqb (directory % 4294967296) 4294967196
+
+abbrev pub is_working_directory : Arg → Bool
+is_working_directory (value directory) = is_directory_here (toNat directory)
+is_working_directory _ = false
+
+-- newfstatat and fstat.
+abbrev pub has_stat : (call : ℕ) → Bool
+has_stat call = eqb call 79 || eqb call 80
+
+-- Replies that aren't shown as Linux gives them: those two, and ppoll.
+abbrev pub is_rewritten : (call : ℕ) → Bool
+is_rewritten call = has_stat call || eqb call 73 || eqb call 72
+
+-- The AArch64 numbers that a row has.
+abbrev pub has_row : (call : ℕ) → Bool
+has_row call =
+    eqb call 48 || eqb call 56 || eqb call 59 || eqb call 24 || eqb call 25 || eqb call 78
+    || eqb call 437 || is_rewritten call
+
+abbrev pub swapped : Arg → Arg
+swapped (value flags) = value (ofNat 64 (swap_flags (toNat flags)))
+swapped other = other
+
+abbrev pub is_zero : Arg → Bool
+is_zero (value it) = eqb (toNat it) 0
+is_zero _ = false
+
+abbrev pub is_one : Arg → Bool
+is_one (value it) = eqb (toNat it) 1
+is_one _ = false
+
+-- Two descriptors, which Linux reads in 32 bits each, that differ.
+abbrev pub are_two : Arg → Arg → Bool
+are_two (value old) (value new) = not (eqb (toNat old % 4294967296) (toNat new % 4294967296))
+are_two _ _ = false
+
+-- The timeout of poll, an int of milliseconds, in the seconds and nanoseconds that ppoll gets. A time
+-- of a whole number of milliseconds is that number. A negative timeout waits for ever, and the time
+-- for it is 2^62 seconds, which Linux never reaches, and the 32 bits of the int.
+abbrev pub timeout_read : (seconds nanoseconds : ℕ) → Option ℕ
+timeout_read seconds nanoseconds =
+    cond (leb (2 ^ 62) seconds)
+      (cond (leb (2 ^ 62 + 2 ^ 31) seconds && ltb seconds (2 ^ 62 + 2 ^ 32) && eqb nanoseconds 0)
+        (some (seconds - 2 ^ 62)) none)
+      (cond
+        (eqb (nanoseconds % 1000000) 0 && ltb nanoseconds 1000000000
+          && ltb (seconds * 1000 + nanoseconds / 1000000) (2 ^ 31))
+        (some (seconds * 1000 + nanoseconds / 1000000)) none)
+
+abbrev pub time_read : List Byte → Option ℕ
+time_read time = timeout_read (toNat (u64At time 0)) (toNat (u64At time 8))
+
+abbrev pub with_timeout : (first second : Arg) → (timeout : Option ℕ) → Option (ℕ × List Arg)
+with_timeout first second (some timeout) = some (7, [ first, second, value (ofNat 64 timeout) ])
+with_timeout _ _ none = none
+
+-- A word's low `count` bytes, the lowest first.
+abbrev pub le_bytes : (count word : ℕ) → List Byte
+le_bytes zero _ = []
+le_bytes (suc count) word = ofNat 8 (word % 256) ∷ le_bytes count (word / 256)
+
+-- `openat2`'s `open_how`, whose first 8 bytes are the flags. Less than 8 bytes are left as they are.
+abbrev pub swapped_how : List Byte → List Byte
+swapped_how how =
+    cond (leb 8 (length how)) (le_bytes 8 (swap_flags (toNat (u64At how 0))) ++ drop 8 how) how
+
+-- `select`'s time. The routine turns a timeval, the seconds and microseconds, into a timespec, the
+-- seconds and nanoseconds, one to one: what the nanoseconds can't hold of the microseconds is the
+-- whole seconds they make, which go in the seconds, and the last three digits of the nanoseconds say
+-- how many. A time with a million microseconds more than a thousand times is left as it is, and
+-- Linux refuses it.
+abbrev pub select_seconds : (seconds microseconds : ℕ) → ℕ
+select_seconds seconds microseconds =
+    cond (ltb microseconds 1000000000) ((seconds + microseconds / 1000000) % 2 ^ 64) seconds
+
+abbrev pub select_nanoseconds : (seconds microseconds : ℕ) → ℕ
+select_nanoseconds _ microseconds =
+    cond (ltb microseconds 1000000000)
+      (microseconds % 1000000 * 1000 + microseconds / 1000000) microseconds
+
+abbrev pub timeval_seconds : (seconds nanoseconds : ℕ) → ℕ
+timeval_seconds seconds nanoseconds =
+    cond (ltb nanoseconds 1000000000) ((seconds + 2 ^ 64 - nanoseconds % 1000) % 2 ^ 64) seconds
+
+abbrev pub timeval_microseconds : (seconds nanoseconds : ℕ) → ℕ
+timeval_microseconds _ nanoseconds =
+    cond (ltb nanoseconds 1000000000) (nanoseconds % 1000 * 1000000 + nanoseconds / 1000)
+      nanoseconds
+
+pub timeval_is_back : (seconds microseconds : ℕ)
+    → seconds < 2 ^ 64
+    → (timeval_seconds (select_seconds seconds microseconds)
+          (select_nanoseconds seconds microseconds) ≡ seconds)
+      × (timeval_microseconds (select_seconds seconds microseconds)
+          (select_nanoseconds seconds microseconds) ≡ microseconds)
+timeval_is_back seconds microseconds small = by_test (ltb microseconds 1000000000)
+    (λ is_timed.
+      let fits : microseconds < 1000000000 = grind_qf only (is_timed) in
+      let nanoseconds : ℕ = microseconds % 1000000 * 1000 + microseconds / 1000000 in
+      let below : ltb nanoseconds 1000000000 ≡ true = grind_qf only (fits) in
+      let last : nanoseconds % 1000 ≡ microseconds / 1000000 = omega in
+      let first : nanoseconds / 1000 ≡ microseconds % 1000000 = omega in
+      let whole : ((seconds + microseconds / 1000000) % 2 ^ 64 + 2 ^ 64
+            - microseconds / 1000000) % 2 ^ 64
+          ≡ seconds = omega only (small, fits) in
+      let part : microseconds / 1000000 * 1000000 + microseconds % 1000000 ≡ microseconds =
+        omega in
+      (rw (is_timed, below, last) whole, rw (is_timed, below, last, first) part))
+    λ is_refused.
+      let still : ltb microseconds 1000000000 ≡ false = is_refused in
+      (rw (still, still) (refl {a = seconds}), rw (still, still) (refl {a = microseconds}))
+
+pub timespec_is_back : (seconds nanoseconds : ℕ)
+    → seconds < 2 ^ 64
+    → (select_seconds (timeval_seconds seconds nanoseconds)
+          (timeval_microseconds seconds nanoseconds) ≡ seconds)
+      × (select_nanoseconds (timeval_seconds seconds nanoseconds)
+          (timeval_microseconds seconds nanoseconds) ≡ nanoseconds)
+timespec_is_back seconds nanoseconds small = by_test (ltb nanoseconds 1000000000)
+    (λ is_timed.
+      let fits : nanoseconds < 1000000000 = grind_qf only (is_timed) in
+      let microseconds : ℕ = nanoseconds % 1000 * 1000000 + nanoseconds / 1000 in
+      let below : ltb microseconds 1000000000 ≡ true = grind_qf only (fits) in
+      let last : microseconds / 1000000 ≡ nanoseconds % 1000 = omega only (fits) in
+      let first : microseconds % 1000000 ≡ nanoseconds / 1000 = omega only (fits) in
+      let whole : ((seconds + 2 ^ 64 - nanoseconds % 1000) % 2 ^ 64 + nanoseconds % 1000) % 2 ^ 64
+          ≡ seconds = omega only (small) in
+      let part : nanoseconds / 1000 * 1000 + nanoseconds % 1000 ≡ nanoseconds = omega in
+      (rw (is_timed, below, last) whole, rw (is_timed, below, last, first) part))
+    λ is_refused.
+      (rw (is_refused, is_refused) (refl {a = seconds}),
+        rw (is_refused, is_refused) (refl {a = nanoseconds}))
+
+-- The number that these bytes are, the lowest first.
+abbrev pub number_of : List ℕ → ℕ
+number_of [] = 0
+number_of (first ∷ rest) = first % 256 + 256 * number_of rest
+
+-- The bytes of the program's timeval, from those of the routine's timespec.
+abbrev pub timeval_bytes : (time : List ℕ) → List Byte
+timeval_bytes time =
+    le_bytes 8 (timeval_seconds (number_of (take 8 time)) (number_of (drop 8 time)))
+    ++ le_bytes 8 (timeval_microseconds (number_of (take 8 time)) (number_of (drop 8 time)))
+
+-- `select`'s routine gives `pselect6` 16 bytes that hold `seconds` and `nanoseconds`, and reads them
+-- back: `reply` is what Linux wrote over their start. If they still hold what the routine put there,
+-- the program's timeval stays; else it gets the seconds and the microseconds that they hold.
+abbrev pub select_shown : (seconds nanoseconds : ℕ) → List ℕ → List ℕ
+select_shown seconds nanoseconds reply =
+    let built = stored 8 8 nanoseconds (stored 8 0 seconds (λ _. 0)) in
+    let room = λ (i : ℕ). cond (ltb i (length reply)) (get_or reply i 0) (built i) in
+    let now = load 8 0 room in
+    let left = load 8 8 room in
+    cond (eqb now seconds && eqb left nanoseconds) []
+      (map (stored 8 8 (left / 1000) (stored 8 0 now (λ _. 0)))
+        [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ])
+
+-- A set that isn't null is sent, and Linux writes it back. What it writes after the sets is the time.
+abbrev pub sends_one : Arg → ℕ
+sends_one (input _) = 1
+sends_one _ = 0
+
+-- Without a time, Linux writes only the sets.
+abbrev pub select_outputs : List Arg → List (List ℕ) → List (List ℕ)
+select_outputs (_ ∷ reads ∷ writes ∷ raises ∷ input time ∷ _) outputs =
+    let sets = sends_one reads + sends_one writes + sends_one raises in
+    let given = map toNat time in
+    take sets outputs
+    ++ map (select_shown (number_of (take 8 given)) (number_of (drop 8 given))) (drop sets outputs)
+select_outputs _ outputs = outputs
+
+-- `select`'s request. It looks at no argument before the fifth, so it reads whatever the sets are.
+abbrev pub read_select : List Arg → Option (ℕ × List Arg)
+read_select (first ∷ second ∷ third ∷ fourth ∷ input time ∷ sixth ∷ label n ∷ []) =
+    cond (eqb n 23 && is_zero sixth)
+      (some (23, [ first, second, third, fourth, input (timeval_bytes (map toNat time)) ])) none
+read_select (first ∷ second ∷ third ∷ fourth ∷ value time ∷ sixth ∷ label n ∷ []) =
+    cond (eqb n 23 && is_zero (value time) && is_zero sixth)
+      (some (23, [ first, second, third, fourth, value time ])) none
+read_select _ = none
+
+abbrev pub read_row : (call : ℕ) → List Arg → Option (ℕ × List Arg)
+read_row call (first ∷ second ∷ input time ∷ fourth ∷ label n ∷ []) =
+    cond (eqb call 73 && eqb n 7 && is_zero fourth) (with_timeout first second (time_read time))
+    (cond (eqb call 437 && eqb n 437)
+      (some (437, [ first, second, input (swapped_how time), fourth ]))
+    none)
+read_row call (first ∷ second ∷ label n ∷ []) =
+    cond (eqb call 59 && eqb n 293) (some (293, [ first, swapped second ]))
+    (cond (eqb call 59 && eqb n 22 && is_zero second) (some (22, [ first ]))
+    (cond (eqb call 25 && eqb n 33 && is_one second) (some (33, [ first, first ]))
+    (cond (eqb call 80 && eqb n 5) (some (5, [ first, second ]))
+    none)))
+read_row call (first ∷ second ∷ third ∷ label n ∷ []) =
+    cond (eqb call 48 && eqb n 21 && is_working_directory first) (some (21, [ second, third ]))
+    (cond (eqb call 24 && eqb n 33 && is_zero third && are_two first second)
+      (some (33, [ first, second ]))
+    none)
+read_row call (first ∷ second ∷ third ∷ fourth ∷ label n ∷ []) =
+    cond (eqb call 56 && eqb n 2 && is_working_directory first)
+      (some (2, [ second, swapped third, fourth ]))
+    (cond (eqb call 56 && eqb n 257) (some (257, [ first, second, swapped third, fourth ]))
+    (cond (eqb call 79 && eqb n 262) (some (262, [ first, second, third, fourth ]))
+    (cond (eqb call 78 && eqb n 89 && is_working_directory first)
+      (some (89, [ second, third, fourth ]))
+    none)))
+read_row _ _ = none
+
+-- The same rows on a request's raw words, which is all that a filter sees. `n` is the label that
+-- the routine's `svc` has, which a filter doesn't see, and the words may go on past the arguments.
+abbrev pub read_words : (call n : ℕ) → List ℕ → Option (ℕ × List ℕ)
+read_words call n (first ∷ second ∷ third ∷ rest) =
+    cond (eqb call 59 && eqb n 293) (some (293, [ first, swap_flags second ]))
+    (cond (eqb call 59 && eqb n 22 && eqb second 0) (some (22, [ first ]))
+    (cond (eqb call 25 && eqb n 33 && eqb second 1) (some (33, [ first, first ]))
+    (cond (eqb call 80 && eqb n 5) (some (5, [ first, second ]))
+    -- The filter sees where the time is, and not the time.
+    (cond (eqb call 73 && eqb n 7) (some (7, [ first, second, 0 ]))
+    (cond (eqb call 48 && eqb n 21 && is_directory_here first) (some (21, [ second, third ]))
+    (cond
+      (eqb call 24 && eqb n 33 && eqb third 0 && not (eqb (first % 4294967296) (second % 4294967296)))
+      (some (33, [ first, second ]))
+    (cond (eqb call 72 && eqb n 23) (selecting first second third rest)
+    (opening call n first second third rest))))))))
+  where
+    selecting : (first second third : ℕ) → List ℕ → Option (ℕ × List ℕ)
+    selecting first second third (fourth ∷ time ∷ mask ∷ _) =
+        cond (eqb mask 0) (some (23, [ first, second, third, fourth, time ])) none
+    selecting _ _ _ _ = none
+    opening : (call n first second third : ℕ) → List ℕ → Option (ℕ × List ℕ)
+    opening call n first second third (fourth ∷ _) =
+        cond (eqb call 437 && eqb n 437) (some (437, [ first, second, third, fourth ]))
+        (cond (eqb call 56 && eqb n 2 && is_directory_here first)
+          (some (2, [ second, swap_flags third, fourth ]))
+        (cond (eqb call 56 && eqb n 257) (some (257, [ first, second, swap_flags third, fourth ]))
+        (cond (eqb call 79 && eqb n 262) (some (262, [ first, second, third, fourth ]))
+        (cond (eqb call 78 && eqb n 89 && is_directory_here first)
+          (some (89, [ second, third, fourth ]))
+        none))))
+    opening _ _ _ _ _ [] = none
+read_words _ _ _ = none
+
+-- x86-64's number and arguments of the call that a request stands for, if a row fits it.
+-- `is_plain` is that every argument is an ordinary one, so a request with no label is left as it is.
+abbrev pub read_back : (call : ℕ) → (is_plain : Bool) → List Arg → Option (ℕ × List Arg)
+read_back call is_plain args =
+    cond (has_row call)
+      (cond is_plain none (cond (eqb call 72) (read_select args) (read_row call args))) none
+
+gate : (row is_plain : Bool) (found : Option (ℕ × List Arg))
+    → is_plain ≡ true
+    → cond row (cond is_plain none found) none ≡ none
+gate true _ found plain = ap (λ (test : Bool). cond test none found) plain
+gate false _ _ _ = refl
+
+pub read_back_plain : (call : ℕ) (is_plain : Bool) (args : List Arg)
+    → is_plain ≡ true
+    → read_back call is_plain args ≡ none
+read_back_plain call is_plain args plain =
+    gate (has_row call) is_plain (cond (eqb call 72) (read_select args) (read_row call args)) plain
+
+-- `dup2` of one descriptor is made as `fcntl(old, F_GETFD)`. That gives the flags of the
+-- descriptor, and the program's `dup2` gives the descriptor.
+abbrev pub read_dup : List Arg → ℤ → ℤ
+read_dup (value old ∷ value one ∷ label n ∷ []) (pos found) =
+    cond (eqb n 33 && eqb (toNat one) 1) (pos (toNat old)) (pos found)
+read_dup _ result = result
+
+-- A request with no label is left as it is.
+abbrev pub read_result : (call : ℕ) → (is_plain : Bool) → List Arg → ℤ → ℤ
+read_result call is_plain args result =
+    cond (eqb call 25) (cond is_plain result (read_dup args result)) result
+
+same_either : (test : Bool) (result : ℤ) → cond test result result ≡ result
+same_either true _ = refl
+same_either false _ = refl
+
+pub read_result_plain : (call : ℕ) (is_plain : Bool) (args : List Arg) (result : ℤ)
+    → is_plain ≡ true
+    → read_result call is_plain args result ≡ result
+read_result_plain call is_plain args result plain =
+    ap (λ (test : Bool). cond (eqb call 25) (cond test result (read_dup args result)) result) plain
+    ∙ same_either (eqb call 25) result
+
+-- ## Replies
+
+-- `size` bytes of Linux's structure, from `at`.
+abbrev pub field : (at size : ℕ) → List ℕ → List ℕ
+field at size bytes = take size (drop at bytes)
+
+abbrev pub padding : (size : ℕ) → List ℕ
+padding size = replicate size 0
+
+-- x86-64's `struct stat`, 144 bytes, made of the 128 that Linux writes on AArch64. The mode and the
+-- link count change places, two numbers are longer on x86-64, and what neither names is zero.
+--   Linux's own headers: include/uapi/asm-generic/stat.h, arch/x86/include/uapi/asm/stat.h
+abbrev pub stat_read : List ℕ → List ℕ
+stat_read bytes =
+    field 0 16 bytes  -- st_dev, st_ino
+    ++ field 20 4 bytes ++ padding 4  -- st_nlink
+    ++ field 16 4 bytes  -- st_mode
+    ++ field 24 4 bytes  -- st_uid
+    ++ field 28 4 bytes ++ padding 4  -- st_gid
+    ++ field 32 8 bytes  -- st_rdev
+    ++ field 48 8 bytes  -- st_size
+    ++ field 56 4 bytes ++ padding 4  -- st_blksize
+    ++ field 64 56 bytes  -- st_blocks, and the three times
+    ++ padding 24
+
+-- A call that fails writes nothing.
+abbrev pub stat_shown : List ℕ → List ℕ
+stat_shown bytes = cond (eqb (length bytes) 128) (stat_read bytes) bytes
+
+-- What the program's call gives, from what Linux wrote. A request with no label is left as it is.
+abbrev pub rewritten : (call : ℕ) → List Arg → List (List ℕ) → List (List ℕ)
+rewritten call args outputs =
+    cond (eqb call 73) (take 1 outputs)
+      (cond (eqb call 72) (select_outputs args outputs) (map stat_shown outputs))
+
+abbrev pub read_outputs : (call : ℕ) → (is_plain : Bool) → List Arg → List (List ℕ)
+    → List (List ℕ)
+read_outputs call is_plain args outputs =
+    cond (is_rewritten call) (cond is_plain outputs (rewritten call args outputs)) outputs
+
+left : (row is_plain : Bool) (outputs read : List (List ℕ))
+    → is_plain ≡ true
+    → cond row (cond is_plain outputs read) outputs ≡ outputs
+left true _ outputs read plain = ap (λ (test : Bool). cond test outputs read) plain
+left false _ _ _ _ = refl
+
+pub read_outputs_plain : (call : ℕ) (is_plain : Bool) (args : List Arg)
+    → is_plain ≡ true
+    → read_outputs call is_plain args ≡ λ outputs. outputs
+read_outputs_plain call is_plain args plain =
+    fun_ext λ outputs.
+      left (is_rewritten call) is_plain outputs (rewritten call args outputs) plain

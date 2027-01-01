@@ -1,0 +1,932 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one item of the walk does to what is known: L3 (the setter that a writer says it left is at least
+-- the state's) and U1 (the registers known to hold 0 after an item). `State::after` has no spec, so U1
+-- takes what it leaves as a relation between the states (`StepOf`).
+
+from Prim use ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌%◌, ◌/◌
+from Rattle.machine.types use Reg, Size, Width
+from Prim.Native.Nat use bit_or, ◌^◌
+from native.Bits use
+    test_bit, test_bit-bit_or, test_bit-suc, test_bit-two-pow, test_bit-zero,
+    zero-test_bit
+from std.Bool use ◌||◌
+from Rattle.o3_bytes.specs.Behaves use either as either_bytes
+from Rattle.o3_bytes.specs.Behaves use rm_is,
+    Setter, Upper, UpperWeakens, Weakens, Zeroed, is_wide, upper_after_op, upper_base, upper_kept, upper_left,
+    upper_rdx_kept, upper_rebased, upper_zeroed, writes_gpr
+from Rattle.o3_bytes.specs.Lines use Line, item
+from Rattle.x64.types use AluOp, BitOp, Inst, Rm, vector-Long as Long
+from Rattle.x64.types use Op-Type as Op
+from Rattle.x64_asm.types use Item
+from Rattle.x64_assemble.specs.Settle use L3, Tidy, setter_of
+pub from Rattle.x64_lower.specs.Stepped use
+    Stepped, bit_mask, cdq_spread, either, gain_mask, gain_of, holds_zero, op_spread, rm_mask, spread_by, wide,
+    written_mask
+from Rattle.x64_assemble.specs.Settled use Stands
+from Rattle.x64_assemble.specs.Walk use Exact, spread_upper, upper_of, with_zeros
+from Rattle.x64_lower.types use state-Spread as Spread, state-State as State
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## L3
+
+pub l3 : L3
+l3 _ _ Exact.after_subtract _ _ = Weakens.subtract_as_borrow
+l3 _ _ Exact.after_borrow _ _ = Weakens.unchanged _
+l3 _ _ Exact.after_add _ _ = Weakens.unchanged _
+l3 _ _ Exact.after_test _ _ = Weakens.unchanged _
+l3 _ _ Exact.after_floats _ _ = Weakens.unchanged _
+l3 _ _ Exact.after_step false _ = Weakens.unchanged _
+l3 _ _ Exact.after_step true true = Weakens.from_step
+l3 _ _ Exact.after_step true false = Weakens.step_in_order
+l3 _ _ Exact.after_result true _ = Weakens.from_result
+l3 _ _ Exact.after_result false _ = Weakens.unchanged _
+l3 _ _ Exact.after_product _ _ = Weakens.unchanged _
+l3 _ _ Exact.after_carry _ _ = Weakens.unchanged _
+l3 _ _ (Exact.after_unknown _) _ _ = Weakens.forgotten _
+
+-- ## What a state leaves of RDX and of the registers
+
+-- `Stepped` in the words of `Behaves`: which registers the operation may write.
+abbrev Writes : Op → State → State → Type 0
+Writes op s s' =
+    ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true
+        → ((holds_zero s.zero k ≡ true) × (writes_gpr op k ≡ false)) ⊎ (gain_of op k ≡ true))
+    × (s'.spread ≡ spread_by op (either (writes_gpr op 0) (writes_gpr op 2)) s.spread)
+
+-- A step that wrote register `r` with something that isn't known to be 0 (`wrote` of control.rt).
+abbrev pub Wrote : ℕ → State → State → Type 0
+Wrote r s s' =
+    ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true → (holds_zero s.zero k ≡ true) × (eqb r k ≡ false))
+    × (s'.spread ≡ cond (either (eqb r 0) (eqb r 2)) Spread.No s.spread)
+
+abbrev pub Same : State → State → Type 0
+Same s s' = (s'.zero ≡ s.zero) × (s'.spread ≡ s.spread)
+
+abbrev pub Cleared : State → Type 0
+Cleared s' = ((k : ℕ) → holds_zero s'.zero k ≡ true → ⊥) × (s'.spread ≡ Spread.No)
+
+-- The state after an item. At a `Here` this is the way that falls in: the label's state is U2's.
+abbrev pub StepOf : Item → State → State → Type 0
+StepOf (Item.Inst (Inst.Op _ op)) s s' = Stepped op s s'
+StepOf (Item.Inst Inst.Pause) s s' = Same s s'
+StepOf (Item.Inst (Inst.Jcc _ _)) s s' = Same s s' ⊎ Cleared s'
+StepOf (Item.Inst (Inst.LeaRip r _)) s s' = Wrote r.n s s'
+StepOf (Item.Inst _) _ s' = Cleared s'
+StepOf (Item.AddrOf r _) s s' = Wrote r.n s s'
+StepOf (Item.Address r _) s s' = Wrote r.n s s'
+StepOf (Item.Here _) s s' = Same s s'
+StepOf (Item.Jcc _ _) s s' = Same s s'
+StepOf (Item.StoreRelease _ _ _) s s' = Same s s'
+StepOf _ _ s' = Cleared s'
+
+-- ## Reaching `upper_of`
+
+abbrev Within : Upper → Upper → Type 0
+Within before (Upper.upper_with n after) = Zeroed n before × Within before after
+Within _ Upper.upper_any = Unit
+Within _ Upper.upper_zero = Unit
+Within _ (Upper.upper_spread _) = Unit
+
+strip : (before after : Upper) → UpperWeakens (upper_base before) after → UpperWeakens before after
+strip (Upper.upper_with n before) after base = UpperWeakens.upper_dropped n before after (strip before after base)
+strip Upper.upper_any _ base = base
+strip Upper.upper_zero _ base = base
+strip (Upper.upper_spread _) _ base = base
+
+finish : (before after : Upper) → Within before after → UpperWeakens (upper_base before) (upper_base after)
+    → UpperWeakens before after
+finish before (Upper.upper_with n after) within base =
+    UpperWeakens.upper_also n before after within.0 (finish before after within.1 base)
+finish before Upper.upper_any _ base = strip before Upper.upper_any base
+finish before Upper.upper_zero _ base = strip before Upper.upper_zero base
+finish before (Upper.upper_spread s) _ base = strip before (Upper.upper_spread s) base
+
+abbrev Goal : Upper → Upper → Type 0
+Goal before after = Within before after × UpperWeakens (upper_base before) (upper_base after)
+
+rebased_within : (before after : Upper) → Within before after
+    → Within before (upper_rebased Upper.upper_zero after)
+rebased_within before (Upper.upper_with _ after) within = (within.0, rebased_within before after within.1)
+rebased_within _ Upper.upper_any _ = tt
+rebased_within _ Upper.upper_zero _ = tt
+rebased_within _ (Upper.upper_spread _) _ = tt
+
+rebased_base : (upper : Upper) → upper_base (upper_rebased Upper.upper_zero upper) ≡ Upper.upper_zero
+rebased_base (Upper.upper_with _ upper) = rebased_base upper
+rebased_base Upper.upper_any = refl
+rebased_base Upper.upper_zero = refl
+rebased_base (Upper.upper_spread _) = refl
+
+zeroed_goal : (before after : Upper) (n : ℕ) (two : Bool) → eqb n 2 ≡ two → Zeroed n before
+    → (eqb n 2 ≡ true → upper_base before ≡ Upper.upper_zero) → Goal before after
+    → Goal before (cond two (upper_rebased Upper.upper_zero after) (Upper.upper_with n after))
+zeroed_goal before after n true is found rdx goal =
+    (rebased_within before after goal.0,
+      subst⁻¹ (λ (z : Upper). UpperWeakens (upper_base before) z) (rebased_base after)
+        (subst⁻¹ (λ (y : Upper). UpperWeakens y Upper.upper_zero) (rdx is)
+          (UpperWeakens.upper_unchanged Upper.upper_zero)))
+zeroed_goal before after n false _ found _ goal = ((found, goal.0), goal.1)
+
+zeroed_step : (before after : Upper) (f : Bool) (n : ℕ)
+    → (f ≡ true → Zeroed n before × (eqb n 2 ≡ true → upper_base before ≡ Upper.upper_zero))
+    → Goal before after → Goal before (upper_zeroed f n after)
+zeroed_step _ _ false _ _ goal = goal
+zeroed_step before after true n has goal =
+    zeroed_goal before after n (eqb n 2) refl (has refl).0 (has refl).1 goal
+
+zeros_into : (before : Upper) (left n bits : ℕ) (after : Upper)
+    → ((k : ℕ) → k < left → holds_zero bits k ≡ true
+        → Zeroed (n + k) before × (eqb (n + k) 2 ≡ true → upper_base before ≡ Upper.upper_zero))
+    → Goal before after → Goal before (with_zeros left n bits after)
+zeros_into _ zero _ _ _ _ goal = goal
+zeros_into before (suc left) n bits after has goal =
+    zeros_into before left (suc n) (bits / 2) (upper_zeroed (holds_zero bits zero) n after)
+      (λ k small is.
+        let shift : n + suc k ≡ suc n + k = grind in
+        subst (λ (m : ℕ). Zeroed m before × (eqb m 2 ≡ true → upper_base before ≡ Upper.upper_zero))
+          shift (has (suc k) (omega only (small)) is))
+      (zeroed_step before after (holds_zero bits zero) n
+        (λ is.
+          let none_ : n + zero ≡ n = grind in
+          subst (λ (m : ℕ). Zeroed m before × (eqb m 2 ≡ true → upper_base before ≡ Upper.upper_zero))
+            none_ (has zero (omega) is))
+        goal)
+
+spread_base : (spread : Spread) → upper_base (spread_upper spread) ≡ spread_upper spread
+spread_base Spread.No = refl
+spread_base Spread.S32 = refl
+spread_base Spread.S64 = refl
+
+spread_within : (before : Upper) (spread : Spread) → Within before (spread_upper spread)
+spread_within _ Spread.No = tt
+spread_within _ Spread.S32 = tt
+spread_within _ Spread.S64 = tt
+
+-- What the upper halves after a line must give for `upper_of` of the walk's state.
+abbrev Facts : State → Upper → Type 0
+Facts s' after =
+    UpperWeakens (upper_base after) (spread_upper s'.spread)
+    × (holds_zero s'.zero 2 ≡ true → upper_base after ≡ Upper.upper_zero)
+    × ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true → Zeroed k after)
+    × Tidy s'
+
+reaches : (s' : State) (after : Upper) → Facts s' after → UpperWeakens after (upper_of s') × Tidy s'
+reaches s' after facts =
+    let start : Goal after (spread_upper s'.spread) =
+      (spread_within after s'.spread,
+        subst⁻¹ (λ (u : Upper). UpperWeakens (upper_base after) u) (spread_base s'.spread) facts.0) in
+    let goal = zeros_into after 16 0 s'.zero (spread_upper s'.spread)
+        (λ k small is.
+          let none_ : k ≡ 0 + k = grind in
+          subst (λ (m : ℕ). Zeroed m after × (eqb m 2 ≡ true → upper_base after ≡ Upper.upper_zero))
+            none_
+            (facts.2 k small is,
+              λ two.
+                let same : k ≡ 2 = grind in
+                facts.1 (subst (λ (m : ℕ). holds_zero s'.zero m ≡ true) same is)))
+        start in
+    (finish after (upper_of s') goal.0 goal.1, facts.3)
+
+-- ## What `upper_of` has
+
+zeroed_has_two : (upper : Upper) → Zeroed 2 (upper_rebased Upper.upper_zero upper)
+zeroed_has_two (Upper.upper_with n upper) =
+    Zeroed.zero_there 2 n (upper_rebased Upper.upper_zero upper) (zeroed_has_two upper)
+zeroed_has_two Upper.upper_any = Zeroed.zero_rdx
+zeroed_has_two Upper.upper_zero = Zeroed.zero_rdx
+zeroed_has_two (Upper.upper_spread _) = Zeroed.zero_rdx
+
+rebased_zeroed : (k : ℕ) (upper : Upper) → Zeroed k upper → Zeroed k (upper_rebased Upper.upper_zero upper)
+rebased_zeroed _ _ Zeroed.zero_rdx = Zeroed.zero_rdx
+rebased_zeroed _ _ (Zeroed.zero_here n upper) = Zeroed.zero_here n (upper_rebased Upper.upper_zero upper)
+rebased_zeroed _ _ (Zeroed.zero_there n m upper has) =
+    Zeroed.zero_there n m (upper_rebased Upper.upper_zero upper) (rebased_zeroed n upper has)
+
+keeps_two : (k n : ℕ) (upper : Upper) (two : Bool) → Zeroed k upper
+    → Zeroed k (cond two (upper_rebased Upper.upper_zero upper) (Upper.upper_with n upper))
+keeps_two k _ upper true has = rebased_zeroed k upper has
+keeps_two k n upper false has = Zeroed.zero_there k n upper has
+
+zeroed_keeps : (k : ℕ) (f : Bool) (n : ℕ) (upper : Upper) → Zeroed k upper → Zeroed k (upper_zeroed f n upper)
+zeroed_keeps _ false _ _ has = has
+zeroed_keeps k true n upper has = keeps_two k n upper (eqb n 2) has
+
+new_two : (n : ℕ) (upper : Upper) (two : Bool) → eqb n 2 ≡ two
+    → Zeroed n (cond two (upper_rebased Upper.upper_zero upper) (Upper.upper_with n upper))
+new_two n upper true is =
+    let same : 2 ≡ n = grind in
+    subst (λ (m : ℕ). Zeroed m (upper_rebased Upper.upper_zero upper)) same (zeroed_has_two upper)
+new_two n upper false _ = Zeroed.zero_here n upper
+
+zeroed_new : (n : ℕ) (upper : Upper) → Zeroed n (upper_zeroed true n upper)
+zeroed_new n upper = new_two n upper (eqb n 2) refl
+
+keeps : (k left n bits : ℕ) (upper : Upper) → Zeroed k upper → Zeroed k (with_zeros left n bits upper)
+keeps _ zero _ _ _ has = has
+keeps k (suc left) n bits upper has =
+    keeps k left (suc n) (bits / 2) (upper_zeroed (holds_zero bits zero) n upper)
+      (zeroed_keeps k (holds_zero bits zero) n upper has)
+
+gains : (k left n bits : ℕ) (upper : Upper) → k < left → holds_zero bits k ≡ true
+    → Zeroed (n + k) (with_zeros left n bits upper)
+gains _ zero _ _ _ small _ = absurd (omega only (small))
+gains zero (suc left) n bits upper _ is =
+    let none_ : n ≡ n + zero = grind in
+    subst (λ (m : ℕ). Zeroed m (with_zeros (suc left) n bits upper)) none_
+      (keeps n left (suc n) (bits / 2) (upper_zeroed (holds_zero bits zero) n upper)
+        (subst⁻¹ (λ (f : Bool). Zeroed n (upper_zeroed f n upper)) is (zeroed_new n upper)))
+gains (suc k) (suc left) n bits upper small is =
+    let shift : suc n + k ≡ n + suc k = grind in
+    subst (λ (m : ℕ). Zeroed m (with_zeros (suc left) n bits upper)) shift
+      (gains k left (suc n) (bits / 2) (upper_zeroed (holds_zero bits zero) n upper) (omega only (small)) is)
+
+pub source_zero : (s : State) (k : ℕ) → k < 16 → holds_zero s.zero k ≡ true → Zeroed k (upper_of s)
+source_zero s k small is =
+    let none_ : 0 + k ≡ k = grind in
+    subst (λ (m : ℕ). Zeroed m (upper_of s)) none_
+      (gains k 16 0 s.zero (spread_upper s.spread) small is)
+
+high_step : (f : Bool) (m : ℕ) (upper : Upper)
+    → upper_base (upper_zeroed f (suc (suc (suc m))) upper) ≡ upper_base upper
+high_step true _ _ = grind
+high_step false _ _ = refl
+
+high_base : (left m bits : ℕ) (upper : Upper)
+    → upper_base (with_zeros left (suc (suc (suc m))) bits upper) ≡ upper_base upper
+high_base zero _ _ _ = refl
+high_base (suc left) m bits upper =
+    high_base left (suc m) (bits / 2) (upper_zeroed (holds_zero bits zero) (suc (suc (suc m))) upper)
+    ∙ high_step (holds_zero bits zero) m upper
+
+low_base0 : (f : Bool) (upper : Upper) → upper_base (upper_zeroed f 0 upper) ≡ upper_base upper
+low_base0 true _ = refl
+low_base0 false _ = refl
+
+low_base1 : (f : Bool) (upper : Upper) → upper_base (upper_zeroed f 1 upper) ≡ upper_base upper
+low_base1 true _ = refl
+low_base1 false _ = refl
+
+two_base : (f : Bool) (upper : Upper)
+    → upper_base (upper_zeroed f 2 upper) ≡ cond f Upper.upper_zero (upper_base upper)
+two_base true upper = rebased_base upper
+two_base false _ = refl
+
+source_base : (s : State)
+    → upper_base (upper_of s) ≡ cond (holds_zero s.zero 2) Upper.upper_zero (spread_upper s.spread)
+source_base s =
+    let first = upper_zeroed (holds_zero s.zero 0) 0 (spread_upper s.spread) in
+    let second = upper_zeroed (holds_zero s.zero 1) 1 first in
+    high_base 13 0 (s.zero / 2 / 2 / 2) (upper_zeroed (holds_zero s.zero 2) 2 second)
+    ∙ two_base (holds_zero s.zero 2) second
+    ∙ ap (λ (u : Upper). cond (holds_zero s.zero 2) Upper.upper_zero u)
+        (low_base1 (holds_zero s.zero 1) first ∙ low_base0 (holds_zero s.zero 0) (spread_upper s.spread)
+          ∙ spread_base s.spread)
+
+weakens_by : (s : State) (spread : Spread) (rdx : Bool) → holds_zero s.zero 2 ≡ rdx → Tidy s
+    → spread ≡ s.spread → UpperWeakens (upper_base (upper_of s)) (spread_upper spread)
+weakens_by s spread true is tidy same =
+    let none_ : spread ≡ Spread.No = same ∙ tidy is in
+    subst⁻¹ (λ (p : Spread). UpperWeakens (upper_base (upper_of s)) (spread_upper p)) none_
+      (UpperWeakens.upper_forgotten _)
+weakens_by s spread false is _ same =
+    let base : upper_base (upper_of s) ≡ spread_upper spread =
+      source_base s ∙ ap (λ (b : Bool). cond b Upper.upper_zero (spread_upper s.spread)) is
+      ∙ ap spread_upper (sym same) in
+    subst⁻¹ (λ (u : Upper). UpperWeakens u (spread_upper spread)) base
+      (UpperWeakens.upper_unchanged _)
+
+source_is_zero : (s : State) → holds_zero s.zero 2 ≡ true → upper_base (upper_of s) ≡ Upper.upper_zero
+source_is_zero s is =
+    source_base s ∙ ap (λ (b : Bool). cond b Upper.upper_zero (spread_upper s.spread)) is
+
+-- ## What the writes keep
+
+rdx_zero : (rax : Bool) → upper_rdx_kept rax false Upper.upper_zero ≡ Upper.upper_zero
+rdx_zero true = refl
+rdx_zero false = refl
+
+rdx_none : (upper : Upper) → upper_rdx_kept false false upper ≡ upper
+rdx_none Upper.upper_any = refl
+rdx_none Upper.upper_zero = refl
+rdx_none (Upper.upper_spread _) = refl
+rdx_none (Upper.upper_with _ _) = refl
+
+base_cond : (b : Bool) (x : Upper) (m : ℕ) → upper_base (cond b x (Upper.upper_with m x)) ≡ upper_base x
+base_cond true _ _ = refl
+base_cond false _ _ = refl
+
+base_rdx_any : (a b : Bool)
+    → upper_base (upper_rdx_kept a b Upper.upper_any) ≡ upper_rdx_kept a b Upper.upper_any
+base_rdx_any true true = refl
+base_rdx_any true false = refl
+base_rdx_any false true = refl
+base_rdx_any false false = refl
+
+base_rdx_zero : (a b : Bool)
+    → upper_base (upper_rdx_kept a b Upper.upper_zero) ≡ upper_rdx_kept a b Upper.upper_zero
+base_rdx_zero true true = refl
+base_rdx_zero true false = refl
+base_rdx_zero false true = refl
+base_rdx_zero false false = refl
+
+base_rdx_spread : (a b : Bool) (s : Size)
+    → upper_base (upper_rdx_kept a b (Upper.upper_spread s)) ≡ upper_rdx_kept a b (Upper.upper_spread s)
+base_rdx_spread true true _ = refl
+base_rdx_spread true false _ = refl
+base_rdx_spread false true _ = refl
+base_rdx_spread false false _ = refl
+
+base_kept : (written : ℕ → Bool) (upper : Upper)
+    → upper_base (upper_kept written upper) ≡ upper_rdx_kept (written 0) (written 2) (upper_base upper)
+base_kept written (Upper.upper_with n upper) =
+    base_cond (written n) (upper_kept written upper) n ∙ base_kept written upper
+base_kept written Upper.upper_any = base_rdx_any (written 0) (written 2)
+base_kept written Upper.upper_zero = base_rdx_zero (written 0) (written 2)
+base_kept written (Upper.upper_spread s) = base_rdx_spread (written 0) (written 2) s
+
+cond_keeps : (n m : ℕ) (b : Bool) (x : Upper) → Zeroed n x → Zeroed n (cond b x (Upper.upper_with m x))
+cond_keeps _ _ true _ has = has
+cond_keeps n m false x has = Zeroed.zero_there n m x has
+
+zeroed_kept : (written : ℕ → Bool) (k : ℕ) (upper : Upper) → Zeroed k upper → written k ≡ false
+    → Zeroed k (upper_kept written upper)
+zeroed_kept written _ _ Zeroed.zero_rdx not_ =
+    subst⁻¹ (λ (b : Bool). Zeroed 2 (upper_rdx_kept (written 0) b Upper.upper_zero)) not_
+      (subst⁻¹ (λ (u : Upper). Zeroed 2 u) (rdx_zero (written 0)) Zeroed.zero_rdx)
+zeroed_kept written _ _ (Zeroed.zero_here n upper) not_ =
+    subst⁻¹ (λ (b : Bool). Zeroed n
+        (cond b (upper_kept written upper) (Upper.upper_with n (upper_kept written upper)))) not_
+      (Zeroed.zero_here n (upper_kept written upper))
+zeroed_kept written _ _ (Zeroed.zero_there n m upper has) not_ =
+    cond_keeps n m (written m) (upper_kept written upper) (zeroed_kept written n upper has not_)
+
+either_true : (a : Bool) → either a true ≡ true
+either_true true = refl
+either_true false = refl
+
+-- The spread after writes: gone with RDX's or RAX's.
+kept_spread : (s : State) (spread : Spread) (a c : Bool) → spread ≡ cond (either a c) Spread.No s.spread
+    → (holds_zero s.zero 2 ≡ true → c ≡ false → upper_base (upper_of s) ≡ Upper.upper_zero)
+    → Tidy s → UpperWeakens (upper_rdx_kept a c (upper_base (upper_of s))) (spread_upper spread)
+kept_spread s spread true c is _ _ =
+    subst⁻¹ (λ (p : Spread). UpperWeakens (upper_rdx_kept true c (upper_base (upper_of s))) (spread_upper p)) is
+      (UpperWeakens.upper_forgotten _)
+kept_spread s spread false true is _ _ =
+    subst⁻¹ (λ (p : Spread). UpperWeakens (upper_rdx_kept false true (upper_base (upper_of s))) (spread_upper p)) is
+      (UpperWeakens.upper_forgotten _)
+kept_spread s spread false false is _ tidy =
+    subst⁻¹ (λ (u : Upper). UpperWeakens u (spread_upper spread)) (rdx_none (upper_base (upper_of s)))
+      (weakens_by s spread (holds_zero s.zero 2) refl tidy is)
+
+gone : (s : State) (spread : Spread) (a c : Bool) → spread ≡ cond (either a c) Spread.No s.spread
+    → s.spread ≡ Spread.No → spread ≡ Spread.No
+gone _ _ true _ is _ = is
+gone _ _ false true is _ = is
+gone _ _ false false is none_ = is ∙ none_
+
+kept_facts : (written : ℕ → Bool) (s s' : State) → Tidy s
+    → ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true → (holds_zero s.zero k ≡ true) × (written k ≡ false))
+    → s'.spread ≡ cond (either (written 0) (written 2)) Spread.No s.spread
+    → Facts s' (upper_kept written (upper_of s))
+kept_facts written s s' tidy zeros spread =
+    let base = base_kept written (upper_of s) in
+    (subst⁻¹ (λ (u : Upper). UpperWeakens u (spread_upper s'.spread)) base
+        (kept_spread s s'.spread (written 0) (written 2) spread (λ is _. source_is_zero s is) tidy),
+      λ is.
+        let had = zeros 2 (omega) is in
+        base ∙ ap (λ (b : Bool). upper_rdx_kept (written 0) b (upper_base (upper_of s))) had.1
+        ∙ ap (λ (u : Upper). upper_rdx_kept (written 0) false u) (source_is_zero s had.0)
+        ∙ rdx_zero (written 0),
+      λ k small is.
+        let had = zeros k small is in
+        zeroed_kept written k (upper_of s) (source_zero s k small had.0) had.1,
+      λ is.
+        gone s s'.spread (written 0) (written 2) spread (tidy (zeros 2 (omega) is).0))
+
+only_kept : {A : Type 0} (g : Bool) → g ≡ false → A ⊎ (g ≡ true) → A
+only_kept _ _ (inl a) = a
+only_kept g is (inr was) =
+    let no : false ≡ true = sym is ∙ was in
+    absurd (grind)
+
+-- Register `d` gets 0 where `g`, after the writes of `d` alone.
+gain_two : (s s' : State) (d : ℕ) (two : Bool) → eqb d 2 ≡ two → Tidy s
+    → ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true
+        → ((holds_zero s.zero k ≡ true) × (eqb d k ≡ false)) ⊎ (eqb d k ≡ true))
+    → s'.spread ≡ cond (either (eqb d 0) (eqb d 2)) Spread.No s.spread
+    → Facts s' (cond two (upper_rebased Upper.upper_zero (upper_kept (eqb d) (upper_of s)))
+        (Upper.upper_with d (upper_kept (eqb d) (upper_of s))))
+gain_two s s' d true is tidy zeros spread =
+    let written = eqb d in
+    let under = upper_kept written (upper_of s) in
+    let none_ : s'.spread ≡ Spread.No =
+      spread ∙ ap (λ (b : Bool). cond (either (eqb d 0) b) Spread.No s.spread) is
+      ∙ ap (λ (b : Bool). cond b Spread.No s.spread) (either_true (eqb d 0)) in
+    let base = rebased_base under in
+    (subst⁻¹ (λ (p : Spread). UpperWeakens (upper_base (upper_rebased Upper.upper_zero under)) (spread_upper p))
+        none_ (UpperWeakens.upper_forgotten _),
+      λ _. base,
+      λ k small bit_. elim (zeros k small bit_) [
+        | inl had ↦ rebased_zeroed k under
+            (zeroed_kept written k (upper_of s) (source_zero s k small had.0) had.1)
+        | inr mine ↦
+            let same : 2 ≡ k = grind in
+            subst (λ (m : ℕ). Zeroed m (upper_rebased Upper.upper_zero under)) same (zeroed_has_two under) ],
+      λ _. none_)
+gain_two s s' d false is tidy zeros spread =
+    let written = eqb d in
+    let under = upper_kept written (upper_of s) in
+    let base = base_kept written (upper_of s) in
+    let rdx : holds_zero s'.zero 2 ≡ true → holds_zero s.zero 2 ≡ true =
+      λ bit_. elim (zeros 2 (omega) bit_) [
+        | inl had ↦ had.0
+        | inr mine ↦ absurd (grind) ] in
+    (subst⁻¹ (λ (u : Upper). UpperWeakens u (spread_upper s'.spread)) base
+        (kept_spread s s'.spread (written 0) (written 2) spread (λ had _. source_is_zero s had) tidy),
+      λ bit_.
+        base ∙ ap (λ (b : Bool). upper_rdx_kept (written 0) b (upper_base (upper_of s))) is
+        ∙ ap (λ (u : Upper). upper_rdx_kept (written 0) false u) (source_is_zero s (rdx bit_))
+        ∙ rdx_zero (written 0),
+      λ k small bit_. elim (zeros k small bit_) [
+        | inl had ↦ Zeroed.zero_there k d under
+            (zeroed_kept written k (upper_of s) (source_zero s k small had.0) had.1)
+        | inr mine ↦
+            let same : d ≡ k = grind in
+            subst (λ (m : ℕ). Zeroed m (Upper.upper_with d under)) same (Zeroed.zero_here d under) ],
+      λ bit_. gone s s'.spread (written 0) (written 2) spread (tidy (rdx bit_)))
+
+gain_facts : (s s' : State) (g : Bool) (d : ℕ) → Tidy s
+    → ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true
+        → ((holds_zero s.zero k ≡ true) × (eqb d k ≡ false)) ⊎ (cond g (eqb d k) false ≡ true))
+    → s'.spread ≡ cond (either (eqb d 0) (eqb d 2)) Spread.No s.spread
+    → Facts s' (upper_zeroed g d (upper_kept (eqb d) (upper_of s)))
+gain_facts s s' false d tidy zeros spread =
+    kept_facts (eqb d) s s' tidy (λ k small is. only_kept false refl (zeros k small is)) spread
+gain_facts s s' true d tidy zeros spread = gain_two s s' d (eqb d 2) refl tidy zeros spread
+
+-- ## `cdq` and `cqo`
+
+rebased_other : (sign : Size) (k : ℕ) (upper : Upper) → Zeroed k upper → eqb k 2 ≡ false
+    → Zeroed k (upper_rebased (Upper.upper_spread sign) upper)
+rebased_other _ _ _ Zeroed.zero_rdx not_ = absurd (grind)
+rebased_other sign _ _ (Zeroed.zero_here n upper) _ =
+    Zeroed.zero_here n (upper_rebased (Upper.upper_spread sign) upper)
+rebased_other sign _ _ (Zeroed.zero_there n m upper has) not_ =
+    Zeroed.zero_there n m (upper_rebased (Upper.upper_spread sign) upper) (rebased_other sign n upper has not_)
+
+sign_base : (sign : Size) (upper : Upper)
+    → upper_base (upper_rebased (Upper.upper_spread sign) upper) ≡ Upper.upper_spread sign
+sign_base sign (Upper.upper_with _ upper) = sign_base sign upper
+sign_base _ Upper.upper_any = refl
+sign_base _ Upper.upper_zero = refl
+sign_base _ (Upper.upper_spread _) = refl
+
+sign_spread : (sign : Size) → spread_upper (cdq_spread sign) ≡ Upper.upper_spread sign
+sign_spread Size.S32 = refl
+sign_spread Size.S64 = refl
+
+cdq_facts : (sign : Size) (written : ℕ → Bool) (s s' : State) → written 2 ≡ true
+    → ((k : ℕ) → eqb k 2 ≡ false → written k ≡ false → written k ≡ false)
+    → ((k : ℕ) → written k ≡ false → eqb k 2 ≡ false)
+    → ((k : ℕ) → k < 16 → holds_zero s'.zero k ≡ true → (holds_zero s.zero k ≡ true) × (written k ≡ false))
+    → s'.spread ≡ cdq_spread sign
+    → Facts s' (upper_rebased (Upper.upper_spread sign) (upper_kept written (upper_of s)))
+cdq_facts sign written s s' rdx _ other zeros spread =
+    let under = upper_kept written (upper_of s) in
+    let no_rdx : holds_zero s'.zero 2 ≡ true → ⊥ =
+      λ is.
+        let no : false ≡ true = sym (zeros 2 (omega) is).1 ∙ rdx in
+        absurd (grind) in
+    (subst⁻¹ (λ (u : Upper). UpperWeakens u (spread_upper s'.spread)) (sign_base sign under)
+        (subst⁻¹ (λ (u : Upper). UpperWeakens (Upper.upper_spread sign) u)
+          (ap spread_upper spread ∙ sign_spread sign) (UpperWeakens.upper_unchanged _)),
+      λ is. absurd (no_rdx is),
+      λ k small is.
+        let had = zeros k small is in
+        rebased_other sign k under
+          (zeroed_kept written k (upper_of s) (source_zero s k small had.0) had.1)
+          (other k had.1),
+      λ is. absurd (no_rdx is))
+
+not_two : (k : ℕ) → eqb k 2 ≡ false → eqb k 2 ≡ false
+not_two _ is = is
+
+-- ## `Stepped`, in those words
+
+wide_is : (w : Width) → wide w ≡ is_wide w
+wide_is Width.W8 = refl
+wide_is Width.W16 = refl
+wide_is Width.W32 = refl
+wide_is Width.W64 = refl
+
+eqb_swap : (a b : ℕ) → eqb a b ≡ eqb b a
+eqb_swap a b = grind
+
+none : (k : ℕ) → test_bit 0 k ≡ false
+none k = zero-test_bit k
+
+mask_bit : (n k : ℕ) → k < 16 → (below : Bool) → ltb n 16 ≡ below
+    → test_bit (cond below (2 ^ n) 0) k ≡ eqb n k
+mask_bit n k _ true _ = test_bit-two-pow n k ∙ eqb_swap k n
+mask_bit n k small false is =
+    let other : eqb n k ≡ false = grind only (ltb, eqb, is, small) in
+    zero-test_bit k ∙ sym other
+
+pub bit_bit : (n k : ℕ) → k < 16 → test_bit (bit_mask n) k ≡ eqb n k
+bit_bit n k small = mask_bit n k small (ltb n 16) refl
+
+rm_bit : (p : Rm) (k : ℕ) → k < 16 → test_bit (rm_mask p) k ≡ rm_is p k
+rm_bit (Rm.Reg r) k small = bit_bit r.n k small
+rm_bit (Rm.Mem _) k _ = zero-test_bit k
+
+neither : (a b : Bool) → a ≡ false → b ≡ false → false ≡ either_bytes a b
+neither false false _ _ = refl
+neither true _ is _ = absurd (cc only is)
+neither false true _ is = absurd (cc only is)
+
+five : (k : ℕ) → test_bit 5 k ≡ either_bytes (eqb k 0) (eqb k 2)
+five zero = test_bit-zero 5
+five (suc zero) = test_bit-suc 5 0 ∙ test_bit-zero 2
+five (suc (suc zero)) = test_bit-suc 5 1 ∙ test_bit-suc 2 0 ∙ test_bit-zero 1
+five (suc (suc (suc k))) =
+    let not0 : eqb (suc (suc (suc k))) 0 ≡ false = grind only (eqb) in
+    let not2 : eqb (suc (suc (suc k))) 2 ≡ false = grind only (eqb) in
+    test_bit-suc 5 (suc (suc k)) ∙ test_bit-suc 2 (suc k) ∙ test_bit-suc 1 k ∙ zero-test_bit k
+        ∙ neither _ _ not0 not2
+
+either_is : (a b : Bool) → (a || b) ≡ either_bytes a b
+either_is true _ = refl
+either_is false _ = refl
+
+two_bits : (a b k : ℕ) → k < 16
+    → test_bit (bit_or (bit_mask a) (bit_mask b)) k ≡ either_bytes (eqb a k) (eqb b k)
+two_bits a b k small =
+    test_bit-bit_or (bit_mask a) (bit_mask b) k
+    ∙ ap (λ (x : Bool). x || test_bit (bit_mask b) k) (bit_bit a k small)
+    ∙ ap (λ (y : Bool). eqb a k || y) (bit_bit b k small)
+    ∙ either_is (eqb a k) (eqb b k)
+
+masks : (op : Op) (k : ℕ) → k < 16 → test_bit (written_mask op) k ≡ writes_gpr op k
+masks (Op.Mov _ d _) k small = bit_bit d.n k small
+masks (Op.Movzx _ d _) k small = bit_bit d.n k small
+masks (Op.Movsx _ _ d _) k small = bit_bit d.n k small
+masks (Op.Movsxd d _) k small = bit_bit d.n k small
+masks (Op.Lea _ d _) k small = bit_bit d.n k small
+masks (Op.Imul _ d _) k small = bit_bit d.n k small
+masks (Op.ImulImm _ d _ _) k small = bit_bit d.n k small
+masks (Op.Cmov _ _ d _) k small = bit_bit d.n k small
+masks (Op.Bits _ _ d _) k small = bit_bit d.n k small
+masks (Op.Three _ _ d _ _) k small = bit_bit d.n k small
+masks (Op.Rorx _ d _ _) k small = bit_bit d.n k small
+masks (Op.FromXmm _ d _) k small = bit_bit d.n k small
+masks (Op.FloatToInt _ _ d _) k small = bit_bit d.n k small
+masks (Op.Signs _ d _) k small = bit_bit d.n k small
+masks (Op.Unary _ _ d) k small = rm_bit d k small
+masks (Op.Shift _ _ d _) k small = rm_bit d k small
+masks (Op.ShiftCl _ _ d) k small = rm_bit d k small
+masks (Op.Bit BitOp.Test _ _ _) k small = none k
+masks (Op.Bit BitOp.Set _ d _) k small = bit_bit d.n k small
+masks (Op.Bit BitOp.Flip _ d _) k small = bit_bit d.n k small
+masks (Op.Long (Long.Vector _ _ _ _)) k small = none k
+masks (Op.Long (Long.Load _ _)) k small = none k
+masks (Op.Long (Long.Store _ _)) k small = none k
+masks (Op.Long (Long.Move _ _)) k small = none k
+masks (Op.Long (Long.Shift _ _ _ _ _)) k small = none k
+masks (Op.Long (Long.Pshufd _ _ _)) k small = none k
+masks (Op.Long (Long.Insert _ _ _ _)) k small = none k
+masks (Op.Long (Long.Extract _ _)) k small = none k
+masks (Op.Long (Long.Signs _ d _)) k small = bit_bit d.n k small
+masks (Op.Long (Long.Vpermq _ _ _)) k small = none k
+masks (Op.Long (Long.WidenFloats _ _ _)) k small = none k
+masks (Op.Long (Long.Widen _ _ _ _)) k small = none k
+masks (Op.Long (Long.Broadcast _ _ _)) k small = none k
+masks (Op.Long (Long.Grow _ _ _ _ _)) k small = none k
+masks (Op.Long (Long.Mix _ _ _ _)) k small = none k
+masks (Op.Set _ d) k small = rm_bit d k small
+masks (Op.Wide _ _ _) k small = five k
+masks (Op.Mulx _ high low _) k small = two_bits high.n low.n k small
+masks (Op.Store _ _ _) k small = none k
+masks (Op.StoreImm _ _) k small = none k
+masks (Op.Test _ _ _) k small = none k
+masks (Op.AluTo AluOp.Add _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.Adc _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.Sub _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.Sbb _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.And _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.Or _ d _) k small = rm_bit d k small
+masks (Op.AluTo AluOp.Cmp _ _ _) k small = none k
+masks (Op.AluTo AluOp.Xor _ d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Add d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Adc d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Sub d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Sbb d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.And d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Or d _) k small = rm_bit d k small
+masks (Op.AluImm AluOp.Cmp _ _) k small = none k
+masks (Op.AluImm AluOp.Xor d _) k small = rm_bit d k small
+masks (Op.FloatLoad _ _ _) k small = none k
+masks (Op.FloatStore _ _ _) k small = none k
+masks (Op.Movaps _ _) k small = none k
+masks (Op.VecLoad _ _) k small = none k
+masks (Op.VecStore _ _) k small = none k
+masks (Op.ToXmm _ _ _) k small = none k
+masks (Op.FloatArith _ _ _ _ _) k small = none k
+masks (Op.Fma _ _ _ _) k small = none k
+masks (Op.Ucomis _ _ _) k small = none k
+masks (Op.IntToFloat _ _ _ _ _) k small = none k
+masks (Op.FloatToFloat _ _ _ _) k small = none k
+masks (Op.Vector _ _ _ _) k small = none k
+masks (Op.ShiftLanes _ _ _ _ _) k small = none k
+masks (Op.Pshufd _ _ _) k small = none k
+masks (Op.TestImm _ _) k small = none k
+masks (Op.MixLanes _ _ _ _) k small = none k
+masks (Op.Prefetch _) k small = none k
+masks (Op.Alu AluOp.Add _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.Adc _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.Sub _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.Sbb _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.And _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.Or _ d _) k small = bit_bit d.n k small
+masks (Op.Alu AluOp.Cmp _ _ _) k small = none k
+masks (Op.Alu AluOp.Xor _ d (Rm.Mem _)) k small = bit_bit d.n k small
+masks (Op.Const d _) k small = bit_bit d.n k small
+masks (Op.Cdq _) k _ = test_bit-two-pow 2 k
+masks (Op.Alu AluOp.Xor _ d (Rm.Reg _)) k small = bit_bit d.n k small
+
+writes : (op : Op) (s s' : State) → Stepped op s s' → Writes op s s'
+writes op s s' step =
+    (λ k small is. elim (step.0 k small is) [
+        | inl had ↦ inl (had.0, sym (masks op k small) ∙ had.1)
+        | inr mine ↦ inr mine ],
+      step.1
+      ∙ ap (λ (lost : Bool). spread_by op lost s.spread)
+          (ap (λ (b : Bool). either b (test_bit (written_mask op) 2)) (masks op 0 (omega))
+            ∙ ap (λ (b : Bool). either (writes_gpr op 0) b) (masks op 2 (omega))))
+
+gained : (g : Bool) (n k : ℕ) → k < 16 → test_bit (cond g (bit_mask n) 0) k ≡ true
+    → cond g (eqb n k) false ≡ true
+gained true n k small is = sym (bit_bit n k small) ∙ is
+gained false _ k _ is = sym (zero-test_bit k) ∙ is
+
+-- ## Every operation
+
+op_facts : (op : Op) (s s' : State) → Tidy s → Writes op s s' → Facts s' (upper_after_op op (upper_of s))
+op_facts (Op.Const d value) s s' tidy step =
+    gain_facts s s' (eqb value 0) d.n tidy
+      (λ k small is. elim (step.0 k small is) [
+        | inl had ↦ inl had
+        | inr mine ↦ inr (gained (eqb value 0) d.n k small mine) ])
+      step.1
+op_facts (Op.Alu AluOp.Xor w d (Rm.Reg r)) s s' tidy step =
+    let g = cond (eqb r.n d.n) (wide w) false in
+    let same : g ≡ cond (eqb d.n r.n) (is_wide w) false =
+      ap (λ (b : Bool). cond b (wide w) false) (eqb_swap r.n d.n)
+      ∙ ap (λ (b : Bool). cond (eqb d.n r.n) b false) (wide_is w) in
+    subst (λ (b : Bool). Facts s' (upper_zeroed b d.n
+          (upper_kept (writes_gpr (Op.Alu AluOp.Xor w d (Rm.Reg r))) (upper_of s))))
+      same
+      (gain_facts s s' g d.n tidy
+        (λ k small is. elim (step.0 k small is) [
+          | inl had ↦ inl had
+          | inr mine ↦ inr (gained g d.n k small mine) ])
+        step.1)
+op_facts (Op.Cdq sign) s s' _ step =
+    cdq_facts sign (writes_gpr (Op.Cdq sign)) s s' refl (λ _ _ is. is) (λ _ is. is)
+      (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Mov _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Movzx _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Movsx _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Movsxd _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Lea _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Imul _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.ImulImm _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Cmov _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Bits _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Three _ _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Rorx _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FromXmm _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FloatToInt _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Signs _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Unary _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Shift _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.ShiftCl _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Bit BitOp.Test _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Bit BitOp.Set _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Bit BitOp.Flip _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Vector _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Load _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Store _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Move _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Shift _ _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Pshufd _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Insert _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Extract _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Signs _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Vpermq _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.WidenFloats _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Widen _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Broadcast _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Grow _ _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Long (Long.Mix _ _ _ _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Set _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Wide _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Mulx _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Store _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.StoreImm _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Test _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Add _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Adc _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Sub _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Sbb _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.And _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Or _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Cmp _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluTo AluOp.Xor _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Add _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Adc _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Sub _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Sbb _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.And _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Or _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Cmp _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.AluImm AluOp.Xor _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FloatLoad _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FloatStore _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Movaps _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.VecLoad _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.VecStore _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.ToXmm _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FloatArith _ _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Fma _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Ucomis _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.IntToFloat _ _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.FloatToFloat _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Vector _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.ShiftLanes _ _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Pshufd _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.TestImm _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.MixLanes _ _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Prefetch _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Add _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Adc _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Sub _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Sbb _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.And _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Or _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Cmp _ _ _) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+op_facts (Op.Alu AluOp.Xor _ _ (Rm.Mem _)) s s' tidy step =
+    kept_facts _ s s' tidy (λ k small is. only_kept _ (zero-test_bit k) (step.0 k small is)) step.1
+
+-- ## U1
+
+pub cleared : (after : Upper) (s' : State) → Cleared s' → UpperWeakens after (upper_of s') × Tidy s'
+cleared after s' none_ =
+    reaches s' after
+      (subst⁻¹ (λ (p : Spread). UpperWeakens (upper_base after) (spread_upper p)) none_.1
+          (UpperWeakens.upper_forgotten _),
+        λ is. absurd (none_.0 2 is),
+        λ k _ is. absurd (none_.0 k is),
+        λ _. none_.1)
+
+pub same : (s s' : State) → Tidy s → Same s s' → UpperWeakens (upper_of s) (upper_of s') × Tidy s'
+same s s' tidy kept =
+    let back : (k : ℕ) → holds_zero s'.zero k ≡ true → holds_zero s.zero k ≡ true =
+      λ k is. subst (λ (z : ℕ). holds_zero z k ≡ true) kept.0 is in
+    reaches s' (upper_of s)
+      (weakens_by s s'.spread (holds_zero s.zero 2) refl tidy kept.1,
+        λ is. source_is_zero s (back 2 is),
+        λ k small is. source_zero s k small (back k is),
+        λ is. kept.1 ∙ tidy (back 2 is))
+
+pub wrote : (r : ℕ) (s s' : State) → Tidy s → Wrote r s s'
+    → UpperWeakens (upper_kept (eqb r) (upper_of s)) (upper_of s') × Tidy s'
+wrote r s s' tidy step =
+    reaches s' (upper_kept (eqb r) (upper_of s)) (kept_facts (eqb r) s s' tidy step.0 step.1)
+
+either_way : (s s' : State) → Tidy s → Same s s' ⊎ Cleared s'
+    → UpperWeakens (upper_of s) (upper_of s') × Tidy s'
+either_way s s' tidy (inl kept) = same s s' tidy kept
+either_way s s' _ (inr none_) = cleared (upper_of s) s' none_
+
+-- U1 on the line that stands for the item: what `L5.upper_falls` and `L6.upper_jumps` take.
+pub u1 : (it : Item) (line : Line) → Stands it line → (s s' : State) → StepOf it s s' → Tidy s
+    → UpperWeakens (upper_left line (upper_of s)) (upper_of s') × Tidy s'
+u1 _ _ (Stands.itself (Item.Inst (Inst.Op _ op)) _) s s' step tidy =
+    reaches s' (upper_after_op op (upper_of s)) (op_facts op s s' tidy (writes op s s' step))
+u1 _ _ (Stands.itself (Item.Inst Inst.Pause) _) s s' step tidy = same s s' tidy step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Jcc _ _)) _) s s' step tidy = either_way s s' tidy step
+u1 _ _ (Stands.itself (Item.Inst (Inst.LeaRip r _)) _) s s' step tidy = wrote r.n s s' tidy step
+u1 _ _ (Stands.itself (Item.Inst Inst.Ret) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst Inst.Ud2) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst Inst.Vzeroupper) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Jmp _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.JmpTo _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Call _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.CallTo _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Sync _ _ _ _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Push _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Inst (Inst.Pop _)) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.AddrOf r _) _) s s' step tidy = wrote r.n s s' tidy step
+u1 _ _ (Stands.itself (Item.Here _) _) s s' step tidy = same s s' tidy step
+u1 _ _ (Stands.itself (Item.Jcc _ _) _) s s' step tidy = same s s' tidy step
+u1 _ _ (Stands.itself (Item.StoreRelease _ _ _) _) s s' step tidy = same s s' tidy step
+u1 _ _ (Stands.itself (Item.Jmp _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Entry _ _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Enter _ _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Leave _ _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Call _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.CallVia _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Tail _) _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.itself (Item.Address _ _) own) _ _ _ _ = absurd own
+u1 _ _ (Stands.calls _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.jumps _) _ s' step _ = cleared _ s' step
+u1 _ _ (Stands.branches _ _) s s' step tidy = either_way s s' tidy step
+u1 _ _ (Stands.takes r _) s s' step tidy = wrote r.n s s' tidy step
+u1 _ _ (Stands.pools r) s s' step tidy = wrote r.n s s' tidy step

@@ -3,32 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # check.sh [ANTT-ARGS]: checks the proofs about the virtual chip with `antt check src`, or one file if an
-# argument names it (`check.sh src/Skeleton.antt`), in the container's copy of the tree (`rattle-sync`
-# first). `check.sh nf FILE NAME` computes a value.
-#
-#   docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/virtual/theory && AGENT=<name> ./check.sh'
+# argument names it (`check.sh src/Skeleton.antt`), in a checkout on ARM64 Linux. `check.sh nf FILE NAME` computes a value.
 #
 # The files here import the virtual crate as `Rattle.assembler`, which the overlay gives the proof crates.
 # While the overlay is off, `build/mounts-proofs/assembler` is x86-64's, so this makes a mount of the virtual
-# crate in a scratch folder, $CHECK_DIR (default /home/dev/agents/$AGENT/vt): its files copied, and the
+# crate in a scratch folder, $CHECK_DIR (default build/check/virtual-theory in rattle/): its files copied, and the
 # types that `../gen/generate_types.py` writes. It is the crate as it is in this tree, so what the crate
 # itself refuses (see `../check.sh`) is refused here too, in the modules that import it.
 # The project is `antt-project.json` of this folder, with that mount for `Rattle.assembler`, and the
 # other paths made whole. Nothing is committed from the scratch folder.
 #
-# Environment: AGENT (needed), CHECK_DIR, ANTT (default the release build of the container's boot tree),
-# ANTT_CACHE_DIR (default /home/dev/agents/$AGENT/cache), MOUNTS (build/mounts-proofs by default).
+# Environment: CHECK_DIR, ANTT (default the release build in antt/target),
+# ANTT_CACHE_DIR (default build/antt-cache in rattle/), MOUNTS (build/mounts-proofs by default).
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../../.." && pwd)
 virtual=$(cd "$here/.." && pwd)
-: "${AGENT:?set AGENT=<your name>}"
-scratch=${CHECK_DIR:-/home/dev/agents/$AGENT/vt}
-antt=${ANTT:-/home/dev/boot/rattle/build/cargo/release/antt}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/$AGENT/cache}
+scratch=${CHECK_DIR:-$here/../../../../../build/check/virtual-theory}
+antt=${ANTT:-$here/../../../../../../antt/target/release/antt}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$here/../../../../../build/antt-cache}
 mounts=${MOUNTS:-build/mounts-proofs}
-[ -d "$root/$mounts/a64_assembler" ] || { echo "check.sh: $root/$mounts is missing: run rattle-sync" >&2; exit 2; }
+[ -d "$root/$mounts/a64_assembler" ] || { echo "check.sh: $root/$mounts is missing: run bootstrap/mounts/generate.sh" >&2; exit 2; }
 mkdir -p "$scratch" "$ANTT_CACHE_DIR"
 
 # The virtual crate as the crate named `assembler`.

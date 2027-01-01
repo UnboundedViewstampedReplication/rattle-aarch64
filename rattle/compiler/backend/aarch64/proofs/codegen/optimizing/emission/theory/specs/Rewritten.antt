@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How layout's items become lines: the stack check, the real convention, and symbols. On AArch64 nothing else changes: `Enter` and `Leave`
+-- make the frame, sp stays where it is between them, and the return address is in the link register.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use register_number, xmm_number
+from Rattle.ids.types use FnId, Label
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.o3_bytes.specs.Lines use
+    Line, Referent, address_of, branch_to, call_to, item, jump_to, pool, symbol
+from Rattle.o3_interface.specs.Names use
+    Action, Atomic, Callee, Names, Place, atomic, atomic_load, barrier, compare_swap, fetch_add,
+    gives_up, in_register, in_xmm, is_jump, is_register, is_trap, may_overflow, on_stack,
+    release_store, stack_words, swap, thread_offset, to_descriptor, to_pointer, to_symbol
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_low.types use Inst as Low
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Steps use Access, Act, adds, compares, loads, swaps
+from Rattle.wide_x64_low.specs.Low use Code, Graph, LowInst
+from Rattle.x64.specs.Exec use Dst, meaning
+from Rattle.x64.types use AluOp, Coding, Cond, Inst, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_asm.specs.Steps use access_row, row
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use Each
+from Rattle.x64_refinement.specs.Instructions use Rax
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ
+from RattleLemmas.Instructions use to_gpr
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Instructions
+
+abbrev pub register : ℕ → Reg
+register number = record { n = number }
+
+abbrev pub above : (base : ℕ) (distance : ℤ) → Mem
+above base = Mem.Base (register base)
+
+abbrev pub instruction : Inst → Line
+instruction it = item (Item.Inst it)
+
+abbrev pub operation : Op → Line
+operation it = instruction (Inst.Op Coding.Plain it)
+
+abbrev pub move : (to : ℕ) (from : Rm) → Line
+move to from = operation (Op.Mov Size.S64 (register to) from)
+
+-- ## Places
+
+abbrev pub where_of : Place → Where
+where_of (in_register it) = gpr (register_number it)
+where_of (in_xmm it) = vec (xmm_number it)
+where_of (on_stack index) = stack index
+
+-- ## Calls
+
+abbrev pub width_for : (size : ℕ) → Width
+width_for (suc zero) = Width.W8
+width_for (suc (suc zero)) = Width.W16
+width_for (suc (suc (suc (suc zero)))) = Width.W32
+width_for _ = Width.W64
+
+abbrev pub IsWidth : (size : ℕ) → Type 0
+IsWidth size = bytes (width (width_for size)) ≡ size
+
+-- Layout has this row of instructions for the callee.
+abbrev pub IsStep : Access → (size : ℕ) → Places → Type 0
+IsStep access size places =
+    IsWidth size
+    × (step : Act) × (places.step ≡ some step)
+    × (row step ≡ access_row (width_for size) access)
+
+pub record AreSent (callee : Callee) (places : Places) : Type 0 where
+  pub is_no_step : places.step ≡ none
+  pub parameters : places.params ≡ map where_of callee.parameters
+  pub results : places.results ≡ map where_of callee.results
+  pub words : stack_words callee.parameters ≤ places.words
+
+-- What the passes were told of a callee is right for what it does.
+abbrev pub Matches : Action → Callee → Places → Type 0
+Matches (atomic atomic_load size) _ places = IsStep loads size places
+Matches (atomic fetch_add size) _ places = IsStep adds size places
+Matches (atomic compare_swap size) _ places = IsStep compares size places
+Matches (atomic swap size) _ places = IsStep swaps size places
+Matches (atomic release_store size) _ places =
+    IsWidth size × (places.step ≡ none) × (places.params ≡ [ gpr 7, gpr 6 ]) × (places.results ≡ [])
+Matches thread_offset _ places = (places.step ≡ none) × (places.results ≡ [ gpr 0 ])
+Matches barrier _ places = (places.step ≡ none) × (places.results ≡ [])
+Matches (to_symbol _) callee places = AreSent callee places
+Matches to_descriptor callee places = AreSent callee places
+Matches to_pointer callee places = AreSent callee places
+
+-- And they take it to keep the registers only if it goes to no other code.
+abbrev pub IsTold : Callee → Places → Type 0
+IsTold callee places =
+    Matches callee.action callee places
+    × (places.in_line ≡ not (is_jump callee.action))
+    × (places.leaves ≡ true → gives_up callee ≡ true)
+
+-- Layout writes these itself.
+abbrev pub is_in_line : Action → Bool
+is_in_line (atomic release_store _) = false
+is_in_line (atomic _ _) = true
+is_in_line _ = false
+
+abbrev pub through : (is_tail : Bool) (number : ℕ) → Line
+through is_tail number =
+    instruction (cond is_tail (Inst.JmpTo (register number)) (Inst.CallTo (register number)))
+
+-- A barrier may tell the processor that the thread is spinning.
+abbrev pub transfer : (is_tail pauses : Bool) → Action → List Line
+transfer is_tail _ (to_symbol it) = [ cond is_tail (jump_to (symbol it)) (call_to (symbol it)) ]
+transfer is_tail _ to_pointer = [ through is_tail 10 ]
+transfer is_tail _ to_descriptor = [ move 0 (Rm.Mem (above 10 (neg_ℤ (pos 8)))), through is_tail 0 ]
+transfer _ _ (atomic release_store size) =
+    [ item (Item.StoreRelease (width_for size) (register 7) (register 6)) ]
+transfer _ _ (atomic _ _) = []  -- in line
+transfer _ _ thread_offset = [ move 0 (Rm.Reg (register 14)) ]
+transfer _ pauses barrier = cond pauses [ instruction Inst.Pause ] []
+
+abbrev pub called_by : Item → Option ℕ
+called_by (Item.Call it) = some it.id
+called_by (Item.CallVia it) = some it.id
+called_by (Item.Tail it) = some it.id
+called_by _ = none
+
+mod _ (names : Names) where
+  abbrev pub referent_at : ℕ → Referent
+  referent_at zero = pool
+  referent_at (suc number) = symbol (names.symbol number)
+
+mod _ (names : Names) (pauses : ℕ → Bool) where
+  abbrev pub calling : (is_tail : Bool) (callee : ℕ) → List Line
+  calling is_tail callee = transfer is_tail (pauses callee) (names.callee callee).action
+
+-- ## The stack
+
+-- The callee returns here, so the frame has to end above the limit.
+abbrev pub comes_back : Action → Bool
+comes_back action = is_jump action && not (is_trap action)
+
+abbrev pub abort_below_limit : (number : ℕ) → List Line
+abort_below_limit number =
+    [ operation (Op.Alu AluOp.Cmp Width.W64 (register number) (Rm.Reg (register 15))),
+      branch_to Cond.L (symbol (Symbol.Runtime Runtime.Overflow)) ]
+
+mod _ (names : Names) (pauses : ℕ → Bool) where
+  abbrev pub spell : Item → List Line
+  spell (Item.Call it) = calling names pauses false it.id
+  spell (Item.CallVia it) = calling names pauses false it.id
+  spell (Item.Tail it) = calling names pauses true it.id
+  spell (Item.Address to number) = [ address_of to (referent_at names number) ]
+  spell it = [ item it ]
+
+abbrev pub spell_all : (spelling : Item → List Line) → List Item → List Line
+spell_all _ [] = []
+spell_all spelling (first ∷ rest) = spelling first ++ spell_all spelling rest
+
+-- ## The entry
+
+-- It aborts if the frame would end below the stack's limit, which is in `r15`.
+abbrev pub checking : (is_early : Bool) (size : ℕ) → List Line
+checking false _ = []
+checking true size =
+    operation (Op.Lea Size.S64 (register 0) (above 4 (neg_ℤ (pos size)))) ∷ abort_below_limit 0
+
+-- A function may use this much of the room below the limit before it checks.
+abbrev pub unchecked_size : ℕ
+unchecked_size = 3072
+
+pub record Receives (names : Names) (places : Places) : Type 0 where
+  pub parameters : places.params ≡ map where_of names.parameters
+  pub results : places.results ≡ map where_of names.results
+  pub words : places.words ≡ stack_words names.parameters
+  pub spares_scratch : Each (λ place. is_register Rax place ≡ false) names.parameters
+
+-- ## Reserved registers
+
+abbrev pub IsOrdinary : (number : ℕ) → Type 0
+IsOrdinary number = ¬ (number ≡ 14) × ¬ (number ≡ 15)
+
+abbrev pub WritesOrdinary : Dst → Type 0
+WritesOrdinary (to_gpr number) = IsOrdinary number
+WritesOrdinary _ = Unit
+
+-- `r14` finds the thread's locals and `r15` is the limit, so every callee needs them.
+abbrev pub SparesReserved : Item → Type 0
+SparesReserved (Item.Inst (Inst.Op _ it)) = Each WritesOrdinary (meaning it).writes
+SparesReserved (Item.AddrOf to _) = IsOrdinary to.n
+SparesReserved (Item.Address to _) = IsOrdinary to.n
+SparesReserved (Item.Inst (Inst.Push _)) = ⊥
+SparesReserved (Item.Inst (Inst.Pop _)) = ⊥
+SparesReserved _ = Unit
+
+-- ## The relation
+
+abbrev pub EachCall : (Holds : (callee : ℕ) → Type 0) → LowInst → Type 0
+EachCall Holds (Low.Call it) = Holds it.id
+EachCall _ _ = Unit
+
+-- `size` is what layout reports of the frame: how far `Enter` lowers sp.
+pub record Rewritten (names : Names) (places : ℕ → Places) (function : Graph) (items : List Item)
+    (size : ℕ) (lines : List Line) : Type 0 where
+  pub pauses : (callee : ℕ) → Bool
+  pub is_checked : Bool
+  pub has_lines : lines ≡ checking is_checked size ++ spell_all (spell names pauses) items
+  pub receives : Receives names (places function.id)
+  pub matches :
+      Each
+        (λ (block : Code). Each (EachCall λ it. IsTold (names.callee it) (places it)) block.0)
+        function.blocks
+  pub calls_out : (i callee : ℕ) (it : Item)
+      → get_elem? items i ≡ some it
+      → called_by it ≡ some callee
+      → is_in_line (names.callee callee).action ≡ false
+  pub may_skip : is_checked ≡ false → size ≤ unchecked_size
+  -- a function that calls something that comes back has checked at its start
+  pub checks_calls : (i : ℕ) (callee : FnId)
+      → (get_elem? items i ≡ some (Item.Call callee)) ⊎ (get_elem? items i ≡ some (Item.CallVia callee))
+      → comes_back (names.callee callee.id).action ≡ true
+      → is_checked ≡ true
+  pub spares_reserved : Each SparesReserved items
+  pub size_is_small : size < 2 ^ 31
+
+mod _ {names : Names} {places : ℕ → Places} {function : Graph} {items : List Item} {size : ℕ}
+    {lines : List Line} (it : Rewritten names places function items size lines) where
+  abbrev pub spelling : Item → List Line
+  spelling = spell names it.pauses
+
+  -- The line at which an item begins.
+  abbrev pub position : (index : ℕ) → ℕ
+  position index =
+      length (checking it.is_checked size) + length (spell_all spelling (take index items))

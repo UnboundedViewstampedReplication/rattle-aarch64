@@ -4,7 +4,7 @@
 
 """addresses.py: the A64 copies of the shared proof files that bound an address below 2 ^ 47 (unit J0).
 
-x86-64's user space has 47 bits and AArch64's has 48 (PROOF-PLAN B.4): a position-independent executable loads
+x86-64's user space has 47 bits and AArch64's has 48: a position-independent executable loads
 at 0xaaaa00000000 and the vDSO at 0xffff80000000, so no address of a real run is below 2 ^ 47. The proofs that
 say so (`address < 2 ^ 47`, `end_of stack < 2 ^ 47`, ...) have an A64 copy in which that line says 2 ^ 48.
 
@@ -215,14 +215,14 @@ def block_text(files):
     for dest in sorted(files):
         kind, _, source, count, rest = files[dest]
         if kind == 'generated':
-            rows.append('- `%s`: generated: `%s` is `%s` on %d line%s (an address bound: user space is 48 bits, B.4), '
+            rows.append('- `%s`: generated: `%s` is `%s` on %d line%s (an address bound: user space is 48 bits), '
                         'and no other line differs from x86-64\'s `%s`. <!-- sha256 %s -->' % (
                             rest, OLD, NEW, count, '' if count == 1 else 's', source, sha(source)))
             if more(source):
                 rows[-1] = rows[-1].replace('and no other line differs', '%d of them with more than the number '
                                             '(the fourth column of `addresses.tsv`), and no other line differs' % more(source))
         else:
-            rows.append('- `%s`: edited in place: `%s` is `%s` on %d line%s that `addresses.tsv` lists (an address bound, B.4). '
+            rows.append('- `%s`: edited in place: `%s` is `%s` on %d line%s that `addresses.tsv` lists (an address bound). '
                         'The rest of this file is its own copy. <!-- lines %d -->' % (
                             rest, OLD, NEW, count, '' if count == 1 else 's', count))
     return BEGIN + '\n' + ('\n'.join(rows)) + '\n' + END
@@ -351,7 +351,7 @@ def cmd_list(args):
 
 def cmd_antt(args):
     """Asks antt to admit a crate that has a project file, with the copies over x86-64's text."""
-    antt = os.environ.get('ANTT', '/home/dev/boot/rattle/build/cargo/release/antt')
+    antt = os.environ.get('ANTT', os.path.normpath(os.path.join(BACKEND, '../../../antt/target/release/antt')))
     all_sites = sites()
     for crate in args.crates:
         files, package = plan(crate, all_sites)

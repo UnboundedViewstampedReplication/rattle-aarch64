@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `walk.rt`'s `settle` ensures when it answers Ok, which `lib.rt` takes:
+--   ensures { IsOk result → Settled code.now p.new asm.new }
+-- `Translated` is `o3_bytes`'s. The flow fields are those of its `Written`, over items where `Written` has lines.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Draft, Fragment, Is, Label, Nothing, Placement, RefersTo, RefersToLabel, Appends, empty,
+    label_address, ◌▹◌
+from Rattle.assembler.specs.Instructions use Address, Condition, Instruction, Jump, JumpIf, JumpIfNear,
+    LoadAddress, Register
+from Rattle.assembler.specs.Lowering use condition, is_rsp, opposite, real
+use Rattle.a64_assembler.specs.Instructions as A
+from Rattle.assembler.specs.Machine use register_number
+from Rattle.ids.types use Label as Name
+from Rattle.machine.types use Reg, Width
+from Rattle.o3_bytes.specs.Behaves use
+    Falls, IsCall, Setter, Upper, UpperWeakens, Weakens, goes_to, upper_left
+from Rattle.o3_bytes.specs.Rows.Translated use Translated
+from Rattle.o3_bytes.specs.Rows.Atomics use bits_of
+from Rattle.o3_bytes.specs.Lines use Line, Referent, address_of, branch_to, call_to, item, jump_to, pool
+from Rattle.x64.types use Cond, Inst, Rel
+from Rattle.x64_asm.specs.Fine use items_of
+from Rattle.x64_asm.types use Code, Item
+from Rattle.x64_assemble.types use places-Places as Places
+from Rattle.x64_assemble_theory.specs.Assembled use
+    AddressNowhere, CallsNowhere, EntryWord, JumpsNowhere, JumpsNowhereIf, PoolNowhere, Words,
+    enter_words, leave_words
+from RattleIntegers.Integer use pos, ℤ
+from native.List use get_elem?, get_or
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## Where the items lie
+
+abbrev pub size_at : Places → ℕ → ℕ
+size_at places k = (get_or places.sizes k (record { len = 0; short = false })).len
+
+abbrev pub is_short_at : Places → ℕ → Bool
+is_short_at places k = (get_or places.sizes k (record { len = 0; short = false })).short
+
+unfoldable pub sizes_below : Places → ℕ → ℕ
+sizes_below places zero = 0
+sizes_below places (suc k) = sizes_below places k + size_at places k
+
+-- ## The words of one item
+
+-- These virtual instructions, one after the other.
+abbrev pub Each : List Instruction → Fragment
+Each [] = Nothing
+Each (i ∷ rest) = Is i ▹ Each rest
+
+-- Not a word that waits for a place.
+abbrev pub IsReal : Inst → Type 0
+IsReal (Inst.Jmp _) = ⊥
+IsReal (Inst.Jcc _ _) = ⊥
+IsReal (Inst.Call _) = ⊥
+IsReal (Inst.LeaRip _ _) = ⊥
+IsReal _ = Unit
+
+pub data InstShape (code : List Instruction) (tested : Condition) (at : Placement) (from to : ℕ)
+    : Inst → Type 0 where
+  covered : (x : Inst) → IsReal x → Each code at from to → InstShape code tested at from to x
+  jumps_away : JumpsNowhere at from to
+      → InstShape code tested at from to (Inst.Jmp (Rel.Near (pos 0)))
+  branches_away : (k : Cond) → JumpsNowhereIf (opposite (condition tested)) at from to
+      → InstShape code tested at from to (Inst.Jcc k (Rel.Near (pos 0)))
+  calls_away : CallsNowhere at from to → InstShape code tested at from to (Inst.Call (pos 0))
+  takes_address : (r : Reg) (into : Register) → register_number into ≡ r.n → is_rsp into ≡ false
+      → AddressNowhere (real into) at from to
+      → InstShape code tested at from to (Inst.LeaRip r (pos 0))
+
+abbrev pub width_of : Width → A.Width
+width_of Width.W8 = A.Bits8
+width_of Width.W16 = A.Bits16
+width_of Width.W32 = A.Bits32
+width_of Width.W64 = A.Bits64
+
+-- A short jump is one `b.cond`, and a long one may skip over a `b`.
+abbrev pub ToLabel : Bool → Condition → Label → Fragment
+ToLabel false c label = RefersToLabel (JumpIf c) label
+ToLabel true c label = λ at from to. RefersTo (JumpIfNear c) (label_address at label) at from to
+
+-- A jump on a float comparison's equality is two jumps of virtual's: `E` holds for a NaN too, and `Ne`
+-- doesn't.
+abbrev pub JumpShape : Condition → (is_short : Bool) → Label → Fragment
+JumpShape Condition.FloatEqual is_short label =
+  ToLabel is_short Condition.FloatEqual label ▹ ToLabel is_short Condition.Parity label
+JumpShape Condition.FloatNotEqual is_short label = λ at from to.
+  (mid : ℕ) × RefersTo (JumpIfNear Condition.FloatEqual) to at from mid
+  × ToLabel is_short Condition.NoParity label at mid to
+JumpShape tested is_short label = ToLabel is_short tested label
+
+abbrev pub Shape : (name : ℕ → Label) → List Instruction → Condition → (is_short : Bool) → Item → Fragment
+Shape _ code tested _ (Item.Inst x) = λ at from to. InstShape code tested at from to x
+Shape name _ _ _ (Item.Here l) = Binds (name l.id)
+Shape name _ _ _ (Item.Jmp l) = RefersToLabel Jump (name l.id)
+Shape name _ tested is_short (Item.Jcc _ l) = JumpShape tested is_short (name l.id)
+Shape _ _ _ _ (Item.Call _) = λ _ _ _. ⊥
+Shape _ _ _ _ (Item.CallVia _) = λ _ _ _. ⊥
+Shape _ _ _ _ (Item.Tail _) = λ _ _ _. ⊥
+Shape name _ _ _ (Item.AddrOf r l) = λ at from to.
+    (into : Register) × (register_number into ≡ r.n) × (is_rsp into ≡ false)
+    × RefersToLabel (LoadAddress into) (name l.id) at from to
+Shape _ _ _ _ (Item.Address r _) = λ at from to.
+    (into : Register) × (register_number into ≡ r.n) × (is_rsp into ≡ false) × PoolNowhere (real into) at from to
+Shape _ _ _ _ (Item.Entry _ _) = EntryWord
+Shape _ _ _ _ (Item.Enter size link) = Words (enter_words size link)
+Shape _ _ _ _ (Item.Leave size link) = Words (leave_words size link)
+Shape _ _ _ _ (Item.StoreRelease w base value) = λ at from to.
+    (b : Register) × (v : Register) × (register_number b ≡ base.n) × (register_number v ≡ value.n)
+    × Words [ A.StoreRelease (width_of w) (record { base = real b; offset = pos 0 }) (real v) ] at from to
+
+-- A line that says what its item does: not a word that waits for a place, and not the pool's address.
+abbrev pub IsOwn : Item → Type 0
+IsOwn (Item.Inst x) = IsReal x
+IsOwn (Item.Address _ _) = ⊥
+IsOwn _ = Unit
+
+-- A line that the item may stand for. Which symbol a waiting word will name, the walk does not know.
+pub data Stands : Item → Line → Type 0 where
+  itself : (it : Item) → IsOwn it → Stands it (item it)
+  calls : (to : Referent) → Stands (Item.Inst (Inst.Call (pos 0))) (call_to to)
+  jumps : (to : Referent) → Stands (Item.Inst (Inst.Jmp (Rel.Near (pos 0)))) (jump_to to)
+  branches : (k : Cond) (to : Referent)
+      → Stands (Item.Inst (Inst.Jcc k (Rel.Near (pos 0)))) (branch_to k to)
+  takes : (r : Reg) (to : Referent) → Stands (Item.Inst (Inst.LeaRip r (pos 0))) (address_of r to)
+  -- A pool address is its own item, and its line names the pool.
+  pools : (r : Reg) → Stands (Item.Address r 0) (address_of r pool)
+
+pub record Settled
+    (code : Code) (places : Places) (draft : Draft) : Type 0 where
+  -- what the walk chooses
+  pub name : ℕ → Label
+  pub virtual : ℕ → List Instruction
+  pub tested : ℕ → Condition
+  pub known : ℕ → Setter
+  pub after : ℕ → Setter
+  pub labelled : ℕ → Setter
+  pub upper : ℕ → Upper
+  pub upper_labelled : ℕ → Upper
+
+  -- The words: item i lies from sizes_below i to sizes_below (suc i), and nothing else is written.
+  pub words : Appends empty draft (λ at from to.
+      (to ≡ from + places.len)
+      × ((i : ℕ) (it : Item) → get_elem? (items_of code) i ≡ some it
+          → Shape name (virtual i) (tested i) (is_short_at places i) it
+              at (from + sizes_below places i) (from + sizes_below places (suc i))))
+  pub len : places.len ≡ sizes_below places code.nitems
+  pub labels : (i : ℕ) (it : Name) → get_elem? (items_of code) i ≡ some (Item.Here it)
+      → get_or places.labels it.id 0 ≡ sizes_below places i
+  pub nlabels : places.nlabels ≡ code.nlabels
+  pub entry_numbers : (i : ℕ) (table to : Name) → get_elem? (items_of code) i ≡ some (Item.Entry table to)
+      → (table.id < code.nlabels) × (to.id < code.nlabels)
+  pub entries : (i : ℕ) (table to : Name) → get_elem? (items_of code) i ≡ some (Item.Entry table to)
+      → ((j : ℕ) × (get_elem? (items_of code) j ≡ some (Item.Here table)))
+        × ((k : ℕ) × (get_elem? (items_of code) k ≡ some (Item.Here to)))
+
+  -- The flow.
+  pub translated : (i : ℕ) (it : Item) (line : Line) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → Translated (known i) (after i) (upper i) line (virtual i) (tested i)
+  pub starts : known 0 ≡ Setter.nothing
+  pub falls : (i : ℕ) (it : Item) (line : Line) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → Falls line → Weakens (after i) (known (suc i))
+  pub returns : (i : ℕ) (it : Item) (line : Line) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → IsCall line → (known i ≡ Setter.unreached → ⊥) → known (suc i) ≡ Setter.nothing
+  pub jumps_to : (i : ℕ) (it : Item) (line : Line) (to : ℕ) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → goes_to line ≡ some to → Weakens (after i) (labelled to)
+  pub lands : (i : ℕ) (it : Name) → get_elem? (items_of code) i ≡ some (Item.Here it)
+      → known i ≡ labelled it.id
+  pub tables : (i : ℕ) (table to : Name) → get_elem? (items_of code) i ≡ some (Item.Entry table to)
+      → labelled to.id ≡ Setter.nothing
+  pub upper_starts : upper 0 ≡ Upper.upper_any
+  pub upper_falls : (i : ℕ) (it : Item) (line : Line) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → Falls line → (known i ≡ Setter.unreached → ⊥)
+      → UpperWeakens (upper_left line (upper i)) (upper (suc i))
+  pub upper_jumps : (i : ℕ) (it : Item) (line : Line) (to : ℕ) → get_elem? (items_of code) i ≡ some it
+      → Stands it line → goes_to line ≡ some to → (known i ≡ Setter.unreached → ⊥)
+      → UpperWeakens (upper_left line (upper i)) (upper_labelled to)
+  pub upper_lands : (i : ℕ) (it : Name) → get_elem? (items_of code) i ≡ some (Item.Here it)
+      → upper i ≡ upper_labelled it.id
+  pub upper_tables : (i : ℕ) (table to : Name) → get_elem? (items_of code) i ≡ some (Item.Entry table to)
+      → upper_labelled to.id ≡ Upper.upper_any
+  -- A `ret` and a release store are written as virtual's.
+  pub rets : (i : ℕ) → get_elem? (items_of code) i ≡ some (Item.Inst Inst.Ret)
+      → virtual i ≡ [ Instruction.Ret ]
+  pub releases : (i : ℕ) (w : Width) (base value : Reg)
+      → get_elem? (items_of code) i ≡ some (Item.StoreRelease w base value)
+      → (a : Address) × (from : Register) × (register_number a.base ≡ base.n) × (a.offset ≡ pos 0)
+        × (register_number from ≡ value.n) × (is_rsp from ≡ false)
+        × (virtual i ≡ [ Instruction.StoreRelease (bits_of w) a from ])

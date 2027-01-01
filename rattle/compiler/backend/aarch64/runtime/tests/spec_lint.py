@@ -155,6 +155,9 @@ def rust_tokens(body):
         inner = body[start:j-1]
         i = j
         args = split_args(strip_path(inner))
+        if kind[:-1].split('::')[-1] == 'call_named':
+            toks.append(('NAMED', num_name(args[1]), num_name(args[2])))
+            continue
         if kind not in ('asm.emit(', 'asm.jump(', 'asm.bind(', 'asm.refer(') and not kind.startswith('let ') and kind != 'asm.label_here()':
             last = kind[:-1].split('::')[-1]
             known = {'constant': 'ops::constant(', 'add': 'ops::add(', 'compare': 'ops::compare(',
@@ -209,7 +212,9 @@ def rust_tokens(body):
             toks.append(('INS', str(num(args[1]))))
         elif kind == 'swap_open_flags(':
             toks.append(('SWAP', args[1]))
-        elif kind in ('pack_events(', 'convert(', 'from_microseconds(', 'finish('):
+        elif kind in ('from_microseconds(', 'finish('):
+            toks.append((kind[:-1].upper(), num_name(args[1]), num_name(args[2])))
+        elif kind in ('pack_events(', 'convert('):
             toks.append((kind[:-1].upper(),))
         else:
             toks.append(('??', kind, *args))
@@ -460,8 +465,12 @@ def spec_tokens_from(p):
             else: cur += ch
         if cur: args.append(cur)
         return [('H', m.group(1), *[norm_arg(a) for a in args])]
-    m = re.fullmatch(r'(PacksEvents|ConvertsStat|FromMicroseconds \w+|FinishesTimes \w+)', p)
-    if m: return [(m.group(1).split()[0].upper().replace('PACKSEVENTS','PACK_EVENTS').replace('CONVERTSSTAT','CONVERT').replace('FROMMICROSECONDS','FROM_MICROSECONDS').replace('FINISHESTIMES','FINISH'),)]
+    if p == 'PacksEvents': return [('PACK_EVENTS',)]
+    if p == 'ConvertsStat': return [('CONVERT',)]
+    m = re.fullmatch(r'CallsNamed (\w+) (\w+|\(EpollLabel number has_mask\))', p)
+    if m: return [('NAMED', m.group(1), 'label' if m.group(2).startswith('(') else m.group(2))]
+    m = re.fullmatch(r'(FromMicroseconds|FinishesTimes) (\w+) (\w+)', p)
+    if m: return [({'FromMicroseconds': 'FROM_MICROSECONDS', 'FinishesTimes': 'FINISH'}[m.group(1)], m.group(2), m.group(3))]
     m = re.fullmatch(r'(\w+)((?: .*)?)', p)
     if m and m.group(1) in INLINE:
         name = m.group(1)
@@ -518,8 +527,8 @@ def compare(rname, rfile, sname, sfile, renv=None, senv=None, rust_fix=None):
 def expand_finish(toks, rfile):
     out = []
     for t in toks:
-        if t == ('FINISH',) and rfile == 'times.rt':
-            out += [('K', 'X3', '0'), ('CALL', 'number'), ('A', 'Sp', 'Sp', '32'), ('I', 'Ret')]
+        if t[0] == 'FINISH' and rfile == 'times.rt':
+            out += [('K', 'X3', '0'), ('NAMED', t[1], t[2]), ('A', 'Sp', 'Sp', '32'), ('I', 'Ret')]
         elif t == ('FINISH',) and rfile == 'forms.rt':
             out += [('CALL', 'number'), ('I', 'Ret')]
         else:
@@ -663,4 +672,15 @@ if __name__ == '__main__' and len(sys.argv) == 1:
     allok &= spec_max == rust_max
     for (rf, rn, sn, sf, *e) in ROUTINES:
         allok &= c(rn, rf, sn, sf, *e)
+    # The name that `epoll_events` puts in `svc`, which each side chooses from the form.
+    events = open(R + 'specs/Events.antt').read()
+    named = re.search(r'^EpollLabel number has_mask = cond has_mask \(cond \(eqb number (\d+)\) (\d+) (\d+)\) (\d+)$', events, re.M)
+    chosen = ' '.join(fn_body(open(R + 'src/events.rt').read(), 'epoll_label').split())
+    wanted = ('if !has_mask { EPOLL_WAIT_ROW } else if number == EPOLL_PWAIT2_ROW '
+              '{ EPOLL_PWAIT2_ROW } else { EPOLL_PWAIT_ROW }')
+    rows = [const_value('EPOLL_%s_ROW' % n) for n in ('PWAIT2', 'PWAIT2', 'PWAIT', 'WAIT')]
+    ok = bool(named) and chosen == wanted and [int(x) for x in named.groups()] == rows
+    print(('OK   ' if ok else 'DIFF ') + 'epoll_label vs EpollLabel')
+    allok &= ok
     print('ALL OK' if allok else 'SOME DIFFER')
+    sys.exit(0 if allok else 1)

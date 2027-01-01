@@ -5,18 +5,22 @@
 //!
 //! A step may overwrite `x16` and `x17`, and nothing else but what the instruction names. `x16` holds
 //! a value that the step reads (a memory operand, a number that is too large, a copy of `sp`), and
-//! `x17` an address that the step reads or writes, so a step may use both at once.
+//! `x17` an address that the step reads or writes, so a step may use both at once. The instructions that
+//! work on memory in place, or read it for a `cmov` or a product, use `x14` and `x15` too, as `x64_lower`
+//! does.
 
 use crate::instruction::{
-    Address, AluOp, BitsOp, Condition, FloatOp, Indexed, Instruction, LockedOp, Precision, Register,
-    RelativeOp, ShiftOp, Source, Unfaithful, Width, Xmm, UnaryOp};
+    Address, AluOp, BitsOp, Condition, FloatOp, Indexed, Instruction, LaneOp, LaneShiftOp, LaneWidth, LaneFloatOp, BitChange, CarryFrom, Factor, Interleave,
+    LockedOp, Logic, Precision, Register, RelativeOp, ShiftKind, ShiftOp, Slot, Source, Unfaithful, Paired,
+    Width, Xmm, UnaryOp};
 use a64_assembler::{
     Address as Place, Assembler as Inner, AluOp as Machine, AtomicOp, BitsOp as Count,
     Condition as Test, FloatOp as FloatMachine, Fp, Indexed as Registers, Instruction as A, MulOp,
-    PairMode, Register as Phys, RelativeOp as Branch, ShiftOp as Shifting,
+    PairMode, Register as Phys, RelativeOp as Branch, ShiftOp as Shifting, VectorOp, LanesOp, LaneShift, FloatLanesOp, NarrowOp, PermuteOp,
 };
 
 ghost { use Rattle.assembler.specs.Lowering as L };
+ghost { use Rattle.assembler.specs.Lanes as Lanes };
 ghost { from Rattle.a64_assembler.specs.Assembler use Writes };
 ghost { from std.Bool use cond, false, not, true, ◌&&◌ };
 ghost { from native.Bool use ltb };
@@ -93,10 +97,16 @@ pub fn condition(c: Condition) -> Test
         Condition::FloatLessOrEqual => Test::BelowOrEqual,
         Condition::FloatGreater => Test::Greater,
         Condition::FloatGreaterOrEqual => Test::GreaterOrEqual,
+        Condition::FloatBelow => Test::Less,
+        Condition::FloatBelowOrEqual => Test::LessOrEqual,
         Condition::FloatEqual => Test::Equal,
         Condition::FloatNotEqual => Test::NotEqual,
         Condition::Carry => Test::AboveOrEqual,
         Condition::NoCarry => Test::Below,
+        Condition::Overflow => Test::Unordered,
+        Condition::NoOverflow => Test::Ordered,
+        Condition::Negative => Test::Negative,
+        Condition::NotNegative => Test::NotNegative,
     }
 }
 
@@ -407,6 +417,207 @@ fn store_float_indexed(asm: &mut Inner, precision: Precision, ix: Indexed, from:
     }
 }
 
+fn load_vector_indexed(asm: &mut Inner, to: Fp, ix: Indexed)
+    ensures writes { Writes asm.old asm.new (L.load_vector_indexed_code to ix) }
+{
+    let at = sum_of(asm, ix);
+    asm.emit(A::LoadVector(to, at));
+}
+
+fn store_vector_indexed(asm: &mut Inner, ix: Indexed, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.store_vector_indexed_code ix from) }
+{
+    let at = sum_of(asm, ix);
+    asm.emit(A::StoreVector(at, from));
+}
+
+fn vector_signs(asm: &mut Inner, w: LaneWidth, d: Phys, x: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_signs_code w d x) }
+{
+    match w {
+        LaneWidth::Lanes8 => {
+            // Each byte that is negative is its weight, 1 to 128 in each half, and the halves are summed.
+            asm.emit(A::VectorNegative(Width::Bits8, Fp::V16, x));
+            load_word(asm, SCRATCH, 0x8040_2010_0804_0201);
+            asm.emit(A::VectorDup(Width::Bits64, Fp::V17, SCRATCH));
+            asm.emit(A::VectorBits(VectorOp::VectorAnd, Fp::V16, Fp::V16, Fp::V17));
+            asm.emit(A::VectorExtract(8, Fp::V17, Fp::V16, Fp::V16));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits8, Fp::V16, Fp::V16, Fp::V17));
+            asm.emit(A::VectorSum(Width::Bits16, Fp::V16, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits16, 0, d, Fp::V16));
+        }
+        LaneWidth::Lanes16 => {}
+        LaneWidth::Lanes32 => {
+            asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits32, 31, Fp::V16, x));
+            asm.emit(A::VectorElement(Width::Bits32, 0, d, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits32, 1, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 1));
+            asm.emit(A::VectorElement(Width::Bits32, 2, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 2));
+            asm.emit(A::VectorElement(Width::Bits32, 3, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 3));
+        }
+        LaneWidth::Lanes64 => {
+            asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 63, Fp::V16, x));
+            asm.emit(A::VectorElement(Width::Bits64, 0, d, Fp::V16));
+            asm.emit(A::VectorElement(Width::Bits64, 1, SCRATCH, Fp::V16));
+            asm.emit(A::AluShifted(Machine::Or, d, d, SCRATCH, 1));
+        }
+    }
+}
+
+/// Every order the same way: the four lanes into `v16`, one by one, since the two registers may be one.
+fn vector_order(asm: &mut Inner, order: u8, d: Fp, x: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_order_code order d x) }
+{
+    asm.emit(A::VectorInsert(0, order % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(1, order / 4 % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(2, order / 16 % 4, Fp::V16, x));
+    asm.emit(A::VectorInsert(3, order / 64 % 4, Fp::V16, x));
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
+/// The bytes from `skip` on of `m` with `n` above it.
+fn vector_join(asm: &mut Inner, skip: u8, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_join_code skip d n m) }
+{
+    asm.emit(A::VectorExtract(skip, d, m, n));
+}
+
+/// Of a lane and its negative, both unsigned, the smaller one. This way it needs no comparison, and takes
+/// lanes of 64 bits too. `v16` is scratch.
+fn vector_magnitude(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_magnitude_code w d m) }
+{
+    let size = lane_width(w);
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, Fp::V16, Fp::V16, Fp::V16));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, Fp::V16, Fp::V16, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, size, Fp::V16, m, Fp::V16));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, size, d, m, Fp::V16));
+}
+
+/// `d` takes `n * m + d` in each lane, rounded once.
+fn vector_mul_add(asm: &mut Inner, p: Precision, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_mul_add_code p d n m) }
+{
+    asm.emit(A::VectorFused(p, d, n, m));
+}
+
+/// Each lane of the low half, with a lane of its sign above it. `v16` is scratch.
+fn vector_extend(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_extend_code w d m) }
+{
+    let size = lane_width(w);
+    let bits = lane_bits(w);
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, size, bits - 1, Fp::V16, m));
+    asm.emit(A::VectorPermute(PermuteOp::ZipLow, size, d, m, Fp::V16));
+}
+
+/// The lanes that are equal, with each bit turned over. `v16` and `v17` are scratch.
+fn vector_unequal(asm: &mut Inner, p: Precision, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_unequal_code p d n m) }
+{
+    asm.emit(A::VectorFloats(FloatLanesOp::FloatsEqual, p, Fp::V16, n, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesEqual, Width::Bits8, Fp::V17, Fp::V17, Fp::V17));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, d, Fp::V16, Fp::V17));
+}
+
+/// The lanes of `n` in the low half, and those of `m` in the high half. `v16` is scratch.
+fn vector_pack(asm: &mut Inner, signed: bool, words: bool, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_pack_code signed words d n m) }
+{
+    let w = if words { Width::Bits16 } else { Width::Bits8 };
+    let low = if signed { NarrowOp::NarrowSigned } else { NarrowOp::NarrowUnsigned };
+    let high = if signed { NarrowOp::NarrowSignedHigh } else { NarrowOp::NarrowUnsignedHigh };
+    asm.emit(A::VectorNarrow(low, w, Fp::V16, n));
+    asm.emit(A::VectorNarrow(high, w, Fp::V16, m));
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
+/// The products of the low halves of each lane, those of the high halves, and their sums. The scratch
+/// registers are `v16`, `v17` and `v18`.
+fn vector_mul_pairs(asm: &mut Inner, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_mul_pairs_code d n m) }
+{
+    let (low, high, other) = (Fp::V16, Fp::V17, Fp::V18);
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits32, 16, low, n));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, Width::Bits32, 16, low, low));
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits32, 16, high, m));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, Width::Bits32, 16, high, high));
+    asm.emit(A::VectorLanes(LanesOp::LanesMul, Width::Bits32, low, low, high));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, Width::Bits32, 16, high, n));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, Width::Bits32, 16, other, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesMul, Width::Bits32, high, high, other));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits32, d, low, high));
+}
+
+/// The products of the two lanes of 64 bits, one at a time in general registers.
+fn vector_mul_even(asm: &mut Inner, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_mul_even_code d n m) }
+{
+    asm.emit(A::VectorElement(Width::Bits32, 0, SCRATCH, n));
+    asm.emit(A::VectorElement(Width::Bits32, 0, ADDRESS, m));
+    asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, ADDRESS));
+    asm.emit(A::ToFp(Precision::Double, Fp::V16, SCRATCH));
+    asm.emit(A::VectorElement(Width::Bits32, 2, SCRATCH, n));
+    asm.emit(A::VectorElement(Width::Bits32, 2, ADDRESS, m));
+    asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, ADDRESS));
+    asm.emit(A::ToFp(Precision::Double, Fp::V17, SCRATCH));
+    asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, d, Fp::V16, Fp::V17));
+}
+
+/// One lane of 32 bits of `from`, converted, goes to the same lane of `v16`.
+fn lane_from_int(asm: &mut Inner, lane: u8, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.lane_from_int_code lane from) }
+{
+    asm.emit(A::VectorElement(Width::Bits32, lane, SCRATCH, from));
+    asm.emit(A::IntToFloat32(Precision::Single, Fp::V17, SCRATCH));
+    asm.emit(A::VectorInsert(lane, 0, Fp::V16, Fp::V17));
+}
+
+/// The four lanes of 32 bits, one at a time. The scratch registers are `v16` and `v17`.
+fn vector_from_ints(asm: &mut Inner, d: Fp, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_from_ints_code d from) }
+{
+    lane_from_int(asm, 0, from);
+    lane_from_int(asm, 1, from);
+    lane_from_int(asm, 2, from);
+    lane_from_int(asm, 3, from);
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
+/// The distances between the bytes, then the sums of two, of four and of eight. The scratch registers
+/// are `v16` and `v17`.
+fn vector_distance(asm: &mut Inner, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_distance_code d n m) }
+{
+    let (sum, part) = (Fp::V16, Fp::V17);
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, Width::Bits8, sum, n, m));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedSub, Width::Bits8, part, m, n));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits8, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits16, 8, part, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits16, 8, sum, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits16, 8, sum, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits16, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 32, part, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits64, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 16, part, sum));
+    asm.emit(A::VectorLanes(LanesOp::LanesAdd, Width::Bits64, sum, sum, part));
+    asm.emit(A::VectorShift(LaneShift::LaneLeft, Width::Bits64, 48, sum, sum));
+    asm.emit(A::VectorShift(LaneShift::LaneRight, Width::Bits64, 48, d, sum));
+}
+
+/// The larger or the smaller float lane of `n` and `m`, and `m`'s if neither is. `v16` is scratch.
+fn vector_pick(asm: &mut Inner, larger: bool, p: Precision, d: Fp, n: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.vector_pick_code larger p d n m) }
+{
+    let above = if larger { n } else { m };
+    let below = if larger { m } else { n };
+    asm.emit(A::VectorFloats(FloatLanesOp::FloatsAbove, p, Fp::V16, above, below));
+    asm.emit(A::VectorSelect(Fp::V16, n, m));
+    asm.emit(A::MoveVector(d, Fp::V16));
+}
+
 // ---- The instructions
 
 /// `add_offset` for an instruction of its own, which takes a step even if nothing changes.
@@ -600,6 +811,173 @@ fn alu32(asm: &mut Inner, op: AluOp, left: Register, source: Source)
     }
 }
 
+/// The second operand of `Combine`: memory is read at the operation's width.
+fn combine_load(asm: &mut Inner, width: Width, source: Source) -> Phys
+    ensures writes { Writes asm.old asm.new (L.combine_load width source) }
+    ensures value { result ≡ L.operand source }
+{
+    match source {
+        Source::Reg(_) | Source::Imm(_) => operand(asm, source),
+        Source::Mem(_) | Source::Indexed(_) => {
+            value(asm, width, source, SCRATCH);
+            SCRATCH
+        }
+    }
+}
+
+/// `left & source`, `left | source` or `left ^ source` into `left`, which changes no flags.
+fn combine(asm: &mut Inner, op: AluOp, width: Width, left: Register, source: Source)
+    ensures writes { Writes asm.old asm.new (L.combine_code op width left source) }
+{
+    let right = combine_load(asm, width, source);
+    let d = real(left);
+    match width {
+        Width::Bits64 => match op {
+            AluOp::And => asm.emit(A::Alu(Machine::And, d, d, right)),
+            AluOp::Or => asm.emit(A::Alu(Machine::Or, d, d, right)),
+            AluOp::Xor => asm.emit(A::Alu(Machine::Xor, d, d, right)),
+            _ => {}
+        },
+        Width::Bits32 => match op {
+            AluOp::And => asm.emit(A::Alu32(Machine::And, d, d, right)),
+            AluOp::Or => asm.emit(A::Alu32(Machine::Or, d, d, right)),
+            AluOp::Xor => asm.emit(A::Alu32(Machine::Xor, d, d, right)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// The bytes at `a`, against a register or a number. A narrow comparison is done at the top of a
+/// word, so it holds the loaded bytes in `x16` and a number in `x17`; the others load into `x17`.
+fn compare_memory(asm: &mut Inner, op: AluOp, width: Width, a: Address, source: Source)
+    ensures writes { Writes asm.old asm.new (L.compare_memory op width a source) }
+{
+    let t = match width {
+        Width::Bits8 | Width::Bits16 => SCRATCH,
+        Width::Bits32 | Width::Bits64 => ADDRESS,
+    };
+    let at = reach(asm, width, place(a));
+    asm.emit(A::Load(width, t, at));
+    match width {
+        Width::Bits8 => compare_narrow(asm, op, source, 24),
+        Width::Bits16 => compare_narrow(asm, op, source, 16),
+        Width::Bits32 => {
+            let right = operand(asm, source);
+            match op {
+                AluOp::Cmp => asm.emit(A::Alu32(Machine::SubFlags, Phys::Zr, t, right)),
+                AluOp::And => asm.emit(A::Alu32(Machine::AndFlags, Phys::Zr, t, right)),
+                _ => {}
+            }
+        }
+        Width::Bits64 => {
+            let right = operand(asm, source);
+            match op {
+                AluOp::Cmp => asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, t, right)),
+                AluOp::And => asm.emit(A::Alu(Machine::AndFlags, Phys::Zr, t, right)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `cmp` of the bytes at a place with a register or a number, as `x64_lower` writes it.
+fn compare_at(asm: &mut Inner, width: Width, at: Source, source: Source)
+    ensures writes { Writes asm.old asm.new (L.compare_at width at source) }
+{
+    value(asm, width, at, LEFT);
+    match width {
+        Width::Bits8 => {
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, 56));
+            top(asm, AluOp::Cmp, width, source, false);
+        }
+        Width::Bits16 => {
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, 48));
+            top(asm, AluOp::Cmp, width, source, false);
+        }
+        Width::Bits32 => {
+            let right = operand32(asm, source);
+            asm.emit(A::Alu32(Machine::SubFlags, Phys::Zr, LEFT, right));
+        }
+        Width::Bits64 => {
+            let right = operand(asm, source);
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, LEFT, right));
+        }
+    }
+}
+
+/// `cmp` or `test` of a register or the bytes at an address with a number. A wide one has the number in
+/// the instruction, negated in an `adds` if it is negative. A narrow one is done at the top of a word, with
+/// the number shifted there first.
+fn compare_imm(asm: &mut Inner, op: AluOp, width: Width, left: Source, number: i32)
+    ensures writes { Writes asm.old asm.new (L.compare_imm op width left number) }
+{
+    let t = match left {
+        Source::Reg(r) => real(r),
+        Source::Mem(a) => {
+            let t = match width {
+                Width::Bits8 | Width::Bits16 => SCRATCH,
+                Width::Bits32 | Width::Bits64 => ADDRESS,
+            };
+            let at = reach(asm, width, place(a));
+            asm.emit(A::Load(width, t, at));
+            t
+        }
+        Source::Indexed(ix) => {
+            let t = match width {
+                Width::Bits8 | Width::Bits16 => SCRATCH,
+                Width::Bits32 | Width::Bits64 => ADDRESS,
+            };
+            load_indexed(asm, width, t, ix);
+            t
+        }
+        Source::Imm(_) => return,
+    };
+    let word = (number as i64).cast_unsigned();
+    let (machine, magnitude) = if number < 0 {
+        (Machine::AddFlags, number.unsigned_abs())
+    } else {
+        (Machine::SubFlags, number.unsigned_abs())
+    };
+    match width {
+        Width::Bits8 => compare_top(asm, op, t, (word % 256) << 24, 24),
+        Width::Bits16 => compare_top(asm, op, t, (word % 65536) << 16, 16),
+        Width::Bits32 => match op {
+            AluOp::Cmp => asm.emit(A::AluImm32(machine, Phys::Zr, t, (magnitude % 4096) as u16, false)),
+            _ => {}
+        },
+        Width::Bits64 => match op {
+            AluOp::Cmp => asm.emit(A::AluImm(machine, Phys::Zr, t, (magnitude % 4096) as u16, false)),
+            _ => {}
+        },
+    }
+}
+
+fn compare_top(asm: &mut Inner, op: AluOp, left: Phys, shifted: u64, up: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.compare_top op left shifted up) }
+{
+    asm.emit(A::ShiftImm32(Shifting::Left, SCRATCH, left, up));
+    load_word(asm, ADDRESS, shifted);
+    match op {
+        AluOp::Cmp => asm.emit(A::Alu32(Machine::SubFlags, Phys::Zr, SCRATCH, ADDRESS)),
+        AluOp::And => asm.emit(A::Alu32(Machine::AndFlags, Phys::Zr, SCRATCH, ADDRESS)),
+        _ => {}
+    }
+}
+
+fn compare_narrow(asm: &mut Inner, op: AluOp, source: Source, up: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.compare_narrow op source up) }
+{
+    let right = narrow_source(asm, source);
+    match op {
+        AluOp::Cmp => narrow_arith(asm, Machine::SubFlags, Phys::Zr, SCRATCH, right, up),
+        AluOp::And => narrow_test(asm, SCRATCH, right, up),
+        _ => {}
+    }
+}
+
 /// The flags of `left & source` at this width. A narrow result is shifted to the top, where its sign
 /// and its zero are the word's.
 fn test(asm: &mut Inner, width: Width, left: Register, source: Source)
@@ -612,6 +990,26 @@ fn test(asm: &mut Inner, width: Width, left: Register, source: Source)
         Width::Bits32 => asm.emit(A::Alu32(Machine::AndFlags, Phys::Zr, d, right)),
         Width::Bits8 => narrow_test(asm, d, right, 24),
         Width::Bits16 => narrow_test(asm, d, right, 16),
+    }
+}
+
+/// `test` of the bytes at a place.
+fn test_at(asm: &mut Inner, width: Width, at: Source, source: Source)
+    ensures writes { Writes asm.old asm.new (L.test_at width at source) }
+{
+    value(asm, width, at, LEFT);
+    let right = operand(asm, source);
+    emit_test(asm, width, LEFT, right);
+}
+
+fn emit_test(asm: &mut Inner, width: Width, left: Phys, right: Phys)
+    ensures writes { Writes asm.old asm.new (L.test_bits width left right) }
+{
+    match width {
+        Width::Bits64 => asm.emit(A::Alu(Machine::AndFlags, Phys::Zr, left, right)),
+        Width::Bits32 => asm.emit(A::Alu32(Machine::AndFlags, Phys::Zr, left, right)),
+        Width::Bits8 => narrow_test(asm, left, right, 24),
+        Width::Bits16 => narrow_test(asm, left, right, 16),
     }
 }
 
@@ -734,8 +1132,102 @@ fn store_imm(asm: &mut Inner, width: Width, a: Address, number: i32)
     ensures writes { Writes asm.old asm.new (L.store_imm width a number) }
 {
     let at = reach(asm, width, place(a));
-    load_word(asm, SCRATCH, (number as i64).cast_unsigned());
-    asm.emit(A::Store(width, at, SCRATCH));
+    if number == 0 {
+        // The zero register holds it.
+        asm.emit(A::Store(width, at, Phys::Zr));
+    } else {
+        load_word(asm, SCRATCH, (number as i64).cast_unsigned());
+        asm.emit(A::Store(width, at, SCRATCH));
+    }
+}
+
+/// The register that holds a narrow operation's source, whose low bytes are the operand's.
+fn narrow_source(asm: &mut Inner, source: Source) -> Phys
+    ensures writes { Writes asm.old asm.new (L.narrow_source_code source) }
+    ensures value { result ≡ L.narrow_source source }
+{
+    match source {
+        Source::Reg(r) => real(r),
+        Source::Imm(n) => {
+            asm.emit(A::MovZero(ADDRESS, (n.cast_unsigned() % 65536) as u16, 0));
+            ADDRESS
+        }
+        _ => ADDRESS,
+    }
+}
+
+/// An add or a subtraction at the top of a word, where its flags are the word's.
+fn narrow_arith(asm: &mut Inner, op: Machine, to: Phys, left: Phys, right: Phys, up: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.narrow_arith op to left right up) }
+{
+    asm.emit(A::ShiftImm32(Shifting::Left, SCRATCH, left, up));
+    asm.emit(A::ShiftImm32(Shifting::Left, ADDRESS, right, up));
+    asm.emit(A::Alu32(op, to, SCRATCH, ADDRESS));
+}
+
+fn narrow_keep(asm: &mut Inner, d: Phys, up: u8, bits: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.narrow_keep d up bits) }
+{
+    asm.emit(A::ShiftImm32(Shifting::Right, SCRATCH, SCRATCH, up));
+    asm.emit(A::BitfieldInsert(d, SCRATCH, 0, bits));
+}
+
+/// A logical operation on the whole words, whose low bytes are kept and then tested at the top.
+fn narrow_logic(asm: &mut Inner, op: Machine, d: Phys, right: Phys, up: u8, bits: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.narrow_logic op d right up bits) }
+{
+    asm.emit(A::Alu32(op, SCRATCH, d, right));
+    asm.emit(A::BitfieldInsert(d, SCRATCH, 0, bits));
+    asm.emit(A::ShiftImm32(Shifting::Left, SCRATCH, SCRATCH, up));
+    asm.emit(A::Alu32(Machine::AndFlags, Phys::Zr, SCRATCH, SCRATCH));
+}
+
+fn narrow_at(asm: &mut Inner, op: AluOp, d: Phys, right: Phys, up: u8, bits: u8)
+    requires { up < 32 }
+    ensures writes { Writes asm.old asm.new (L.narrow_at op d right up bits) }
+{
+    match op {
+        AluOp::Add => {
+            narrow_arith(asm, Machine::AddFlags, SCRATCH, d, right, up);
+            narrow_keep(asm, d, up, bits);
+        }
+        AluOp::Sub => {
+            narrow_arith(asm, Machine::SubFlags, SCRATCH, d, right, up);
+            narrow_keep(asm, d, up, bits);
+        }
+        AluOp::Cmp => narrow_arith(asm, Machine::SubFlags, Phys::Zr, d, right, up),
+        AluOp::And => narrow_logic(asm, Machine::And, d, right, up, bits),
+        AluOp::Or => narrow_logic(asm, Machine::Or, d, right, up, bits),
+        AluOp::Xor => narrow_logic(asm, Machine::Xor, d, right, up, bits),
+        AluOp::Adc | AluOp::Sbb => {}
+    }
+}
+
+fn alu_narrow(asm: &mut Inner, op: AluOp, width: Width, left: Register, source: Source)
+    ensures writes { Writes asm.old asm.new (L.alu_narrow op width left source) }
+{
+    let right = narrow_source(asm, source);
+    let d = real(left);
+    match width {
+        Width::Bits8 => narrow_at(asm, op, d, right, 24, 8),
+        Width::Bits16 => narrow_at(asm, op, d, right, 16, 16),
+        Width::Bits32 => {}
+        Width::Bits64 => {}
+    }
+}
+
+/// The widths and operations that have a narrow form here.
+fn narrow(op: AluOp, width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_narrow op width ≡ true) }
+{
+    match (op, width) {
+        (AluOp::Adc | AluOp::Sbb, _) => refuse("adc and sbb are at 4 or 8 bytes"),
+        (_, Width::Bits32 | Width::Bits64) => refuse("Alu and Alu32 are the forms at 4 and 8 bytes"),
+        _ => Ok(()),
+    }
 }
 
 fn mov32(asm: &mut Inner, to: Register, from: Source)
@@ -810,6 +1302,259 @@ fn lea_indexed(asm: &mut Inner, to: Register, ix: Indexed)
     }
 }
 
+fn lea_scaled(asm: &mut Inner, to: Register, index: Register, scale: u8, offset: i32)
+    ensures writes { Writes asm.old asm.new (L.lea_scaled to index scale offset) }
+{
+    let d = real(to);
+    if scale == 0 {
+        asm.emit(A::Mov(d, real(index)));
+    } else {
+        asm.emit(A::ShiftImm(Shifting::Left, d, real(index), scale));
+    }
+    if offset != 0 {
+        add_offset(asm, d, d, offset as i64);
+    }
+}
+
+/// `x14` is 0, and `x15` the mask at the operation's width.
+fn start_bits(asm: &mut Inner, width: Width, mask: Phys)
+    ensures writes { Writes asm.old asm.new (L.start_bits_code width mask) }
+{
+    match width {
+        Width::Bits32 => asm.emit(A::ZeroExtend(Phys::X15, mask, Width::Bits32)),
+        _ => asm.emit(A::Alu(Machine::Or, Phys::X15, Phys::Zr, mask)),
+    }
+    asm.emit(A::MovZero(Phys::X14, 0, 0));
+}
+
+/// `x64_lower`'s loops of `pext` and `pdep`: a turn for each one of the mask.
+fn pack_bits(asm: &mut Inner, deposit: bool, width: Width, to: Register, mask: Register, value: Register)
+    ensures writes { Writes asm.old asm.new (L.pack_bits_code deposit width (L.real to) (L.real mask) (L.real value)) }
+{
+    let d = real(to);
+    let m = real(mask);
+    let v = real(value);
+    if deposit {
+        asm.emit(A::Alu(Machine::Or, SCRATCH, Phys::Zr, v));
+        start_bits(asm, width, m);
+        asm.emit(A::Relative(Branch::BranchIfZero(Phys::X15), 44));
+        asm.emit(A::ShiftImm(Shifting::Left, ADDRESS, SCRATCH, 63));
+        asm.emit(A::ShiftImm(Shifting::Right, SCRATCH, SCRATCH, 1));
+        asm.emit(A::Relative(Branch::BranchIfZero(ADDRESS), 16));
+        asm.emit(A::Alu(Machine::Sub, ADDRESS, Phys::Zr, Phys::X15));
+        asm.emit(A::Alu(Machine::And, ADDRESS, ADDRESS, Phys::X15));
+        asm.emit(A::Alu(Machine::Or, Phys::X14, Phys::X14, ADDRESS));
+        asm.emit(A::Alu(Machine::Sub, ADDRESS, Phys::Zr, Phys::X15));
+        asm.emit(A::Alu(Machine::And, ADDRESS, ADDRESS, Phys::X15));
+        asm.emit(A::Alu(Machine::Xor, Phys::X15, Phys::X15, ADDRESS));
+        asm.emit(A::Relative(Branch::Branch, 0u32.wrapping_sub(40)));
+        asm.emit(A::Alu(Machine::Or, d, Phys::Zr, Phys::X14));
+    } else {
+        start_bits(asm, width, m);
+        asm.emit(A::MovZero(SCRATCH, 1, 0));
+        asm.emit(A::Relative(Branch::BranchIfZero(Phys::X15), 36));
+        asm.emit(A::Alu(Machine::Sub, ADDRESS, Phys::Zr, Phys::X15));
+        asm.emit(A::Alu(Machine::And, ADDRESS, ADDRESS, Phys::X15));
+        asm.emit(A::Alu(Machine::Xor, Phys::X15, Phys::X15, ADDRESS));
+        asm.emit(A::Alu(Machine::And, ADDRESS, ADDRESS, v));
+        asm.emit(A::Relative(Branch::BranchIfZero(ADDRESS), 8));
+        asm.emit(A::Alu(Machine::Or, Phys::X14, Phys::X14, SCRATCH));
+        asm.emit(A::Alu(Machine::Add, SCRATCH, SCRATCH, SCRATCH));
+        asm.emit(A::Relative(Branch::Branch, 0u32.wrapping_sub(32)));
+        asm.emit(A::Alu(Machine::Or, d, Phys::Zr, Phys::X14));
+    }
+}
+
+/// `blsi`, or `blsr` where `clear` is set.
+fn lowest_bit(asm: &mut Inner, clear: bool, width: Width, to: Register, from: Register)
+    ensures writes { Writes asm.old asm.new (L.lowest_bit_code clear width (L.real to) (L.real from)) }
+{
+    let d = real(to);
+    let n = real(from);
+    if clear {
+        match width {
+            Width::Bits32 => {
+                asm.emit(A::AluImm32(Machine::Sub, SCRATCH, n, 1, false));
+                asm.emit(A::Alu32(Machine::And, d, n, SCRATCH));
+            }
+            _ => {
+                asm.emit(A::AluImm(Machine::Sub, SCRATCH, n, 1, false));
+                asm.emit(A::Alu(Machine::And, d, n, SCRATCH));
+            }
+        }
+    } else {
+        match width {
+            Width::Bits32 => {
+                asm.emit(A::Alu32(Machine::Sub, SCRATCH, Phys::Zr, n));
+                asm.emit(A::Alu32(Machine::And, d, n, SCRATCH));
+            }
+            _ => {
+                asm.emit(A::Alu(Machine::Sub, SCRATCH, Phys::Zr, n));
+                asm.emit(A::Alu(Machine::And, d, n, SCRATCH));
+            }
+        }
+    }
+}
+
+/// Stops for a divisor of 0, a 32-bit one from its copy in `x15`.
+fn stop_if_zero_as(asm: &mut Inner, width: Width, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.stop_if_zero_as width divisor) }
+{
+    match width {
+        Width::Bits32 => {
+            asm.emit(A::ZeroExtend(LEFT, divisor, Width::Bits32));
+            asm.emit(A::Relative(Branch::BranchIfNonzero(LEFT), 8));
+            asm.emit(A::Breakpoint);
+        }
+        _ => stop_if_zero(asm, divisor),
+    }
+}
+
+/// Stops for the most negative number over -1.
+fn overflow_as(asm: &mut Inner, width: Width, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.overflow_as width divisor) }
+{
+    let rax = real(Register::Rax);
+    match width {
+        Width::Bits32 => {
+            asm.emit(A::AluImm32(Machine::AddFlags, Phys::Zr, divisor, 1, false));
+            asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 20));
+            asm.emit(A::MovZero(LEFT, 0x8000, 1));
+            asm.emit(A::Alu32(Machine::SubFlags, Phys::Zr, rax, LEFT));
+            asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
+            asm.emit(A::Breakpoint);
+        }
+        _ => {
+            asm.emit(A::AluImm(Machine::AddFlags, Phys::Zr, divisor, 1, false));
+            asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 20));
+            asm.emit(A::MovZero(LEFT, 0x8000, 3));
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rax, LEFT));
+            asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
+            asm.emit(A::Breakpoint);
+        }
+    }
+}
+
+fn quotient_as(asm: &mut Inner, width: Width, op: MulOp, divisor: Register)
+    ensures writes { Writes asm.old asm.new (L.quotient_as width op divisor) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    let by = real(divisor);
+    match width {
+        Width::Bits32 => {
+            asm.emit(A::Mul32(op, SCRATCH, rax, by));
+            asm.emit(A::MulSub32(rdx, SCRATCH, by, rax));
+            asm.emit(A::ZeroExtend(rax, SCRATCH, Width::Bits32));
+        }
+        _ => {
+            asm.emit(A::Mul(op, SCRATCH, rax, by));
+            asm.emit(A::MulSub(rdx, SCRATCH, by, rax));
+            asm.emit(A::Mov(rax, SCRATCH));
+        }
+    }
+}
+
+fn divide_by(asm: &mut Inner, signed: bool, width: Width, divisor: Register)
+    ensures writes { Writes asm.old asm.new (L.divide_by signed width divisor) }
+{
+    let by = real(divisor);
+    stop_if_zero_as(asm, width, by);
+    if signed {
+        overflow_as(asm, width, by);
+    }
+    let op = if signed { MulOp::DivideSigned } else { MulOp::Divide };
+    quotient_as(asm, width, op, divisor);
+}
+
+/// `x64_lower`'s `divide_pair` and `divide_halves`, with the divisor from a register or memory.
+fn divide_long(asm: &mut Inner, width: Width, from: Source)
+    ensures writes { Writes asm.old asm.new (L.divide_long width from) }
+{
+    let by = value(asm, width, from, SPARE);
+    long_as(asm, width, by);
+}
+
+fn long_as(asm: &mut Inner, width: Width, by: Phys)
+    ensures writes { Writes asm.old asm.new (L.long_as width by) }
+{
+    match width {
+        Width::Bits64 => divide_pair(asm, by),
+        Width::Bits8 | Width::Bits16 | Width::Bits32 => divide_halves(asm, by),
+    }
+}
+
+fn divide_pair(asm: &mut Inner, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.divide_pair divisor) }
+{
+    pair_start(asm, divisor);
+    pair_shift(asm);
+    pair_take(asm);
+}
+
+fn pair_start(asm: &mut Inner, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.pair_start divisor) }
+{
+    let rdx = real(Register::Rdx);
+    asm.emit(A::Mov(LEFT, divisor));
+    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rdx, LEFT));
+    asm.emit(A::Relative(Branch::BranchIf(Test::Below), 8));
+    asm.emit(A::Breakpoint);
+    asm.emit(A::MovZero(SCRATCH, 64, 0));
+}
+
+fn pair_shift(asm: &mut Inner)
+    ensures writes { Writes asm.old asm.new (L.pair_shift) }
+{
+    let rax = real(Register::Rax);
+    let rdx = real(Register::Rdx);
+    asm.emit(A::Alu(Machine::AddFlags, rax, rax, rax));
+    asm.emit(A::Alu(Machine::AddCarryFlags, rdx, rdx, rdx));
+    asm.emit(A::Relative(Branch::BranchIf(Test::AboveOrEqual), 12));
+    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rdx, LEFT));
+}
+
+fn pair_take(asm: &mut Inner)
+    ensures writes { Writes asm.old asm.new (L.pair_take) }
+{
+    let rax = real(Register::Rax);
+    let rdx = real(Register::Rdx);
+    asm.emit(A::Relative(Branch::BranchIf(Test::Below), 12));
+    asm.emit(A::Alu(Machine::Sub, rdx, rdx, LEFT));
+    asm.emit(A::AluImm(Machine::Add, rax, rax, 1, false));
+    asm.emit(A::AluImm(Machine::SubFlags, SCRATCH, SCRATCH, 1, false));
+    asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 0xFFFF_FFE0));
+}
+
+fn divide_halves(asm: &mut Inner, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.divide_halves divisor) }
+{
+    halves_start(asm, divisor);
+    halves_quotient(asm);
+}
+
+fn halves_start(asm: &mut Inner, divisor: Phys)
+    ensures writes { Writes asm.old asm.new (L.halves_start divisor) }
+{
+    let rdx = real(Register::Rdx);
+    asm.emit(A::ZeroExtend(LEFT, divisor, Width::Bits32));
+    asm.emit(A::ZeroExtend(SCRATCH, rdx, Width::Bits32));
+    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, SCRATCH, LEFT));
+    asm.emit(A::Relative(Branch::BranchIf(Test::Below), 8));
+    asm.emit(A::Breakpoint);
+}
+
+fn halves_quotient(asm: &mut Inner)
+    ensures writes { Writes asm.old asm.new (L.halves_quotient) }
+{
+    let rax = real(Register::Rax);
+    let rdx = real(Register::Rdx);
+    asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, SCRATCH, 32));
+    asm.emit(A::ZeroExtend(rax, rax, Width::Bits32));
+    asm.emit(A::Alu(Machine::Or, SCRATCH, SCRATCH, rax));
+    asm.emit(A::Mul(MulOp::Divide, rax, SCRATCH, LEFT));
+    asm.emit(A::MulSub(rdx, rax, LEFT, SCRATCH));
+}
+
 fn bits32(asm: &mut Inner, op: BitsOp, to: Register, from: Register)
     ensures writes { Writes asm.old asm.new (L.bits32 op to from) }
 {
@@ -835,8 +1580,28 @@ fn bits32(asm: &mut Inner, op: BitsOp, to: Register, from: Register)
 fn float_to_int32(asm: &mut Inner, precision: Precision, to: Register, from: Xmm)
     ensures writes { Writes asm.old asm.new (L.float_to_int32 precision to from) }
 {
-    let d = real(to);
-    let v = float(from);
+    float_to_int32_of(asm, precision, real(to), float(from), Fp::V16);
+}
+
+/// `fcvtzs` of the float in `v` to 64 bits, with x86-64's answer for a NaN and a number out of range:
+/// a NaN, and a number that is too large, give the most negative number there. `fcvtzs` gives 0 and
+/// the largest number, which no other number converts to, so those two are replaced.
+fn float_to_int_of(asm: &mut Inner, precision: Precision, d: Phys, v: Fp)
+    ensures writes { Writes asm.old asm.new (L.float_to_int_of precision d v) }
+{
+    asm.emit(A::FloatToInt(precision, d, v));
+    asm.emit(A::MovZero(SCRATCH, 0x8000, 3));
+    asm.emit(A::FloatCompare(precision, v, v));
+    asm.emit(A::Select(Test::Unordered, d, SCRATCH, d));
+    asm.emit(A::AluImm(Machine::Sub, ADDRESS, SCRATCH, 1, false));
+    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, d, ADDRESS));
+    asm.emit(A::Select(Test::Equal, d, SCRATCH, d));
+}
+
+/// The same to 32 bits, where 2^31 is made in `limit`, which isn't `v`.
+fn float_to_int32_of(asm: &mut Inner, precision: Precision, d: Phys, v: Fp, limit: Fp)
+    ensures writes { Writes asm.old asm.new (L.float_to_int32_of precision d v limit) }
+{
     asm.emit(A::FloatToInt32(precision, d, v));
     asm.emit(A::MovZero(SCRATCH, 0x8000, 1));
     asm.emit(A::FloatCompare(precision, v, v));
@@ -846,8 +1611,8 @@ fn float_to_int32(asm: &mut Inner, precision: Precision, to: Register, from: Xmm
         Precision::Single => asm.emit(A::MovZero(ADDRESS, 0x4F00, 1)),
         Precision::Double => asm.emit(A::MovZero(ADDRESS, 0x41E0, 3)),
     }
-    asm.emit(A::ToFp(precision, Fp::V16, ADDRESS));
-    asm.emit(A::FloatCompare(precision, v, Fp::V16));
+    asm.emit(A::ToFp(precision, limit, ADDRESS));
+    asm.emit(A::FloatCompare(precision, v, limit));
     asm.emit(A::Select(Test::GreaterOrEqual, d, SCRATCH, d));
 }
 
@@ -894,6 +1659,9 @@ fn locked(asm: &mut Inner, op: LockedOp, width: Width, a: Address, r: Register)
             // `x16` goes in as what `rax` expects, and comes out as what was there.
             let expected = real(Register::Rax);
             asm.emit(A::ZeroExtend(SCRATCH, expected, width));
+            // A branch to the next word on what is expected: a later store waits for where it came
+            // from, also when the compare fails.
+            asm.emit(A::Relative(Branch::BranchIfZero(SCRATCH), 4));
             asm.emit(A::Atomic(AtomicOp::CompareSwap, width, SCRATCH, value, at));
             // The address is done with, so `x17` can hold what was expected.
             asm.emit(A::ZeroExtend(ADDRESS, expected, width));
@@ -920,6 +1688,61 @@ fn float_op(asm: &mut Inner, op: FloatOp, precision: Precision, to: Xmm, from: X
     }
 }
 
+fn float_three(asm: &mut Inner, op: FloatOp, precision: Precision, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.float_three op precision to first second) }
+{
+    let d = float(to);
+    let n = float(first);
+    let m = float(second);
+    match op {
+        FloatOp::Add => asm.emit(A::Float(FloatMachine::FAdd, precision, d, n, m)),
+        FloatOp::Sub => asm.emit(A::Float(FloatMachine::FSub, precision, d, n, m)),
+        FloatOp::Mul => asm.emit(A::Float(FloatMachine::FMul, precision, d, n, m)),
+        FloatOp::Div => asm.emit(A::Float(FloatMachine::FDiv, precision, d, n, m)),
+        FloatOp::Sqrt => asm.emit(A::Float(FloatMachine::FSqrt, precision, d, m, m)),
+        FloatOp::Round(rounding) => {
+            asm.emit(A::Float(FloatMachine::FRound(rounding), precision, d, m, m))
+        }
+    }
+}
+
+/// The float at a place, in `v16`.
+fn float_source(asm: &mut Inner, precision: Precision, from: Source)
+    ensures writes { Writes asm.old asm.new (L.float_source_code precision from) }
+{
+    match from {
+        Source::Mem(a) => {
+            let at = reach(asm, width_of(precision), place(a));
+            asm.emit(A::LoadFp(precision, Fp::V16, at));
+        }
+        Source::Indexed(ix) => load_float_indexed(asm, precision, Fp::V16, ix),
+        Source::Reg(_) | Source::Imm(_) => {}
+    }
+}
+
+/// `float_three` with its second operand in `v16`.
+fn float_from(asm: &mut Inner, op: FloatOp, precision: Precision, to: Xmm, first: Xmm, from: Source)
+    ensures writes {
+        Writes asm.old asm.new (L.float_source_code precision from
+            ++ [ L.float_on op precision (L.float to) (L.float first) ])
+    }
+{
+    float_source(asm, precision, from);
+    let d = float(to);
+    let n = float(first);
+    let m = Fp::V16;
+    match op {
+        FloatOp::Add => asm.emit(A::Float(FloatMachine::FAdd, precision, d, n, m)),
+        FloatOp::Sub => asm.emit(A::Float(FloatMachine::FSub, precision, d, n, m)),
+        FloatOp::Mul => asm.emit(A::Float(FloatMachine::FMul, precision, d, n, m)),
+        FloatOp::Div => asm.emit(A::Float(FloatMachine::FDiv, precision, d, n, m)),
+        FloatOp::Sqrt => asm.emit(A::Float(FloatMachine::FSqrt, precision, d, m, m)),
+        FloatOp::Round(rounding) => {
+            asm.emit(A::Float(FloatMachine::FRound(rounding), precision, d, m, m))
+        }
+    }
+}
+
 /// Division by zero faults on x86-64, and gives 0 on AArch64, so it stops here: the branch skips the
 /// `brk` after it.
 fn stop_if_zero(asm: &mut Inner, divisor: Phys)
@@ -942,6 +1765,115 @@ fn stop_if_overflows(asm: &mut Inner, divisor: Phys)
     asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rax, SCRATCH));
     asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
     asm.emit(A::Breakpoint);
+}
+
+/// `edx:eax` over the low 32 bits of the divisor, where `edx` is what `eax` alone gives it, so that
+/// only `eax` is read. It stops for a divisor of 0. It overwrites `x16` and the flags.
+fn divide32(asm: &mut Inner, divisor: Register)
+    ensures writes { Writes asm.old asm.new (L.divide32 divisor) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    let divisor = real(divisor);
+    asm.emit(A::AluImm32(Machine::SubFlags, Phys::Zr, divisor, 0, false));
+    asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
+    asm.emit(A::Breakpoint);
+    asm.emit(A::Mul32(MulOp::Divide, SCRATCH, rax, divisor));
+    asm.emit(A::MulSub32(rdx, SCRATCH, divisor, rax));
+    asm.emit(A::ZeroExtend(rax, SCRATCH, Width::Bits32));
+}
+
+/// The same as signed. It stops for the most negative number over -1 too.
+fn divide_signed32(asm: &mut Inner, divisor: Register)
+    ensures writes { Writes asm.old asm.new (L.divide_signed32 divisor) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    let divisor = real(divisor);
+    asm.emit(A::AluImm32(Machine::SubFlags, Phys::Zr, divisor, 0, false));
+    asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
+    asm.emit(A::Breakpoint);
+    asm.emit(A::AluImm32(Machine::AddFlags, Phys::Zr, divisor, 1, false));
+    asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 20));
+    asm.emit(A::MovZero(SCRATCH, 0x8000, 1));
+    asm.emit(A::Alu32(Machine::SubFlags, Phys::Zr, rax, SCRATCH));
+    asm.emit(A::Relative(Branch::BranchIf(Test::NotEqual), 8));
+    asm.emit(A::Breakpoint);
+    asm.emit(A::Mul32(MulOp::DivideSigned, SCRATCH, rax, divisor));
+    asm.emit(A::MulSub32(rdx, SCRATCH, divisor, rax));
+    asm.emit(A::ZeroExtend(rax, SCRATCH, Width::Bits32));
+}
+
+fn store_link(asm: &mut Inner, a: Address)
+    ensures writes { Writes asm.old asm.new (L.store_link a) }
+{
+    let at = reach(asm, Width::Bits64, place(a));
+    asm.emit(A::Store(Width::Bits64, at, Phys::X30));
+}
+
+fn load_link(asm: &mut Inner, a: Address)
+    ensures writes { Writes asm.old asm.new (L.load_link a) }
+{
+    let at = reach(asm, Width::Bits64, place(a));
+    asm.emit(A::Load(Width::Bits64, Phys::X30, at));
+}
+
+fn shift_by(asm: &mut Inner, op: ShiftOp, width: Width, to: Register, from: Register, count: Register)
+    ensures writes { Writes asm.old asm.new (L.shift_by op width to from count) }
+{
+    let (d, n, m) = (real(to), real(from), real(count));
+    match width {
+        Width::Bits64 => asm.emit(A::Shift(shifting(op), d, n, m)),
+        Width::Bits32 | Width::Bits8 | Width::Bits16 => asm.emit(A::Shift32(shifting(op), d, n, m)),
+    }
+}
+
+/// A left rotation is a right one by the count's negative.
+fn rol_by(asm: &mut Inner, width: Width, to: Register, from: Register, count: Register)
+    ensures writes { Writes asm.old asm.new (L.rol_by width to from count) }
+{
+    let (d, n, m) = (real(to), real(from), real(count));
+    match width {
+        Width::Bits64 => {
+            asm.emit(A::Alu(Machine::Sub, SCRATCH, Phys::Zr, m));
+            asm.emit(A::Shift(Shifting::Rotate, d, n, SCRATCH));
+        }
+        Width::Bits32 | Width::Bits8 | Width::Bits16 => {
+            asm.emit(A::Alu32(Machine::Sub, SCRATCH, Phys::Zr, m));
+            asm.emit(A::Shift32(Shifting::Rotate, d, n, SCRATCH));
+        }
+    }
+}
+
+fn to_xmm32(asm: &mut Inner, x: Xmm, r: Register)
+    ensures writes { Writes asm.old asm.new (L.to_xmm32 x r) }
+{
+    asm.emit(A::ToFp(Precision::Single, float(x), real(r)));
+}
+
+fn exchange(asm: &mut Inner, a: Register, b: Register)
+    ensures writes { Writes asm.old asm.new (L.exchange a b) }
+{
+    let (a, b) = (real(a), real(b));
+    asm.emit(A::Mov(SCRATCH, a));
+    asm.emit(A::Mov(a, b));
+    asm.emit(A::Mov(b, SCRATCH));
+}
+
+fn sign_eax(asm: &mut Inner)
+    ensures writes { Writes asm.old asm.new L.sign_eax }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    asm.emit(A::ShiftImm32(Shifting::RightSigned, rdx, rax, 31));
+}
+
+/// `rdx` is written last, as the factor may be in it.
+fn multiply_signed(asm: &mut Inner, r: Register)
+    ensures writes { Writes asm.old asm.new (L.multiply_signed r) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    let factor = real(r);
+    asm.emit(A::Mul(MulOp::MultiplyHighSigned, SCRATCH, rax, factor));
+    asm.emit(A::Mul(MulOp::Multiply, rax, rax, factor));
+    asm.emit(A::Mov(rdx, SCRATCH));
 }
 
 /// The test that holds when `test` doesn't.
@@ -980,9 +1912,909 @@ fn relative(asm: &mut Inner, op: RelativeOp, distance: u32)
             asm.emit(A::Relative(Branch::BranchIf(inverted(condition(c))), 8));
             asm.emit(A::Relative(Branch::Branch, from_start));
         }
+        RelativeOp::JumpIfNear(c) => {
+            asm.emit(A::Relative(Branch::BranchIf(condition(c)), from_start))
+        }
         RelativeOp::LoadAddress(r) => {
             asm.emit(A::Relative(Branch::LoadAddress(real(r)), from_start))
         }
+    }
+}
+
+/// Of 32 or 64 bits.
+fn wide(width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_wide width ≡ true) }
+{
+    match width {
+        Width::Bits32 | Width::Bits64 => Ok(()),
+        Width::Bits8 | Width::Bits16 => refuse("ImulChecked and Mulx are of 32 or 64 bits"),
+    }
+}
+
+/// The unsigned product of `rdx` and `from`, high half into `high` and low half into `low`. The high half
+/// is written last, so it is what one register for both holds.
+fn mulx(asm: &mut Inner, width: Width, high: Register, low: Register, from: Register)
+    ensures writes { Writes asm.old asm.new (L.mulx width high low from) }
+{
+    let rdx = real(Register::Rdx);
+    match width {
+        Width::Bits64 => {
+            asm.emit(A::Mul(MulOp::MultiplyHigh, SCRATCH, rdx, real(from)));
+            asm.emit(A::Mul(MulOp::Multiply, real(low), rdx, real(from)));
+            asm.emit(A::Mov(real(high), SCRATCH));
+        }
+        Width::Bits32 => {
+            asm.emit(A::ZeroExtend(SCRATCH, rdx, Width::Bits32));
+            asm.emit(A::ZeroExtend(Phys::X15, real(from), Width::Bits32));
+            asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, Phys::X15));
+            asm.emit(A::ZeroExtend(real(low), SCRATCH, Width::Bits32));
+            asm.emit(A::ShiftImm(Shifting::Right, real(high), SCRATCH, 32));
+        }
+        Width::Bits8 | Width::Bits16 => {}
+    }
+}
+
+/// `rax` times `r` into `rdx:rax`, as unsigned, and `Z` set where the high half is 0.
+fn mul_checked(asm: &mut Inner, r: Register)
+    ensures writes { Writes asm.old asm.new (L.mul_checked r) }
+{
+    let rax = real(Register::Rax);
+    let rdx = real(Register::Rdx);
+    asm.emit(A::Mul(MulOp::MultiplyHigh, SCRATCH, rax, real(r)));
+    asm.emit(A::Mul(MulOp::Multiply, rax, rax, real(r)));
+    asm.emit(A::Mov(rdx, SCRATCH));
+    asm.emit(A::AluImm(Machine::SubFlags, Phys::Zr, rdx, 0, false));
+}
+
+/// The same as signed, and `Z` set where the high half is the sign of the low one.
+fn mul_signed_checked(asm: &mut Inner, r: Register)
+    ensures writes { Writes asm.old asm.new (L.mul_signed_checked r) }
+{
+    let rax = real(Register::Rax);
+    let rdx = real(Register::Rdx);
+    asm.emit(A::Mul(MulOp::MultiplyHighSigned, SCRATCH, rax, real(r)));
+    asm.emit(A::Mul(MulOp::Multiply, rax, rax, real(r)));
+    asm.emit(A::Mov(rdx, SCRATCH));
+    asm.emit(A::ShiftImm(Shifting::RightSigned, Phys::X15, rax, 63));
+    asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rdx, Phys::X15));
+}
+
+/// The signed product's low half into `to`, and `Z` set where it fits. `x16` and `x17` are scratch:
+/// a source that isn't a register is in `x16`, which is read before it is written.
+fn imul_checked(asm: &mut Inner, width: Width, to: Register, left: Register, source: Source)
+    ensures writes { Writes asm.old asm.new (L.imul_checked width to left source) }
+{
+    let d = real(to);
+    let a = real(left);
+    match width {
+        Width::Bits64 => {
+            let b = operand(asm, source);
+            asm.emit(A::Mul(MulOp::MultiplyHighSigned, ADDRESS, a, b));
+            asm.emit(A::Mul(MulOp::Multiply, d, a, b));
+            // It fits if the high half is the sign of the low one.
+            asm.emit(A::ShiftImm(Shifting::RightSigned, SCRATCH, d, 63));
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, ADDRESS, SCRATCH));
+        }
+        Width::Bits32 => {
+            let b = operand32(asm, source);
+            // The product of two numbers of 32 bits, each sign-extended, fits in 64.
+            asm.emit(A::SignExtend(ADDRESS, a, Width::Bits32));
+            asm.emit(A::SignExtend(SCRATCH, b, Width::Bits32));
+            asm.emit(A::Mul(MulOp::Multiply, ADDRESS, ADDRESS, SCRATCH));
+            asm.emit(A::SignExtend(SCRATCH, ADDRESS, Width::Bits32));
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, ADDRESS, SCRATCH));
+            asm.emit(A::ZeroExtend(d, ADDRESS, Width::Bits32));
+        }
+        Width::Bits8 | Width::Bits16 => {}
+    }
+}
+
+// ---- Memory in place
+//
+// The address of a place is made once, before any value goes to `x16`, since an address may be made there
+// too. `left` is `x15`, the value that is worked on, and `x14` holds what a `cmov` or a product reads.
+
+const LEFT: Phys = Phys::X15;
+const SPARE: Phys = Phys::X14;
+
+/// Whether `prfm` can name the offset: a multiple of 8 up to 32,760.
+fn prefetchable(offset: i32) -> bool
+    ensures value { result ≡ L.prefetches offset }
+{
+    offset >= 0 && offset <= 32760 && offset % 8 == 0
+}
+
+/// A hint at an address in a register, which is made in `x17` if `prfm` can't name the offset.
+fn prefetch_place(asm: &mut Inner, to: Place)
+    ensures writes { Writes asm.old asm.new (L.prefetch_at to) }
+{
+    if prefetchable(to.offset) {
+        asm.emit(A::Prefetch(to));
+    } else {
+        add_offset(asm, ADDRESS, to.base, to.offset as i64);
+        asm.emit(A::Prefetch(Place { base: ADDRESS, offset: 0 }));
+    }
+}
+
+fn prefetch(asm: &mut Inner, at: Source)
+    ensures writes { Writes asm.old asm.new (L.prefetch_code at) }
+{
+    match at {
+        Source::Mem(a) => prefetch_place(asm, place(a)),
+        Source::Indexed(ix) => {
+            let to = sum_of(asm, ix);
+            asm.emit(A::Prefetch(to));
+        }
+        Source::Reg(_) | Source::Imm(_) => asm.emit(A::Nop),
+    }
+}
+
+/// The address of a place: what names it in a load or a store that has no register form.
+fn address(asm: &mut Inner, width: Width, at: Source) -> Place
+    ensures writes { Writes asm.old asm.new (L.address_code width at) }
+    ensures value { result ≡ L.address_of width at }
+{
+    match at {
+        Source::Mem(a) => reach(asm, width, place(a)),
+        Source::Indexed(ix) => match indexed_form(width, ix) {
+            Some(_) => Place { base: ADDRESS, offset: 0 },
+            None => sum_of(asm, ix),
+        },
+        Source::Reg(_) => Place { base: ADDRESS, offset: 0 },
+        Source::Imm(_) => Place { base: ADDRESS, offset: 0 },
+    }
+}
+
+fn load_at(asm: &mut Inner, width: Width, to: Phys, at: Source, made: Place)
+    ensures writes { Writes asm.old asm.new [ L.load_at width to at made ] }
+{
+    match at {
+        Source::Indexed(ix) => match indexed_form(width, ix) {
+            Some(registers) => asm.emit(A::LoadIndexed(width, to, registers)),
+            None => asm.emit(A::Load(width, to, made)),
+        },
+        _ => asm.emit(A::Load(width, to, made)),
+    }
+}
+
+fn store_at(asm: &mut Inner, width: Width, at: Source, from: Phys, made: Place)
+    ensures writes { Writes asm.old asm.new [ L.store_at width at from made ] }
+{
+    match at {
+        Source::Indexed(ix) => match indexed_form(width, ix) {
+            Some(registers) => asm.emit(A::StoreIndexed(width, registers, from)),
+            None => asm.emit(A::Store(width, made, from)),
+        },
+        _ => asm.emit(A::Store(width, made, from)),
+    }
+}
+
+/// The register that has a source's value: its own, or `temp`, which a place is loaded into.
+fn value(asm: &mut Inner, width: Width, from: Source, temp: Phys) -> Phys
+    ensures writes { Writes asm.old asm.new (L.value_code width from temp) }
+    ensures value { result ≡ L.value_in from temp }
+{
+    match from {
+        Source::Reg(r) => real(r),
+        Source::Imm(_) => temp,
+        Source::Mem(_) => {
+            let made = address(asm, width, from);
+            load_at(asm, width, temp, from, made);
+            temp
+        }
+        Source::Indexed(_) => {
+            let made = address(asm, width, from);
+            load_at(asm, width, temp, from, made);
+            temp
+        }
+    }
+}
+
+fn is_32(width: Width) -> bool
+    ensures value { result ≡ L.is_w32 width }
+{
+    matches!(width, Width::Bits32)
+}
+
+fn alu_at(asm: &mut Inner, width: Width, op: Machine, d: Phys, n: Phys, m: Phys)
+    ensures writes { Writes asm.old asm.new [ L.alu_at width op d n m ] }
+{
+    match width {
+        Width::Bits32 => asm.emit(A::Alu32(op, d, n, m)),
+        Width::Bits8 | Width::Bits16 | Width::Bits64 => asm.emit(A::Alu(op, d, n, m)),
+    }
+}
+
+fn shift_at(asm: &mut Inner, width: Width, op: Shifting, d: Phys, n: Phys, m: Phys)
+    ensures writes { Writes asm.old asm.new [ L.shift_at width op d n m ] }
+{
+    match width {
+        Width::Bits32 => asm.emit(A::Shift32(op, d, n, m)),
+        Width::Bits8 | Width::Bits16 | Width::Bits64 => asm.emit(A::Shift(op, d, n, m)),
+    }
+}
+
+fn shift_imm_at(asm: &mut Inner, width: Width, op: Shifting, d: Phys, n: Phys, count: u8)
+    ensures writes { Writes asm.old asm.new [ L.shift_imm_at width op d n count ] }
+{
+    match width {
+        Width::Bits32 => asm.emit(A::ShiftImm32(op, d, n, count)),
+        Width::Bits8 | Width::Bits16 | Width::Bits64 => asm.emit(A::ShiftImm(op, d, n, count)),
+    }
+}
+
+fn bits_in(width: Width) -> u32
+    ensures value { result ≡ L.bits_in width }
+    ensures bounds { (8 ≤ result) × (result ≤ 64) }
+{
+    match width {
+        Width::Bits8 => 8,
+        Width::Bits16 => 16,
+        Width::Bits32 => 32,
+        Width::Bits64 => 64,
+    }
+}
+
+/// An `or` or an `xor` sets no flags on AArch64: where they are read, an `and` of the result does.
+fn flags_of_result(asm: &mut Inner, op: AluOp, width: Width, d: Phys, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.flags_code op width d wanted) }
+{
+    if wanted {
+        match op {
+            AluOp::Or | AluOp::Xor => alu_at(asm, width, Machine::AndFlags, Phys::Zr, d, d),
+            _ => {}
+        }
+    }
+}
+
+/// `d = d op from` at 4 or 8 bytes. A source in memory has been loaded into `x16`.
+fn right_of(asm: &mut Inner, op: Machine, width: Width, d: Phys, from: Source)
+    ensures writes { Writes asm.old asm.new (L.right_code op width d from) }
+{
+    match from {
+        Source::Reg(r) => alu_at(asm, width, op, d, d, real(r)),
+        Source::Imm(n) => {
+            match width {
+                Width::Bits32 => load_word(asm, SCRATCH, n.cast_unsigned() as u64),
+                Width::Bits8 | Width::Bits16 | Width::Bits64 => {
+                    load_word(asm, SCRATCH, (n as i64).cast_unsigned())
+                }
+            }
+            alu_at(asm, width, op, d, d, SCRATCH);
+        }
+        Source::Mem(_) => alu_at(asm, width, op, d, d, SCRATCH),
+        Source::Indexed(_) => alu_at(asm, width, op, d, d, SCRATCH),
+    }
+}
+
+fn full(asm: &mut Inner, op: AluOp, width: Width, d: Phys, from: Source)
+    ensures writes { Writes asm.old asm.new (L.full_code op width d from) }
+{
+    if let Source::Imm(number) = from {
+        if immediate(asm, op, d, number, !is_32(width)) {
+            return;
+        }
+    }
+    right_of(asm, machine_op(op), width, d, from);
+}
+
+/// The right operand of a narrow operation, at the top of `x16`.
+fn top_right(asm: &mut Inner, width: Width, from: Source)
+    ensures writes { Writes asm.old asm.new (L.top_right width from) }
+{
+    let up: u8 = match width {
+        Width::Bits8 => 56,
+        Width::Bits16 => 48,
+        Width::Bits32 | Width::Bits64 => 0,
+    };
+    match from {
+        Source::Reg(r) => asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, real(r), up)),
+        Source::Imm(n) => {
+            let word = (n as i64).cast_unsigned();
+            let top = match width {
+                Width::Bits8 => (word % 256) << 56,
+                Width::Bits16 => (word % 65536) << 48,
+                Width::Bits32 | Width::Bits64 => word,
+            };
+            load_word(asm, SCRATCH, top);
+        }
+        Source::Mem(_) => asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, SCRATCH, up)),
+        Source::Indexed(_) => asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, SCRATCH, up)),
+    }
+}
+
+/// A narrow operation on the top of `x15` and the source.
+fn top(asm: &mut Inner, op: AluOp, width: Width, from: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.top_code op width from wanted) }
+{
+    top_right(asm, width, from);
+    let to = match op {
+        AluOp::Cmp => Phys::Zr,
+        _ => LEFT,
+    };
+    asm.emit(A::Alu(machine_op(op), to, LEFT, SCRATCH));
+    flags_of_result(asm, op, Width::Bits64, LEFT, wanted);
+}
+
+fn modify_ops(asm: &mut Inner, op: AluOp, width: Width, from: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.modify_ops op width from wanted) }
+{
+    match width {
+        Width::Bits8 => {
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, 56));
+            top(asm, op, width, from, wanted);
+            asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, 56));
+        }
+        Width::Bits16 => {
+            asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, 48));
+            top(asm, op, width, from, wanted);
+            asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, 48));
+        }
+        Width::Bits32 => {
+            full(asm, op, width, LEFT, from);
+            flags_of_result(asm, op, width, LEFT, wanted);
+        }
+        Width::Bits64 => {
+            full(asm, op, width, LEFT, from);
+            flags_of_result(asm, op, width, LEFT, wanted);
+        }
+    }
+}
+
+fn modify(asm: &mut Inner, op: AluOp, width: Width, at: Source, from: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.modify op width at from wanted) }
+{
+    let made = address(asm, width, at);
+    load_at(asm, width, LEFT, at, made);
+    modify_ops(asm, op, width, from, wanted);
+    store_at(asm, width, at, LEFT, made);
+}
+
+fn top_step(asm: &mut Inner, op: Machine, up: u8)
+    requires { up < 64 }
+    ensures writes { Writes asm.old asm.new (L.top_step op up) }
+{
+    asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, up));
+    load_word(asm, SCRATCH, 1u64 << up);
+    asm.emit(A::Alu(op, LEFT, LEFT, SCRATCH));
+    asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, up));
+}
+
+fn top_negate(asm: &mut Inner, up: u8)
+    requires { up < 64 }
+    ensures writes { Writes asm.old asm.new (L.top_negate up) }
+{
+    asm.emit(A::ShiftImm(Shifting::Left, LEFT, LEFT, up));
+    asm.emit(A::Alu(Machine::SubFlags, LEFT, Phys::Zr, LEFT));
+    asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, up));
+}
+
+fn unary_ops(asm: &mut Inner, op: UnaryOp, width: Width)
+    ensures writes { Writes asm.old asm.new (L.unary_ops op width) }
+{
+    match op {
+        UnaryOp::Not => complement(asm, width, LEFT),
+        UnaryOp::Neg => match width {
+            Width::Bits8 => top_negate(asm, 56),
+            Width::Bits16 => top_negate(asm, 48),
+            Width::Bits32 => negate(asm, width, LEFT),
+            Width::Bits64 => negate(asm, width, LEFT),
+        },
+        UnaryOp::Inc => match width {
+            Width::Bits8 => top_step(asm, Machine::AddFlags, 56),
+            Width::Bits16 => top_step(asm, Machine::AddFlags, 48),
+            Width::Bits32 => step(asm, Machine::AddFlags, width, LEFT),
+            Width::Bits64 => step(asm, Machine::AddFlags, width, LEFT),
+        },
+        UnaryOp::Dec => match width {
+            Width::Bits8 => top_step(asm, Machine::SubFlags, 56),
+            Width::Bits16 => top_step(asm, Machine::SubFlags, 48),
+            Width::Bits32 => step(asm, Machine::SubFlags, width, LEFT),
+            Width::Bits64 => step(asm, Machine::SubFlags, width, LEFT),
+        },
+        UnaryOp::Swap => {}
+    }
+}
+
+fn modify_unary(asm: &mut Inner, op: UnaryOp, width: Width, at: Source)
+    ensures writes { Writes asm.old asm.new (L.modify_unary op width at) }
+{
+    let made = address(asm, width, at);
+    load_at(asm, width, LEFT, at, made);
+    unary_ops(asm, op, width);
+    store_at(asm, width, at, LEFT, made);
+}
+
+fn by_number(asm: &mut Inner, kind: ShiftKind, width: Width, count: u8)
+    ensures writes { Writes asm.old asm.new [ L.by_number kind width count ] }
+{
+    let bits = bits_in(width);
+    let n = (count as u32) % bits;
+    match kind {
+        ShiftKind::ShiftedAs(op) => shift_imm_at(asm, width, shifting(op), LEFT, LEFT, n as u8),
+        ShiftKind::RotatedLeft => {
+            shift_imm_at(asm, width, Shifting::Rotate, LEFT, LEFT, (bits - n) as u8)
+        }
+    }
+}
+
+fn shift_memory(asm: &mut Inner, kind: ShiftKind, width: Width, at: Source, count: u8, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.shift_memory kind width at count wanted) }
+{
+    let made = address(asm, width, at);
+    load_at(asm, width, LEFT, at, made);
+    by_number(asm, kind, width, count);
+    if wanted {
+        if let ShiftKind::ShiftedAs(_) = kind {
+            alu_at(asm, width, Machine::AndFlags, Phys::Zr, LEFT, LEFT);
+        }
+    }
+    store_at(asm, width, at, LEFT, made);
+}
+
+fn by_cl(asm: &mut Inner, kind: ShiftKind, width: Width)
+    ensures writes { Writes asm.old asm.new (L.by_cl kind width) }
+{
+    let count = real(Register::Rcx);
+    match kind {
+        ShiftKind::ShiftedAs(op) => shift_at(asm, width, shifting(op), LEFT, LEFT, count),
+        ShiftKind::RotatedLeft => {
+            alu_at(asm, width, Machine::Sub, SCRATCH, Phys::Zr, count);
+            shift_at(asm, width, Shifting::Rotate, LEFT, LEFT, SCRATCH);
+        }
+    }
+}
+
+fn shift_cl_memory(asm: &mut Inner, kind: ShiftKind, width: Width, at: Source)
+    ensures writes { Writes asm.old asm.new (L.shift_cl_memory kind width at) }
+{
+    let made = address(asm, width, at);
+    load_at(asm, width, LEFT, at, made);
+    by_cl(asm, kind, width);
+    store_at(asm, width, at, LEFT, made);
+}
+
+fn zext(asm: &mut Inner, width: Width, d: Phys)
+    ensures writes { Writes asm.old asm.new (L.zext_code width d) }
+{
+    if is_32(width) {
+        asm.emit(A::ZeroExtend(d, d, Width::Bits32));
+    }
+}
+
+fn cmov_memory(asm: &mut Inner, c: Condition, width: Width, to: Register, at: Source)
+    ensures writes { Writes asm.old asm.new (L.cmov_memory c width to at) }
+{
+    let d = real(to);
+    value(asm, width, at, SPARE);
+    asm.emit(A::Select(condition(c), d, SPARE, d));
+    zext(asm, width, d);
+}
+
+fn cmov_memory_either(
+    asm: &mut Inner,
+    first: Condition,
+    second: Condition,
+    width: Width,
+    to: Register,
+    at: Source,
+)
+    ensures writes { Writes asm.old asm.new (L.cmov_memory_either first second width to at) }
+{
+    let d = real(to);
+    value(asm, width, at, SPARE);
+    asm.emit(A::Select(condition(first), SCRATCH, SPARE, d));
+    asm.emit(A::Select(condition(second), d, SPARE, SCRATCH));
+    zext(asm, width, d);
+}
+
+fn change_bit(asm: &mut Inner, how: Machine, width: Width, d: Phys, at: Phys)
+    ensures writes { Writes asm.old asm.new (L.change_bit how width d at) }
+{
+    asm.emit(A::MovZero(SCRATCH, 1, 0));
+    shift_at(asm, width, Shifting::Left, SCRATCH, SCRATCH, at);
+    alu_at(asm, width, how, d, d, SCRATCH);
+}
+
+fn bit_at(asm: &mut Inner, change: BitChange, width: Width, to: Register, at: Register)
+    ensures writes { Writes asm.old asm.new (L.bit_code change width to at) }
+{
+    let (d, a) = (real(to), real(at));
+    let top: u8 = match width {
+        Width::Bits32 => 31,
+        Width::Bits8 | Width::Bits16 | Width::Bits64 => 63,
+    };
+    shift_at(asm, width, Shifting::Right, LEFT, d, a);
+    shift_imm_at(asm, width, Shifting::Left, LEFT, LEFT, top);
+    alu_at(asm, width, Machine::AddFlags, Phys::Zr, LEFT, LEFT);
+    match change {
+        BitChange::BitRead => {}
+        BitChange::BitSet => change_bit(asm, Machine::Or, width, d, a),
+        BitChange::BitFlip => change_bit(asm, Machine::Xor, width, d, a),
+    }
+}
+
+fn shift_by_memory(asm: &mut Inner, op: ShiftOp, width: Width, to: Register, at: Source, by: Register)
+    ensures writes { Writes asm.old asm.new (L.shift_by_memory op width to at by) }
+{
+    value(asm, width, at, LEFT);
+    shift_at(asm, width, shifting(op), real(to), LEFT, real(by));
+}
+
+fn andn(asm: &mut Inner, width: Width, to: Register, from: Source, by: Register)
+    ensures writes { Writes asm.old asm.new (L.andn width to from by) }
+{
+    let v = value(asm, width, from, LEFT);
+    asm.emit(A::MovNot(SCRATCH, 0, 0));
+    alu_at(asm, width, Machine::Xor, SCRATCH, SCRATCH, real(by));
+    alu_at(asm, width, Machine::AndFlags, real(to), v, SCRATCH);
+}
+
+fn store_imm_indexed(asm: &mut Inner, width: Width, ix: Indexed, number: i32)
+    ensures writes { Writes asm.old asm.new (L.store_imm_indexed width ix number) }
+{
+    let at = Source::Indexed(ix);
+    let made = address(asm, width, at);
+    if number == 0 {
+        store_at(asm, width, at, Phys::Zr, made);
+    } else {
+        load_word(asm, SCRATCH, (number as i64).cast_unsigned());
+        store_at(asm, width, at, SCRATCH, made);
+    }
+}
+
+fn alu_at_top(asm: &mut Inner, op: AluOp, width: Width, left: Register, from: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.alu_at_top op width left from wanted) }
+{
+    let d = real(left);
+    let up: u8 = match width {
+        Width::Bits8 => 56,
+        Width::Bits16 => 48,
+        Width::Bits32 | Width::Bits64 => 0,
+    };
+    value(asm, width, from, SCRATCH);
+    asm.emit(A::ShiftImm(Shifting::Left, LEFT, d, up));
+    top(asm, op, width, from, wanted);
+    match op {
+        AluOp::Cmp => {}
+        _ => {
+            asm.emit(A::ShiftImm(Shifting::Right, LEFT, LEFT, up));
+            asm.emit(A::BitfieldInsert(d, LEFT, 0, bits_in(width) as u8));
+        }
+    }
+}
+
+/// What puts x86-64's carry into `C`, as `adcs` reads it, or its absence, as `sbcs` does.
+fn carry_in(asm: &mut Inner, op: AluOp, carry: CarryFrom)
+    ensures writes { Writes asm.old asm.new (L.carry_code op carry) }
+{
+    match (op, carry) {
+        (AluOp::Adc, CarryFrom::CarryOn(c)) => {
+            asm.emit(A::Set(condition(c), LEFT));
+            // `x15 - 1` has no borrow if `x15` is 1.
+            asm.emit(A::AluImm(Machine::SubFlags, Phys::Zr, LEFT, 1, false));
+        }
+        (AluOp::Sbb, CarryFrom::CarryOn(c)) => {
+            asm.emit(A::Set(condition(c), LEFT));
+            // `0 - x15` has no borrow if `x15` is 0.
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, Phys::Zr, LEFT));
+        }
+        (AluOp::Sbb, CarryFrom::CarryClear) => {
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, Phys::Zr, Phys::Zr));
+        }
+        (AluOp::Adc, CarryFrom::CarryClear) => {
+            // Clears `C`: the flags of a logical instruction leave it unsaid.
+            asm.emit(A::Alu(Machine::AddFlags, Phys::Zr, Phys::Zr, Phys::Zr));
+        }
+        _ => {}
+    }
+}
+
+fn carried(asm: &mut Inner, op: AluOp, width: Width, at: Source, from: Source, carry: CarryFrom)
+    ensures writes { Writes asm.old asm.new (L.carried op width at from carry) }
+{
+    if let Source::Reg(r) = at {
+        value(asm, width, from, SCRATCH);
+        carry_in(asm, op, carry);
+        right_of(asm, machine_op(op), width, real(r), from);
+    } else {
+        carry_in(asm, op, carry);
+        let made = address(asm, width, at);
+        load_at(asm, width, LEFT, at, made);
+        right_of(asm, machine_op(op), width, LEFT, from);
+        store_at(asm, width, at, LEFT, made);
+    }
+}
+
+fn rorx_to(asm: &mut Inner, to: Register, width: Width, from: Source, count: u8)
+    ensures writes { Writes asm.old asm.new (L.rorx_to to width from count) }
+{
+    let v = value(asm, width, from, LEFT);
+    let n = ((count as u32) % bits_in(width)) as u8;
+    shift_imm_at(asm, width, Shifting::Rotate, real(to), v, n);
+}
+
+fn count_of(asm: &mut Inner, op: BitsOp, width: Width, d: Phys, n: Phys)
+    ensures writes { Writes asm.old asm.new (L.count_code op width d n) }
+{
+    match op {
+        BitsOp::Lzcnt => match width {
+            Width::Bits32 => asm.emit(A::BitsOn32(Count::LeadingZeros, d, n)),
+            Width::Bits8 | Width::Bits16 | Width::Bits64 => asm.emit(A::Bits(Count::LeadingZeros, d, n)),
+        },
+        BitsOp::Tzcnt => match width {
+            Width::Bits32 => {
+                asm.emit(A::BitsOn32(Count::ReverseBits, SCRATCH, n));
+                asm.emit(A::BitsOn32(Count::LeadingZeros, d, SCRATCH));
+            }
+            Width::Bits8 | Width::Bits16 | Width::Bits64 => {
+                asm.emit(A::Bits(Count::ReverseBits, SCRATCH, n));
+                asm.emit(A::Bits(Count::LeadingZeros, d, SCRATCH));
+            }
+        },
+        BitsOp::Popcnt => {
+            let precision = match width {
+                Width::Bits32 => Precision::Single,
+                Width::Bits8 | Width::Bits16 | Width::Bits64 => Precision::Double,
+            };
+            asm.emit(A::ToFp(precision, Fp::V16, n));
+            asm.emit(A::CountBytes(Fp::V16, Fp::V16));
+            asm.emit(A::AddBytes(Fp::V16, Fp::V16));
+            asm.emit(A::FromFp(precision, d, Fp::V16));
+        }
+    }
+}
+
+fn bits_from(asm: &mut Inner, op: BitsOp, width: Width, to: Register, at: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.bits_from op width to at wanted) }
+{
+    let d = real(to);
+    value(asm, width, at, LEFT);
+    count_of(asm, op, width, d, LEFT);
+    if wanted {
+        alu_at(asm, width, Machine::AndFlags, Phys::Zr, d, d);
+    }
+}
+
+/// The low half of `a * b` into `d`, and where the flags are read `Z` set if the signed product fits.
+fn product_of(asm: &mut Inner, width: Width, d: Phys, a: Phys, b: Phys, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.product_of width d a b wanted) }
+{
+    match width {
+        Width::Bits64 => {
+            if wanted {
+                asm.emit(A::Mul(MulOp::MultiplyHighSigned, SCRATCH, a, b));
+            }
+            asm.emit(A::Mul(MulOp::Multiply, d, a, b));
+            if wanted {
+                // It fits if the high half is the sign of the low one.
+                asm.emit(A::ShiftImm(Shifting::RightSigned, LEFT, d, 63));
+                asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, SCRATCH, LEFT));
+            }
+        }
+        Width::Bits8 | Width::Bits16 | Width::Bits32 => {
+            if wanted {
+                // The product of two numbers of 32 bits, each sign-extended, fits in 64.
+                asm.emit(A::SignExtend(SCRATCH, a, Width::Bits32));
+                asm.emit(A::SignExtend(LEFT, b, Width::Bits32));
+                asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+                asm.emit(A::SignExtend(LEFT, SCRATCH, Width::Bits32));
+                asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, SCRATCH, LEFT));
+                asm.emit(A::ZeroExtend(d, SCRATCH, Width::Bits32));
+            } else {
+                asm.emit(A::Mul32(MulOp::Multiply, d, a, b));
+            }
+        }
+    }
+}
+
+fn imul_from(asm: &mut Inner, width: Width, to: Register, from: Source, factor: Factor, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.imul_from width to from factor wanted) }
+{
+    let d = real(to);
+    let v = value(asm, width, from, SPARE);
+    match factor {
+        Factor::ByRegister => product_of(asm, width, d, d, v, wanted),
+        Factor::ByNumber(n) => {
+            if is_32(width) && !wanted {
+                load_word(asm, LEFT, n.cast_unsigned() as u64);
+            } else {
+                load_word(asm, LEFT, (n as i64).cast_unsigned());
+            }
+            product_of(asm, width, d, v, LEFT, wanted);
+        }
+    }
+}
+
+fn widen(asm: &mut Inner, signed: bool, to: Phys, from: Phys)
+    ensures writes { Writes asm.old asm.new [ L.widen signed to from ] }
+{
+    if signed {
+        asm.emit(A::SignExtend(to, from, Width::Bits32));
+    } else {
+        asm.emit(A::ZeroExtend(to, from, Width::Bits32));
+    }
+}
+
+/// `rax` times `m` into `rdx:rax`.
+fn wide_product(asm: &mut Inner, signed: bool, width: Width, m: Phys)
+    ensures writes { Writes asm.old asm.new (L.wide_product signed width m) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    match width {
+        Width::Bits64 => {
+            let high = if signed { MulOp::MultiplyHighSigned } else { MulOp::MultiplyHigh };
+            asm.emit(A::Mul(high, SCRATCH, rax, m));
+            asm.emit(A::Mul(MulOp::Multiply, rax, rax, m));
+            asm.emit(A::Mov(rdx, SCRATCH));
+        }
+        Width::Bits8 | Width::Bits16 | Width::Bits32 => {
+            // Both halves of the product of 32 bits are in one register.
+            widen(asm, signed, SCRATCH, rax);
+            widen(asm, signed, LEFT, m);
+            asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+            asm.emit(A::ShiftImm(Shifting::Right, rdx, SCRATCH, 32));
+            asm.emit(A::ZeroExtend(rax, SCRATCH, Width::Bits32));
+        }
+    }
+}
+
+/// `Z` set where the product fits in the low half.
+fn wide_test(asm: &mut Inner, width: Width, signed: bool)
+    ensures writes { Writes asm.old asm.new (L.wide_test width signed) }
+{
+    let (rax, rdx) = (real(Register::Rax), real(Register::Rdx));
+    if !signed {
+        asm.emit(A::AluImm(Machine::SubFlags, Phys::Zr, rdx, 0, false));
+        return;
+    }
+    match width {
+        Width::Bits64 => {
+            asm.emit(A::ShiftImm(Shifting::RightSigned, LEFT, rax, 63));
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, rdx, LEFT));
+        }
+        Width::Bits8 | Width::Bits16 | Width::Bits32 => {
+            asm.emit(A::SignExtend(LEFT, SCRATCH, Width::Bits32));
+            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, SCRATCH, LEFT));
+        }
+    }
+}
+
+fn mul_wide(asm: &mut Inner, signed: bool, width: Width, from: Source, wanted: bool)
+    ensures writes { Writes asm.old asm.new (L.mul_wide signed width from wanted) }
+{
+    let v = value(asm, width, from, SPARE);
+    wide_product(asm, signed, width, v);
+    if wanted {
+        wide_test(asm, width, signed);
+    }
+}
+
+fn mulx_from(asm: &mut Inner, width: Width, high: Register, low: Register, at: Source)
+    ensures writes { Writes asm.old asm.new (L.mulx_from width high low at) }
+{
+    let rdx = real(Register::Rdx);
+    value(asm, width, at, SPARE);
+    match width {
+        Width::Bits64 => {
+            asm.emit(A::Mul(MulOp::MultiplyHigh, SCRATCH, rdx, SPARE));
+            asm.emit(A::Mul(MulOp::Multiply, real(low), rdx, SPARE));
+            asm.emit(A::Mov(real(high), SCRATCH));
+        }
+        Width::Bits8 | Width::Bits16 | Width::Bits32 => {
+            asm.emit(A::ZeroExtend(SCRATCH, rdx, Width::Bits32));
+            asm.emit(A::ZeroExtend(LEFT, SPARE, Width::Bits32));
+            asm.emit(A::Mul(MulOp::Multiply, SCRATCH, SCRATCH, LEFT));
+            asm.emit(A::ZeroExtend(real(low), SCRATCH, Width::Bits32));
+            asm.emit(A::ShiftImm(Shifting::Right, real(high), SCRATCH, 32));
+        }
+    }
+}
+
+// The checks of these, as `is_lowered` has them in `specs/Lowering.antt`.
+
+/// `Mem`, or `Indexed` with an index that `indexed` takes.
+fn memory(at: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_memory at ≡ true) }
+{
+    match at {
+        Source::Mem(_) => Ok(()),
+        Source::Indexed(ix) => indexed(ix),
+        Source::Reg(_) | Source::Imm(_) => refuse("this takes a memory operand"),
+    }
+}
+
+/// A register but `rsp`, or memory.
+fn readable(from: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_value from ≡ true) }
+{
+    match from {
+        Source::Reg(r) => named(r),
+        Source::Imm(_) => refuse("this takes a register or a memory operand"),
+        _ => memory(from),
+    }
+}
+
+fn operand_of(from: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_operand from ≡ true) }
+{
+    match from {
+        Source::Imm(_) => Ok(()),
+        _ => readable(from),
+    }
+}
+
+fn modifiable(op: AluOp, width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_modify op width ≡ true) }
+{
+    match (op, width) {
+        (AluOp::Cmp, _) => refuse("Modify writes: use CompareMemory for cmp"),
+        (AluOp::Adc | AluOp::Sbb, Width::Bits8 | Width::Bits16) => {
+            refuse("adc and sbb are at 4 or 8 bytes")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn in_place(op: UnaryOp) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_in_place op ≡ true) }
+{
+    match op {
+        UnaryOp::Swap => refuse("bswap is of a register"),
+        _ => Ok(()),
+    }
+}
+
+fn by_count(width: Width, count: u8) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_count width count ≡ true) }
+{
+    if count > 0 && (count as u32) < bits_in(width) {
+        Ok(())
+    } else {
+        refuse("ShiftMemory is by 1 to one less than the width")
+    }
+}
+
+fn topped(op: AluOp, width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ ((not (L.is_carrying op) && L.is_top width) ≡ true) }
+{
+    match (op, width) {
+        (AluOp::Adc | AluOp::Sbb, _) => refuse("adc and sbb are at 4 or 8 bytes"),
+        (_, Width::Bits32 | Width::Bits64) => refuse("AluAtTop is of 1 or 2 bytes"),
+        _ => Ok(()),
+    }
+}
+
+fn carrying(op: AluOp) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_carrying op ≡ true) }
+{
+    match op {
+        AluOp::Adc | AluOp::Sbb => Ok(()),
+        _ => refuse("Carried is adc or sbb"),
+    }
+}
+
+fn into_carried(at: Source, from: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_carried at from ≡ true) }
+{
+    match at {
+        Source::Reg(r) => {
+            named(r)?;
+            operand_of(from)
+        }
+        _ => {
+            memory(at)?;
+            plain(from)
+        }
+    }
+}
+
+fn factored(factor: Factor, from: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_factor factor from ≡ true) }
+{
+    match factor {
+        Factor::ByRegister => memory(from),
+        Factor::ByNumber(_) => readable(from),
     }
 }
 
@@ -991,6 +2823,12 @@ pub fn lower_instruction(asm: &mut Inner, instruction: Instruction) -> Result<()
     ensures writes { IfOk result λ _. Writes asm.old asm.new (L.lower_spec instruction) }
     ensures accepts { IsOk result ↔ (L.is_lowered instruction ≡ true) }
     ensures refused { IsOk result ⊎ (asm.new ≡ asm.old) }
+    ensures sound {
+        L.NeedsNoFlags instruction ≡ true → IsOk result × (asm.new.failed ≡ asm.old.failed)
+    }
+    ensures addressed {
+        L.Addressed instruction ≡ true → IsOk result × (asm.new.failed ≡ asm.old.failed)
+    }
 {
     check(instruction)?;
     lower_checked(asm, instruction);
@@ -1018,6 +2856,50 @@ fn is_rsp(register: Register) -> bool
     matches!(register, Register::Rsp)
 }
 
+/// `cmp` or `test`.
+fn comparing(op: AluOp) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_comparing op ≡ true) }
+{
+    match op {
+        AluOp::Cmp | AluOp::And => Ok(()),
+        _ => refuse("CompareMemory takes cmp or and"),
+    }
+}
+
+/// The left side of `CompareImm`: a register but `rsp`, or the bytes at an address.
+fn compared(left: Source) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_compared left ≡ true) }
+{
+    match left {
+        Source::Reg(r) => named(r),
+        Source::Mem(_) => Ok(()),
+        Source::Indexed(ix) => indexed(ix),
+        Source::Imm(_) => refuse("CompareImm takes a register or memory"),
+    }
+}
+
+/// The numbers that `CompareImm` takes: any to compare or test 1 or 2 bytes, and to compare 4 or 8 bytes
+/// one of 12 bits, or the negation of one.
+fn number_compared(op: AluOp, width: Width, number: i32) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.fits_compare op width number ≡ true) }
+{
+    match (op, width) {
+        (AluOp::Cmp | AluOp::And, Width::Bits8 | Width::Bits16) => Ok(()),
+        (AluOp::Cmp, Width::Bits32 | Width::Bits64) if number.unsigned_abs() < 4096 => Ok(()),
+        _ => refuse("CompareImm takes cmp of a number of 12 bits, or cmp or test of 1 or 2 bytes"),
+    }
+}
+
+/// `and`, `or` or `xor`, of 4 or 8 bytes.
+fn combinable(op: AluOp, width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_combinable op width ≡ true) }
+{
+    match (op, width) {
+        (AluOp::And | AluOp::Or | AluOp::Xor, Width::Bits32 | Width::Bits64) => Ok(()),
+        _ => refuse("Combine takes and, or or xor, of 4 or 8 bytes"),
+    }
+}
+
 /// An operand that is a register, but `rsp`, or a number.
 fn plain(from: Source) -> Result<(), Unfaithful>
     ensures accepts { IsOk result ↔ (L.is_plain from ≡ true) }
@@ -1036,7 +2918,7 @@ fn named(r: Register) -> Result<(), Unfaithful>
     ensures accepts { IsOk result ↔ (not (L.is_rsp r) ≡ true) }
 {
     if is_rsp(r) {
-        refuse("rsp is a register of Mov, Lea, Load, Store, Alu and Cmov only, and a base but of an atomic")
+        refuse("rsp is a register of Mov, Lea, Load, Store, Alu and Cmov only, and a base")
     } else {
         Ok(())
     }
@@ -1083,6 +2965,65 @@ fn field(lsb: u8, width: u8) -> Result<(), Unfaithful>
     }
 }
 
+/// The scale of an address is from 0 to 3.
+fn scaled(scale: u8) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (ltb scale 4 ≡ true) }
+{
+    if scale < 4 { Ok(()) } else { refuse("the scale of an address is at most 3") }
+}
+
+/// `ShiftBy` is of 4 or 8 bytes.
+fn shifted(width: Width) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.is_word_shift width ≡ true) }
+{
+    match width {
+        Width::Bits32 | Width::Bits64 => Ok(()),
+        Width::Bits8 | Width::Bits16 => refuse("ShiftBy is of 4 or 8 bytes"),
+    }
+}
+
+/// A pair's slot isn't `rsp`, whose number is the zero register's here.
+fn slotted(slot: Slot) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.slot_ok slot ≡ true) }
+{
+    match slot {
+        Slot::Holds(r) => named(r),
+        Slot::Unused | Slot::LinkRegister => Ok(()),
+    }
+}
+
+fn slot_register(slot: Slot) -> Phys
+    ensures value { result ≡ L.slot_register slot }
+{
+    match slot {
+        Slot::Holds(r) => real(r),
+        Slot::Unused => Phys::Zr,
+        Slot::LinkRegister => Phys::X30,
+    }
+}
+
+/// `ldp` can't load one register twice.
+fn distinct(a: Slot, b: Slot) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ (L.slots_differ a b ≡ true) }
+{
+    if same(slot_register(a), slot_register(b)) {
+        refuse("PopPair loads two different registers")
+    } else {
+        Ok(())
+    }
+}
+
+/// `pmovmskb` and its kin take a register that isn't `rsp`, and lanes of 8, 32 or 64 bits.
+fn signed_lanes(w: LaneWidth, r: Register) -> Result<(), Unfaithful>
+    ensures accepts { IsOk result ↔ ((not (L.is_rsp r) && L.has_signs w) ≡ true) }
+{
+    named(r)?;
+    match w {
+        LaneWidth::Lanes16 => refuse("the signs of lanes of 16 bits have no instruction"),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the instruction is one that the lowering gives as x86-64 does, whatever came before it.
 pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
     ensures accepts { IsOk result ↔ (L.is_lowered instruction ≡ true) }
@@ -1090,6 +3031,8 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
     match instruction {
         Instruction::Mov(_, from) | Instruction::Alu(_, _, from) => source(from),
         Instruction::LoadFloatIndexed(_, _, ix) | Instruction::StoreFloatIndexed(_, ix, _) => indexed(ix),
+        Instruction::LoadVectorIndexed(_, ix) | Instruction::StoreVectorIndexed(ix, _) => indexed(ix),
+        Instruction::VectorSigns(w, r, _) => signed_lanes(w, r),
         Instruction::ZeroExtend(r, _)
         | Instruction::SignExtend(r, _)
         | Instruction::Mul(r)
@@ -1099,6 +3042,10 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
         | Instruction::ShiftImm(_, r, _)
         | Instruction::Rorx(r, _)
         | Instruction::Set(_, r)
+        | Instruction::SetWhole(_, r)
+        | Instruction::SetEither(_, _, r)
+        | Instruction::MulChecked(r)
+        | Instruction::MulSignedChecked(r)
         | Instruction::ToXmm(_, r)
         | Instruction::FromXmm(_, r, _)
         | Instruction::IntToFloat(_, _, r)
@@ -1108,11 +3055,57 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
         | Instruction::Shift32(_, r)
         | Instruction::IntToFloat32(_, _, r)
         | Instruction::FloatToInt32(_, r, _) => named(r),
+        Instruction::Div32(r)
+        | Instruction::Idiv32(r)
+        | Instruction::MulSigned(r)
+        | Instruction::ToXmm32(_, r) => named(r),
+        Instruction::Exchange(a, b) => {
+            named(a)?;
+            named(b)
+        }
+        Instruction::ShiftBy(_, width, to, from, count) => {
+            named(to)?;
+            named(from)?;
+            named(count)?;
+            shifted(width)
+        }
+        Instruction::RolBy(width, to, from, count) => {
+            named(to)?;
+            named(from)?;
+            named(count)?;
+            shifted(width)
+        }
         Instruction::Imul(r, from) | Instruction::Mov32(r, from) | Instruction::Imul32(r, from) => {
             named(r)?;
             source(from)
         }
+        Instruction::Mulx(width, high, low, from) => {
+            named(high)?;
+            named(low)?;
+            named(from)?;
+            wide(width)
+        }
+        Instruction::ImulChecked(width, to, left, from) => {
+            named(to)?;
+            named(left)?;
+            plain(from)?;
+            wide(width)
+        }
         Instruction::StoreImm(_, _, _) => Ok(()),
+        Instruction::PushPair(a, b) => {
+            slotted(a)?;
+            slotted(b)
+        }
+        Instruction::PopPair(a, b) => {
+            slotted(a)?;
+            slotted(b)?;
+            distinct(a, b)
+        }
+        Instruction::AluNarrow(op, width, left, from) => {
+            named(left)?;
+            plain(from)?;
+            narrow(op, width)
+        }
         Instruction::Unary(op, width, r) => {
             named(r)?;
             sized(op, width)
@@ -1120,6 +3113,41 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
         Instruction::Test(_, left, from) => {
             named(left)?;
             plain(from)
+        }
+        Instruction::CompareMemory(op, _, _, from) => {
+            plain(from)?;
+            comparing(op)
+        }
+        Instruction::CompareImm(op, width, left, number) => {
+            compared(left)?;
+            number_compared(op, width, number)
+        }
+        Instruction::CompareAt(_, at, from) => {
+            memory(at)?;
+            plain(from)
+        }
+        Instruction::TestAt(_, at, from) => {
+            memory(at)?;
+            plain(from)
+        }
+        Instruction::FloatFrom(_, _, _, _, from)
+        | Instruction::VectorFrom(_, _, _, from)
+        | Instruction::MulAddFrom(_, _, _, from)
+        | Instruction::UcomisFrom(_, _, from)
+        | Instruction::FloatToFloatFrom(_, _, from) => memory(from),
+        Instruction::IntToFloatFrom(_, width, _, from) => {
+            memory(from)?;
+            wide(width)
+        }
+        Instruction::FloatToIntFrom(_, width, r, from) => {
+            named(r)?;
+            memory(from)?;
+            wide(width)
+        }
+        Instruction::Combine(op, width, left, from) => {
+            named(left)?;
+            operand_of(from)?;
+            combinable(op, width)
         }
         Instruction::Alu32(_, left, from) => {
             named(left)?;
@@ -1129,14 +3157,8 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
             named(to)?;
             named(from)
         }
-        Instruction::Locked(_, _, a, r) | Instruction::StoreRelease(_, a, r) => {
-            named(r)?;
-            named(a.base)
-        }
-        Instruction::LoadAcquire(_, to, a) => {
-            named(to)?;
-            named(a.base)
-        }
+        Instruction::Locked(_, _, _, r) | Instruction::StoreRelease(_, _, r) => named(r),
+        Instruction::LoadAcquire(_, to, _) => named(to),
         Instruction::ShiftImm32(_, r, count) | Instruction::Rorx32(r, count) => {
             named(r)?;
             shift_count(count)
@@ -1157,12 +3179,527 @@ pub fn check(instruction: Instruction) -> Result<(), Unfaithful>
             named(from)?;
             indexed(ix)
         }
+        Instruction::LeaScaled(to, index, scale, _) => {
+            named(to)?;
+            named(index)?;
+            scaled(scale)
+        }
+        Instruction::DivideBy(_, width, by) => {
+            named(by)?;
+            wide(width)
+        }
+        Instruction::PackBits(_, width, to, mask, value) => {
+            named(to)?;
+            named(mask)?;
+            named(value)?;
+            wide(width)
+        }
+        Instruction::Prefetch(at) => memory(at),
+        Instruction::DivideLong(width, from) => {
+            readable(from)?;
+            wide(width)
+        }
+        Instruction::LowestBit(_, width, to, from) => {
+            named(to)?;
+            named(from)?;
+            wide(width)
+        }
         Instruction::InsertBits(d, n, lsb, width) | Instruction::ExtractBits(d, n, lsb, width, _) => {
             named(d)?;
             named(n)?;
             field(lsb, width)
         }
+        Instruction::Modify(op, width, at, from, _) => {
+            memory(at)?;
+            plain(from)?;
+            modifiable(op, width)
+        }
+        Instruction::ModifyUnary(op, _, at) => {
+            memory(at)?;
+            in_place(op)
+        }
+        Instruction::ShiftMemory(_, width, at, count, _) => {
+            memory(at)?;
+            wide(width)?;
+            by_count(width, count)
+        }
+        Instruction::ShiftClMemory(_, width, at) => {
+            memory(at)?;
+            wide(width)
+        }
+        Instruction::CmovMemory(_, width, r, at)
+        | Instruction::CmovMemoryEither(_, _, width, r, at) => {
+            named(r)?;
+            memory(at)?;
+            wide(width)
+        }
+        Instruction::Bit(_, width, r, at) => {
+            named(r)?;
+            named(at)?;
+            wide(width)
+        }
+        Instruction::ShiftByMemory(_, width, to, at, by) => {
+            named(to)?;
+            named(by)?;
+            memory(at)?;
+            wide(width)
+        }
+        Instruction::Andn(width, to, from, by) => {
+            named(to)?;
+            named(by)?;
+            readable(from)?;
+            wide(width)
+        }
+        Instruction::StoreImmIndexed(_, ix, _) => indexed(ix),
+        Instruction::AluAtTop(op, width, r, from, _) => {
+            named(r)?;
+            operand_of(from)?;
+            topped(op, width)
+        }
+        Instruction::Carried(op, width, at, from, _) => {
+            carrying(op)?;
+            wide(width)?;
+            into_carried(at, from)
+        }
+        Instruction::RorxTo(to, width, from, _) => {
+            named(to)?;
+            readable(from)?;
+            wide(width)
+        }
+        Instruction::BitsFrom(_, width, to, at, _) => {
+            named(to)?;
+            memory(at)?;
+            wide(width)
+        }
+        Instruction::ImulFrom(width, to, from, factor, _) => {
+            named(to)?;
+            factored(factor, from)?;
+            wide(width)
+        }
+        Instruction::MulWide(_, width, from, _) => {
+            readable(from)?;
+            wide(width)
+        }
+        Instruction::MulxFrom(width, high, low, at) => {
+            named(high)?;
+            named(low)?;
+            memory(at)?;
+            wide(width)
+        }
         _ => Ok(()),
+    }
+}
+
+fn lane_op(op: LaneOp) -> LanesOp
+    ensures { result ≡ L.lane_op op }
+{
+    match op {
+        LaneOp::LaneAdd => LanesOp::LanesAdd,
+        LaneOp::LaneSub => LanesOp::LanesSub,
+        LaneOp::LaneMul => LanesOp::LanesMul,
+        LaneOp::LaneEqual => LanesOp::LanesEqual,
+        LaneOp::LaneGreater => LanesOp::LanesGreater,
+        LaneOp::LaneSignedMin => LanesOp::LanesSignedMin,
+        LaneOp::LaneSignedMax => LanesOp::LanesSignedMax,
+        LaneOp::LaneUnsignedMin => LanesOp::LanesUnsignedMin,
+        LaneOp::LaneUnsignedMax => LanesOp::LanesUnsignedMax,
+        LaneOp::LaneUnsignedAdd => LanesOp::LanesUnsignedAdd,
+        LaneOp::LaneUnsignedSub => LanesOp::LanesUnsignedSub,
+        LaneOp::LaneSignedAdd => LanesOp::LanesSignedAdd,
+        LaneOp::LaneSignedSub => LanesOp::LanesSignedSub,
+    }
+}
+
+fn interleave_op(op: Interleave) -> PermuteOp
+    ensures { result ≡ L.interleave_op op }
+{
+    match op {
+        Interleave::InterleaveLow => PermuteOp::ZipLow,
+        Interleave::InterleaveHigh => PermuteOp::ZipHigh,
+        Interleave::KeepEven => PermuteOp::UnzipEven,
+        Interleave::KeepOdd => PermuteOp::UnzipOdd,
+        Interleave::PairEven => PermuteOp::TransposeEven,
+        Interleave::PairOdd => PermuteOp::TransposeOdd,
+    }
+}
+
+fn vector_shuffle(asm: &mut Inner, op: Interleave, w: LaneWidth, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_shuffle_code op w to first second) }
+{
+    asm.emit(A::VectorPermute(interleave_op(op), lane_width(w), float(to), float(first), float(second)));
+}
+
+fn vector_repeat(asm: &mut Inner, w: LaneWidth, to: Xmm, from: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_repeat_code w to from) }
+{
+    asm.emit(A::VectorDupLane(lane_width(w), 0, float(to), float(from)));
+}
+
+fn lane_width(w: LaneWidth) -> Width
+    ensures { result ≡ L.lane_width w }
+{
+    match w {
+        LaneWidth::Lanes8 => Width::Bits8,
+        LaneWidth::Lanes16 => Width::Bits16,
+        LaneWidth::Lanes32 => Width::Bits32,
+        LaneWidth::Lanes64 => Width::Bits64,
+    }
+}
+
+fn vector_lanes(asm: &mut Inner, op: LaneOp, w: LaneWidth, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_lanes_code op w to first second) }
+{
+    let (d, n, m) = (float(to), float(first), float(second));
+    asm.emit(A::VectorLanes(lane_op(op), lane_width(w), d, n, m));
+}
+
+/// The sequences of `aarch64/lower/src/lanes.rt`, with `v16` and `v17` as scratch.
+fn vector_floats(asm: &mut Inner, op: LaneFloatOp, p: Precision, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_floats_code op p to first second) }
+{
+    let (d, n, m) = (float(to), float(first), float(second));
+    match op {
+        LaneFloatOp::LaneFloatAdd => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAdd, p, d, n, m)),
+        LaneFloatOp::LaneFloatSub => asm.emit(A::VectorFloats(FloatLanesOp::FloatsSub, p, d, n, m)),
+        LaneFloatOp::LaneFloatMul => asm.emit(A::VectorFloats(FloatLanesOp::FloatsMul, p, d, n, m)),
+        LaneFloatOp::LaneFloatDiv => asm.emit(A::VectorFloats(FloatLanesOp::FloatsDiv, p, d, n, m)),
+        LaneFloatOp::LaneFloatRoot => asm.emit(A::VectorRoot(p, d, m)),
+        LaneFloatOp::LaneFloatEqual => asm.emit(A::VectorFloats(FloatLanesOp::FloatsEqual, p, d, n, m)),
+        LaneFloatOp::LaneFloatLess => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAbove, p, d, m, n)),
+        LaneFloatOp::LaneFloatAtMost => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAtLeast, p, d, m, n)),
+    }
+}
+
+fn lane_bits(w: LaneWidth) -> u8
+    ensures { result ≡ Lanes.width_bits w }
+{
+    match w {
+        LaneWidth::Lanes8 => 8,
+        LaneWidth::Lanes16 => 16,
+        LaneWidth::Lanes32 => 32,
+        LaneWidth::Lanes64 => 64,
+    }
+}
+
+/// A count of the width or more is a right shift by the width, which gives 0 or the sign. A count of 0
+/// is a left shift, since a right one has none.
+fn vector_shift(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, count: u8, to: Xmm, from: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_shift_code op w count to from) }
+{
+    let bits = lane_bits(w);
+    let by = if count < bits { count } else { bits };
+    let kind = match op {
+        LaneShiftOp::LaneShl => if count < bits { LaneShift::LaneLeft } else { LaneShift::LaneRight },
+        LaneShiftOp::LaneShr => if count == 0 { LaneShift::LaneLeft } else { LaneShift::LaneRight },
+        LaneShiftOp::LaneSar => if count == 0 { LaneShift::LaneLeft } else { LaneShift::LaneRightSigned },
+    };
+    asm.emit(A::VectorShift(kind, lane_width(w), by, float(to), float(from)));
+}
+
+/// The low lane of `from`, of `w`, in every lane of `to`: each step pairs the low lanes of the register with
+/// themselves and so doubles what is the same.
+fn spread(asm: &mut Inner, w: LaneWidth, to: Fp, from: Fp)
+    ensures writes { Writes asm.old asm.new (L.spread_code w to from) }
+{
+    match w {
+        LaneWidth::Lanes8 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits8, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits16, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes16 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits16, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, to, to));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes32 => {
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits32, to, from, from));
+            asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, to, to));
+        }
+        LaneWidth::Lanes64 => asm.emit(A::VectorPermute(PermuteOp::ZipLow, Width::Bits64, to, from, from)),
+    }
+}
+
+/// `d = 0 - m`, lane by lane, with `V19` for the zeros. `d` may be `m`, but not `V19`.
+fn negate_lanes(asm: &mut Inner, w: LaneWidth, d: Fp, m: Fp)
+    ensures writes { Writes asm.old asm.new (L.negate_lanes_code w d m) }
+{
+    asm.emit(A::VectorBits(VectorOp::VectorXor, Fp::V19, Fp::V19, Fp::V19));
+    asm.emit(A::VectorLanes(LanesOp::LanesSub, lane_width(w), d, Fp::V19, m));
+}
+
+/// The count is kept from going past the width, which gives the same as any larger one, and its low byte
+/// is put in every byte, where each lane's shift reads it.
+fn vector_shift_all(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, to: Xmm, from: Xmm, count: Xmm)
+    ensures writes { Writes asm.old asm.new (L.shift_all_code op w to from count) }
+{
+    let m = float(count);
+    let bits = lane_bits(w);
+    asm.emit(A::MovZero(SCRATCH, bits as u16, 0));
+    asm.emit(A::ToFp(Precision::Double, Fp::V18, SCRATCH));
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedGreater, Width::Bits64, Fp::V17, m, Fp::V18));
+    asm.emit(A::VectorSelect(Fp::V17, Fp::V18, m));
+    spread(asm, LaneWidth::Lanes8, Fp::V16, Fp::V17);
+    let n = float(from);
+    match op {
+        LaneShiftOp::LaneShl => asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V17, n, Fp::V16)),
+        LaneShiftOp::LaneShr => {
+            negate_lanes(asm, LaneWidth::Lanes8, Fp::V16, Fp::V16);
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V17, n, Fp::V16));
+        }
+        LaneShiftOp::LaneSar => {
+            negate_lanes(asm, LaneWidth::Lanes8, Fp::V16, Fp::V16);
+            asm.emit(A::VectorLanes(LanesOp::LanesSignedShift, lane_width(w), Fp::V17, n, Fp::V16));
+        }
+    }
+    asm.emit(A::MoveVector(float(to), Fp::V17));
+}
+
+/// The count of each lane is the whole lane. A shift by more than `w - 1` gives 0, or what one by
+/// `w - 1` gives where it keeps the sign.
+fn vector_shift_by(asm: &mut Inner, op: LaneShiftOp, w: LaneWidth, to: Xmm, from: Xmm, counts: Xmm)
+    ensures writes { Writes asm.old asm.new (L.shift_by_code op w to from counts) }
+{
+    let m = float(counts);
+    let bits = lane_bits(w);
+    asm.emit(A::MovZero(SCRATCH, (bits - 1) as u16, 0));
+    asm.emit(A::ToFp(Precision::Double, Fp::V16, SCRATCH));
+    spread(asm, w, Fp::V16, Fp::V16);
+    asm.emit(A::VectorLanes(LanesOp::LanesUnsignedGreater, lane_width(w), Fp::V17, m, Fp::V16));
+    let n = float(from);
+    match op {
+        LaneShiftOp::LaneShl => {
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V18, n, m));
+            asm.emit(A::VectorBits(VectorOp::VectorAndNot, Fp::V18, Fp::V18, Fp::V17));
+        }
+        LaneShiftOp::LaneShr => {
+            negate_lanes(asm, w, Fp::V18, m);
+            asm.emit(A::VectorLanes(LanesOp::LanesShift, lane_width(w), Fp::V18, n, Fp::V18));
+            asm.emit(A::VectorBits(VectorOp::VectorAndNot, Fp::V18, Fp::V18, Fp::V17));
+        }
+        LaneShiftOp::LaneSar => {
+            asm.emit(A::VectorSelect(Fp::V17, Fp::V16, m));
+            negate_lanes(asm, w, Fp::V17, Fp::V17);
+            asm.emit(A::VectorLanes(LanesOp::LanesSignedShift, lane_width(w), Fp::V18, n, Fp::V17));
+        }
+    }
+    asm.emit(A::MoveVector(float(to), Fp::V18));
+}
+
+/// The top bit of each byte of `to`, widened to the byte, picks the bits in which the other two differ.
+fn vector_blend(asm: &mut Inner, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_blend_code to first second) }
+{
+    let (d, n, m) = (float(to), float(first), float(second));
+    asm.emit(A::VectorShift(LaneShift::LaneRightSigned, lane_width(LaneWidth::Lanes8), 7, Fp::V16, d));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, Fp::V17, n, m));
+    asm.emit(A::VectorBits(VectorOp::VectorAnd, Fp::V16, Fp::V16, Fp::V17));
+    asm.emit(A::VectorBits(VectorOp::VectorXor, d, n, Fp::V16));
+}
+
+/// The second operand of `VectorFrom`, loaded into `v16`.
+fn vector_source(asm: &mut Inner, from: Source)
+    ensures writes { Writes asm.old asm.new (L.vector_source_code from) }
+{
+    match from {
+        Source::Mem(a) => {
+            let at = reach_vector(asm, place(a));
+            asm.emit(A::LoadVector(Fp::V16, at));
+        }
+        Source::Indexed(ix) => load_vector_indexed(asm, Fp::V16, ix),
+        Source::Reg(_) | Source::Imm(_) => {}
+    }
+}
+
+/// The operation of `VectorFrom` on its first register and `v16`.
+fn paired_emit(asm: &mut Inner, by: Paired, to: Xmm, first: Xmm)
+    ensures writes { Writes asm.old asm.new [ L.paired_instruction by to first ] }
+{
+    let (d, n, m) = (float(to), float(first), Fp::V16);
+    match by {
+        Paired::Lanes(op, w) => asm.emit(A::VectorLanes(lane_op(op), lane_width(w), d, n, m)),
+        Paired::Shuffle(op, w) => {
+            asm.emit(A::VectorPermute(interleave_op(op), lane_width(w), d, n, m));
+        }
+        Paired::Floats(op, p) => match op {
+            LaneFloatOp::LaneFloatAdd => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAdd, p, d, n, m)),
+            LaneFloatOp::LaneFloatSub => asm.emit(A::VectorFloats(FloatLanesOp::FloatsSub, p, d, n, m)),
+            LaneFloatOp::LaneFloatMul => asm.emit(A::VectorFloats(FloatLanesOp::FloatsMul, p, d, n, m)),
+            LaneFloatOp::LaneFloatDiv => asm.emit(A::VectorFloats(FloatLanesOp::FloatsDiv, p, d, n, m)),
+            LaneFloatOp::LaneFloatRoot => asm.emit(A::VectorRoot(p, d, m)),
+            LaneFloatOp::LaneFloatEqual => asm.emit(A::VectorFloats(FloatLanesOp::FloatsEqual, p, d, n, m)),
+            LaneFloatOp::LaneFloatLess => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAbove, p, d, m, n)),
+            LaneFloatOp::LaneFloatAtMost => asm.emit(A::VectorFloats(FloatLanesOp::FloatsAtLeast, p, d, m, n)),
+        },
+        Paired::Logic(op) => match op {
+            Logic::And => asm.emit(A::VectorBits(VectorOp::VectorAnd, d, n, m)),
+            Logic::AndNot => asm.emit(A::VectorBits(VectorOp::VectorAndNot, d, m, n)),
+            Logic::Or => asm.emit(A::VectorBits(VectorOp::VectorOr, d, n, m)),
+            Logic::Xor => asm.emit(A::VectorBits(VectorOp::VectorXor, d, n, m)),
+        },
+    }
+}
+
+/// An operation of two registers with its second operand in memory.
+fn vector_from(asm: &mut Inner, by: Paired, to: Xmm, first: Xmm, from: Source)
+    ensures writes { Writes asm.old asm.new (L.vector_from_code by to first from) }
+{
+    vector_source(asm, from);
+    paired_emit(asm, by, to, first);
+}
+
+/// AArch64's `bic` complements its second operand, so the operands of `AndNot` change places.
+fn vector_logic(asm: &mut Inner, op: Logic, to: Xmm, first: Xmm, second: Xmm)
+    ensures writes { Writes asm.old asm.new (L.vector_logic_code op to first second) }
+{
+    let (d, n, m) = (float(to), float(first), float(second));
+    match op {
+        Logic::And => asm.emit(A::VectorBits(VectorOp::VectorAnd, d, n, m)),
+        Logic::AndNot => asm.emit(A::VectorBits(VectorOp::VectorAndNot, d, m, n)),
+        Logic::Or => asm.emit(A::VectorBits(VectorOp::VectorOr, d, n, m)),
+        Logic::Xor => asm.emit(A::VectorBits(VectorOp::VectorXor, d, n, m)),
+    }
+}
+
+// Quick does not carry frame ownership certificates. Order every scalar
+// transfer, including those based on SP. X16 tests alignment without
+// changing NZCV. X17 holds a computed address. The slow path orders an
+// unaligned access without promising that it is atomic.
+fn ordered_scalar(asm: &mut Inner, width: Width, base: Phys, data: Phys, store: bool)
+    ensures writes { Writes asm.old asm.new (L.guarded width base «data» store) }
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+{
+    let at = Place { base, offset: 0 };
+    let strong = if store {
+        A::StoreRelease(width, at, data)
+    } else {
+        A::LoadAcquire(width, data, at)
+    };
+    // A bare SP is aligned by the ABI. A nonzero offset from it has
+    // already been materialized in X17 and goes through the normal guard.
+    if is_sp(base) || matches!(width, Width::Bits8) {
+        asm.emit(strong);
+        return;
+    }
+    let shift = match width {
+        Width::Bits8 => return,
+        Width::Bits16 => 63,
+        Width::Bits32 => 62,
+        Width::Bits64 => 61,
+    };
+    asm.emit(A::ShiftImm(Shifting::Left, SCRATCH, base, shift));
+    asm.emit(A::Relative(Branch::BranchIfNonzero(SCRATCH), 12));
+    asm.emit(strong);
+    asm.emit(A::Relative(Branch::Branch, 16));
+    asm.emit(A::Barrier);
+    if store {
+        asm.emit(A::Store(width, at, data));
+    } else {
+        asm.emit(A::Load(width, data, at));
+    }
+    asm.emit(A::Barrier);
+}
+
+fn ordered_register(asm: &mut Inner, width: Width, base: Phys, reg: Register, store: bool)
+    ensures writes { Writes asm.old asm.new (L.ordered_register width base (L.real reg) store) }
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+{
+    let data = real(reg);
+    if is_sp(data) {
+        // Register 31 in the data field denotes zero. Quick reserves X15.
+        if store {
+            asm.emit(A::Mov(LEFT, data));
+        }
+        ordered_scalar(asm, width, base, LEFT, store);
+        if !store {
+            asm.emit(A::Mov(data, LEFT));
+        }
+    } else {
+        ordered_scalar(asm, width, base, data, store);
+    }
+}
+
+fn ordered_constant(asm: &mut Inner, width: Width, base: Phys, n: i32)
+    ensures writes { Writes asm.old asm.new (L.ordered_constant width base n) }
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+{
+    if n == 0 {
+        ordered_scalar(asm, width, base, Phys::Zr, true);
+    } else {
+        load_word(asm, LEFT, (n as i64).cast_unsigned());
+        ordered_scalar(asm, width, base, LEFT, true);
+    }
+}
+
+// A move or an extension whose source is in memory. Other sources write nothing.
+fn ordered_read(asm: &mut Inner, width: Width, to: Register, input: Source, signed: bool)
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+    ensures writes { Writes asm.old asm.new (L.ordered_read width to input signed) }
+{
+    let base = match input {
+        Source::Mem(a) => base_only(asm, a),
+        Source::Indexed(ix) => sum_of(asm, ix).base,
+        Source::Reg(_) | Source::Imm(_) => return,
+    };
+    ordered_register(asm, width, base, to, false);
+    if signed {
+        asm.emit(A::SignExtend(real(to), real(to), width));
+    }
+}
+
+/// The caller has already checked the virtual instruction.
+pub fn lower_ordered_checked(asm: &mut Inner, instruction: Instruction)
+    ensures kept { asm.new.code.relocations ≡ asm.old.code.relocations }
+    ensures grows { length asm.old.code.bytes ≤ length asm.new.code.bytes }
+    ensures writes { Writes asm.old asm.new (L.ordered_spec instruction) }
+{
+    match instruction {
+        Instruction::Load(to, w, a) => {
+            let base = base_only(asm, a);
+            ordered_register(asm, w, base, to, false);
+        }
+        Instruction::Store(w, a, from) => {
+            let base = base_only(asm, a);
+            ordered_register(asm, w, base, from, true);
+        }
+        Instruction::LoadIndexed(to, w, ix) => {
+            let at = sum_of(asm, ix);
+            ordered_register(asm, w, at.base, to, false);
+        }
+        Instruction::StoreIndexed(w, ix, from) => {
+            let at = sum_of(asm, ix);
+            ordered_register(asm, w, at.base, from, true);
+        }
+        Instruction::StoreImm(w, a, n) => {
+            let base = base_only(asm, a);
+            ordered_constant(asm, w, base, n);
+        }
+        Instruction::StoreImmIndexed(w, ix, n) => {
+            let at = sum_of(asm, ix);
+            ordered_constant(asm, w, at.base, n);
+        }
+        Instruction::Mov(to, input) => match input {
+            Source::Mem(_) | Source::Indexed(_) => {
+                ordered_read(asm, Width::Bits64, to, input, false)
+            }
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
+        Instruction::Mov32(to, input) => match input {
+            Source::Mem(_) | Source::Indexed(_) => {
+                ordered_read(asm, Width::Bits32, to, input, false)
+            }
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
+        Instruction::Extend(to, w, input, signed) => match input {
+            Source::Mem(_) | Source::Indexed(_) => ordered_read(asm, w, to, input, signed),
+            Source::Reg(_) | Source::Imm(_) => lower_checked(asm, instruction),
+        },
+        _ => lower_checked(asm, instruction),
     }
 }
 
@@ -1250,6 +3787,14 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
             asm.emit(A::Set(condition(c), SCRATCH));
             asm.emit(A::BitfieldInsert(real(r), SCRATCH, 0, 8));
         }
+        Instruction::SetEither(first, second, r) => {
+            // The byte of the first, and then the bit of the second is set in it.
+            let d = real(r);
+            asm.emit(A::Set(condition(first), SCRATCH));
+            asm.emit(A::BitfieldInsert(d, SCRATCH, 0, 8));
+            asm.emit(A::Set(condition(second), SCRATCH));
+            asm.emit(A::Alu(Machine::Or, d, d, SCRATCH));
+        }
         Instruction::Cmov(c, to, from) => {
             // `csel` reads register 31 as zero, so the stack pointer goes through `x16`.
             let d = real(to);
@@ -1272,6 +3817,43 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::ToXmm(x, r) => asm.emit(A::ToFp(Precision::Double, float(x), real(r))),
         Instruction::FromXmm(precision, r, x) => asm.emit(A::FromFp(precision, real(r), float(x))),
         Instruction::Float(op, precision, to, from) => float_op(asm, op, precision, to, from),
+        Instruction::FloatThree(op, precision, to, first, second) => {
+            float_three(asm, op, precision, to, first, second)
+        }
+        Instruction::FloatFrom(op, precision, to, first, from) => {
+            float_from(asm, op, precision, to, first, from)
+        }
+        Instruction::MulAddFrom(precision, a, b, from) => {
+            float_source(asm, precision, from);
+            asm.emit(A::FloatMulAdd(precision, float(a), float(b), Fp::V16, float(a)));
+        }
+        Instruction::UcomisFrom(precision, a, from) => {
+            float_source(asm, precision, from);
+            asm.emit(A::FloatCompare(precision, float(a), Fp::V16));
+        }
+        Instruction::IntToFloatFrom(precision, width, x, from) => {
+            let r = value(asm, width, from, SCRATCH);
+            match width {
+                Width::Bits32 => asm.emit(A::IntToFloat32(precision, float(x), r)),
+                _ => asm.emit(A::IntToFloat(precision, float(x), r)),
+            }
+        }
+        Instruction::FloatToIntFrom(precision, width, r, from) => {
+            float_source(asm, precision, from);
+            let d = real(r);
+            match width {
+                Width::Bits32 => float_to_int32_of(asm, precision, d, Fp::V16, Fp::V17),
+                _ => float_to_int_of(asm, precision, d, Fp::V16),
+            }
+        }
+        Instruction::FloatToFloatFrom(precision, x, from) => {
+            let source = match precision {
+                Precision::Single => Precision::Double,
+                Precision::Double => Precision::Single,
+            };
+            float_source(asm, source, from);
+            asm.emit(A::FloatToFloat(precision, float(x), Fp::V16));
+        }
         Instruction::MulAdd(precision, a, b, c) => {
             asm.emit(A::FloatMulAdd(precision, float(a), float(b), float(c), float(a)));
         }
@@ -1282,18 +3864,7 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
             asm.emit(A::IntToFloat(precision, float(x), real(r)));
         }
         Instruction::FloatToInt(precision, r, x) => {
-            // A NaN, and a number that is too large, give the most negative number on x86-64.
-            // `fcvtzs` gives 0 and the largest number, which no other number converts to, so those
-            // two are replaced by the most negative one.
-            let d = real(r);
-            let v = float(x);
-            asm.emit(A::FloatToInt(precision, d, v));
-            asm.emit(A::MovZero(SCRATCH, 0x8000, 3));
-            asm.emit(A::FloatCompare(precision, v, v));
-            asm.emit(A::Select(Test::Unordered, d, SCRATCH, d));
-            asm.emit(A::AluImm(Machine::Sub, ADDRESS, SCRATCH, 1, false));
-            asm.emit(A::Alu(Machine::SubFlags, Phys::Zr, d, ADDRESS));
-            asm.emit(A::Select(Test::Equal, d, SCRATCH, d));
+            float_to_int_of(asm, precision, real(r), float(x));
         }
         Instruction::FloatToFloat(precision, to, from) => {
             asm.emit(A::FloatToFloat(precision, float(to), float(from)));
@@ -1309,8 +3880,21 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::Mov32(to, from) => mov32(asm, to, from),
         Instruction::Alu32(op, left, source) => alu32(asm, op, left, source),
         Instruction::Test(width, left, source) => test(asm, width, left, source),
+        Instruction::Combine(op, width, left, source) => combine(asm, op, width, left, source),
+        Instruction::CompareMemory(op, width, a, source) => compare_memory(asm, op, width, a, source),
+        Instruction::CompareAt(width, at, source) => compare_at(asm, width, at, source),
+        Instruction::TestAt(width, at, source) => test_at(asm, width, at, source),
+        Instruction::SetWhole(c, r) => asm.emit(A::Set(condition(c), real(r))),
+        Instruction::CompareImm(op, width, left, number) => compare_imm(asm, op, width, left, number),
         Instruction::Unary(op, width, r) => unary(asm, op, width, r),
         Instruction::StoreImm(width, a, number) => store_imm(asm, width, a, number),
+        Instruction::AluNarrow(op, width, left, from) => alu_narrow(asm, op, width, left, from),
+        Instruction::ImulChecked(width, to, left, source) => {
+            imul_checked(asm, width, to, left, source)
+        }
+        Instruction::Mulx(width, high, low, from) => mulx(asm, width, high, low, from),
+        Instruction::MulChecked(r) => mul_checked(asm, r),
+        Instruction::MulSignedChecked(r) => mul_signed_checked(asm, r),
         Instruction::Imul32(to, source) => {
             let right = operand32(asm, source);
             let d = real(to);
@@ -1333,6 +3917,13 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::LoadIndexed(to, width, ix) => load_indexed(asm, width, real(to), ix),
         Instruction::StoreIndexed(width, ix, from) => store_indexed(asm, width, ix, real(from)),
         Instruction::LeaIndexed(to, ix) => lea_indexed(asm, to, ix),
+        Instruction::LeaScaled(to, index, scale, offset) => lea_scaled(asm, to, index, scale, offset),
+        Instruction::LowestBit(clear, width, to, from) => lowest_bit(asm, clear, width, to, from),
+        Instruction::DivideBy(signed, width, by) => divide_by(asm, signed, width, by),
+        Instruction::PackBits(deposit, width, to, mask, value) => {
+            pack_bits(asm, deposit, width, to, mask, value)
+        }
+        Instruction::DivideLong(width, from) => divide_long(asm, width, from),
         Instruction::InsertBits(d, n, lsb, width) => {
             asm.emit(A::BitfieldInsert(real(d), real(n), lsb, width));
         }
@@ -1357,6 +3948,8 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         Instruction::StoreFloatIndexed(precision, ix, from) => {
             store_float_indexed(asm, precision, ix, float(from));
         }
+        Instruction::LoadVectorIndexed(to, ix) => load_vector_indexed(asm, float(to), ix),
+        Instruction::StoreVectorIndexed(ix, from) => store_vector_indexed(asm, ix, float(from)),
         Instruction::LoadVector(to, a) => {
             let at = reach_vector(asm, place(a));
             asm.emit(A::LoadVector(float(to), at));
@@ -1366,6 +3959,45 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
             asm.emit(A::StoreVector(at, float(from)));
         }
         Instruction::MoveVector(to, from) => asm.emit(A::MoveVector(float(to), float(from))),
+        Instruction::VectorLogic(op, to, first, second) => vector_logic(asm, op, to, first, second),
+        Instruction::VectorLanewise(op, w, to, first, second) => vector_lanes(asm, op, w, to, first, second),
+        Instruction::VectorLaneShift(op, w, count, to, from) => vector_shift(asm, op, w, count, to, from),
+        Instruction::VectorFloatwise(op, p, to, first, second) => vector_floats(asm, op, p, to, first, second),
+        Instruction::VectorShuffle(op, w, to, first, second) => vector_shuffle(asm, op, w, to, first, second),
+        Instruction::VectorRepeat(w, to, from) => vector_repeat(asm, w, to, from),
+        Instruction::VectorShiftAll(op, w, to, from, count) => vector_shift_all(asm, op, w, to, from, count),
+        Instruction::VectorShiftBy(op, w, to, from, counts) => vector_shift_by(asm, op, w, to, from, counts),
+        Instruction::VectorBlend(to, first, second) => vector_blend(asm, to, first, second),
+        Instruction::VectorFrom(by, to, first, from) => vector_from(asm, by, to, first, from),
+        Instruction::VectorSigns(w, r, x) => vector_signs(asm, w, real(r), float(x)),
+        Instruction::VectorOrder(order, to, from) => vector_order(asm, order, float(to), float(from)),
+        Instruction::VectorJoin(skip, to, first, second) => {
+            vector_join(asm, skip, float(to), float(first), float(second));
+        }
+        Instruction::VectorMagnitude(w, to, from) => vector_magnitude(asm, w, float(to), float(from)),
+        Instruction::VectorMulAdd(p, to, first, second) => {
+            vector_mul_add(asm, p, float(to), float(first), float(second));
+        }
+        Instruction::VectorExtend(w, to, from) => vector_extend(asm, w, float(to), float(from)),
+        Instruction::VectorUnequal(p, to, first, second) => {
+            vector_unequal(asm, p, float(to), float(first), float(second));
+        }
+        Instruction::VectorPack(signed, words, to, first, second) => {
+            vector_pack(asm, signed, words, float(to), float(first), float(second));
+        }
+        Instruction::VectorDistance(to, first, second) => {
+            vector_distance(asm, float(to), float(first), float(second));
+        }
+        Instruction::VectorMulPairs(to, first, second) => {
+            vector_mul_pairs(asm, float(to), float(first), float(second));
+        }
+        Instruction::VectorMulEven(to, first, second) => {
+            vector_mul_even(asm, float(to), float(first), float(second));
+        }
+        Instruction::VectorFromInts(to, from) => vector_from_ints(asm, float(to), float(from)),
+        Instruction::VectorPick(larger, p, to, first, second) => {
+            vector_pick(asm, larger, p, float(to), float(first), float(second));
+        }
         Instruction::MoveFloat(to, from) => {
             asm.emit(A::FloatMove(Precision::Double, float(to), float(from)));
         }
@@ -1375,9 +4007,18 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
         }
         Instruction::FloatToInt32(precision, r, x) => float_to_int32(asm, precision, r, x),
         Instruction::Fence => asm.emit(A::Barrier),
+        Instruction::Prefetch(at) => prefetch(asm, at),
         Instruction::LoadAcquire(width, to, a) => {
             let base = base_only(asm, a);
             asm.emit(A::LoadAcquire(width, real(to), Place { base, offset: 0 }));
+        }
+        Instruction::PushPair(a, b) => {
+            let frame = Place { base: Phys::Sp, offset: -16 };
+            asm.emit(A::StorePair(PairMode::PreIndex, slot_register(a), slot_register(b), frame));
+        }
+        Instruction::PopPair(a, b) => {
+            let frame = Place { base: Phys::Sp, offset: 16 };
+            asm.emit(A::LoadPair(PairMode::PostIndex, slot_register(a), slot_register(b), frame));
         }
         Instruction::EnterFrame => {
             let frame = Place { base: Phys::Sp, offset: -16 };
@@ -1390,5 +4031,50 @@ fn lower_checked(asm: &mut Inner, instruction: Instruction)
             asm.emit(A::LoadPair(PairMode::PostIndex, Phys::X29, Phys::X30, frame));
             asm.emit(A::Ret);
         }
+        Instruction::StoreLink(a) => store_link(asm, a),
+        Instruction::LoadLink(a) => load_link(asm, a),
+        Instruction::ShiftBy(op, width, to, from, count) => {
+            shift_by(asm, op, width, to, from, count)
+        }
+        Instruction::RolBy(width, to, from, count) => rol_by(asm, width, to, from, count),
+        Instruction::ToXmm32(x, r) => to_xmm32(asm, x, r),
+        Instruction::Exchange(a, b) => exchange(asm, a, b),
+        Instruction::Cdq => sign_eax(asm),
+        Instruction::Div32(r) => divide32(asm, r),
+        Instruction::Idiv32(r) => divide_signed32(asm, r),
+        Instruction::MulSigned(r) => multiply_signed(asm, r),
+        Instruction::Modify(op, width, at, from, wanted) => {
+            modify(asm, op, width, at, from, wanted)
+        }
+        Instruction::ModifyUnary(op, width, at) => modify_unary(asm, op, width, at),
+        Instruction::ShiftMemory(kind, width, at, count, wanted) => {
+            shift_memory(asm, kind, width, at, count, wanted)
+        }
+        Instruction::ShiftClMemory(kind, width, at) => shift_cl_memory(asm, kind, width, at),
+        Instruction::CmovMemory(c, width, r, at) => cmov_memory(asm, c, width, r, at),
+        Instruction::CmovMemoryEither(first, second, width, r, at) => {
+            cmov_memory_either(asm, first, second, width, r, at)
+        }
+        Instruction::Bit(change, width, r, at) => bit_at(asm, change, width, r, at),
+        Instruction::ShiftByMemory(op, width, to, at, by) => {
+            shift_by_memory(asm, op, width, to, at, by)
+        }
+        Instruction::Andn(width, to, from, by) => andn(asm, width, to, from, by),
+        Instruction::StoreImmIndexed(width, ix, number) => store_imm_indexed(asm, width, ix, number),
+        Instruction::AluAtTop(op, width, r, from, wanted) => {
+            alu_at_top(asm, op, width, r, from, wanted)
+        }
+        Instruction::Carried(op, width, at, from, carry) => carried(asm, op, width, at, from, carry),
+        Instruction::RorxTo(to, width, from, count) => rorx_to(asm, to, width, from, count),
+        Instruction::BitsFrom(op, width, to, at, wanted) => {
+            bits_from(asm, op, width, to, at, wanted)
+        }
+        Instruction::ImulFrom(width, to, from, factor, wanted) => {
+            imul_from(asm, width, to, from, factor, wanted)
+        }
+        Instruction::MulWide(signed, width, from, wanted) => {
+            mul_wide(asm, signed, width, from, wanted)
+        }
+        Instruction::MulxFrom(width, high, low, at) => mulx_from(asm, width, high, low, at),
     }
 }

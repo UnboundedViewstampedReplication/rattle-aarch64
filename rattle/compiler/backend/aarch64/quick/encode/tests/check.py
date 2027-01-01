@@ -26,8 +26,9 @@ def read_output(path):
         if line.startswith("case "):
             name = line[5:]
             cases[name] = {"words": None, "relocs": [], "declined": False}
-        elif line == "declined":
+        elif line in ("declined", "refused"):
             cases[name]["declined"] = True
+            cases[name]["refused"] = line == "refused"
         elif line.startswith("reloc "):
             cases[name]["relocs"].append(line[6:])
         elif name is not None and cases[name]["words"] is None:
@@ -85,7 +86,7 @@ def main():
                     failures += 1
                 continue
             if have["declined"]:
-                print(f"{name}: the encoder declined")
+                print(f"{name}: the encoder {'was refused by virtual' if have.get('refused') else 'declined'}")
                 failures += 1
                 continue
             try:

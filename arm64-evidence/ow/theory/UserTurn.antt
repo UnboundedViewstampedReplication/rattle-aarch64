@@ -1,0 +1,95 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Sufficient observations for a real CPU turn. Loads use the caller's
+-- forwarded view. Locked updates use the drained memory, including misses.
+from Prim.Native.Nat use ℕ
+from Rattle.a64_linux_chip.specs.Base.Address use
+    Bytes-loc, Contents-holds, Loc, Loc-Value, Loc-change, Loc-place, newBytes
+from Rattle.a64_linux_chip.specs.Init use eqNat
+use Rattle.a64_linux_chip.specs.Machine.Memory as M
+from Rattle.a64_linux_chip.specs.Machine.Memory use Agent, BufferEntry, Memory, RmwKind, StoreKind
+from Rattle.a64_linux_chip.specs.Machine.Request use Req, Req-Ans
+from Rattle.a64_linux_chip.specs.Proofs.Bytes use Loc-oldBytes_change, Loc-place_loc
+from Rattle.a64_linux_chip.specs.State.Regs use Regs
+from Rattle.a64_linux_user.specs.Linux.Interface use interface
+from Rattle.a64_linux_user.specs.Linux.State use State
+from Rattle.a64_linux_user.specs.Machine.Kernel use Kernel
+from Rattle.a64_linux_user.specs.Linux.Mm.Allocator use Allocator
+from Rattle.a64_linux_user.specs.Machine.Step use UserAnswer
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig
+from Rattle.a64_linux_user.specs.Machine.UserMachine use Agent-thread, UserMachine, seenBy, space
+from Rattle.a64_linux_user.specs.Proofs.Lent use UserAnswer-exact, UserAnswer-update
+from Rattle.linux.specs.Executable use Process, linux_with
+from RattleBehavior.Behavior use HangingCalls
+from RattleMiniProof.FiniteProcess use
+    Answer, CPU, UserTurn, changed, drained, loaded, stored, unchanged, user
+from RattleMiniProof.OWHistory use Action, Event
+from std.Bool use true
+from std.Path use ◌≡◌
+
+mod _ (config : UserConfig) (allocator : Allocator) (hang : HangingCalls)
+    (e : Event) (s : Process) where
+  abbrev linux : Kernel interface State
+  linux = linux_with allocator
+  abbrev now : UserMachine interface State
+  now = seenBy linux s.machine e.tid
+  abbrev agent : Agent ℕ
+  agent = Agent-thread e.tid
+
+  -- A store enqueues its literal bytes and records the writes for
+  -- instruction prefetch. A locked update instead lands immediately.
+  abbrev buffered : (loc : Loc) → Loc-Value loc → Memory ℕ
+  buffered loc v =
+      let bytes = Loc-place loc v in
+      M.noteWrites (M.enqueue now.mem agent (BufferEntry.write StoreKind.plain bytes))
+        agent StoreKind.plain (Bytes-loc bytes)
+
+  abbrev update : (loc : Loc) → Loc-Value loc → Loc-Value loc → Memory ℕ
+  update loc old new =
+      let changes = Loc-change loc old new in
+      M.noteWrites (M.land now.mem true (newBytes changes)) agent StoreKind.plain
+        (M.RmwKind-noticed changes RmwKind.lock)
+
+  abbrev Locked : (loc : Loc) → Loc-Value loc → Loc-Value loc → Memory ℕ → Type 0
+  Locked loc old new result =
+      (M.drained now.mem agent ≡ true)
+      × (Contents-holds now.mem.contents (Loc-place loc old) ≡ true)
+      × (result ≡ update loc old new)
+
+  abbrev pub Observed : {a : Action} {q : Req} {v : Req-Ans q}
+      → CPU (space linux now) a q v → Memory ℕ → Type 0
+  Observed (loaded _ loc v _) result =
+      (M.canLoad config.cfg.profile now.mem agent loc ≡ true)
+      × (Contents-holds (M.view now.mem agent) (Loc-place loc v) ≡ true)
+      × (result ≡ now.mem)
+  Observed (stored _ loc v _) result = result ≡ buffered loc v
+  Observed (changed _ loc f v _) result = Locked loc v (f v) result
+  Observed (unchanged _ loc f v _ _) result = Locked loc v (f v) result
+  Observed drained result = (M.drained now.mem agent ≡ true) × (result ≡ now.mem)
+
+  locked : (saved : Regs) (loc : Loc) (f : Loc-Value loc → Loc-Value loc)
+      (v : Loc-Value loc) (result : Memory ℕ) → Locked loc v (f v) result
+      → UserAnswer config linux now e.tid saved (Req.rmw RmwKind.lock loc f) v saved result
+  unfolding M.canRmw M.Agent-isProcessor
+  locked saved loc f v result (empty, current, same) = rw same
+      (UserAnswer-update config now e.tid loc f v
+        (M.Serve.rmw RmwKind.lock (Loc-change loc v (f v)) empty
+          (rw (Loc-oldBytes_change loc v (f v)) current)))
+
+  serve : (saved : Regs) {a : Action} {q : Req} {v : Req-Ans q}
+      (matched : CPU (space linux now) a q v) (result : Memory ℕ)
+      → Observed matched result → UserAnswer config linux now e.tid saved q v saved result
+  serve saved (loaded _ loc v _) result (ready, current, same) = rw same
+      (UserAnswer-exact linux now (M.Serve.load (Loc-place loc v)
+          (rw (Loc-place_loc loc v) ready) current))
+  serve saved (stored _ loc v _) result same = rw same
+      (UserAnswer.store (M.Serve.store StoreKind.plain (Loc-place loc v)))
+  serve saved (changed _ loc f v _) result ok = locked saved loc f v result ok
+  serve saved (unchanged _ loc f v _ _) result ok = locked saved loc f v result ok
+  serve saved drained result (empty, same) = rw same (UserAnswer.fence (M.Serve.drain empty))
+
+  abbrev pub Realized : UserTurn config allocator hang e s → Type 0
+  Realized t = (t.regs ≡ t.saved) × Observed t.matches t.mem
+
+  pub answer : (t : UserTurn config allocator hang e s)
+      → Realized t → Answer config allocator hang e s (user t)
+  answer t (same, observed) = rw same (serve t.saved t.matches t.mem observed)

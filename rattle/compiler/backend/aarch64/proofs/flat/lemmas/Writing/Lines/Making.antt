@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From arm64's equation of `before_call` to what it writes: the `saved` that `Lines/Leaving` asks.
+-- x86-64 has it from the contract of `emit::moves`. Its `moved` is `Lines/Shuffling`'s
+-- `all_made_writes`. With both, `leave` operates.
+--
+-- CONDITIONAL. `leave_operates` takes the frame's spellings (`FrameSpellings`, `Lines/Leaving`) and,
+-- for a call by name, that the name is in the table: arm64's `leave` no longer requires it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.flat.specs.Calling as calling
+from Rattle.a64_encode.types use Encoder
+from Rattle.flat.specs.Emitting use spilled
+from Rattle.flat.specs.Internal.Writing.Effects use Writes
+from Rattle.flat.specs.Internal.Writing.Emitting use AreDepartures, Given, Prepares, setup_of
+from Rattle.flat.specs.Internal.Writing.Moving use IsStorable, Moves, Spills
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Kept use same_end
+from Rattle.flat_machine.specs.Live use returns_here
+from Rattle.flat_machine.specs.Live use is_last
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Carrying use
+    SavedTo, saved_all, saved_already, saved_none, saved_one
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Saving use prepares_nothing
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use writes_nothing
+from Rattle.flat.specs.Lemmas.Writing.Words.Emitted.Homes use spills_writes
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, builder-Builder as Builder, emit-Place as Place
+from Rattle.flat_ir.specs.Program use op_at
+from Rattle.flat_ir.types use Op
+from RattleTables.Table use IsIn
+from RattleLists.Cases use test_of
+from native.Bool use
+    eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_or, length, length-append, take
+from std.Bool use not, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.flat.specs.Internal.Writing.Effects use CanBeMade, MakesAll
+from Rattle.flat.specs.Internal.Writing.Emitting use Did, IsGiven, IsNext, IsPlaceOf, none_goes, one_goes
+from Rattle.flat.specs.Leaving use after_lines, pairs_of
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Turning use may_leave, may_save
+from Rattle.flat.specs.Lemmas.Writing.Lines.Leaving use FrameSpellings, leave_calls, leave_returns
+from Rattle.flat.specs.Lemmas.Writing.Lines.Shuffling use
+    AreBounded, all_made_writes, in_either, none_left
+from Rattle.flat.specs.Lemmas.Writing.Words.Emitted.Homes use Bounded
+from Rattle.flat.specs.Placed use is_framed
+from Rattle.flat.specs.Types.EmitEmitter use Emitter
+from Rattle.flat_ir.specs.Program use symbol_at
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_machine.specs.Internal.Selected use
+    calling_from_frame, moving_rsp, restoring
+from Rattle.flat_machine.specs.Internal.Shows use Setup
+from Rattle.flat_machine.specs.Lines use calls_register, calls_through, jump_to, plain
+from Rattle.x64.types use AluOp, Inst
+from std.Bool use Bool, cond, false, true, ◌||◌
+
+-- ## `before_call`
+
+at_split : (front : List (ℕ × ℕ)) (it : ℕ × ℕ) (more : List (ℕ × ℕ))
+    → get_elem? (front ++ it ∷ more) (length front) ≡ some it
+at_split [] _ _ = refl
+at_split (_ ∷ front) it more = at_split front it more
+
+past_split : (count : ℕ) (list : List (ℕ × ℕ))
+    → (front : List (ℕ × ℕ)) × (list ≡ front ++ calling.past count list)
+      × ((length front ≡ count) ⊎ (calling.past count list ≡ []) × (length list ≤ count))
+past_split zero _ = ([], refl, inl refl)
+past_split (suc _) [] = ([], refl, inr (refl, omega only))
+past_split (suc count) (first ∷ rest) =
+    let (front, is, why) = past_split count rest in
+    (first ∷ front, ap (first ∷◌) is, elim why [
+      | inl level ↦ inl (ap suc level)
+      | inr (empty, over) ↦ inr (empty, omega only over)
+    ])
+
+either_default : (list : List ℕ) (index first second : ℕ) → index < length list
+    → get_or list index first ≡ get_or list index second
+either_default [] _ _ _ never = absurd (omega only never)
+either_default (_ ∷ _) zero _ _ _ = refl
+either_default (_ ∷ rest) (suc index) first second inside =
+    either_default rest index first second (omega only inside)
+
+mod _ {b : Builder} {s : Sweeper} {a : Allocator} (given : Given b s a) (call : ℕ)
+    (is_out : ¬ (call ≡ 0xffffffff)) (moves : Moves)
+    (departs : AreDepartures (setup_of given) call moves) (out : Encoder) where
+  saving : (rest : List (ℕ × ℕ)) (e : Encoder) (front : List (ℕ × ℕ)) (index : ℕ)
+      → a.reloaded ≡ front ++ rest
+      → length front ≡ index
+      → SavedTo given call out e index
+      → Writes out (calling.after_saved e s a.sources call index rest)
+          (Prepares (setup_of given) call moves)
+  saving [] e front index split level saved =
+      let over : length a.reloaded ≤ index =
+        omega only (level, ap length (split ∙ append-nil front)) in
+      saved_all given call moves index is_out (inl over) departs saved
+  saving (it ∷ more) e front index split level saved =
+      let found : get_elem? a.reloaded index ≡ some it =
+        ap (λ (list : List (ℕ × ℕ)). get_elem? list index) split
+          ∙ ap (λ (at : ℕ). get_elem? (front ++ it ∷ more) at) (sym level)
+          ∙ at_split front it more in
+      elim (test_of (leb call it.1)) [
+        | inl stop ↦
+            let late : call ≤ it.1 = (leb-eq-true_iff call it.1).0 stop in
+            rw stop
+              (saved_all given call moves index is_out (inr (inr (it, found, late))) departs saved)
+        | inr go ↦
+            let started : it.1 < call = (leb-eq-false_iff call it.1).0 go in
+            let joined = append_assoc front [ it ] more in
+            let split_next : a.reloaded ≡ (front ++ [ it ]) ++ more = split ∙ sym joined in
+            let level_next : length (front ++ [ it ]) ≡ suc index =
+              omega only (length-append front [ it ], level) in
+            let life = calling.life_numbered s it.0 in
+            elim (test_of (ltb call life.end && not (eqb life.register 255)
+                && eqb life.slot 4294967295)) [
+              | inl save ↦
+                  let lasts : call < life.end =
+                    (ltb-eq-true_iff call life.end).0 (grind_qf only save) in
+                  let held : ¬ (life.register ≡ 255) = grind_qf only save in
+                  let no_slot : life.slot ≡ 0xffffffff = grind_qf only save in
+                  let inside : index < length a.sources =
+                    omega only (given.is_placed.is_listed, level,
+                      ap length split ∙ length-append front (it ∷ more)) in
+                  let slot = get_or a.sources index 0 in
+                  let same : slot ≡ get_or a.sources index 0xffffffff =
+                    either_default a.sources index 0 0xffffffff inside in
+                  let spills : IsStorable 8 (Place.Register life.register)
+                      → Writes e (spilled e slot (Place.Register life.register))
+                          (Spills (get_or a.sources index 0xffffffff)
+                            (Place.Register life.register)) =
+                    λ storable.
+                      subst
+                        (λ (at : ℕ). Writes e (spilled e slot (Place.Register life.register))
+                          (Spills at (Place.Register life.register)))
+                        same
+                        (spills_writes slot (Place.Register life.register) refl storable tt
+                          (λ _ never _ _. absurd (grind_qf only never))) in
+                  let one =
+                    saved_one given call index it found is_out
+                      (started, lasts, held, no_slot) saved spills in
+                  rw (go, save)
+                    (saving more (spilled e slot (Place.Register life.register))
+                      (front ++ [ it ]) (suc index) split_next level_next one)
+              | inr idle ↦
+                  let done : (life.end ≤ call) ⊎ (life.register ≡ 255)
+                      ⊎ ¬ (life.slot ≡ 0xffffffff) =
+                    elim (test_of (ltb call life.end)) [
+                      | inr ended ↦ inl ((ltb-eq-false_iff call life.end).0 ended)
+                      | inl lives ↦ elim (test_of (eqb life.register 255)) [
+                        | inl none_ ↦ inr (inl (grind_qf only none_))
+                        | inr held ↦ inr (inr (grind_qf only (idle, lives, held)))
+                      ]
+                    ] in
+                  let one = saved_already given call index it found is_out done saved in
+                  rw (go, idle)
+                    (saving more e (front ++ [ it ]) (suc index) split_next level_next one)
+            ]
+      ]
+
+-- `before_call`'s premise of `Lines/Leaving` (`saved`).
+pub before_call_writes : {b : Builder} {s : Sweeper} {a : Allocator} (given : Given b s a)
+    (oldest call : ℕ) (op : Op) (moves : Moves) (out : Encoder)
+    → ¬ (call ≡ 0xffffffff)
+    → op_at (setup_of given).program call ≡ op
+    → ((entry : ℕ × ℕ) → IsIn entry (take oldest a.reloaded)
+        → (calling.life_numbered s entry.0).end ≤ call)
+    → AreDepartures (setup_of given) call moves
+    → Writes out (calling.after_before_call out s a b oldest op call)
+        (Prepares (setup_of given) call moves)
+before_call_writes {b} {s} {a} given oldest call op moves out is_out is_op ended departs =
+    elim (test_of (calling.is_crossed_at b op call)) [
+      | inl crossed ↦
+          let none_yet = saved_none given call out oldest is_out ended in
+          let (front, split, why) = past_split oldest a.reloaded in
+          elim why [
+            | inl level ↦
+                rw crossed
+                  (saving given call is_out moves departs out (calling.past oldest a.reloaded) out
+                    front oldest split level none_yet)
+            | inr (empty, short) ↦
+                rw (crossed, empty)
+                  (saved_all given call moves oldest is_out (inl short) departs none_yet)
+          ]
+      | inr plain_ ↦
+          let last = same_end b s call in
+          rw plain_
+            (writes_nothing (prepares_nothing (setup_of given) call moves λ (back, followed).
+                let returns : returns_here op ≡ true =
+                  rw is_op at back in
+                let follows : is_last (program_of b) call ≡ false = sym last ∙ followed in
+                grind_qf only (returns, follows, plain_)))
+    ]
+
+-- ## The moves that wait fit their fields
+
+-- `Choosing/Carrying`'s `bounded_place`, which that file keeps to itself.
+place_bounded : {it : Setup} {index : ℕ} (place : Place) → IsPlaceOf it index place → Bounded place
+place_bounded (Place.Register _) _ = tt
+place_bounded (Place.Slot _) _ = tt
+place_bounded (Place.Constant _) is =
+    let (suits, _) = is in
+    let (_, _, fits, _) = suits in
+    fits
+place_bounded (Place.Frame _) is = omega only is.0.1
+
+departs_bounded : {it : Setup} {position : ℕ} {moves : Moves}
+    → AreDepartures it position moves → AreBounded moves
+departs_bounded none_goes = λ _ _ never. absurd never
+departs_bounded {it = it} (one_goes {index = index} {moves = moves} from earlier _ (_, _, placed)) =
+    λ to other is_in. elim (in_either _ moves _ is_in) [
+      | inl old ↦ departs_bounded earlier to other old
+      | inr (inl same) ↦
+          rw (ap (λ (move : ℕ × Place). move.1) same)
+            (place_bounded {it = it} {index = (op_at it.program index).a} from placed)
+      | inr (inr never) ↦ absurd never
+    ]
+
+-- ## `leave` operates
+
+mod _ {old new : Emitter} {given : IsGiven old} {position call : ℕ} {op : Op}
+    (next : IsNext old given position op call)
+    (kind : (op.kind ≡ Kind.Call) ⊎ (op.kind ≡ Kind.Return))
+    (spelled : FrameSpellings)
+    (moves_left : new.moves.old
+      ≡ (calling.all_made
+          (calling.after_before_call old.out.old old.s.now old.a.now old.b.now old.oldest op position)
+          old.moves.old).1) where
+  abbrev before : Encoder
+  before =
+      calling.after_before_call old.out.old old.s.now old.a.now old.b.now old.oldest op position
+
+  abbrev middle : Encoder
+  middle = (calling.all_made before old.moves.old).0
+
+  none_waits : new.moves.old ≡ []
+  none_waits = moves_left ∙ none_left before old.moves.old (may_leave next kind)
+
+  saved : Writes old.out.old before (Prepares (setup_of given) position old.moves.old)
+  saved =
+      let (is_op, departs, ended) = may_save next kind in
+      before_call_writes given old.oldest position op old.moves.old old.out.old
+        (λ never. absurd (omega only (never, is_op.1))) is_op.0 ended departs
+
+  moved : Writes before middle (MakesAll old.moves.old)
+  moved =
+      let (_, departs, _) = may_save next kind in
+      all_made_writes before
+        old.moves.old (may_leave next kind) (departs_bounded departs)
+
+  pub operates_returns : op.kind ≡ Kind.Return
+      → new.out.old ≡ after_lines middle
+          (moving_rsp AluOp.Add old.frame.size
+            ++ restoring (pairs_of old.a.now.used (ltb 0 (length old.a.now.calls)))
+            ++ [ plain Inst.Ret ])
+      → Did old new (setup_of given) position call
+  operates_returns is appended =
+      leave_returns next none_waits saved moved spelled is
+        (rw next.is_sized.size at appended)
+
+  pub operates_calls : op.kind ≡ Kind.Call
+      → ((eqb op.x 1 || eqb op.x 2) ≡ false → op.c < length old.b.now.symbols)
+      → (((eqb op.x 1 || eqb op.x 2) ≡ false → op.c < length old.b.now.symbols)
+          → new.out.old ≡ after_lines middle
+              (cond (eqb op.x 1) [ calls_register 10 ] (cond (eqb op.x 2) [ calls_through 10 ] (
+                cond (is_framed old.b.now old.s.now old.a.now)
+                  (calling_from_frame old.frame.checks_late (symbol_at (program_of old.b.now) op.c))
+                  (restoring (pairs_of old.a.now.used (ltb 0 (length old.a.now.calls)))
+                    ++ [ jump_to (symbol_at (program_of old.b.now) op.c) ])))))
+      → Did old new (setup_of given) position call
+  operates_calls is named appended =
+      let written = appended named in
+      let symbol = symbol_at (program_of old.b.now) op.c in
+      let other = restoring (pairs_of old.a.now.used (ltb 0 (length old.a.now.calls)))
+          ++ [ jump_to symbol ] in
+      let frames : cond (is_framed old.b.now old.s.now old.a.now)
+            (calling_from_frame old.frame.checks_late symbol) other
+          ≡ cond (is_framed old.b.now old.s.now old.a.now)
+            (calling_from_frame (setup_of given).layout.checks_late symbol) other =
+        elim (test_of (is_framed old.b.now old.s.now old.a.now)) [
+          | inl framed ↦
+              ap (λ late. cond (is_framed old.b.now old.s.now old.a.now)
+                    (calling_from_frame late symbol) other)
+                (next.is_sized.checks_late framed)
+          | inr bare ↦ rw bare refl
+        ] in
+      leave_calls next none_waits saved moved spelled is (rw frames at written)

@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lowering of `VectorShuffle` is one instruction, which mixes the lanes as it should. That of
+-- `VectorPack` narrows one operand into the low half and the other into the high half. That of
+-- `VectorExtend` mixes the lanes with their signs.
+
+use A64Small.Machine64 as M
+use A64.Insn.FloatLib as FL
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use Rattle.assembler.specs.Follows as F
+from A64.Insn.Permute use element, everywhere, replaced
+from A64.Insn.Vector use built, lane_at, narrow_half, narrowed, permuted
+from A64Small.Core64 use Core64, set_halves, set_vector, set_vector128, vector128
+from Rattle.a64_assembler.specs.Instructions use Double as A64Double, Single as A64Single
+from VirtualTheory.Floats use float_eq, same_float
+from Rattle.a64_assembler.specs.Encoding use fp_number
+from native.Bool use eqb
+from VirtualTheory.Addressing use on_bool
+from A64Small.Machine64 use execute64
+from native.Nat use mul-le-mul, pow-add
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Interleave, InterleaveHigh, InterleaveLow, KeepEven, KeepOdd, LaneSar, LaneWidth, Lanes16, Lanes32, Lanes64,
+    Lanes8, PairEven, PairOdd, Precision, VectorExtend, VectorMulAdd, VectorPack, VectorShuffle, Xmm
+from Rattle.assembler.specs.Machine use fused_half, xmm_number
+from Rattle.assembler.specs.Lanes use extended_word, from_lanes, lane_of, mixed, mixed_word, nearest, packed_half, shift_word, width_bits
+from Rattle.assembler.specs.Lowering use float
+from RattleFunction.Processor use plain
+from VirtualTheory.FloatRuns use represents_halves, suits_any
+from VirtualTheory.Lanes use apart, four_built, gives_halves, joined, represents_scratch, shift_step, two_built
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_build : (k count : ℕ) (f : ℕ → ℕ) → built k count f ≡ from_lanes k count f
+unfolding built from_lanes
+same_build k zero f = refl
+same_build k (suc count) f = ap (λ (r : ℕ). f 0 % 2 ^ k + 2 ^ k * r) (same_build k count (λ i. f (suc i)))
+
+pub same_mix : (op : Interleave) (w : LaneWidth) (a b : ℕ)
+    → permuted (L.interleave_op op) (L.lane_width w) a b ≡ mixed_word op w a b
+same_mix InterleaveLow Lanes8 a b = same_build _ _ _
+same_mix InterleaveLow Lanes16 a b = same_build _ _ _
+same_mix InterleaveLow Lanes32 a b = same_build _ _ _
+same_mix InterleaveLow Lanes64 a b = same_build _ _ _
+same_mix InterleaveHigh Lanes8 a b = same_build _ _ _
+same_mix InterleaveHigh Lanes16 a b = same_build _ _ _
+same_mix InterleaveHigh Lanes32 a b = same_build _ _ _
+same_mix InterleaveHigh Lanes64 a b = same_build _ _ _
+same_mix KeepEven Lanes8 a b = same_build _ _ _
+same_mix KeepEven Lanes16 a b = same_build _ _ _
+same_mix KeepEven Lanes32 a b = same_build _ _ _
+same_mix KeepEven Lanes64 a b = same_build _ _ _
+same_mix KeepOdd Lanes8 a b = same_build _ _ _
+same_mix KeepOdd Lanes16 a b = same_build _ _ _
+same_mix KeepOdd Lanes32 a b = same_build _ _ _
+same_mix KeepOdd Lanes64 a b = same_build _ _ _
+same_mix PairEven Lanes8 a b = same_build _ _ _
+same_mix PairEven Lanes16 a b = same_build _ _ _
+same_mix PairEven Lanes32 a b = same_build _ _ _
+same_mix PairEven Lanes64 a b = same_build _ _ _
+same_mix PairOdd Lanes8 a b = same_build _ _ _
+same_mix PairOdd Lanes16 a b = same_build _ _ _
+same_mix PairOdd Lanes32 a b = same_build _ _ _
+same_mix PairOdd Lanes64 a b = same_build _ _ _
+
+pub vector_shuffle_runs : (op : Interleave) (w : LaneWidth) (to first second : Xmm) (at : N.Placement)
+    (start end : ℕ) (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorShuffle op w to first second)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorShuffle op w to first second) end s) true start n
+unfolding L.lower_spec F.Placed
+vector_shuffle_runs op w to first second at start end readable writable s n placed starts =
+    let rep = starts.represents in
+    let j = A.VectorPermute (L.interleave_op op) (L.lane_width w) (float to) (float first) (float second) in
+    let a = s.xmm first + 2 ^ 64 * s.uppers first in
+    let b = s.xmm second + 2 ^ 64 * s.uppers second in
+    let word = mixed_word op w a b in
+    let low = word % 2 ^ 64 in
+    let high = word / 2 ^ 64 % 2 ^ 64 in
+    let same_first : vector128 (float first) n ≡ a =
+      ap₂ (λ (x y : ℕ). x + 2 ^ 64 * y) (rep.xmm first) (rep.uppers first) in
+    let same_second : vector128 (float second) n ≡ b =
+      ap₂ (λ (x y : ℕ). x + 2 ^ 64 * y) (rep.xmm second) (rep.uppers second) in
+    let whole :
+        permuted (L.interleave_op op) (L.lane_width w) (vector128 (float first) n)
+          (vector128 (float second) n) ≡ word =
+      ap₂ (permuted (L.interleave_op op) (L.lane_width w)) same_first same_second
+      ∙ same_mix op w a b in
+    F.step j placed.0 tt tt (suits_any readable writable j)
+      (λ result given.
+        let onward : M.destination64 j (start + 4) n ≡ start + 4 = refl in
+        F.arrived
+          (0, tt,
+           onward ∙ sym placed.1,
+           subst
+             (λ (it : ℕ). F.Represents (V.set_halves to low high s)
+                 (set_halves (float to) (it % 2 ^ 64) (it / 2 ^ 64 % 2 ^ 64) n))
+             (sym whole)
+             (represents_halves to low high rep)))
+
+pub vector_shuffle_lowers : (op : Interleave) (w : LaneWidth) (to first second : Xmm)
+    → F.Lowers (VectorShuffle op w to first second)
+vector_shuffle_lowers op w to first second = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_shuffle_runs op w to first second at start end readable writable s n placed starts;
+}
+
+-- ## Lanes twice as wide
+
+-- Every bit of a lane becomes its sign.
+sign_step : (w : LaneWidth) (d u : A.Fp) (l l' : ℕ) (at : N.Placement)
+    (readable writable : (address : ℕ) → Bool) {Then : (pc : ℕ) → Core64 → Type 0} {moved : Bool}
+    {pc mid : ℕ} {n : Core64}
+    → N.Is (A.VectorShift A.LaneRightSigned (L.lane_width w) (width_bits w - 1) d u) at pc mid
+    → vector128 u n ≡ joined l l'
+    → l < 2 ^ 64 → l' < 2 ^ 64
+    → F.Runs at (plain readable writable) Then false mid
+        (set_halves d (shift_word LaneSar w (width_bits w - 1) l) (shift_word LaneSar w (width_bits w - 1) l') n)
+    → F.Runs at (plain readable writable) Then moved pc n
+sign_step Lanes8 d u l l' at readable writable placed is_u hl hl' rest =
+    shift_step LaneSar Lanes8 7 d u l l' at readable writable placed is_u hl hl' rest
+sign_step Lanes16 d u l l' at readable writable placed is_u hl hl' rest =
+    shift_step LaneSar Lanes16 15 d u l l' at readable writable placed is_u hl hl' rest
+sign_step Lanes32 d u l l' at readable writable placed is_u hl hl' rest =
+    shift_step LaneSar Lanes32 31 d u l l' at readable writable placed is_u hl hl' rest
+sign_step Lanes64 d u l l' at readable writable placed is_u hl hl' rest =
+    shift_step LaneSar Lanes64 63 d u l l' at readable writable placed is_u hl hl' rest
+
+pub vector_extend_runs : (w : LaneWidth) (to from : Xmm) (at : N.Placement) (start end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorExtend w to from)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorExtend w to from) end s) true start n
+unfolding L.lower_spec F.Placed
+vector_extend_runs w to from at start end readable writable s n placed starts =
+    let rep = starts.represents in
+    let d = float to in
+    let x = float from in
+    let a = n.vector x in
+    let a' = n.upper x in
+    let g = shift_word LaneSar w (width_bits w - 1) a in
+    let g' = shift_word LaneSar w (width_bits w - 1) a' in
+    let n1 = set_halves A.V16 g g' n in
+    let j = A.VectorPermute A.ZipLow (L.lane_width w) d x A.V16 in
+    let kept : F.Represents s n1 = represents_scratch A.V16 _ _ (λ r. (apart r).0) rep in
+    let same : vector128 x n1 ≡ joined a a' = rw (apart from).0 refl in
+    let signs : vector128 A.V16 n1 ≡ joined g g' = refl in
+    let word = extended_word w (s.xmm from) (s.uppers from) in
+    let whole : permuted A.ZipLow (L.lane_width w) (vector128 x n1) (vector128 A.V16 n1) ≡ word =
+      ap₂ (permuted A.ZipLow (L.lane_width w)) same signs
+      ∙ same_mix InterleaveLow w (joined a a') (joined g g')
+      ∙ ap₂ (extended_word w) (rep.xmm from) (rep.uppers from) in
+    sign_step w A.V16 x a a' at readable writable placed.0 refl (starts.vector x) (starts.upper x)
+      (F.step j placed.1.0 tt tt (suits_any readable writable j) (λ result given.
+        F.arrived
+          (0, tt, sym placed.1.1,
+           subst
+             (λ (it : ℕ). F.Represents (V.set_halves to (word % 2 ^ 64) (word / 2 ^ 64 % 2 ^ 64) s)
+                 (set_halves d (it % 2 ^ 64) (it / 2 ^ 64 % 2 ^ 64) n1))
+             (sym whole)
+             (represents_halves to _ _ kept))))
+
+pub vector_extend_lowers : (w : LaneWidth) (to from : Xmm) → F.Lowers (VectorExtend w to from)
+vector_extend_lowers w to from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_extend_runs w to from at start end readable writable s n placed starts;
+}
+
+-- ## Packs
+
+from_lanes_below : (k count : ℕ) (f : ℕ → ℕ) → from_lanes k count f < 2 ^ (k * count)
+unfolding from_lanes
+from_lanes_below k zero f = grind
+from_lanes_below k (suc count) f =
+    let rest = from_lanes k count (λ i. f (suc i)) in
+    let below = from_lanes_below k count (λ i. f (suc i)) in
+    let size = 2 ^ k in
+    let top = 2 ^ (k * count) in
+    let low : f 0 % 2 ^ k < size = grind in
+    let room : size * (rest + 1) ≤ size * top =
+      mul-le-mul {n₁ = size} {m₁ = rest + 1} {n₂ = size} {m₂ = top} (omega only) (omega only below) in
+    let split : k * suc count ≡ k + k * count = grind in
+    let whole : 2 ^ (k * suc count) ≡ size * top =
+      ap (λ (e : ℕ). 2 ^ e) split ∙ pow-add 2 k (k * count) in
+    omega only (low, room, whole)
+
+-- The 64 bits that one operand gives.
+half : (signed words : Bool) → (a : ℕ) → ℕ
+half signed words a =
+    let k = cond words 16 8 in
+    from_lanes k (64 / k) (λ i. nearest signed k (lane_of (2 * k) a i))
+
+half_below : (signed words : Bool) (a : ℕ) → half signed words a < 2 ^ 64
+unfolding half
+half_below signed true a = from_lanes_below 16 4 _
+half_below signed false a = from_lanes_below 8 8 _
+
+packs_low : (signed words : Bool) (d a : ℕ)
+    → narrowed (cond signed A.NarrowSigned A.NarrowUnsigned) (cond words A.Bits16 A.Bits8) d a
+      ≡ half signed words a
+unfolding half
+packs_low true true d a = same_build _ _ _
+packs_low true false d a = same_build _ _ _
+packs_low false true d a = same_build _ _ _
+packs_low false false d a = same_build _ _ _
+
+packs_high : (signed words : Bool) (d a : ℕ)
+    → narrowed (cond signed A.NarrowSignedHigh A.NarrowUnsignedHigh) (cond words A.Bits16 A.Bits8) d a
+      ≡ d % 2 ^ 64 + 2 ^ 64 * half signed words a
+unfolding half
+packs_high true true d a = ap (λ (h : ℕ). d % 2 ^ 64 + 2 ^ 64 * h) (same_build _ _ _)
+packs_high true false d a = ap (λ (h : ℕ). d % 2 ^ 64 + 2 ^ 64 * h) (same_build _ _ _)
+packs_high false true d a = ap (λ (h : ℕ). d % 2 ^ 64 + 2 ^ 64 * h) (same_build _ _ _)
+packs_high false false d a = ap (λ (h : ℕ). d % 2 ^ 64 + 2 ^ 64 * h) (same_build _ _ _)
+
+pub vector_pack_runs : (signed words : Bool) (to first second : Xmm) (at : N.Placement)
+    (start end : ℕ) (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorPack signed words to first second)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorPack signed words to first second) end s) true start n
+unfolding L.lower_spec F.Placed half
+vector_pack_runs signed words to first second at start end readable writable s n placed starts =
+    let rep = starts.represents in
+    let d = float to in
+    let x = float first in
+    let y = float second in
+    let w = cond words A.Bits16 A.Bits8 in
+    let op1 = cond signed A.NarrowSigned A.NarrowUnsigned in
+    let op2 = cond signed A.NarrowSignedHigh A.NarrowUnsignedHigh in
+    let j1 = A.VectorNarrow op1 w A.V16 x in
+    let j2 = A.VectorNarrow op2 w A.V16 y in
+    let j3 = A.MoveVector d A.V16 in
+    let a = joined (n.vector x) (n.upper x) in
+    let b = joined (n.vector y) (n.upper y) in
+    let w1 = narrowed op1 w (vector128 A.V16 n) (vector128 x n) in
+    let n1 = set_halves A.V16 (w1 % 2 ^ 64) (w1 / 2 ^ 64 % 2 ^ 64) n in
+    let w2 = narrowed op2 w (vector128 A.V16 n1) (vector128 y n1) in
+    let n2 = set_halves A.V16 (w2 % 2 ^ 64) (w2 / 2 ^ 64 % 2 ^ 64) n1 in
+    let p = half signed words a in
+    let q = half signed words b in
+    let other : vector128 y n1 ≡ b = rw (apart second).0 refl in
+    let one : w1 ≡ p = packs_low signed words (vector128 A.V16 n) a in
+    let two : w2 ≡ joined (w1 % 2 ^ 64) (w1 / 2 ^ 64 % 2 ^ 64) % 2 ^ 64 + 2 ^ 64 * q =
+      ap (narrowed op2 w (vector128 A.V16 n1)) other ∙ packs_high signed words (vector128 A.V16 n1) b in
+    let p_small = half_below signed words a in
+    let q_small = half_below signed words b in
+    let low = packed_half signed words (s.xmm first) (s.uppers first) in
+    let high = packed_half signed words (s.xmm second) (s.uppers second) in
+    let is_p : p ≡ low = ap₂ (packed_half signed words) (rep.xmm first) (rep.uppers first) in
+    let is_q : q ≡ high = ap₂ (packed_half signed words) (rep.xmm second) (rep.uppers second) in
+    let is_low : w2 % 2 ^ 64 ≡ low = omega only (one, two, p_small, is_p) in
+    let is_high : w2 / 2 ^ 64 % 2 ^ 64 ≡ high = omega only (two, q_small, is_q) in
+    let kept : F.Represents s n2 =
+      represents_scratch A.V16 _ _ (λ r. (apart r).0)
+        (represents_scratch A.V16 _ _ (λ r. (apart r).0) rep) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+      F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+        F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+          F.arrived
+            (0, tt, sym placed.1.1.1,
+             subst (λ (it : ℕ × ℕ). F.Represents (V.set_halves to low high s) (set_halves d it.0 it.1 n2))
+               (sym (ap₂ (λ (u v : ℕ). (u, v)) is_low is_high))
+               (represents_halves to low high kept)))))
+
+pub vector_pack_lowers : (signed words : Bool) (to first second : Xmm)
+    → F.Lowers (VectorPack signed words to first second)
+vector_pack_lowers signed words to first second = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_pack_runs signed words to first second at start end readable writable s n placed starts;
+}
+
+-- ## The multiply and add, in one instruction
+
+-- A lane of what `fmla` leaves, from the lanes of its three sources.
+fused_of : (p : A.Precision) (x y z i : ℕ) → ℕ
+fused_of p x y z i =
+    (FL.fused p (lane_at (FL.width_of p) x i) (lane_at (FL.width_of p) y i)
+      (lane_at (FL.width_of p) z i)).bits
+
+fused_at : (p : A.Precision) (x y z i u v w : ℕ)
+    → lane_at (FL.width_of p) x i ≡ u → lane_at (FL.width_of p) y i ≡ v
+    → lane_at (FL.width_of p) z i ≡ w → fused_of p x y z i ≡ (FL.fused p u v w).bits
+unfolding fused_of
+fused_at p x y z i u v w is_u is_v is_w =
+    ap₂ (λ (r s : ℕ). (FL.fused p r s (lane_at (FL.width_of p) z i)).bits) is_u is_v
+    ∙ ap (λ (s : ℕ). (FL.fused p u v s).bits) is_w
+
+fused_halves : (p : Precision) (a a' b b' c c' : ℕ)
+    → a < 2 ^ 64 → a' < 2 ^ 64 → b < 2 ^ 64 → b' < 2 ^ 64 → c < 2 ^ 64 → c' < 2 ^ 64
+    → let word = built (FL.width_of (L.precision_of p)) (128 / FL.width_of (L.precision_of p))
+                   (fused_of (L.precision_of p) (joined a a') (joined b b') (joined c c')) in
+      (word % 2 ^ 64 ≡ fused_half p a b c) × (word / 2 ^ 64 % 2 ^ 64 ≡ fused_half p a' b' c')
+fused_halves Precision.Single a a' b b' c c' ha ha' hb hb' hc hc' =
+    let at = fused_at A64Single (joined a a') (joined b b') (joined c c') in
+    let f0 = at 0 (a % 2 ^ 32) (b % 2 ^ 32) (c % 2 ^ 32) omega omega omega in
+    let f1 = at 1 (a / 2 ^ 32 % 2 ^ 32) (b / 2 ^ 32 % 2 ^ 32) (c / 2 ^ 32 % 2 ^ 32)
+               omega omega omega in
+    let f2 = at 2 (a' % 2 ^ 32) (b' % 2 ^ 32) (c' % 2 ^ 32) omega omega omega in
+    let f3 = at 3 (a' / 2 ^ 32 % 2 ^ 32) (b' / 2 ^ 32 % 2 ^ 32) (c' / 2 ^ 32 % 2 ^ 32)
+               omega omega omega in
+    let whole = four_built (fused_of A64Single (joined a a') (joined b b') (joined c c')) in
+    (grind_qf only (whole, f0, f1, f2, f3), grind_qf only (whole, f0, f1, f2, f3))
+fused_halves Precision.Double a a' b b' c c' ha ha' hb hb' hc hc' =
+    let at = fused_at A64Double (joined a a') (joined b b') (joined c c') in
+    let f0 = at 0 (a % 2 ^ 64) (b % 2 ^ 64) (c % 2 ^ 64) omega omega omega in
+    let f1 = at 1 (a' % 2 ^ 64) (b' % 2 ^ 64) (c' % 2 ^ 64) omega omega omega in
+    let is_a : a % 2 ^ 64 ≡ a = omega in
+    let is_b : b % 2 ^ 64 ≡ b = omega in
+    let is_c : c % 2 ^ 64 ≡ c = omega in
+    let is_a' : a' % 2 ^ 64 ≡ a' = omega in
+    let is_b' : b' % 2 ^ 64 ≡ b' = omega in
+    let is_c' : c' % 2 ^ 64 ≡ c' = omega in
+    let g0 = f0 ∙ λ k. (FL.fused A64Double (is_a k) (is_b k) (is_c k)).bits in
+    let g1 = f1 ∙ λ k. (FL.fused A64Double (is_a' k) (is_b' k) (is_c' k)).bits in
+    let whole = two_built (fused_of A64Double (joined a a') (joined b b') (joined c c')) in
+    (grind_qf only (whole, g0, g1), grind_qf only (whole, g0, g1))
+
+pub vector_mul_add_runs : (p : Precision) (to first second : Xmm) (at : N.Placement)
+    (start end : ℕ) (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorMulAdd p to first second)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorMulAdd p to first second) end s)
+        true start n
+unfolding L.lower_spec F.Placed built fused_of
+vector_mul_add_runs p to first second at start end readable writable s n placed starts =
+    let j = A.VectorFused (L.precision_of p) (float to) (float first) (float second) in
+    let rep = starts.represents in
+    let halves =
+      fused_halves p (n.vector (float to)) (n.upper (float to))
+        (n.vector (float first)) (n.upper (float first))
+        (n.vector (float second)) (n.upper (float second))
+        (starts.vector (float to)) (starts.upper (float to))
+        (starts.vector (float first)) (starts.upper (float first))
+        (starts.vector (float second)) (starts.upper (float second)) in
+    F.step j placed.0 tt tt (suits_any readable writable j)
+      (λ result given.
+        let onward : M.destination64 j (start + 4) n ≡ start + 4 = refl in
+        F.arrived
+          (0, tt, onward ∙ sym placed.1,
+           gives_halves to _ rep
+             (halves.0 ∙ λ k. fused_half p (rep.xmm to k) (rep.xmm first k) (rep.xmm second k))
+             (halves.1 ∙ λ k. fused_half p (rep.uppers to k) (rep.uppers first k)
+               (rep.uppers second k))))
+
+pub vector_mul_add_lowers : (p : Precision) (to first second : Xmm) → F.Lowers (VectorMulAdd p to first second)
+vector_mul_add_lowers p to first second = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_mul_add_runs p to first second at start end readable writable s n placed starts;
+}

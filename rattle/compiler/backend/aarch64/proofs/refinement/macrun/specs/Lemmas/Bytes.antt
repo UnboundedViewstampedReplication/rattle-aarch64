@@ -1,0 +1,341 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that a Mac's `write` is handed, over runs of `MacIoSteps`. Where valid addresses are: at
+-- the launch, and after every map, unmap and remap of a run. What a thread holds of its buffer is
+-- then what the machine has there and what its source sends. The relation between the two is the
+-- thread theorem's, `FollowsSource`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.link.specs.Internal.Sections use locals_end
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.macrun.specs.Trusted use
+    MacIoStep, MacIoSteps, MacStep, is_moved, is_plain, is_read, is_report, is_write
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Service, Transfer, in_ranges, request_for, sent_from, transfers
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, UserStep, asking, entered, holding,
+    in_kernel, other_step, with_task
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌, subst
+from X86.Base.Bits use toNat
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch, ProcessImage
+from Prim use absurd, ⊥
+from Rattle.macrun.specs.Lemmas.Chain use io_steps_of
+from RattleBehavior.Behavior use Snapshot
+from RattleDenotation.Platform use requested
+from RattleInstances.Behavior use Source
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Runs use FollowsSource, IsShown, LooksLike, is_pinned
+
+abbrev pub top : ℕ
+top = 2 ^ 47
+
+abbrev pub IsValid : ℕ → Type 0
+IsValid address = (4096 ≤ address) × (address < top)
+
+-- ## At the launch
+
+-- Every byte of the image, from its base to the end of what it takes.
+pub image_valid : (sizes : Sizes) (base offset : ℕ)
+    → 4096 ≤ base
+    → base + locals_end sizes ≤ 2 ^ 47
+    → offset < locals_end sizes
+    → IsValid (base + offset)
+image_valid sizes base offset above below inside = grind_qf
+
+mod _ {processor : Processor} where
+  -- Every byte that the process has mapped is valid.
+  abbrev pub MapsValid : Process processor → Type 0
+  MapsValid now = (address : ℕ) → now.mapped address ≡ true → IsValid address
+
+  -- What this turn newly mapped is below the top. The thread machine lets Linux map up to 2^48: that
+  -- macOS does not is assumed of each turn of the run.
+  abbrev pub NewBelow : Process processor → Process processor → Type 0
+  NewBelow before after =
+      (address : ℕ)
+      → after.mapped address ≡ true
+      → before.mapped address ≡ false
+      → address < top
+
+starts_below : (part_start size address : ℕ)
+    → in_range (range part_start size) address ≡ true
+    → part_start ≤ address
+starts_below part_start size address inside = grind_qf
+
+stack_valid : (probe top_end address : ℕ)
+    → top_end ≤ 2 ^ 47
+    → in_range
+        (range ((probe / 4096 + 1) * 4096) (top_end - (probe / 4096 + 1) * 4096))
+        address
+      ≡ true
+    → IsValid address
+stack_valid probe top_end address below inside = grind
+
+pub either : (first second : Bool)
+    → (first || second) ≡ true
+    → (first ≡ true) ⊎ (second ≡ true)
+either true _ _ = inl refl
+either false _ is_true = inr is_true
+
+pub pick : {first second result : Type 0}
+    → first ⊎ second
+    → (first → result)
+    → (second → result)
+    → result
+pick (inl it) one _ = one it
+pick (inr it) _ other = other it
+
+and_right : (first second : Bool)
+    → (first && second) ≡ true
+    → second ≡ true
+and_right true _ is_true = is_true
+and_right false _ is_true = absurd (false≢true is_true)
+
+new_or_old : (before : Bool) (address : ℕ)
+    → (before ≡ true → IsValid address)
+    → 4096 ≤ address
+    → (before ≡ false → address < top)
+    → IsValid address
+new_or_old true _ old _ _ = old refl
+new_or_old false _ _ low new = (low, new refl)
+
+mod _ {processor : Processor} {host : Host processor} {now : Process processor} {id : ThreadId}
+    {registers : processor.Registers}
+    where
+  -- Maps, unmaps and remaps, and every other call, leave only valid addresses mapped.
+  pub call_keeps : {service : Service} {phase next : Phase} {after : Process processor}
+      → MapsValid now
+      → NewBelow now after
+      → end_of host.stack_room ≤ 2 ^ 47
+      → KernelStep host now id registers service phase next after
+      → MapsValid after
+  call_keeps old _ _ KernelStep.reserves_pages = old
+  call_keeps old new _ (KernelStep.grants_pages start _ low _ _) = λ address is_mapped.
+      pick (either _ _ is_mapped)
+        (λ inside.
+          new_or_old (now.mapped address) address (old address)
+            (grind_qf only (starts_below start _ address inside, low))
+            (new address is_mapped))
+        (λ was. old address was)
+  call_keeps old _ _ (KernelStep.refuses_pages _) = old
+  call_keeps old _ _ (KernelStep.removes_pages _ _) = λ address is_mapped.
+      old address (and_right _ _ is_mapped)
+  call_keeps old _ _ (KernelStep.keeps_pages _ _) = old
+  call_keeps old new _ (KernelStep.moves_pages start _ low _ _) = λ address is_mapped.
+      pick (either _ _ is_mapped)
+        (λ inside.
+          new_or_old (now.mapped address) address (old address)
+            (grind_qf only (starts_below start _ address inside, low))
+            (new address is_mapped))
+        (λ was. old address (and_right _ _ was))
+  call_keeps old _ _ (KernelStep.refuses_move _) = old
+  call_keeps old _ _ KernelStep.takes_advice = old
+  call_keeps old _ _ (KernelStep.has_advised _) = old
+  call_keeps old _ _ (KernelStep.starts_discard _) = λ address is_mapped.
+      old address (and_right _ _ is_mapped)
+  call_keeps old _ _ (KernelStep.has_discarded _) = old
+  call_keeps old _ _ (KernelStep.grants_thread _ _ _ _) = old
+  call_keeps old _ _ (KernelStep.refuses_thread _) = old
+  call_keeps old _ _ KernelStep.set_up = old
+  call_keeps old _ _ (KernelStep.has_set_up _) = old
+  call_keeps old _ _ (KernelStep.tells_size _ _) = old
+  call_keeps old _ _ (KernelStep.has_told _) = old
+  call_keeps _ _ room (KernelStep.grants_stack {probe} _ _) = λ address is_mapped.
+      stack_valid probe _ address room is_mapped
+  call_keeps old _ _ KernelStep.refuses_stack = old
+  call_keeps old _ _ KernelStep.ends = old
+  call_keeps old _ _ (KernelStep.sleeps _ _) = old
+  call_keeps old _ _ KernelStep.retries = old
+  call_keeps old _ _ KernelStep.settles = old
+  call_keeps old _ _ (KernelStep.skips_sleep _) = old
+  call_keeps old _ _ (KernelStep.stops_sleeping _) = old
+  call_keeps old _ _ (KernelStep.has_yielded _) = old
+  call_keeps old _ _ (KernelStep.wakes_some _ _ _ _ _) = old
+  call_keeps old _ _ KernelStep.gathers = old
+  call_keeps old _ _ (KernelStep.uses_stack _ _ _) = old
+  call_keeps old _ _ KernelStep.sends = old
+  call_keeps old _ _ (KernelStep.replies _ _ _ _ _ _ _ _ _) = old
+  call_keeps old _ _ (KernelStep.copies _ _ _ _) = old
+  call_keeps old _ _ (KernelStep.has_copied _) = old
+  call_keeps old _ _ KernelStep.abandons = old
+  call_keeps old _ _ (KernelStep.clobbers _ _ _) = old
+  call_keeps old _ _ KernelStep.withdraws = old
+  call_keeps old _ _ (KernelStep.clobbers_early _ _ _) = old
+
+mod _ {processor : Processor} {host : Host processor} {now : Process processor} {id : ThreadId}
+    where
+  -- Instructions and store buffers map nothing.
+  pub turn_keeps : {label : Label} {after : Process processor}
+      → MapsValid now
+      → NewBelow now after
+      → end_of host.stack_room ≤ 2 ^ 47
+      → MacStep host now id label after
+      → MapsValid after
+  turn_keeps old _ _ (MacStep.runs _ (UserStep.begins _)) = old
+  turn_keeps old _ _ (MacStep.runs _ (UserStep.acts _ _ _)) = old
+  turn_keeps old _ _ (MacStep.runs _ (UserStep.retires _ _ _ _)) = old
+  turn_keeps old _ _ (MacStep.runs _ (UserStep.enters _)) = old
+  turn_keeps old _ _ (MacStep.runs _ (UserStep.resumes _)) = old
+  turn_keeps old _ _ (MacStep.runs _ UserStep.leaves) = old
+  turn_keeps old new room (MacStep.calls _ _ step) = call_keeps old new room step
+  turn_keeps old _ _ (MacStep.flushes _ _ _) = old
+  turn_keeps old _ _ (MacStep.flushes_early _ _ _ _ _ _) = old
+
+mod _ {processor : Processor} {host : Host processor} {now : Process processor} {id : ThreadId}
+    where
+  -- A turn that moves the bytes of a `read` or a `write` maps nothing.
+  pub io_turn_keeps : {label : Label} {after : Process processor}
+      → MapsValid now
+      → NewBelow now after
+      → end_of host.stack_room ≤ 2 ^ 47
+      → MacIoStep host now id label after
+      → MapsValid after
+  io_turn_keeps old new room (MacIoStep.plain step) = turn_keeps old new room step
+  io_turn_keeps old new room (MacIoStep.moves _ _ _ step) = call_keeps old new room step
+
+mod _ {processor : Processor} {host : Host processor} where
+  -- Each turn of this run maps only below the top.
+  abbrev pub PlacesBelow : {now last : Process processor} {labels : List Label}
+      → MacIoSteps host now labels last
+      → Type 0
+  PlacesBelow MacIoSteps.stays = Unit
+  PlacesBelow (MacIoSteps.then_steps {now} {next} _ _ _ rest) =
+      NewBelow now next × PlacesBelow rest
+
+  pub run_keeps : {now last : Process processor} {labels : List Label}
+      → (run : MacIoSteps host now labels last)
+      → PlacesBelow run
+      → MapsValid now
+      → end_of host.stack_room ≤ 2 ^ 47
+      → MapsValid last
+  run_keeps MacIoSteps.stays _ old _ = old
+  run_keeps (MacIoSteps.then_steps _ _ step rest) (new, later) old room =
+      run_keeps rest later (io_turn_keeps old new room step) room
+
+  -- One more turn at the end of a run.
+  pub and_then : {first now next : Process processor} {labels : List Label} {label : Label}
+      {id : ThreadId}
+      → MacIoSteps host first labels now
+      → now.ended ≡ none
+      → MacIoStep host now id label next
+      → MacIoSteps host first (labels ++ [ label ]) next
+  and_then MacIoSteps.stays running step = MacIoSteps.then_steps _ running step MacIoSteps.stays
+  and_then (MacIoSteps.then_steps other going one rest) running step =
+      MacIoSteps.then_steps other going one (and_then rest running step)
+
+mod _ {processor : Processor} {host : Host processor} {now : Process processor} {id : ThreadId}
+    {registers : processor.Registers} {it : Transfer}
+    where
+  -- A thread that has entered a `write` can take both its turns: the first gathers the bytes that it
+  -- sees in the buffer, the second shows the request. So what follows about a thread that holds bytes
+  -- is about states that there are.
+  pub write_turns :
+      now.tasks id ≡ in_kernel registers (transfers it) entered
+      → is_write it ≡ true
+      → (held : Process processor) × (asked : Process processor)
+        × MacIoStep host now id other_step held
+        × (held.tasks id
+          ≡ in_kernel registers
+            (transfers it)
+            (holding (sent_from (seen_by now.memory id) it)))
+        × (held.ended ≡ now.ended)
+        × MacIoStep host held id other_step asked
+        × (asked.tasks id
+          ≡ in_kernel registers
+            (transfers it)
+            (asking (sent_from (seen_by now.memory id) it)))
+  write_turns at_entry writes =
+      let sent = sent_from (seen_by now.memory id) it in
+      let moved : is_moved it ≡ true =
+        ap (λ (flag : Bool). flag || is_read it || is_report it || is_plain it) writes in
+      let held = with_task now id (in_kernel registers (transfers it) (holding sent)) in
+      let found : held.tasks id ≡ in_kernel registers (transfers it) (holding sent) =
+        grind_qf in
+      let shown = record held { trace = held.trace ++ [ requested id (request_for it sent) ] } in
+      let asked = with_task shown id (in_kernel registers (transfers it) (asking sent)) in
+      (
+        held,
+        asked,
+        MacIoStep.moves at_entry moved refl KernelStep.gathers,
+        found,
+        refl,
+        MacIoStep.moves found moved refl KernelStep.sends,
+        grind_qf)
+
+-- ## The buffer of a call
+
+mod _ {processor : Processor} {host : Host processor} {source : Source}
+    {first now : Process processor} {labels : List Label}
+    (follows : FollowsSource host source first)
+    (run : MacIoSteps host first labels now)
+    (running : now.ended ≡ none)
+    {id : ThreadId} {registers : processor.Registers} {it : Transfer} {sent : List (List ℕ)}
+    (is_holding : now.tasks id ≡ in_kernel registers (transfers it) (holding sent))
+    where
+  -- What the thread holds is what it sees in the buffer, byte for byte.
+  pub held_bytes : sent ≡ sent_from (seen_by now.memory id) it
+  held_bytes =
+      sym ((follows.is_sound labels now (io_steps_of run) running id).gathered registers it sent
+        is_holding)
+
+  -- So no run holds anything else: not a list that differs in one byte.
+  pub differing_byte_refused : (sent ≡ sent_from (seen_by now.memory id) it → ⊥) → ⊥
+  differing_byte_refused differs = differs held_bytes
+
+  -- The turn that shows the request shows those bytes.
+  pub shows_them : {asked : List (List ℕ)} {after : Process processor}
+      → KernelStep host now id registers (transfers it) (holding sent) (asking asked) after
+      → (asked ≡ sent_from (seen_by now.memory id) it)
+        × (after.trace ≡ now.trace ++ [ requested id (request_for it asked) ])
+  shows_them KernelStep.sends = (held_bytes, refl)
+
+  -- Every byte of the buffer is mapped or loaded, and is a valid address.
+  pub buffer_valid :
+      ((address : ℕ) → host.is_loaded address ≡ true → IsValid address)
+      → MapsValid first
+      → PlacesBelow run
+      → end_of host.stack_room ≤ 2 ^ 47
+      → (address : ℕ)
+      → in_ranges it.sent address ≡ true
+      → ((host.is_loaded address || now.mapped address) ≡ true) × IsValid address
+  buffer_valid loaded at_start places room address inside =
+      let pinned : is_pinned (now.tasks id) address ≡ true =
+        subst
+          (λ task. is_pinned task address ≡ true)
+          (sym is_holding)
+          (grind_qf only (inside)) in
+      let may =
+        (follows.is_sound labels now (io_steps_of run) running id).pins address pinned in
+      let mapped = run_keeps run places at_start room in
+      (may.is_mapped, pick (either _ _ may.is_mapped) (loaded address) (mapped address))
+
+  -- A buffer that reaches the top is in no run.
+  pub past_bound_refused :
+      ((address : ℕ) → host.is_loaded address ≡ true → IsValid address)
+      → MapsValid first
+      → PlacesBelow run
+      → end_of host.stack_room ≤ 2 ^ 47
+      → (address : ℕ)
+      → in_ranges it.sent address ≡ true
+      → 2 ^ 47 ≤ address
+      → ⊥
+  past_bound_refused loaded at_start places room address inside past =
+      let below = (buffer_valid loaded at_start places room address inside).1.1 in
+      omega only (below, past)
+
+-- Every state of a run shows only what its source does.
+pub run_shown : {processor : Processor} {host : Host processor} {source : Source}
+    {first now : Process processor} {labels : List Label}
+    → FollowsSource host source first
+    → MacIoSteps host first labels now
+    → (seen : Snapshot)
+    → LooksLike now seen
+    → IsShown source seen
+run_shown follows run seen looks = follows.is_explained _ _ (io_steps_of run) seen looks

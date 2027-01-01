@@ -76,6 +76,7 @@ We measured these on a server where reading the processor's clock takes 13 ns.
 
 ## Limits
 
+- On AArch64 each probe needs 32 bytes of the padding in the program's segments. There is room for some thousands, at most. `instrument` says which functions it left out.
 - **A probe misses the calls that were inlined.** `instrument` says so only if none is left. Add `#[inline(never)]`, or a mark. That goes for the allocator too. `heap.txt` sees all of a baseline build, and most of one at O3 a crate at a time, as the compiler is. Don't use it on others.
 - **A wrong `WORD` gives nonsense, and for a `label` it may crash the copy.**
 - A mark doesn't ask for `cpu` or `faults`, so those go to the phase around it. A phase that never ends may show 0 for them.

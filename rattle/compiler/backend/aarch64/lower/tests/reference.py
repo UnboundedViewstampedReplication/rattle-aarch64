@@ -10,14 +10,28 @@ An instruction is a tuple. An operand is `('r', n)` for a register, `('b', base,
 scale, disp)` for `[index * scale + disp]`. A number is `('i', bits, value)`."""
 
 import struct
+import sys
 
-from vector_reference import Lanes, lanes as vlanes
+from vector_reference import Lanes, lanes as vlanes, bits_to_float, float_to_bits, fma, fma32
+
+SCALARS = ('fload', 'fstore', 'movaps', 'vload', 'vstore', 'fromxmm', 'farith', 'fma', 'i2f', 'f2i', 'f2f')
+
+
+def rounded(v, digits):
+    """The integer `v` rounded to `digits` binary digits, ties to even."""
+    drop = max(abs(v).bit_length() - digits, 0)
+    if not drop:
+        return v
+    q, rest = divmod(abs(v), 1 << drop)
+    q += rest > 1 << (drop - 1) or (rest == 1 << (drop - 1) and q & 1)
+    return (q << drop) * (1 if v > 0 else -1)
 
 M64 = (1 << 64) - 1
 M32 = (1 << 32) - 1
 
 # The address that offset 0 of the memory stands for, and the stack pointer at the start.
-MID = 1 << 32
+# A Mac process has no memory below 4 GiB, and keeps the range up to 512 GiB for itself.
+MID = 1 << 40 if sys.platform == 'darwin' else 1 << 32
 SP0 = MID + 0x800000
 
 REGS = list(range(16))
@@ -63,6 +77,7 @@ class X86:
         self.x = {n: v for n, v in enumerate(xmm)} if xmm else {}
         self.nan = {}
         self.nan_bits = {}
+        self.free = {}  # bits of a vector register that may hold anything
         self.vl = Lanes(self)
 
     # ---- memory
@@ -313,6 +328,8 @@ class X86:
         elif k == 'toxmm':
             self.x[ins[2]] = r[ins[3]] & (M64 if ins[1] == 's64' else M32)
             self.nan.pop(ins[2], None)
+        elif k in SCALARS:
+            self.scalar(ins)
         elif k == 'vec':
             self.vl.whole(ins[1], ins[2], self.x[ins[3]], self.xm(ins[4]))
         elif k == 'shiftlanes':
@@ -338,6 +355,60 @@ class X86:
             self.sf = self.of = 0
         else:
             raise ValueError(k)
+
+    # ---- one float, in the low bits of a vector register
+
+    def put_scalar(self, v, n, bits, nan):
+        self.x[v] = bits & mask(n)
+        self.free[v] = mask(128) & ~mask(n)
+        if nan:
+            self.nan[v], self.nan_bits[v] = mask(n), n
+        else:
+            self.nan.pop(v, None)
+
+    def scalar(self, ins):
+        k = ins[0]
+        width = {'f32': 32, 'f64': 64}
+        if k in ('fload', 'vload'):
+            f, v, m = (ins[1], ins[2], ins[3]) if k == 'fload' else (None, ins[1], ins[2])
+            self.x[v] = self.rd(self.ea(m), width[f] // 8 if f else 16)
+            self.nan.pop(v, None)
+        elif k in ('fstore', 'vstore'):
+            f, m, v = (ins[1], ins[2], ins[3]) if k == 'fstore' else (None, ins[1], ins[2])
+            self.wr(self.ea(m), width[f] // 8 if f else 16, self.x[v])
+        elif k == 'movaps':
+            self.x[ins[1]] = self.x[ins[2]]
+            self.nan.pop(ins[1], None)
+        elif k == 'fromxmm':
+            self.r[ins[2]] = self.x[ins[3]] & (M64 if ins[1] == 's64' else M32)
+        elif k == 'farith':
+            _, op, f, d, first, src = ins
+            n = width[f]
+            self.vl.whole(['floats', op, f], d, self.x[first], self.xm(src))
+            self.put_scalar(d, n, self.x[d], self.nan.get(d, 0) & mask(n))
+        elif k == 'fma':
+            _, f, d, first, src = ins
+            n = width[f]
+            a, b, c = (bits_to_float(v, n) for v in (self.x[first], self.xm(src), self.x[d]))
+            r = fma32(a, b, c) if n == 32 else fma(a, b, c)
+            self.put_scalar(d, n, float_to_bits(r, n), r != r)
+        elif k == 'i2f':
+            _, f, s, d, _first, src = ins
+            n, bits = width[f], 64 if s == 's64' else 32
+            v = rounded(sext(self.get(src, bits), bits), 24 if n == 32 else 53)
+            self.put_scalar(d, n, float_to_bits(float(v), n), False)
+        elif k == 'f2i':
+            _, f, s, d, src = ins
+            bits = 64 if s == 's64' else 32
+            v = bits_to_float(self.xm(src), width[f])
+            low, high = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            t = int(v) if v == v and abs(v) != float('inf') else None
+            self.r[d] = (t if t is not None and low <= t <= high else low) & mask(bits)
+        else:
+            _, to, d, _first, src = ins
+            n = width[to]
+            v = bits_to_float(self.xm(src), 96 - n)
+            self.put_scalar(d, n, float_to_bits(v, n), v != v)
 
     @staticmethod
     def fval(f, bits):
@@ -489,6 +560,17 @@ class X86:
             res = (~by & m) & v
             self.cf = self.of = 0
             self.set_result(res, bits)
+        elif op in ('pdep', 'pext'):
+            # `v` is the mask and `by` the value. No flag changes.
+            res, rest, place = 0, v, 0
+            while rest:
+                low = rest & -rest
+                rest ^= low
+                if op == 'pext':
+                    res |= (1 << place) if by & low else 0
+                else:
+                    res |= low if (by >> place) & 1 else 0
+                place += 1
         elif op == 'shlx':
             res = (v << (by & (bits - 1))) & m
         elif op == 'shrx':

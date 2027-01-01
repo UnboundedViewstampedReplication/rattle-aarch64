@@ -8,15 +8,17 @@
 //! An instruction is a name and its operands, as tokens: `r3` is a register; `b6,16` is `[rsi + 16]`;
 //! `x6,7,4,16` is `[rsi + rdi * 4 + 16]`; `s7,8,16` is `[rdi * 8 + 16]`; `i32,5` is a number of 32 bits.
 //! A name that starts with `~` is one whose flags nothing wants. `jcc E` jumps to the end of the case.
+//! `fork C ; A.. ; else ; B.. ; join ;` is two ways to one place: B runs where C holds, A elsewhere,
+//! and what is known of the flags at the join is what both ways leave.
 
 #![targets("x86_64-linux", "aarch64-linux")]
 #![dialect(Rust)]
 
-use a64_assembler::Assembler;
+use a64_assembler::{Assembler, RelativeOp};
 use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
 use std::io::Read;
 use x64::{
-    AluOp, BitOp, BitsOp, Cond, FloatLaneOp, Imm, LaneOp, Mem, Mix, Narrow, Op, PackedOp, Rm, ShiftOp, ThreeOp, UnaryOp,
+    AluOp, BitOp, BitsOp, Cond, FloatLaneOp, FloatOp, Imm, LaneOp, Mem, Mix, Narrow, Op, PackedOp, Rm, ShiftOp, ThreeOp, UnaryOp,
     WideOp, Whole, Xm,
 };
 use x64_lower::{FlagUse, Lower, flag_use, flags_wanted};
@@ -173,6 +175,21 @@ fn vector_op(t: &[&str]) -> Op {
         _ => (Whole::Spread { w: width(t[2]) }, 3),
     };
     Op::Vector { by, dst: vreg(t[at]), first: vreg(t[at + 1]), src: xm(t[at + 2]) }
+}
+
+fn scalar_op(t: &str) -> FloatOp {
+    match t {
+        "add" => FloatOp::Add,
+        "mul" => FloatOp::Mul,
+        "sub" => FloatOp::Sub,
+        "div" => FloatOp::Div,
+        "sqrt" => FloatOp::Of { op: FloatUn::Sqrt },
+        "trunc" => FloatOp::Of { op: FloatUn::Trunc },
+        "floor" => FloatOp::Of { op: FloatUn::Floor },
+        "ceil" => FloatOp::Of { op: FloatUn::Ceil },
+        "round" => FloatOp::Of { op: FloatUn::Round },
+        _ => FloatOp::Of { op: FloatUn::RoundEven },
+    }
 }
 
 fn width(t: &str) -> Width {
@@ -334,6 +351,17 @@ fn op_of(t: &[&str]) -> Option<Op> {
             dst: reg(t[3]),
             at: reg(t[4]),
         },
+        "fload" => Op::FloatLoad { f: float(t[1]), dst: vreg(t[2]), src: mem(t[3]) },
+        "fstore" => Op::FloatStore { f: float(t[1]), dst: mem(t[2]), src: vreg(t[3]) },
+        "movaps" => Op::Movaps { dst: vreg(t[1]), src: vreg(t[2]) },
+        "vload" => Op::VecLoad { dst: vreg(t[1]), src: mem(t[2]) },
+        "vstore" => Op::VecStore { dst: mem(t[1]), src: vreg(t[2]) },
+        "fromxmm" => Op::FromXmm { s: size(t[1]), dst: reg(t[2]), src: vreg(t[3]) },
+        "farith" => Op::FloatArith { op: scalar_op(t[1]), f: float(t[2]), dst: vreg(t[3]), first: vreg(t[4]), src: xm(t[5]) },
+        "fma" => Op::Fma { f: float(t[1]), dst: vreg(t[2]), first: vreg(t[3]), src: xm(t[4]) },
+        "i2f" => Op::IntToFloat { f: float(t[1]), s: size(t[2]), dst: vreg(t[3]), first: vreg(t[4]), src: rm(t[5]) },
+        "f2i" => Op::FloatToInt { f: float(t[1]), s: size(t[2]), dst: reg(t[3]), src: xm(t[4]) },
+        "f2f" => Op::FloatToFloat { to: float(t[1]), dst: vreg(t[2]), first: vreg(t[3]), src: xm(t[4]) },
         "vec" => vector_op(t),
         "shiftlanes" => Op::ShiftLanes {
             op: shift_op(t[1]),
@@ -359,6 +387,18 @@ fn op_of(t: &[&str]) -> Option<Op> {
         _ => return None,
     };
     Some(op)
+}
+
+/// One instruction that doesn't jump.
+fn step(asm: &mut Assembler, lower: &mut Lower, g: &Vec<&str>, wanted: bool) -> Result<(), String> {
+    let op = match op_of(g) {
+        Some(op) => op,
+        None => return Err(format!("unknown {}", g[0])),
+    };
+    match lower.op(asm, &op, wanted && !g[0].starts_with('~')) {
+        Ok(()) => Ok(()),
+        Err(refusal) => Err(format!("refused {}", refusal.why.name().replace(' ', "_"))),
+    }
 }
 
 /// Writes the case's words, or says why not.
@@ -398,21 +438,64 @@ fn run(line: &str) -> String {
     let mut asm = Assembler::new();
     let end = asm.new_label();
     let mut lower = Lower::new();
-    for (k, g) in groups.iter().enumerate() {
-        if g[0] == "jcc" {
-            match lower.branch(&mut asm, cond(g[1]), end.label()) {
-                Ok(()) => {}
-                Err(refusal) => return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_")),
+    let fork = groups.iter().position(|g| g[0] == "fork");
+    if let Some(at) = fork {
+        let other = asm.new_label();
+        let join = asm.new_label();
+        let middle = groups.iter().position(|g| g[0] == "else").unwrap();
+        let last = groups.iter().position(|g| g[0] == "join").unwrap();
+        for k in 0..at {
+            if let Err(why) = step(&mut asm, &mut lower, &groups[k], true) {
+                return format!("{id} {why} {k}");
             }
-            continue;
         }
-        let wanted = if is_auto { wanted_by_pass[k] } else { !g[0].starts_with('~') };
-        let op = match op_of(g) {
-            Some(op) => op,
-            None => return format!("{id} unknown {}", g[0]),
-        };
-        if let Err(refusal) = lower.op(&mut asm, &op, wanted) {
-            return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_"));
+        if let Err(refusal) = lower.branch(&mut asm, cond(groups[at][1]), other.label()) {
+            return format!("{id} refused {} {at}", refusal.why.name().replace(' ', "_"));
+        }
+        let forked = lower.state();
+        for k in at + 1..middle {
+            if let Err(why) = step(&mut asm, &mut lower, &groups[k], true) {
+                return format!("{id} {why} {k}");
+            }
+        }
+        let first = lower.state();
+        asm.jump(RelativeOp::Branch, join.label());
+        asm.bind(other);
+        lower.set_state(forked);
+        for k in middle + 1..last {
+            if let Err(why) = step(&mut asm, &mut lower, &groups[k], true) {
+                return format!("{id} {why} {k}");
+            }
+        }
+        asm.bind(join);
+        let second = lower.state();
+        lower.set_state(first.join(second));
+        for k in last + 1..groups.len() {
+            if groups[k][0] == "jcc" {
+                if let Err(refusal) = lower.branch(&mut asm, cond(groups[k][1]), end.label()) {
+                    return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_"));
+                }
+            } else if let Err(why) = step(&mut asm, &mut lower, &groups[k], true) {
+                return format!("{id} {why} {k}");
+            }
+        }
+    } else {
+        for (k, g) in groups.iter().enumerate() {
+            if g[0] == "jcc" {
+                match lower.branch(&mut asm, cond(g[1]), end.label()) {
+                    Ok(()) => {}
+                    Err(refusal) => return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_")),
+                }
+                continue;
+            }
+            let wanted = if is_auto { wanted_by_pass[k] } else { !g[0].starts_with('~') };
+            let op = match op_of(g) {
+                Some(op) => op,
+                None => return format!("{id} unknown {}", g[0]),
+            };
+            if let Err(refusal) = lower.op(&mut asm, &op, wanted) {
+                return format!("{id} refused {} {k}", refusal.why.name().replace(' ', "_"));
+            }
         }
     }
     asm.bind(end);

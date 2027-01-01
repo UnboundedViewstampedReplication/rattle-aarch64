@@ -1,0 +1,220 @@
+//! `mir-text FILE...`: prints the functions in files that the compiler's `mir` step wrote.
+//! One line for each function's signature, then one for each statement. Nothing is interpreted.
+//!
+//! `mir-text --layouts FILE...` also prints what is inside the statements that hold a body, each
+//! function's terms, and the layouts of its variables' types, as the compiler's own layout crate
+//! computes them from the declarations in all of the files.
+
+use base::{ItemId, Name};
+use encoding::{Decoder, Encode};
+use layout::{ItemMap, Layouts, ShapeId};
+use limits::CompilationConfig;
+use mir::{Body, Declaration, IntTy, PackedDeclaration, PackedFunction, Statement, Term, Ty};
+
+type Item<T> = (ItemId, (Name, T));
+
+/// The functions of a `mir` file that holds them from `file[0]` on, after its header.
+fn functions(file: &[u8]) -> Option<(Vec<Item<PackedFunction>>, Vec<Item<PackedDeclaration>>)> {
+    let mut input = Decoder::new(encoding::strip_checksum(file).ok()?);
+    let functions = input.read_list().ok()?;
+    let declarations: Vec<Item<PackedDeclaration>> = input.read_list().ok()?;
+    let _: Vec<Name> = input.read_list().ok()?;
+    if input.len() == 0 { Some((functions, declarations)) } else { None }
+}
+
+fn print(body: Body, depth: usize, all: bool) {
+    for statement in body {
+        match statement {
+            Statement::Switch(value, arms, last) => {
+                println!("{depth} switch {value:?}");
+                for arm in arms {
+                    let keys = arm.keys;
+                    println!("{depth} arm {keys:?}");
+                    print(arm.body, depth + 1, all);
+                }
+                println!("{depth} last");
+                print(last, depth + 1, all);
+                println!("{depth} end");
+            }
+            Statement::Cond(value, yes, no) => {
+                println!("{depth} cond {value:?}");
+                print(yes, depth + 1, all);
+                println!("{depth} else");
+                print(no, depth + 1, all);
+                println!("{depth} end");
+            }
+            Statement::Block(body) => {
+                println!("{depth} block");
+                print(body, depth + 1, all);
+                println!("{depth} end");
+            }
+            Statement::WithStorage(local, ty, body) if all => {
+                println!("{depth} storage {local:?} {ty:?}");
+                print(body, depth + 1, all);
+                println!("{depth} end");
+            }
+            Statement::Loop(body) if all => {
+                println!("{depth} loop");
+                print(body, depth + 1, all);
+                println!("{depth} end");
+            }
+            Statement::WithWitness(value, id, _, _, body) if all => {
+                println!("{depth} witness {value:?} {id:?}");
+                print(body, depth + 1, all);
+                println!("{depth} end");
+            }
+            other => println!("{depth} {other:?}"),
+        }
+    }
+}
+
+/// The size, the alignment, the tag and the fields' offsets of a type, or that it has none yet.
+/// Each field's own layout follows under the path `variant:field` that leads to it.
+fn lay_out(layouts: &Layouts, ty: Ty) {
+    let Some(id) = layouts.shape(ty) else {
+        println!("layout {ty:?} - unresolved");
+        return;
+    };
+    let mut path = String::new();
+    path.push('-');
+    nested(layouts, ty, id, &path, 0);
+}
+
+fn nested(layouts: &Layouts, ty: Ty, id: ShapeId, path: &String, depth: u32) {
+    let layout = layouts.layout(id);
+    let (size, align) = (layout.size(), layout.align());
+    println!("layout {ty:?} {path} size {size} align {align}");
+    let Some(shape) = layouts.find_shape(id) else {
+        return;
+    };
+    let tag = shape.tag();
+    let (offset, size) = (tag.offset(), tag.size());
+    println!("tag {ty:?} {path} offset {offset} size {size}");
+    let mut variant = 0;
+    while variant < shape.variant_count() {
+        let number = shape.tag_of_variant(variant);
+        println!("variant {ty:?} {path} {variant} tag {number:?}");
+        let mut field = 0;
+        while let Some(offset) = shape.offset(variant, field) {
+            println!("field {ty:?} {path} {variant} {field} offset {offset}");
+            if depth < 4 {
+                if let Some(inner) = layouts.field(id, variant, field) {
+                    let below = if depth == 0 {
+                        format!("{variant}:{field}")
+                    } else {
+                        format!("{path}/{variant}:{field}")
+                    };
+                    nested(layouts, ty, inner, &below, depth + 1);
+                }
+            }
+            field += 1;
+        }
+        variant += 1;
+    }
+}
+
+#[unconfined]
+fn main() -> std::process::ExitCode {
+    let all = std::env::args().nth(1).is_some_and(|word| word.as_str() == "--layouts");
+    let first = if all { 2 } else { 1 };
+    let mut items = ItemMap::new(CompilationConfig::default());
+    if all {
+        for path in std::env::args().skip(first) {
+            let Ok(file) = std::fs::read(path.as_str()) else {
+                continue;
+            };
+            let mut decoded = None;
+            let mut start = 0;
+            while decoded.is_none() && start < 4096 && start < file.len() {
+                decoded = functions(&file[start..]);
+                start += 1;
+            }
+            let Some((_, declarations)) = decoded else {
+                continue;
+            };
+            for (id, (_, packed)) in &declarations {
+                items.insert(*id, &packed.get());
+                if let Declaration::Impl(implementation) = packed.get() {
+                    let (number, implemented) = (id.to_bits(), implementation.trait_id);
+                    let mut index = 0u32;
+                    for method in implementation.methods {
+                        let function = method.function.to_bits();
+                        println!("impl {number} trait {implemented:?} method {index} {function}");
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
+    for path in std::env::args().skip(first) {
+        let Ok(file) = std::fs::read(path.as_str()) else {
+            eprintln!("error: can't read {path}");
+            return std::process::ExitCode::from(1);
+        };
+        // The file's header and limits come first: the functions are what follows them.
+        let mut decoded = None;
+        let mut start = 0;
+        while decoded.is_none() && start < 4096 && start < file.len() {
+            decoded = functions(&file[start..]);
+            start += 1;
+        }
+        let Some((functions, _)) = decoded else {
+            eprintln!("error: {path} isn't a file of MIR from this compiler");
+            return std::process::ExitCode::from(1);
+        };
+        for (id, (name, packed)) in &functions {
+            let function = packed.get();
+            let number = id.to_bits();
+            let generics = function.generics.parameter_count;
+            let parameters = function.parameters;
+            let result = function.result;
+            let variables = function.variables;
+            let entry = function.entry;
+            println!("function {number} {name:?}");
+            println!("generics {generics}");
+            println!("parameters {parameters:?}");
+            println!("result {result:?}");
+            println!("variables {variables:?}");
+            println!("entry {entry:?}");
+            if all {
+                let mut index = 0u32;
+                for term in packed.get().generics.terms {
+                    println!("term {index} {term:?}");
+                    index += 1;
+                }
+                match Layouts::new(&packed.get().generics, &mut &items) {
+                    Ok(layouts) => {
+                        // The types that a constant may have, with or without a variable of them.
+                        for ty in [
+                            Ty::Unit,
+                            Ty::Bool,
+                            Ty::Usize,
+                            Ty::Int(IntTy::U8),
+                            Ty::Int(IntTy::U16),
+                            Ty::Int(IntTy::U32),
+                            Ty::Int(IntTy::U64),
+                        ] {
+                            lay_out(&layouts, ty);
+                        }
+                        // And every term that stands for a type, which a place or a value may name.
+                        let parameters = packed.get().generics.parameter_count;
+                        let mut index = 0u32;
+                        for term in packed.get().generics.terms {
+                            if !matches!(term, Term::Impl(..) | Term::Const(..)) {
+                                lay_out(&layouts, Ty::Term(parameters + index));
+                            }
+                            index += 1;
+                        }
+                        lay_out(&layouts, result);
+                        for ty in packed.get().variables {
+                            lay_out(&layouts, ty);
+                        }
+                    }
+                    Err(_) => println!("layouts missing"),
+                }
+            }
+            print(packed.get().body, 0, all);
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}

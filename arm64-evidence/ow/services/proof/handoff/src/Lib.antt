@@ -1,0 +1,123 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from OrderedFragment.Bridge use Bracket, handoff
+from OrderedFragment.Lower use service
+from OrderedFragment.Regions use Map, Own, Inside, frame, loan, lease, give_back, received, outside, delivered
+from RattleDenotation.Platform use Event, Exchange
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Byte, byte, no_provenance, ptr
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.World use World, fill_buffers, sent_numbers
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, impossible
+from ServiceChecks.Files use transfers, wide
+from ServiceChecks.Sockets use arg, effects, span
+from ServiceChecks.Translated use footprint
+from native.Bool use leb, leb-eq-true_iff
+from native.List use get_or, length, length-map
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub sent_length : (n : ℕ) (bytes : Bytes) (junk : ℕ → ℕ)
+    → length (sent_numbers n bytes junk) ≡ n
+sent_length zero _ _ = refl
+sent_length (suc n) bytes junk =
+    ap suc (sent_length n (λ i. bytes (suc i)) (λ i. junk (suc i)))
+
+pub filled_length : (target : Target) (t : ThreadId) (p : Pointer) (n : ℕ)
+    (chunk : List ℕ) (before after : World)
+    → fill_buffers target t [ span p n ] [ chunk ] before ≡ done after
+    → length chunk ≤ n
+filled_length target t p n chunk before after success = check _ refl
+  where
+    new : List Byte
+    new = map (λ k. byte k no_provenance) chunk
+    check : (ok : Bool) → (leb (length new) n && all is_byte new) ≡ ok → length chunk ≤ n
+    check true valid =
+        let fits : length new ≤ n = grind valid in
+        omega (fits, length-map chunk (λ k. byte k no_provenance))
+    check false invalid =
+        let left : fill_buffers target t [ span p n ] [ chunk ] before ≡ impossible = rw invalid refl in
+        let bad : impossible ≡ done after = sym left ∙ success in
+        cc only bad
+
+abbrev pub Allowed : List Event → String → ℕ → ℕ → List (List ℕ) → List (List ℕ) → ℕ → Type 0
+Allowed history name fd n sent chunks used =
+    let call : Exchange = record {
+        request = record { name = name; arguments = [ fd, n ]; sent = sent };
+        received = chunks; result = pos used;
+    } in
+    bind (linux_calls name) (λ row. some (row.allows history call)) ≡ some true
+
+pub read_count : (history : List Event) (fd n used : ℕ) (chunk : List ℕ)
+    → Allowed history "read" fd n [] [ chunk ] used → used ≤ length chunk
+unfolding call_table
+read_count _ _ _ used chunk legal =
+    let bound : leb (used * 1) (length chunk) ≡ true = grind_qf only legal in
+    omega ((leb-eq-true_iff _ _).0 bound)
+
+pub write_count : (history : List Event) (fd n used : ℕ) (chunk : List ℕ)
+    → Allowed history "write" fd n [ chunk ] [] used → used ≤ length chunk
+unfolding call_table
+write_count _ _ _ used chunk legal =
+    let bound : leb (used * 1) (length chunk) ≡ true = grind_qf only legal in
+    omega ((leb-eq-true_iff _ _).0 bound)
+
+-- The bracket loans the whole buffer, even for a short or empty transfer.
+abbrev pub Loan : Map → ℕ → ℕ → ℕ → ℕ → Type 0
+Loan owners t x n used =
+    Bracket service
+    × Own (lease owners t x n) (loan t) x n
+    × Own (lease owners t x n) (loan t) x used
+    × ((b : ℕ) → give_back (lease owners t x n) t x n b ≡ owners b)
+
+pub prefix_loan : (owners : Map) (t x n used : ℕ)
+    → Own owners (frame t) x n → used ≤ n → Loan owners t x n used
+prefix_loan owners t x n used private_range bound =
+    let full = handoff owners t x n private_range in
+    (full.0, full.1, λ b inside. full.1 b (inside.0, omega (bound, inside.1)), full.2)
+
+abbrev pub response : ℕ → List ℕ → ℕ → ℕ
+response x chunk b = get_or chunk (b - x) 0
+
+pub read_handoff : (target : Target) (t : ThreadId) (owners : Map) (p : Pointer)
+    (fd n used : ℕ) (chunk : List ℕ) (old : ℕ → ℕ) (before after : World)
+    → 0 < n → Own owners (frame t) p.address n
+    → Allowed before.trace "read" fd n [] [ chunk ] used
+    → fill_buffers target t [ span p n ] [ chunk ] before ≡ done after
+    → (footprint "read" [ arg fd, ptr p, wide n ]
+        ≡ some (effects [ fd, n ] [] [ span p n ]))
+      × (used ≤ length chunk) × (length chunk ≤ n) × (used ≤ n)
+      × Loan owners t p.address n (length chunk)
+      × ((b : ℕ) → Inside p.address (length chunk) b
+          → received old (response p.address chunk) p.address (length chunk) b
+            ≡ response p.address chunk b)
+      × ((b : ℕ) → (Inside p.address (length chunk) b → ⊥)
+          → received old (response p.address chunk) p.address (length chunk) b ≡ old b)
+read_handoff target t owners p fd n used chunk old before after positive owned legal filled =
+    let count = read_count before.trace fd n used chunk legal in
+    let fit = filled_length target t p n chunk before after filled in
+    ((transfers fd n 0 p positive).0, count, fit, omega (count, fit),
+     prefix_loan owners t p.address n (length chunk) owned fit,
+     delivered old (response p.address chunk) p.address (length chunk),
+     λ b. outside old (response p.address chunk) p.address (length chunk) (length chunk) b omega)
+
+pub write_handoff : (history : List Event) (t : ThreadId) (owners : Map) (p : Pointer)
+    (fd n used : ℕ) (bytes : Bytes) (junk : ℕ → ℕ)
+    → 0 < n → Own owners (frame t) p.address n
+    → Allowed history "write" fd n [ sent_numbers n bytes junk ] [] used
+    → (footprint "write" [ arg fd, ptr p, wide n ]
+        ≡ some (effects [ fd, n ] [ span p n ] []))
+      × (used ≤ n) × Loan owners t p.address n used
+write_handoff history t owners p fd n used bytes junk positive owned legal =
+    let count = write_count history fd n used (sent_numbers n bytes junk) legal in
+    let fit : used ≤ n = omega (count, sent_length n bytes junk) in
+    ((transfers fd n 0 p positive).1, fit, prefix_loan owners t p.address n used owned fit)

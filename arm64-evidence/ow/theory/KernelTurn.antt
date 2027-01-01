@@ -1,0 +1,155 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Actual kernel turns in the closed Linux process. Address resolution uses
+-- the kernel reach of the requesting thread, including all physical aliases.
+from Prim.Native.Nat use ℕ, suc, zero
+from Rattle.a64_linux_chip.specs.Base.Address use
+    Bytes, Bytes-loc, Contents-holds, Loc, Loc-place, PAddr
+from Rattle.a64_linux_chip.specs.Base.Bits use Bits, Byte, toNat
+from Rattle.a64_linux_chip.specs.Base.Table use get
+from Rattle.a64_linux_chip.specs.Init use eqNat
+from Rattle.a64_linux_chip.specs.Machine.Memory use
+    BufferEntry, MemEvent, Serve, StoreKind, canLoad, enqueue, noteWrites
+from Rattle.a64_linux_chip.specs.Proofs.Bytes use Loc-place_loc
+from Rattle.a64_linux_chip.specs.State.Translation use AccessKind
+use Rattle.a64_linux_chip.specs.Std.List as L
+from Rattle.a64_linux_chip.specs.Std.Option use isSome
+from Rattle.a64_linux_user.specs.Linux.Interface use interface
+from Rattle.a64_linux_user.specs.Linux.Mm.Allocator use Allocator
+from Rattle.a64_linux_user.specs.Linux.State use State
+from Rattle.a64_linux_user.specs.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-accessible, Buffer-addresses, Buffer-forStore, Buffer-loc,
+    Buffer-word32, lookup
+from Rattle.a64_linux_user.specs.Machine.KernelProg use KernelReq, KernelReq-Ans
+from Rattle.a64_linux_user.specs.Machine.Step use KernelAnswer
+from Rattle.a64_linux_user.specs.Machine.UserConfig use UserConfig
+from Rattle.a64_linux_user.specs.Machine.UserMachine use
+    Agent-thread, Serves, UserMachine, loc, memView, reach, seenBy
+from Rattle.linux.specs.Executable use Process, linux_with
+from RattleBehavior.Behavior use HangingCalls
+use RattleMiniProof.FiniteProcess as F
+from RattleMiniProof.OWHistory use Action, Event
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+
+-- An inaccessible byte would be dropped by filterMap. Under accessibility
+-- no slot disappears, including across page boundaries.
+complete : (items : List (Option PAddr)) → L.all items isSome ≡ true
+    → L.length (L.filterMap (λ p. p) items) ≡ L.length items
+complete [] _ = refl
+complete (none ∷ _) never = cc only never
+complete (some _ ∷ rest) ok = ap suc (complete rest ok)
+
+addresses : (f : ℕ → Option PAddr) (p n : ℕ) → L.length (map f (L.range' p n)) ≡ n
+addresses _ _ zero = refl
+addresses f p (suc n) = ap suc (addresses f (suc p) n)
+
+pub width : (b : Buffer) (space : AddressSpace)
+    → Buffer-accessible b space ≡ true → L.length (Buffer-loc b space) ≡ b.size
+unfolding Buffer-accessible Buffer-addresses Buffer-loc
+width b space mapped =
+    complete (Buffer-addresses b space) mapped
+      ∙ addresses (lookup space b.kind) (toNat b.start) b.size
+
+map_width : (f : PAddr → Byte) (ps : Loc) → L.length (map f ps) ≡ L.length ps
+map_width _ [] = refl
+map_width f (_ ∷ rest) = ap suc (map_width f rest)
+
+-- No virtual byte can disappear silently in zip. Keep the two projections
+-- separately so this also identifies the order and values of the store.
+zip_exact : (ps : Loc) (bs : List Byte) → L.length ps ≡ L.length bs
+    → (Bytes-loc (L.zip ps bs) ≡ ps) × (map (λ x. x.1) (L.zip ps bs) ≡ bs)
+unfolding Bytes-loc
+zip_exact [] [] _ = (refl, refl)
+zip_exact [] (_ ∷ _) bad = absurd (omega only bad)
+zip_exact (_ ∷ _) [] bad = absurd (omega only bad)
+zip_exact (p ∷ ps) (b ∷ bs) same =
+    let rest = zip_exact ps bs (omega only same) in
+    (ap (p ∷◌) rest.0, ap (b ∷◌) rest.1)
+
+mod _ (config : UserConfig) (allocator : Allocator) (hang : HangingCalls)
+    (e : Event) (s : Process) where
+  abbrev pub machine : UserMachine interface State
+  machine = seenBy (linux_with allocator) s.machine e.tid
+
+  abbrev pub mapped : Buffer → Type 0
+  mapped b = Buffer-accessible b (reach (linux_with allocator) machine) ≡ true
+
+  abbrev pub payload : Buffer → List Byte
+  payload b = map (get (memView machine e.tid)) (loc (linux_with allocator) machine b)
+
+  abbrev pub load_bytes : Bits 64 → Bits 32 → Bytes
+  load_bytes p v = Loc-place (loc (linux_with allocator) machine (Buffer-word32 p AccessKind.read)) v
+
+  abbrev pub store_bytes : Bits 64 → List Byte → Bytes
+  store_bytes p bs = L.zip (loc (linux_with allocator) machine (Buffer-forStore p bs)) bs
+
+  abbrev pub stored : Bits 64 → List Byte → UserMachine interface State
+  stored p bs =
+      let a = Agent-thread e.tid in
+      let bytes = store_bytes p bs in
+      let enqueued = enqueue machine.mem a (BufferEntry.write StoreKind.plain bytes) in
+      record machine { mem = noteWrites enqueued a StoreKind.plain (Bytes-loc bytes) }
+
+  -- These are byte tests and computed result states. No KernelAnswer or
+  -- machine transition needs to be supplied by the script.
+  abbrev pub Facts : {action : Action} {q : KernelReq interface State} {a : KernelReq-Ans q}
+      → F.Service action q a → UserMachine interface State → Type 0
+  Facts (F.sent b bs) result = mapped b × (bs ≡ payload b) × (result ≡ machine)
+  Facts (F.received p bs) result = mapped (Buffer-forStore p bs) × (result ≡ stored p bs)
+  Facts (F.waiting p f v) result =
+      mapped (Buffer-word32 p AccessKind.read)
+      × (canLoad config.cfg.profile machine.mem (Agent-thread e.tid) (Bytes-loc (load_bytes p v)) ≡ true)
+      × (Contents-holds (memView machine e.tid) (load_bytes p v) ≡ true)
+      × (result ≡ record machine { kernel = f v machine.kernel })
+
+  abbrev pub Exact : {action : Action} {q : KernelReq interface State} {a : KernelReq-Ans q}
+      → F.Service action q a → Type 0
+  Exact (F.sent b bs) = (L.length bs ≡ b.size) × (bs ≡ payload b)
+  Exact (F.received p bs) =
+      (Bytes-loc (store_bytes p bs) ≡ loc (linux_with allocator) machine (Buffer-forStore p bs))
+      × (map (λ x. x.1) (store_bytes p bs) ≡ bs)
+  Exact (F.waiting p _ v) =
+      (L.length (Bytes-loc (load_bytes p v)) ≡ 4)
+      × (Contents-holds (memView machine e.tid) (load_bytes p v) ≡ true)
+
+  covers : {action : Action} {q : KernelReq interface State} {a : KernelReq-Ans q}
+      → (service : F.Service action q a) (result : UserMachine interface State)
+      → Facts service result → Exact service
+  covers (F.sent b bs) _ (accessible, read, _) =
+      (ap L.length read
+        ∙ map_width (get (memView machine e.tid)) (loc (linux_with allocator) machine b)
+        ∙ width b (reach (linux_with allocator) machine) accessible, read)
+  covers (F.received p bs) _ (accessible, _) =
+      let b = Buffer-forStore p bs in
+      zip_exact (loc (linux_with allocator) machine b) bs
+        (width b (reach (linux_with allocator) machine) accessible)
+  covers (F.waiting p _ v) _ (accessible, _, current, _) =
+      let b = Buffer-word32 p AccessKind.read in
+      (ap L.length (Loc-place_loc (loc (linux_with allocator) machine b) v)
+        ∙ width b (reach (linux_with allocator) machine) accessible, current)
+
+  abbrev pub Realized : F.KernelTurn config allocator hang e s → Type 0
+  Realized turn = Facts turn.matches turn.result
+
+  pub exact : (t : F.KernelTurn config allocator hang e s) → Realized t → Exact t.matches
+  exact t = covers t.matches t.result
+
+  actual : {action : Action} {q : KernelReq interface State} {a : KernelReq-Ans q}
+      → (service : F.Service action q a) (result : UserMachine interface State)
+      → Facts service result
+      → KernelAnswer config (linux_with allocator) machine e.tid q a none result
+  actual (F.sent b bs) result (_, read, same) = rw (read, same) KernelAnswer.pinRead
+  actual (F.received p bs) result (_, same) =
+      let response : Serves config machine e.tid (MemEvent.store StoreKind.plain (store_bytes p bs))
+            (stored p bs).mem = Serve.store StoreKind.plain (store_bytes p bs) in
+      rw same (KernelAnswer.store response)
+  actual (F.waiting p f v) result (_, ready, current, same) =
+      let response : Serves config machine e.tid (MemEvent.load (load_bytes p v)) machine.mem =
+            Serve.load (load_bytes p v) ready current in
+      rw same (KernelAnswer.load response)
+
+  pub answer : (t : F.KernelTurn config allocator hang e s) → Realized t
+      → F.Answer config allocator hang e s (F.kernel t)
+  answer t = actual t.matches t.result

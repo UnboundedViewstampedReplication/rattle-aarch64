@@ -1,0 +1,253 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- For any file that the loader takes: an instruction fetch from an
+-- executable segment reads the four bytes that the file has there.
+use Darwin.MachO as M
+from Darwin.MachO use
+    Loaded, Segment, all_mappable, byte_of, can_execute, can_read, can_write, contents, image_of,
+    load, mappable, number, page, placed, plan, planned, start
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.a64_processor.specs.Fetch use Fetches
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use ◌>>=◌
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, length-drop
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The little-endian word at an offset in the file.
+unfoldable pub word_at : (file : List ℕ) (offset : ℕ) → Option ℕ
+word_at file offset = do read ← number 4 (drop offset file); some read.0
+
+-- ## What the loader has checked
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both a b h = grind_qf
+
+pub record Mapped (file_size : ℕ) (s : Segment) : Type 0 where
+  pub address_aligned : s.address % page ≡ 0
+  pub offset_aligned : s.offset % page ≡ 0
+  pub fits : s.file_size ≤ s.size
+  pub in_file : s.offset + s.file_size ≤ file_size
+  pub one_right : (can_write s && can_execute s) ≡ false
+
+pub mapped : (file_size : ℕ) (s : Segment) → mappable file_size s ≡ true → Mapped file_size s
+unfolding mappable
+mapped file_size s h = record {
+  address_aligned = grind_qf;
+  offset_aligned = grind_qf;
+  fits = grind_qf;
+  in_file = grind_qf;
+  one_right = grind_qf;
+}
+
+-- A segment in the list starts no lower than those before it end.
+pub later : (file_size low : ℕ) (before after : List Segment) (s : Segment)
+    → all_mappable file_size low (before ++ s ∷ after) ≡ true
+    → (low ≤ s.address) × Mapped file_size s
+unfolding all_mappable
+later file_size low [] after s h = (grind_qf, mapped file_size s grind_qf)
+later file_size low (first ∷ others) after s h =
+    let next = later file_size (first.address + first.size) others after s grind_qf in
+    (grind_qf, next.1)
+
+pub record Checked (file_size : ℕ) (loaded : Loaded) : Type 0 where
+  pub all : all_mappable file_size 0 loaded.segments ≡ true
+  pub readable : can_read loaded.text ≡ true
+  pub executable : can_execute loaded.text ≡ true
+  pub aligned : loaded.entry_offset % 4 ≡ 0
+  pub inside : loaded.entry_offset + 4 ≤ loaded.text.file_size
+
+started : (file_size header_size : ℕ) (all : List Segment) (entries : List ℕ) (l : Loaded)
+    → start file_size header_size all entries ≡ some l
+    → Checked file_size l
+unfolding start
+started file_size header_size all [ entry ] l h = go (M.with_header header_size all) h
+  where
+    go : (found : Option Segment)
+        → (found >>= λ text.
+            cond
+              (all_mappable file_size 0 all
+                && can_read text
+                && can_execute text
+                && eqb (entry % 4) 0
+                && leb header_size entry
+                && leb (entry + 4) text.file_size)
+              (some (record { segments = all; text = text; entry_offset = entry }))
+              none)
+          ≡ some l
+        → Checked file_size l
+    go none e = absurd (cc only e)
+    go (some text) e = record {
+      all = grind_qf;
+      readable = grind_qf;
+      executable = grind_qf;
+      aligned = grind_qf;
+      inside = grind_qf;
+    }
+started file_size header_size all [] l h = absurd (cc only h)
+started file_size header_size all (_ ∷ _ ∷ _) l h = absurd (cc only h)
+
+after_header : (file_size : ℕ) (header after : List ℕ) (l : Loaded)
+    → planned file_size header after ≡ some l
+    → Checked file_size l
+unfolding planned
+after_header file_size [ m, cpu, subtype, type, count, size, x, y ] after l h =
+    go _ (M.items count size after) h
+  where
+    go : (test : Bool) (found : Option (List M.Item))
+        → cond test (found >>= λ f. start file_size (32 + size) (M.segments f) (M.entries f)) none
+          ≡ some l
+        → Checked file_size l
+    go true (some f) e = started file_size (32 + size) (M.segments f) (M.entries f) l e
+    go true none e = absurd (cc only e)
+    go false found e = absurd (cc only e)
+after_header file_size _ after l h = absurd (cc only h)
+
+pub checked : (file : List ℕ) (l : Loaded) → load file ≡ some l → Checked (length file) l
+unfolding load plan
+checked file l h = go (M.values [ 4, 4, 4, 4, 4, 4, 4, 4 ] file) h
+  where
+    go : (read : Option (List ℕ × List ℕ))
+        → (read >>= λ r. planned (length file) r.0 r.1) ≡ some l
+        → Checked (length file) l
+    go none e = absurd (cc only e)
+    go (some read) e = after_header (length file) read.0 read.1 l e
+
+-- ## Memory at an address in a segment
+
+segment_byte : (file : List ℕ) (slide n : ℕ) (s : Segment)
+    → n < s.file_size
+    → byte_of file s (s.address + slide + n - (s.address + slide)) ≡ get_elem? file (s.offset + n)
+unfolding byte_of
+segment_byte file slide n s below =
+    let back : s.address + slide + n - (s.address + slide) ≡ n = omega only in rw back grind_qf
+
+pub contents_at : (file : List ℕ) (slide n low : ℕ) (before after : List Segment) (s : Segment)
+    → all_mappable (length file) low (before ++ s ∷ after) ≡ true
+    → can_read s ≡ true
+    → can_execute s ≡ true
+    → n < s.file_size
+    → contents file slide (before ++ s ∷ after) (s.address + slide + n)
+      ≡ get_elem? file (s.offset + n)
+unfolding contents
+contents_at file slide n low [] after s h readable executable below =
+    let m = (later (length file) low [] after s h).1 in
+    let inside : in_range (placed slide s) (s.address + slide + n) ≡ true =
+      grind_qf only (below, m.fits) in
+    let fixed : can_write s ≡ false = grind_qf only (executable, m.one_right) in
+    rw (inside, readable, fixed) (segment_byte file slide n s below)
+contents_at file slide n low (first ∷ others) after s h readable executable below =
+    let rest : all_mappable (length file) (first.address + first.size) (others ++ s ∷ after)
+        ≡ true =
+      unfold all_mappable in grind_qf only h in
+    let above = (later (length file) (first.address + first.size) others after s rest).0 in
+    let outside : in_range (placed slide first) (s.address + slide + n) ≡ false =
+      grind_qf only above in
+    rw outside (
+      contents_at file slide n (first.address + first.size) others after s rest readable executable
+        below)
+
+-- ## The fetch
+
+drop_at : (n i : ℕ) (l : List ℕ) → get_elem? (drop n l) i ≡ get_elem? l (n + i)
+drop_at zero i l = ap (get_elem? l) omega
+drop_at (suc n) i [] = refl
+drop_at (suc n) i (_ ∷ l) = let next : suc n + i ≡ suc (n + i) = omega in rw next (drop_at n i l)
+
+record Four (l : List ℕ) (w : ℕ) : Type 0 where
+  b0 : ℕ
+  b1 : ℕ
+  b2 : ℕ
+  b3 : ℕ
+  has0 : get_elem? l 0 ≡ some b0
+  has1 : get_elem? l 1 ≡ some b1
+  has2 : get_elem? l 2 ≡ some b2
+  has3 : get_elem? l 3 ≡ some b3
+  sum : w ≡ b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+
+four : (l : List ℕ) (w : ℕ) → (number 4 l >>= λ r. some r.0) ≡ some w → Four l w
+unfolding number
+four (a ∷ b ∷ c ∷ d ∷ _) w e = record {
+  b0 = a;
+  b1 = b;
+  b2 = c;
+  b3 = d;
+  has0 = refl;
+  has1 = refl;
+  has2 = refl;
+  has3 = refl;
+  sum = grind_qf only e;
+}
+four _ w e = absurd (cc only e)
+
+-- Every offset in the file that has four bytes after it has a word.
+pub has_word :
+    (file : List ℕ) (offset : ℕ) → offset + 4 ≤ length file → (w : ℕ) × word_at file offset ≡ some w
+unfolding word_at
+has_word file offset inside = go (drop offset file) (omega only (length-drop offset file, inside))
+  where
+    go : (l : List ℕ) → 4 ≤ length l → (w : ℕ) × (number 4 l >>= λ read. some read.0) ≡ some w
+    go (a ∷ b ∷ c ∷ d ∷ _) _ =
+        unfold number in (a + 256 * (b + 256 * (c + 256 * (d + 256 * 0))), refl)
+    go [] few = absurd (omega only few)
+    go [ _ ] few = absurd (omega only few)
+    go [ _, _ ] few = absurd (omega only few)
+    go [ _, _, _ ] few = absurd (omega only few)
+
+-- From an offset `k` in an executable segment, at any slide.
+pub fetched :
+    (file : List ℕ) (slide : ℕ) (l : Loaded) (rest : Image) (before after : List Segment)
+    (code : Segment) (k w : ℕ)
+    → load file ≡ some l
+    → l.segments ≡ before ++ code ∷ after
+    → can_read code ≡ true
+    → can_execute code ≡ true
+    → slide % page ≡ 0
+    → k % 4 ≡ 0
+    → k + 4 ≤ code.file_size
+    → word_at file (code.offset + k) ≡ some w
+    → Fetches (image_of file slide l code rest) (code.address + slide + k) w
+unfolding word_at
+fetched file slide l rest before after code k w loaded place readable executable slid aligned below
+      there =
+    let good : all_mappable (length file) 0 (before ++ code ∷ after) ≡ true =
+      rw place at (checked file l loaded).all in
+    let m = (later (length file) 0 before after code good).1 in
+    let f = four (drop (code.offset + k) file) w there in
+    let byte : (n : ℕ)
+        → n < 4
+        → contents file slide l.segments (code.address + slide + k + n)
+          ≡ get_elem? (drop (code.offset + k) file) n =
+      λ n few.
+        ap (λ all. contents file slide all (code.address + slide + k + n)) place
+        ∙ ap (contents file slide (before ++ code ∷ after)) omega
+        ∙ contents_at file slide (k + n) 0 before after code good readable executable
+            (omega only (few, below))
+        ∙ ap (get_elem? file) omega
+        ∙ sym (drop_at (code.offset + k) n file) in
+    record {
+      is_aligned = omega only (m.address_aligned, slid, aligned);
+      first_is_code = grind_qf only (below, m.fits);
+      last_is_code = grind_qf only (below, m.fits);
+      byte0 = f.b0;
+      byte1 = f.b1;
+      byte2 = f.b2;
+      byte3 = f.b3;
+      has0 = ap (contents file slide l.segments) omega ∙ byte 0 omega ∙ f.has0;
+      has1 = byte 1 omega ∙ f.has1;
+      has2 = byte 2 omega ∙ f.has2;
+      has3 = byte 3 omega ∙ f.has3;
+      is_word = f.sum;
+    }
+
+-- An image has at most one word at an address.
+pub one_word : (image : Image) (pc v w : ℕ) → Fetches image pc v → Fetches image pc w → v ≡ w
+one_word image pc v w one two =
+    let b0 : one.byte0 ≡ two.byte0 = cc only (one.has0, two.has0) in
+    let b1 : one.byte1 ≡ two.byte1 = cc only (one.has1, two.has1) in
+    let b2 : one.byte2 ≡ two.byte2 = cc only (one.has2, two.has2) in
+    let b3 : one.byte3 ≡ two.byte3 = cc only (one.has3, two.has3) in
+    omega only (one.is_word, two.is_word, b0, b1, b2, b3)

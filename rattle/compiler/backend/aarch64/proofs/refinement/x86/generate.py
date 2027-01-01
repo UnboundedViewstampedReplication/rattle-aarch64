@@ -103,9 +103,20 @@ def overlay(mount, dest, theirs, own):
                 shutil.copy(path, at)
     for path in sorted(glob.glob(os.path.join(own, '**', '*.antt'), recursive=True)):
         rel = os.path.relpath(path, own)
-        shutil.copy(path, places.get(rel, os.path.join(dest, 'src', rel)))
+        # A crate's `lemmas/` are mounted as `src/specs/Lemmas/`, also a file that x86-64's crate has no counterpart of.
+        new = os.path.join('specs', 'Lemmas', rel[len('lemmas/'):]) if rel.startswith('lemmas/') else rel
+        shutil.copy(path, places.get(rel, os.path.join(dest, 'src', new)))
     for path in sorted(glob.glob(os.path.join(own, '**', '*.antt.patch'), recursive=True)):
-        to = places[os.path.relpath(path, own)[:-len('.patch')]]
+        rel = os.path.relpath(path, own)[:-len('.patch')]
+        if rel not in places:
+            # The mount writes this list of modules itself: take the modules that the patch adds.
+            added = [l[1:] for l in open(path) if l.startswith('+pub mod ')]
+            to = os.path.join(dest, 'src', rel)
+            lines = open(to).read()
+            os.remove(to)
+            open(to, 'w').write(lines + ''.join(added))
+            continue
+        to = places[rel]
         run = subprocess.run(['patch', '-F0', '--no-backup-if-mismatch', to, path], capture_output=True, text=True)
         if run.returncode != 0:
             raise SystemExit("%s no longer fits x86-64's text:\n%s" % (path, run.stdout + run.stderr))

@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 """A test that is given a program and all of its sources."""
 
 _SourcesInfo = provider(
@@ -12,6 +12,11 @@ _SourcesInfo = provider(
 )
 
 def _gather_impl(target, ctx):
+    # A crate that has a twin in this build is its twin: the twin's sources and dependencies are the ones compiled.
+    twin = getattr(ctx.rule.attr, "twin", None)
+    if twin:
+        return [twin[_SourcesInfo]]
+
     deps = ctx.rule.attr.deps
     word = ",".join(["%s=%s" % (target.label.name, ctx.rule.file.root.short_path)] + [dep.label.name for dep in deps])
     return _SourcesInfo(
@@ -19,7 +24,7 @@ def _gather_impl(target, ctx):
         words = depset([word], transitive = [dep[_SourcesInfo].words for dep in deps], order = "postorder"),
     )
 
-_gather = aspect(implementation = _gather_impl, attr_aspects = ["deps"])
+_gather = aspect(implementation = _gather_impl, attr_aspects = ["deps", "twin"])
 
 def _with_sources_impl(ctx):
     info = ctx.attr.program[_SourcesInfo]

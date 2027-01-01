@@ -46,7 +46,7 @@ def main():
     listed = os.path.join(linux, 'src', 'specs.antt')
     lines = open(listed).read()
     os.remove(listed)
-    open(listed, 'w').write(lines + 'pub mod CallNumbers\n')
+    open(listed, 'w').write(lines + 'pub mod CallNumbers\npub mod ReadBack\n')
     # x86-64's processor library is a mount of this one, and AArch64's has its own files.
     theirs = os.path.join(os.path.dirname(MOUNT), 'x86_processor')
     moved[theirs] = os.path.join(out, 'x86_processor')

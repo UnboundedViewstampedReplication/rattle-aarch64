@@ -1,0 +1,202 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A64 service wrappers with a DMB ISH immediately on each side of the SVC.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Assembler use Fragment, Is, Nothing, Placement, ◌▹◌
+from Rattle.a64_assembler.specs.Encoding use encode, encode_word, word
+from Rattle.a64_assembler.specs.Instructions use
+    Barrier, Instruction, Mov, MovZero, Syscall, SyscallNamed, X0, X8, X9
+from Rattle.a64_model.specs.Base use wrap
+from Rattle.a64_model.specs.Registers use write_zr
+from Rattle.a64_model.specs.State use
+    Outcome, State, Trap, advance, faulted, fence, named, stepped, syscall, trapped
+from Rattle.a64_model.specs.Step use access_of, decode, exec
+from Rattle.apart.specs.Decoded use Thread, collapse, perform
+from Rattle.apart.specs.Suffices use
+    Before, Effect, Execution, Exists, InOrder, a_fence, at_once, barrier, fence as full,
+    of_fence, through, to_fence
+from Rattle.runtime.specs.Routines use Calls, CallsNamed, RawCalls
+from RattleThreads.Buffers use Action, Buffered, CanAct, locks, no_patch
+from native.Bool use ltb-eq-true_iff
+from native.List use length
+from native.Nat use mod-add-mod, mod-eq_of_lt, mul-one
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub svc : Option ℕ → Instruction
+svc none = Syscall
+svc (some label) = SyscallNamed label
+
+abbrev pub cause : Option ℕ → Trap
+cause none = syscall
+cause (some label) = named label
+
+abbrev pub copy : Bool → List Instruction
+copy false = []
+copy true = [ Mov X9 X0 ]
+
+abbrev pub code : ℕ → Option ℕ → Bool → List Instruction
+code n tag move = MovZero X8 n 0 ∷ Barrier ∷ svc tag ∷ Barrier ∷ copy move
+
+-- Interpret the list in the backend's own fragment language.
+abbrev pub image : List Instruction → Fragment
+image [] = Nothing
+image (i ∷ []) = Is i
+image (i ∷ j ∷ rest) = Is i ▹ image (j ∷ rest)
+
+abbrev pub erase : List Instruction → List Instruction
+erase [] = []
+erase (Barrier ∷ rest) = erase rest
+erase (i ∷ rest) = i ∷ erase rest
+
+pub raw : (n : ℕ) → image (erase (code n none false)) ≡ RawCalls n
+raw n = refl
+
+pub returning : (n : ℕ) (at : Placement) (first last : ℕ)
+    → image (erase (code n none true)) at first last → Calls n at first last
+returning n at first last old = record {
+  middle = old.rest.middle;
+  first = record { middle = old.middle; first = old.first; rest = old.rest.first };
+  rest = old.rest.rest;
+}
+
+pub translated : (n label : ℕ)
+    → image (erase (code n (some label) true)) ≡ CallsNamed n label
+translated n label = refl
+
+pub extent : (n : ℕ) (tag : Option ℕ) (move : Bool) (at : Placement) (first last : ℕ)
+    → image (code n tag move) at first last → last ≡ first + (4 * length (code n tag move))
+extent n tag false at first last p =
+    omega only (p.first.ends, p.first.in_range, p.rest.first.ends, p.rest.first.in_range,
+      p.rest.rest.first.ends, p.rest.rest.first.in_range, p.rest.rest.rest.ends, p.rest.rest.rest.in_range)
+extent n tag true at first last p =
+    omega only (p.first.ends, p.first.in_range, p.rest.first.ends, p.rest.first.in_range,
+      p.rest.rest.first.ends, p.rest.rest.first.in_range, p.rest.rest.rest.first.ends,
+      p.rest.rest.rest.first.in_range, p.rest.rest.rest.rest.ends, p.rest.rest.rest.rest.in_range)
+
+-- Suspend on a trap. The suffix belongs to user mode after return.
+abbrev pub run : List Instruction → State → Outcome × List Instruction
+run [] s = (stepped s, [])
+run (i ∷ rest) s = elim (exec i s) [
+  | stepped t ↦ run rest t
+  | trapped why t ↦ (trapped why t, rest)
+  | faulted why ↦ (faulted why, rest)
+]
+
+abbrev pub requested : ℕ → State → State
+requested n s = advance (advance (write_zr X8 n s))
+
+pub number : (n : ℕ) (s : State) → n < 65536
+    → (advance (requested n s)).x 8 ≡ n
+number n s fits = mod-eq_of_lt (omega only fits)
+
+-- A second word has been executed before SVC. Other than PC, every
+-- component of the suspended state is the one from the stock call.
+pub suspend : (n : ℕ) (tag : Option ℕ) (move : Bool) (s : State)
+    → n < 65536
+    → (run (erase (code n tag move)) s ≡ (trapped (cause tag) (requested n s), copy move))
+      × (run (code n tag move) s
+          ≡ (trapped (cause tag) (advance (requested n s)), Barrier ∷ copy move))
+suspend n none false s fit = rw ((ltb-eq-true_iff n 65536).1 fit, mul-one n) (refl, refl)
+suspend n none true s fit = rw ((ltb-eq-true_iff n 65536).1 fit, mul-one n) (refl, refl)
+suspend n (some label) false s fit = rw ((ltb-eq-true_iff n 65536).1 fit, mul-one n) (refl, refl)
+suspend n (some label) true s fit = rw ((ltb-eq-true_iff n 65536).1 fit, mul-one n) (refl, refl)
+
+advance_pc : (start d e : ℕ) {pc : ℕ} → pc ≡ wrap (start + d) → start + d + 4 ≡ start + e
+    → wrap (pc + 4) ≡ wrap (start + e)
+advance_pc start d e h add =
+    ap (λ p. wrap (p + 4)) h ∙ mod-add-mod (start + d) (2 ^ 64) 4 ∙ ap wrap add
+
+pub suspended_pc : (n : ℕ) (s : State)
+    → (requested n s).pc ≡ wrap (s.pc + 8)
+      × ((advance (requested n s)).pc ≡ wrap (s.pc + 12))
+suspended_pc n s =
+    let pc = advance_pc s.pc 4 8 refl omega in
+    (pc, advance_pc s.pc 8 12 pc omega)
+
+-- Arbitrary kernel updates are allowed. The only required correspondence
+-- between the two returned user states is the extra word of PC displacement.
+abbrev pub result : Bool → State → State
+result false s = s
+result true s = advance (write_zr X9 (s.x 0) s)
+
+pub resume : (move : Bool) (s : State)
+    → (run (copy move) s ≡ (stepped (result move s), []))
+      × (run (Barrier ∷ copy move) (advance s)
+          ≡ (stepped (advance (advance (result move s))), []))
+resume false s = (refl, refl)
+resume true s = (refl, refl)
+
+pub returned : (s : State) → s.x 0 < 2 ^ 64
+    → ((result true s).x 0 ≡ s.x 0) × ((result true s).x 9 ≡ s.x 0)
+returned s fits = (refl, mod-eq_of_lt fits)
+
+abbrev pub size : Bool → ℕ
+size false = 16
+size true = 20
+
+pub returned_pc : (move : Bool) (start : ℕ) (s : State)
+    → s.pc ≡ wrap (start + 8)
+    → (advance (advance (result move s))).pc ≡ wrap (start + size move)
+returned_pc false start s eq =
+    advance_pc start 12 16 (advance_pc start 8 12 eq omega) omega
+returned_pc true start s eq =
+    advance_pc start 16 20 (advance_pc start 12 16 (advance_pc start 8 12 eq omega) omega) omega
+
+-- Project the actual ISA access. A trap is not a memory access.
+pub accesses : (tag : Option ℕ) (s t : State)
+    → (access_of Barrier s ≡ some fence)
+      × (access_of (svc tag) (advance s) ≡ none)
+      × (access_of Barrier t ≡ some fence)
+accesses none _ _ = (refl, refl, refl)
+accesses (some _) _ _ = (refl, refl, refl)
+
+-- The word used by both barriers. The decoded machine models it as an
+-- empty locked action. Its issue requires every pending store to drain.
+pub dmb : (encode Barrier ≡ word 0xD5033BBF) × (decode 0xD5033BBF ≡ some Barrier)
+unfolding encode encode_word Rattle.a64_model.specs.Insn.Atomic.first
+dmb = (refl, refl)
+
+pub action : (s : State)
+    → perform Barrier s ≡ some (locks no_patch no_patch, collapse (advance s))
+action s = refl
+
+pub drained : (s : State) (memory : Buffered) (t : ℕ) (act : Action) (after : Thread)
+    → perform Barrier s ≡ some (act, after)
+    → CanAct memory t act → memory.buffers t ≡ []
+drained s memory t act after ran can =
+    let same : act ≡ locks no_patch no_patch = cc only (ran, action s) in
+    can.is_drained (rw same tt)
+
+-- Suffices has no kernel event. When an intervening operation is present
+-- as a same-thread effect, derive Arm order from the two actual DMBs.
+mod _ (start : ℕ → ℕ) (x : Execution) where
+  pub ordered : (a k b : Effect) (left right : ℕ)
+      → Exists start x a → Exists start x k → Exists start x b
+      → left < x.count → x.does left ≡ barrier
+      → right < x.count → x.does right ≡ barrier
+      → InOrder start x a (full left)
+      → InOrder start x (full left) k
+      → InOrder start x k (full right)
+      → InOrder start x (full right) b
+      → Before start x a k × Before start x k b × Before start x a b
+  ordered a k b left right ea ek eb ll lf rl rf al lk kr rb =
+      let end : Before start x k b = through ek (to_fence kr refl)
+          (at_once (a_fence right rl rf) eb (of_fence rb refl)) in
+      (through ea (to_fence al refl) (at_once (a_fence left ll lf) ek (of_fence lk refl)),
+       end, through ea (to_fence al refl) (through (a_fence left ll lf) (of_fence lk refl) end))
+
+  -- With no modeled kernel access the two DMBs still order user memory.
+  pub across : (a b : Effect) (left right : ℕ)
+      → Exists start x a → Exists start x b
+      → left < x.count → x.does left ≡ barrier
+      → right < x.count → x.does right ≡ barrier
+      → InOrder start x a (full left)
+      → InOrder start x (full left) (full right)
+      → InOrder start x (full right) b
+      → Before start x a b
+  across a b left right ea eb ll lf rl rf al lr rb =
+      through ea (to_fence al refl)
+        (through (a_fence left ll lf) (of_fence lr refl)
+          (at_once (a_fence right rl rf) eb (of_fence rb refl)))

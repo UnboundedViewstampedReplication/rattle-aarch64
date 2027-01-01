@@ -1,0 +1,855 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `lay_out` has written when it has got to the point `(p, c)`, and each step that takes it on.
+-- `Writer` visits the points in order, so each step gives an address only to points that had none:
+-- those keep the address of where the code has got to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Lengths use length-encode, length-encode_ordered, takes_room
+from Rattle.a64_encode.specs.Laid use Branches, IsAfter, ItemCode, JumpCode
+from Rattle.a64_encode.specs.Adding use condition_of
+from Rattle.a64_encode.specs.Straight use Bound, IsLeftOut, Straight
+from Rattle.a64_encode.specs.Writing use AreInOrder, AreIndexed, FollowAtMost, jump_in, point_in, resumes
+from Rattle.a64_encode.types use Item, Jump, Point
+from Rattle.assembler.types use instruction-Condition as Condition
+from Rattle.assembler.types use
+    instruction-Instruction as V, instruction-RelativeOp as RelativeOp
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, GoesByVeneer, Is, IsOrdered, Label, LoadsPage, Placement, RefersFar, RefersToLabel,
+    RefersNear, RefersTo, RefersToAddress, RefersToSymbol, WithLabel, label_address, ◌▹◌
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Decide use dec_lt
+from native.List use get_elem?, get_or, get_or-take, length, length-take, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub at_point : (bytes jumps : ℕ) → Point
+at_point bytes jumps = record { bytes = bytes; jumps = jumps }
+
+-- A point that the walk has got to.
+abbrev pub IsPassed : Point → (p c : ℕ) → Type 0
+IsPassed point p c = (point.bytes ≤ p) × (point.jumps ≤ c)
+
+pub record Walked (items : List Item) (jumps : List Jump) (targets : List Point)
+    (names open_ : List (Option Label)) (left : List Bool) (p c : ℕ) (at : Placement)
+    (from to : ℕ) : Type 0 where
+  pub start : Point → ℕ
+  pub begins : start (at_point 0 0) ≡ from
+  pub aligned : from % 4 ≡ 0 → (to % 4 ≡ 0) × ((point : Point) → start point % 4 ≡ 0)
+  pub grown : from ≤ to
+  pub within : (point : Point) → (from ≤ start point) × (start point ≤ to)
+  -- The points not passed are where the code has got to.
+  pub ahead : (point : Point) → ¬ IsPassed point p c → start point ≡ to
+  pub here : start (at_point p c) ≡ to
+  pub after : resumes jumps c ≤ p
+  pub before : c < length left → p ≤ (jump_in jumps c).bytes
+  pub counted : c ≤ length left
+  pub item : (position count : ℕ) (it : Item)
+      → position < p
+      → get_elem? items position ≡ some it
+      → IsAfter (take (length left) jumps) count position
+      → ItemCode it at (start (at_point position count)) (start (at_point (suc position) count))
+  pub written : (index : ℕ) → index < c → get_elem? left index ≡ some false
+      → let b = (jump_in jumps index).bytes in
+        let condition = (jump_in jumps index).condition in
+        (label : Label) × (get_elem? names index ≡ some (some label))
+          × (end : ℕ) × JumpCode condition (label_address at label) at (start (at_point b index)) end
+            × (¬ (condition ≡ 16) → end ≡ start (at_point b (suc index)))
+  pub skipped : (index : ℕ) → index < c → get_elem? left index ≡ some true
+      → let b = (jump_in jumps index).bytes in
+        let t = (point_in targets index).jumps in
+        (start (at_point b index) ≡ start (at_point b (suc index)))
+        × (c < t → start (at_point b index) ≡ to)
+        × (t ≤ c → start (at_point b index) ≡ start (at_point b t))
+  -- A label that has been taken is bound at its target, which has been passed.
+  pub bound : (index : ℕ) (label : Label)
+      → get_elem? names index ≡ some (some label)
+      → get_elem? open_ index ≡ some none
+      → IsPassed (point_in targets index) p c
+        × (label_address at label ≡ start (point_in targets index))
+  pub paired : (index : ℕ) (label : Label)
+      → get_elem? names index ≡ some (some label)
+      → (get_elem? open_ index ≡ some (some label)) ⊎ (get_elem? open_ index ≡ some none)
+
+-- ## Addresses after a step
+
+-- The points passed keep their address, and the others go where the code now ends.
+abbrev pub moved_on : (Point → ℕ) → (p c to : ℕ) → Point → ℕ
+moved_on start p c to point = cond (leb point.bytes p) (cond (leb point.jumps c) (start point) to) to
+
+pub moved_passed : (start : Point → ℕ) (p c to : ℕ) (point : Point)
+    → IsPassed point p c
+    → moved_on start p c to point ≡ start point
+moved_passed start p c to point passed =
+    let bytes : leb point.bytes p ≡ true = (leb-eq-true_iff point.bytes p).1 passed.0 in
+    let count : leb point.jumps c ≡ true = (leb-eq-true_iff point.jumps c).1 passed.1 in
+    grind_qf (bytes, count)
+
+-- A point that is not passed goes where the code now ends.
+pub moved_ahead : (start : Point → ℕ) (p c to : ℕ) (point : Point)
+    → ¬ IsPassed point p c
+    → moved_on start p c to point ≡ to
+moved_ahead start p c to point ahead = elim (dec_lt p point.bytes) [
+  | yes far ↦
+      let bytes : leb point.bytes p ≡ false = (leb-eq-false_iff point.bytes p).1 far in
+      grind_qf bytes
+  | no near ↦ elim (dec_lt c point.jumps) [
+      | yes far ↦
+          let count : leb point.jumps c ≡ false = (leb-eq-false_iff point.jumps c).1 far in
+          grind_qf count
+      | no close ↦ absurd (ahead (omega only near, omega only close))
+    ]
+]
+
+either : (test : Bool) (x y : ℕ) (Good : ℕ → Type 0) → Good x → Good y → Good (cond test x y)
+either true _ _ _ first _ = first
+either false _ _ _ _ second = second
+
+pub moved_any : (start : Point → ℕ) (p c to : ℕ) (point : Point) (Good : ℕ → Type 0)
+    → Good (start point) → Good to → Good (moved_on start p c to point)
+moved_any start p c to point Good old new =
+    either (leb point.bytes p) _ to Good
+      (either (leb point.jumps c) (start point) to Good old new) new
+
+-- ## The jumps are in order
+
+pub monotone : (jumps : List Jump) (count size labels : ℕ)
+    → AreInOrder jumps count size labels
+    → (first last : ℕ) → first ≤ last → last < count
+    → (jump_in jumps first).bytes ≤ (jump_in jumps last).bytes
+monotone jumps count size labels ordered first zero below _ =
+    let same : first ≡ 0 = omega only below in
+    rw same (omega only)
+monotone jumps count size labels ordered first (suc last) below inside =
+    elim (dec_lt first (suc last)) [
+      | yes early ↦
+          let before = monotone jumps count size labels ordered first last (omega only early)
+                (omega only inside) in
+          let next : (jump_in jumps last).bytes ≤ (jump_in jumps (suc last)).bytes =
+            (ordered (suc last) inside).0 in
+          omega only (before, next)
+      | no same ↦
+          let is : first ≡ suc last = omega only (below, same) in
+          rw is (omega only)
+    ]
+
+-- What the walk asks of the tables.
+pub record Walkable (jumps : List Jump) (targets : List Point) (left : List Bool) (size : ℕ)
+    : Type 0 where
+  pub enough : length left ≤ length jumps
+  pub ordered : AreInOrder jumps (length left) size (length left)
+  pub left_out : (index : ℕ) → get_elem? left index ≡ some true
+      → IsLeftOut jumps targets left index
+
+-- Each jump counted is at or before where the code after `c` of them starts.
+passed_jump : {jumps : List Jump} {targets : List Point} {left : List Bool} {size : ℕ}
+    → Walkable jumps targets left size
+    → (index c : ℕ) → index < c → c ≤ length left
+    → (jump_in jumps index).bytes ≤ resumes jumps c
+passed_jump tables index zero below _ = absurd (omega only below)
+passed_jump tables index (suc last) below inside =
+    monotone _ _ _ _ tables.ordered index last (omega only below) (omega only inside)
+
+-- ## The steps
+
+pub begun : (items : List Item) (jumps : List Jump) (targets : List Point)
+    (names open_ : List (Option Label)) (left : List Bool) (at : Placement) (from : ℕ)
+    → ((index : ℕ) (label : Label) → get_elem? names index ≡ some (some label)
+        → get_elem? open_ index ≡ some (some label))
+    → Walked items jumps targets names open_ left 0 0 at from from
+begun items jumps targets names open_ left at from paired = record {
+  start = λ _. from;
+  begins = refl;
+  aligned = λ whole. (whole, λ _. whole);
+  grown = omega only;
+  within = λ _. (omega only, omega only);
+  ahead = λ _ _. refl;
+  here = refl;
+  after = omega only;
+  before = λ _. omega only;
+  counted = omega only;
+  item = λ position count it early. absurd (omega only early);
+  written = λ index early. absurd (omega only early);
+  skipped = λ index early. absurd (omega only early);
+  bound = λ index label named taken. absurd (grind_qf only (paired index label named, taken));
+  paired = λ index label named. inl (paired index label named);
+}
+
+-- An item's code has been written, at a point that no jump of those left out reaches over.
+pub stepped_item : {items : List Item} {jumps : List Jump} {targets : List Point}
+    {names open_ : List (Option Label)} {left : List Bool} {p c : ℕ} {at : Placement}
+    {from to size : ℕ}
+    → Walked items jumps targets names open_ left p c at from to
+    → Walkable jumps targets left size
+    → (it : Item) → get_elem? items p ≡ some it
+    → (c < length left → p < (jump_in jumps c).bytes)
+    → (to' : ℕ) → ItemCode it at to to' → to ≤ to'
+    → (to % 4 ≡ 0 → to' % 4 ≡ 0)
+    → Walked items jumps targets names open_ left (suc p) c at from to'
+stepped_item {items} {jumps} {targets} {names} {open_} {left} {p} {c} {at} {from} {to}
+    was tables it found room to' code longer whole =
+  let start' = moved_on was.start p c to' in
+  let kept : (point : Point) → IsPassed point p c → start' point ≡ was.start point =
+    λ point passed. moved_passed was.start p c to' point passed in
+  let new_point : start' (at_point (suc p) c) ≡ to' =
+    moved_ahead was.start p c to' (at_point (suc p) c) (λ passed. omega only passed.0) in
+  let low : (index : ℕ) → index < c → (jump_in jumps index).bytes ≤ p =
+    λ index early.
+      let under = passed_jump tables index c early was.counted in
+      omega only (under, was.after) in
+  -- A jump left out whose target is not passed would keep the next jump at its own place.
+  let reached : (index : ℕ) → index < c → get_elem? left index ≡ some true
+      → ¬ (c < (point_in targets index).jumps) =
+    λ index early gone ahead.
+      let out = tables.left_out index gone in
+      let inside : c < length left = omega only (ahead, out.within) in
+      let near = monotone _ _ _ _ tables.ordered index c (omega only early) inside in
+      let t = (point_in targets index).jumps in
+      let far = monotone _ _ _ _ tables.ordered c (t - 1) (omega only ahead)
+            (omega only (ahead, out.within)) in
+      let prior : (jump_in jumps (c - 1)).bytes ≤ p = low (c - 1) (omega only early) in
+      let same = monotone _ _ _ _ tables.ordered index (c - 1) (omega only early)
+            (omega only (early, inside)) in
+      omega only (far, out.up_to, room inside, same, prior, near) in
+  record {
+    start = start';
+    begins = kept (at_point 0 0) (omega only, omega only) ∙ was.begins;
+    aligned = λ begun.
+        let (end, all) = was.aligned begun in
+        let after = whole end in
+        (after, λ point.
+          moved_any was.start p c to' point (λ n. n % 4 ≡ 0) (all point) after);
+    grown = omega only (was.grown, longer);
+    within = λ point.
+        moved_any was.start p c to' point (λ n. (from ≤ n) × (n ≤ to'))
+          (omega only ((was.within point).0, (was.within point).1, longer),
+            omega only ((was.within point).0, (was.within point).1, longer))
+          (omega only (was.grown, longer), omega only);
+    ahead = λ point not_passed.
+        moved_ahead was.start p c to' point (λ passed.
+          not_passed (omega only passed.0, passed.1));
+    here = new_point;
+    after = omega only was.after;
+    before = λ inside. omega only (room inside);
+    counted = was.counted;
+    item = λ position count other early found_other is_after.
+        let counts : count ≤ length left =
+          omega only (is_after.in_range, length-take (length left) jumps, tables.enough) in
+        elim (dec_lt position p) [
+          | yes old ↦
+              let fact = was.item position count other old found_other is_after in
+              let under : count ≤ c =
+                elim (dec_lt c count) [
+                  | yes over ↦
+                      let inside : c < length left = omega only (over, counts) in
+                      let jump : (jump_in (take (length left) jumps) c).bytes ≤ position =
+                        is_after.before c over in
+                      let same = ap (λ j. j.bytes)
+                            (get_or-take (length left) jumps c
+                              (record { bytes = 0; label = 0; condition = 0 }) inside) in
+                      let room_here = was.before inside in
+                      absurd (omega only (jump, same, room_here, old))
+                  | no fine ↦ omega only fine
+                ] in
+              rw (kept (at_point position count) (omega only old, under),
+                kept (at_point (suc position) count) (omega only old, under)) fact
+          | no late ↦
+              let same : position ≡ p = omega only (early, late) in
+              let item_is : other ≡ it = grind_qf only (found_other, found, same) in
+              let counted_all : count ≡ c =
+                elim (dec_lt count c) [
+                  | yes under ↦
+                      let inside : count < length left = omega only (under, was.counted) in
+                      let below_c = passed_jump tables count c under was.counted in
+                      let jump : position < (jump_in (take (length left) jumps) count).bytes =
+                        is_after.behind count (omega only)
+                          (omega only (inside, length-take (length left) jumps, tables.enough)) in
+                      let same_jump = ap (λ j. j.bytes)
+                            (get_or-take (length left) jumps count
+                              (record { bytes = 0; label = 0; condition = 0 }) inside) in
+                      absurd (omega only (jump, same_jump, below_c, was.after, same))
+                  | no not_under ↦
+                      elim (dec_lt c count) [
+                        | yes over ↦
+                            let inside : c < length left = omega only (over, counts) in
+                            let jump : (jump_in (take (length left) jumps) c).bytes ≤ position =
+                              is_after.before c over in
+                            let same_jump = ap (λ j. j.bytes)
+                                  (get_or-take (length left) jumps c
+                                    (record { bytes = 0; label = 0; condition = 0 }) inside) in
+                            let room_here = room inside in
+                            absurd (omega only (jump, same_jump, room_here, same))
+                        | no not_over ↦ omega only (not_under, not_over)
+                      ]
+                ] in
+              let first : start' (at_point position count) ≡ to =
+                rw (same, counted_all)
+                  (kept (at_point p c) (omega only, omega only) ∙ was.here) in
+              let second : start' (at_point (suc position) count) ≡ to' =
+                rw (same, counted_all) new_point in
+              rw (item_is, first, second) code
+        ];
+    written = λ index early emitted.
+        let (label, named, end, jump, goes) = was.written index early emitted in
+        let b = (jump_in jumps index).bytes in
+        let here = kept (at_point b index) (low index early, omega only early) in
+        let next = kept (at_point b (suc index)) (low index early, omega only early) in
+        (label, named, end, rw here jump, λ plain. goes plain ∙ sym next);
+    skipped = λ index early gone.
+        let (nothing, pending, done) = was.skipped index early gone in
+        let b = (jump_in jumps index).bytes in
+        let t = (point_in targets index).jumps in
+        let here = kept (at_point b index) (low index early, omega only early) in
+        let next = kept (at_point b (suc index)) (low index early, omega only early) in
+        let not_ahead = reached index early gone in
+        (here ∙ nothing ∙ sym next,
+          λ ahead. absurd (not_ahead ahead),
+          λ passed.
+            let far = kept (at_point b t) (low index early, passed) in
+            here ∙ done passed ∙ sym far);
+    bound = λ index label named taken.
+        let (passed, address) = was.bound index label named taken in
+        ((omega only passed.0, passed.1), address ∙ sym (kept _ passed));
+    paired = was.paired;
+  }
+
+-- A jump has been written.
+pub stepped_jump : {items : List Item} {jumps : List Jump} {targets : List Point}
+    {names open_ : List (Option Label)} {left : List Bool} {p c : ℕ} {at : Placement}
+    {from to size : ℕ}
+    → Walked items jumps targets names open_ left p c at from to
+    → Walkable jumps targets left size
+    → c < length left → p ≡ (jump_in jumps c).bytes → get_elem? left c ≡ some false
+    → (label : Label) → get_elem? names c ≡ some (some label)
+    → (to' : ℕ) → JumpCode (jump_in jumps c).condition (label_address at label) at to to' → to ≤ to'
+    → (to % 4 ≡ 0 → to' % 4 ≡ 0)
+    → Walked items jumps targets names open_ left p (suc c) at from to'
+stepped_jump {items} {jumps} {targets} {names} {open_} {left} {p} {c} {at} {from} {to}
+    was tables inside here_is emitted_c label named to' code longer whole =
+  let start' = moved_on was.start p c to' in
+  let kept : (point : Point) → IsPassed point p c → start' point ≡ was.start point =
+    λ point passed. moved_passed was.start p c to' point passed in
+  let new_point : start' (at_point p (suc c)) ≡ to' =
+    moved_ahead was.start p c to' (at_point p (suc c)) (λ passed. omega only passed.1) in
+  let at_c : start' (at_point p c) ≡ to = kept (at_point p c) (omega only, omega only) ∙ was.here in
+  let low : (index : ℕ) → index < c → (jump_in jumps index).bytes ≤ p =
+    λ index early.
+      let under = passed_jump tables index c early was.counted in
+      omega only (under, was.after) in
+  let reached : (index : ℕ) → index < c → get_elem? left index ≡ some true
+      → (point_in targets index).jumps ≤ c =
+    λ index early gone.
+      let out = tables.left_out index gone in
+      elim (dec_lt c (point_in targets index).jumps) [
+        | yes ahead ↦
+            let also = out.between c (omega only early) ahead in
+            absurd (grind_qf only (also, emitted_c))
+        | no fine ↦ omega only fine
+      ] in
+  record {
+    start = start';
+    begins = kept (at_point 0 0) (omega only, omega only) ∙ was.begins;
+    aligned = λ begun.
+        let (end, all) = was.aligned begun in
+        let after = whole end in
+        (after, λ point.
+          moved_any was.start p c to' point (λ n. n % 4 ≡ 0) (all point) after);
+    grown = omega only (was.grown, longer);
+    within = λ point.
+        moved_any was.start p c to' point (λ n. (from ≤ n) × (n ≤ to'))
+          (omega only ((was.within point).0, (was.within point).1, longer),
+            omega only ((was.within point).0, (was.within point).1, longer))
+          (omega only (was.grown, longer), omega only);
+    ahead = λ point not_passed.
+        moved_ahead was.start p c to' point (λ passed.
+          not_passed (passed.0, omega only passed.1));
+    here = new_point;
+    after = omega only here_is;
+    before = λ more.
+        let next = monotone _ _ _ _ tables.ordered c (suc c) (omega only) more in
+        omega only (next, here_is);
+    counted = omega only inside;
+    item = λ position count other early found is_after.
+        let fact = was.item position count other early found is_after in
+        let under : count ≤ c =
+          elim (dec_lt c count) [
+            | yes over ↦
+                let jump : (jump_in (take (length left) jumps) c).bytes ≤ position =
+                  is_after.before c over in
+                let same = ap (λ j. j.bytes)
+                      (get_or-take (length left) jumps c
+                        (record { bytes = 0; label = 0; condition = 0 }) inside) in
+                absurd (omega only (jump, same, here_is, early))
+            | no fine ↦ omega only fine
+          ] in
+        rw (kept (at_point position count) (omega only early, under),
+          kept (at_point (suc position) count) (omega only early, under)) fact;
+    written = λ index early emitted.
+        elim (dec_lt index c) [
+          | yes old ↦
+              let (other, is_named, end, jump, goes) = was.written index old emitted in
+              let b = (jump_in jumps index).bytes in
+              let here = kept (at_point b index) (low index old, omega only old) in
+              let next = kept (at_point b (suc index)) (low index old, omega only old) in
+              (other, is_named, end, rw here jump, λ plain. goes plain ∙ sym next)
+          | no late ↦
+              let same : index ≡ c = omega only (early, late) in
+              let first : start' (at_point (jump_in jumps index).bytes index) ≡ to =
+                rw (same, sym here_is) at_c in
+              let second : start' (at_point (jump_in jumps index).bytes (suc index)) ≡ to' =
+                rw (same, sym here_is) new_point in
+              (label, rw same named, to', rw (first, same) code, λ _. sym second)
+        ];
+    skipped = λ index early gone.
+        elim (dec_lt index c) [
+          | yes old ↦
+              let (nothing, pending, done) = was.skipped index old gone in
+              let b = (jump_in jumps index).bytes in
+              let t = (point_in targets index).jumps in
+              let here = kept (at_point b index) (low index old, omega only old) in
+              let next = kept (at_point b (suc index)) (low index old, omega only old) in
+              let passed = reached index old gone in
+              let far = kept (at_point b t) (low index old, passed) in
+              (here ∙ nothing ∙ sym next,
+                λ ahead. absurd (omega only (ahead, passed)),
+                λ _. here ∙ done passed ∙ sym far)
+          | no late ↦
+              let same : index ≡ c = omega only (early, late) in
+              absurd (grind_qf only (gone, emitted_c, same))
+        ];
+    bound = λ index other is_named taken.
+        let (passed, address) = was.bound index other is_named taken in
+        ((passed.0, omega only passed.1), address ∙ sym (kept _ passed));
+    paired = was.paired;
+  }
+
+-- A jump has been left out.
+pub stepped_skip : {items : List Item} {jumps : List Jump} {targets : List Point}
+    {names open_ : List (Option Label)} {left : List Bool} {p c : ℕ} {at : Placement}
+    {from to size : ℕ}
+    → Walked items jumps targets names open_ left p c at from to
+    → Walkable jumps targets left size
+    → c < length left → p ≡ (jump_in jumps c).bytes → get_elem? left c ≡ some true
+    → Walked items jumps targets names open_ left p (suc c) at from to
+stepped_skip {items} {jumps} {targets} {names} {open_} {left} {p} {c} {at} {from} {to}
+    was tables inside here_is gone_c =
+  let start' = moved_on was.start p c to in
+  let kept : (point : Point) → IsPassed point p c → start' point ≡ was.start point =
+    λ point passed. moved_passed was.start p c to point passed in
+  let new_point : start' (at_point p (suc c)) ≡ to =
+    moved_ahead was.start p c to (at_point p (suc c)) (λ passed. omega only passed.1) in
+  let at_c : start' (at_point p c) ≡ to = kept (at_point p c) (omega only, omega only) ∙ was.here in
+  let low : (index : ℕ) → index < c → (jump_in jumps index).bytes ≤ p =
+    λ index early.
+      let under = passed_jump tables index c early was.counted in
+      omega only (under, was.after) in
+  -- The target of a jump left out, when it is the next point.
+  let onto : (index : ℕ) → index < suc c → get_elem? left index ≡ some true
+      → (point_in targets index).jumps ≡ suc c
+      → (jump_in jumps index).bytes ≡ p =
+    λ index early gone next.
+      let out = tables.left_out index gone in
+      let same = out.up_to in
+      let last : (point_in targets index).jumps - 1 ≡ c = omega only next in
+      sym same ∙ ap (λ i. (jump_in jumps i).bytes) last ∙ sym here_is in
+  record {
+    start = start';
+    begins = kept (at_point 0 0) (omega only, omega only) ∙ was.begins;
+    aligned = λ begun.
+        let (end, all) = was.aligned begun in
+        (end, λ point. moved_any was.start p c to point (λ n. n % 4 ≡ 0) (all point) end);
+    grown = was.grown;
+    within = λ point.
+        moved_any was.start p c to point (λ n. (from ≤ n) × (n ≤ to))
+          (was.within point) (was.grown, omega only);
+    ahead = λ point not_passed.
+        moved_ahead was.start p c to point (λ passed.
+          not_passed (passed.0, omega only passed.1));
+    here = new_point;
+    after = omega only here_is;
+    before = λ more.
+        let next = monotone _ _ _ _ tables.ordered c (suc c) (omega only) more in
+        omega only (next, here_is);
+    counted = omega only inside;
+    item = λ position count other early found is_after.
+        let fact = was.item position count other early found is_after in
+        let under : count ≤ c =
+          elim (dec_lt c count) [
+            | yes over ↦
+                let jump : (jump_in (take (length left) jumps) c).bytes ≤ position =
+                  is_after.before c over in
+                let same = ap (λ j. j.bytes)
+                      (get_or-take (length left) jumps c
+                        (record { bytes = 0; label = 0; condition = 0 }) inside) in
+                absurd (omega only (jump, same, here_is, early))
+            | no fine ↦ omega only fine
+          ] in
+        rw (kept (at_point position count) (omega only early, under),
+          kept (at_point (suc position) count) (omega only early, under)) fact;
+    written = λ index early emitted.
+        elim (dec_lt index c) [
+          | yes old ↦
+              let (label, named, end, jump, goes) = was.written index old emitted in
+              let b = (jump_in jumps index).bytes in
+              let here = kept (at_point b index) (low index old, omega only old) in
+              let next = kept (at_point b (suc index)) (low index old, omega only old) in
+              (label, named, end, rw here jump, λ plain. goes plain ∙ sym next)
+          | no late ↦
+              let same : index ≡ c = omega only (early, late) in
+              absurd (grind_qf only (gone_c, emitted, same))
+        ];
+    skipped = λ index early gone.
+        let b = (jump_in jumps index).bytes in
+        let t = (point_in targets index).jumps in
+        elim (dec_lt index c) [
+          | yes old ↦
+              let (nothing, pending, done) = was.skipped index old gone in
+              let here = kept (at_point b index) (low index old, omega only old) in
+              let next = kept (at_point b (suc index)) (low index old, omega only old) in
+              (here ∙ nothing ∙ sym next,
+                λ ahead. here ∙ pending (omega only ahead),
+                λ passed. elim (dec_lt c t) [
+                  | yes now ↦
+                      let is : t ≡ suc c = omega only (now, passed) in
+                      let place : b ≡ p = onto index (omega only early) gone is in
+                      let far : start' (at_point b t) ≡ to = rw (place, is) new_point in
+                      here ∙ pending now ∙ sym far
+                  | no before ↦
+                      let far = kept (at_point b t) (low index old, omega only before) in
+                      here ∙ done (omega only before) ∙ sym far
+                ])
+          | no late ↦
+              let same : index ≡ c = omega only (early, late) in
+              let place : b ≡ p = rw same (sym here_is) in
+              let here : start' (at_point b index) ≡ to = rw (place, same) at_c in
+              let next : start' (at_point b (suc index)) ≡ to = rw (place, same) new_point in
+              (here ∙ sym next,
+                λ _. here,
+                λ passed.
+                  let out = tables.left_out index gone in
+                  let is : t ≡ suc c = omega only (out.forward, passed, same) in
+                  let far : start' (at_point b t) ≡ to = rw (place, is) new_point in
+                  here ∙ sym far)
+        ];
+    bound = λ index label named taken.
+        let (passed, address) = was.bound index label named taken in
+        ((passed.0, omega only passed.1), address ∙ sym (kept _ passed));
+    paired = was.paired;
+  }
+
+-- ## Labels
+
+present : {A : Type 0} (list : List A) (index : ℕ) → index < length list
+    → (value : A) × get_elem? list index ≡ some value
+present std.List.[] index inside = absurd (omega only inside)
+present (x ∷ xs) zero _ = (x, refl)
+present (x ∷ xs) (suc index) inside = present xs index (omega only inside)
+
+within_list : {A : Type 0} (list : List A) (index : ℕ) (value : A)
+    → get_elem? list index ≡ some value
+    → index < length list
+within_list std.List.[] index value found = absurd (grind_qf only found)
+within_list (x ∷ xs) zero _ _ = omega only
+within_list (x ∷ xs) (suc index) value found =
+    let under = within_list xs index value found in
+    omega only under
+
+-- `bind_here` has bound the labels that it took where the code has got to.
+pub stepped_bind : {items : List Item} {jumps : List Jump} {targets : List Point}
+    {names open_ : List (Option Label)} {left : List Bool} {p c : ℕ} {at : Placement}
+    {from to : ℕ}
+    → Walked items jumps targets names open_ left p c at from to
+    → (open' : List (Option Label)) → length open' ≡ length open_
+    → ((index : ℕ) (label : Label) → get_elem? open' index ≡ some (some label)
+        → get_elem? open_ index ≡ some (some label))
+    → ((index : ℕ) (label : Label) → get_elem? open_ index ≡ some (some label)
+        → get_elem? open' index ≡ some none
+        → point_in targets index ≡ at_point p c)
+    → Bound open_ open' at to to
+    → Walked items jumps targets names open' left p c at from to
+stepped_bind {targets = targets} {names = names} {open_ = open_} {p = p} {c = c} {to = to} was open' same_length fewer placed bound_now =
+  record {
+    start = was.start;
+    begins = was.begins;
+    aligned = was.aligned;
+    grown = was.grown;
+    within = was.within;
+    ahead = was.ahead;
+    here = was.here;
+    after = was.after;
+    before = was.before;
+    counted = was.counted;
+    item = was.item;
+    written = was.written;
+    skipped = was.skipped;
+    bound = λ index label named taken.
+        elim (was.paired index label named) [
+          | inl waiting ↦
+              let is = placed index label waiting taken in
+              let address = bound_now.1 index label waiting taken in
+              (rw is (omega only, omega only),
+                address ∙ sym was.here ∙ sym (ap was.start is))
+          | inr done ↦ was.bound index label named done
+        ];
+    paired = λ index label named.
+        elim (was.paired index label named) [
+          | inl waiting ↦
+              let inside : index < length open' =
+                omega only (within_list open_ index _ waiting, same_length) in
+              let (value, found) = present open' index inside in
+              keeps index label value found waiting
+          | inr done ↦
+              let inside : index < length open' =
+                omega only (within_list open_ index _ done, same_length) in
+              let (value, found) = present open' index inside in
+              stays index value found done label
+        ];
+  }
+  where
+    keeps : (index : ℕ) (label : Label) (value : Option Label)
+        → get_elem? open' index ≡ some value
+        → get_elem? open_ index ≡ some (some label)
+        → (get_elem? open' index ≡ some (some label)) ⊎ (get_elem? open' index ≡ some none)
+    keeps index label none found _ = inr found
+    keeps index label (some other) found waiting =
+        let was_other = fewer index other found in
+        let same : other ≡ label = grind_qf only (was_other, waiting) in
+        inl (rw (sym same) found)
+    stays : (index : ℕ) (value : Option Label)
+        → get_elem? open' index ≡ some value
+        → get_elem? open_ index ≡ some none
+        → ((label : Label) → (get_elem? open' index ≡ some (some label))
+            ⊎ (get_elem? open' index ≡ some none))
+    stays index none found _ = λ _. inr found
+    stays index (some other) found done =
+        absurd (grind_qf only (fewer index other found, done))
+
+-- A jump that is there takes a word at least.
+takes_word : {op : RelativeOp} {address : ℕ} {at : Placement} {from to : ℕ}
+    → RefersTo op address at from to → from + 4 ≤ to
+takes_word {op = op} (distance, code, _) =
+    omega only (code.ends, takes_room code, length-encode (V.Relative op distance) code.in_range)
+
+pub takes_jump : (code address : ℕ) (at : Placement) (from to : ℕ)
+    → JumpCode code address at from to → from + 4 ≤ to
+takes_jump code address at from to it = go (eqb code 16 || eqb code 17) it
+  where
+    go : (is : Bool)
+        → (cond is (RefersTo RelativeOp.Jump address) (Branches (condition_of code) address))
+            at from to
+        → from + 4 ≤ to
+    go true jump = takes_word jump
+    go false branch = elim branch [
+      | inl long ↦ takes_word long
+      | inr near ↦ takes_word near
+    ]
+
+-- ## The end
+
+pub walked_is_straight : {items : List Item} {jumps : List Jump} {targets : List Point}
+    {names open_ : List (Option Label)} {left : List Bool} {at : Placement} {from to size : ℕ}
+    → Walked items jumps targets names open_ left (length items) (length left) at from to
+    → Walkable jumps targets left size
+    → AreIndexed jumps (length left)
+    → FollowAtMost targets (length left)
+    → ((index : ℕ) → index < length left → (label : Label)
+        → get_elem? names index ≡ some (some label)
+        → get_elem? open_ index ≡ some none)
+    → ((index : ℕ) → index < length left → (jump_in jumps index).condition ≡ 16
+        → point_in targets index
+          ≡ record { bytes = (jump_in jumps index).bytes; jumps = suc index }
+        → get_elem? left index ≡ some true)
+    → Straight items (take (length left) jumps) targets (to - from) at from to
+walked_is_straight {items} {jumps} {targets} {names} {open_} {left} {at} {from} {to}
+    was tables indexed follow all_taken turned = record {
+  start = was.start;
+  begins = was.begins;
+  aligned = λ begun. (was.aligned begun).1;
+  within = λ point. ((was.within point).0,
+      omega only ((was.within point).1, was.grown));
+  item = λ position count it found is_after.
+      was.item position count it (within_list items position it found) found is_after;
+  short = λ index inside always aimed.
+      let under : index < length left =
+        omega only (inside, length-take (length left) jumps, tables.enough) in
+      let same_jump : jump_in (take (length left) jumps) index ≡ jump_in jumps index =
+        get_or-take (length left) jumps index
+          (record { bytes = 0; label = 0; condition = 0 }) under in
+      let gone = turned index under (rw same_jump at always) (rw same_jump at aimed) in
+      rw same_jump (was.skipped index under gone).0;
+  jump = λ index inside.
+      let under : index < length left =
+        omega only (inside, length-take (length left) jumps, tables.enough) in
+      let same_jump : jump_in (take (length left) jumps) index ≡ jump_in jumps index =
+        get_or-take (length left) jumps index
+          (record { bytes = 0; label = 0; condition = 0 }) under in
+      let b = (jump_in jumps index).bytes in
+      let is_label : (jump_in jumps index).label ≡ index = indexed index under in
+      let (is_left, found) = present left index under in
+      rw same_jump (rw is_label (arm index under is_left found));
+  together = λ index inside same branches stays forward.
+      let under : suc index < length left =
+        omega only (inside, length-take (length left) jumps, tables.enough) in
+      let before : index < length left = omega only under in
+      let first : jump_in (take (length left) jumps) index ≡ jump_in jumps index =
+        get_or-take (length left) jumps index
+          (record { bytes = 0; label = 0; condition = 0 }) before in
+      let second : jump_in (take (length left) jumps) (suc index) ≡ jump_in jumps (suc index) =
+        get_or-take (length left) jumps (suc index)
+          (record { bytes = 0; label = 0; condition = 0 }) under in
+      let own : (jump_in jumps index).label ≡ index = indexed index before in
+      let next : (jump_in jumps (suc index)).label ≡ suc index = indexed (suc index) under in
+      let (is_left, found) = present left index before in
+      rw second (rw next (after index under is_left found (rw first at branches)
+        (rw first at stays) (rw own at (rw first at forward))));
+}
+  where
+    gone : (index : ℕ) → index < length left → get_elem? left index ≡ some true
+        → let it = jump_in jumps index in
+          let here = was.start (at_point it.bytes index) in
+          (here ≡ was.start (point_in targets index))
+            × (here ≡ was.start (at_point it.bytes (suc index)))
+            × (index < (point_in targets index).jumps)
+            × ¬ (it.condition ≡ 17)
+    gone index under found =
+        let (nothing, _, done) = was.skipped index under found in
+        let out = tables.left_out index found in
+        let b = (jump_in jumps index).bytes in
+        let t = (point_in targets index).jumps in
+        let reached : t ≤ length left = out.within in
+        let is : point_in targets index ≡ at_point b t =
+          ap (λ n. at_point n t) out.same_place in
+        (done reached ∙ sym (ap was.start is), nothing, out.forward, out.not_entry)
+
+    arm : (index : ℕ) → index < length left → (is_left : Bool)
+        → get_elem? left index ≡ some is_left
+        → let it = jump_in jumps index in
+          let here = was.start (at_point it.bytes index) in
+          let next = was.start (at_point it.bytes (suc index)) in
+          let target = was.start (point_in targets index) in
+          ((end : ℕ) × JumpCode it.condition target at here end
+            × (¬ (it.condition ≡ 16) → end ≡ next))
+          ⊎ ((here ≡ target) × (here ≡ next) × (index < (point_in targets index).jumps)
+            × ¬ (it.condition ≡ 17))
+    arm index under false found =
+        let (label, named, end, jump, goes) = was.written index under found in
+        let taken = all_taken index under label named in
+        let (_, address) = was.bound index label named taken in
+        inl (end, rw (sym address) jump, goes)
+    arm index under true found = inr (gone index under found)
+
+    after : (index : ℕ) → suc index < length left → (is_left : Bool)
+        → get_elem? left index ≡ some is_left
+        → let it = jump_in jumps index in
+          ¬ (it.condition ≡ 16)
+        → was.start (at_point it.bytes index) ≡ was.start (at_point it.bytes (suc index))
+        → suc index < (point_in targets index).jumps
+        → let other = jump_in jumps (suc index) in
+          let there = was.start (at_point other.bytes (suc index)) in
+          (there ≡ was.start (point_in targets (suc index)))
+            × (there ≡ was.start (at_point other.bytes (suc (suc index))))
+            × (suc index < (point_in targets (suc index)).jumps)
+            × ¬ (other.condition ≡ 17)
+    after index under false found branches stays _ =
+        let (label, _, end, jump, goes) = was.written index (omega only under) found in
+        let here = was.start (at_point (jump_in jumps index).bytes index) in
+        let room = takes_jump (jump_in jumps index).condition (label_address at label) at here end jump in
+        absurd (omega only (room, goes branches, stays))
+    after index under true found _ _ forward =
+        let out = tables.left_out index found in
+        gone (suc index) under (out.between (suc index) (omega only) forward)
+
+-- ## Every instruction is a word
+
+abbrev pub Aligned : Fragment → Type 0
+Aligned fragment =
+    (at : Placement) (from to : ℕ) → fragment at from to → from % 4 ≡ 0 → to % 4 ≡ 0
+
+pub aligned_is : (i : V) → Aligned (Is i)
+aligned_is i at from to code whole =
+    omega only (code.ends, length-encode i code.in_range, whole)
+
+aligned_ordered : (i : V) → Aligned (IsOrdered i)
+aligned_ordered i at from to code whole =
+    omega only (code.ends, length-encode_ordered i code.in_range, whole)
+
+aligned_refers : (op : RelativeOp) (address : ℕ) → Aligned (RefersTo op address)
+aligned_refers op address at from to (distance, code, _) whole =
+    omega only (code.ends, length-encode (V.Relative op distance) code.in_range, whole)
+
+aligned_label : (op : RelativeOp) (label : Label) → Aligned (RefersToLabel op label)
+aligned_label op label at from to code whole =
+    aligned_refers op (label_address at label) at from to code whole
+
+aligned_binds : (label : Label) → Aligned (Binds label)
+aligned_binds label at from to code whole = omega only (code.0, whole)
+
+aligned_then : {First Rest : Fragment} → Aligned First → Aligned Rest → Aligned (First ▹ Rest)
+aligned_then first rest at from to code whole =
+    rest at code.middle to code.rest (first at from code.middle code.first whole)
+
+aligned_with : {fragment : Label → Fragment}
+    → ((label : Label) → Aligned (fragment label))
+    → Aligned (WithLabel fragment)
+aligned_with each at from to code whole = each code.label at from to code.code whole
+
+aligned_near : (op : RelativeOp) (address : ℕ) → Aligned (RefersNear op address)
+aligned_near (RelativeOp.LoadAddress r) address at from to code whole = omega only (code.ends, whole)
+aligned_near RelativeOp.Jump address at from to code whole = aligned_refers _ _ at from to code whole
+aligned_near RelativeOp.Call address at from to code whole = aligned_refers _ _ at from to code whole
+aligned_near (RelativeOp.JumpIf c) address at from to code whole = aligned_refers _ _ at from to code whole
+aligned_near (RelativeOp.JumpIfNear c) address at from to code whole = aligned_refers _ _ at from to code whole
+
+aligned_far : (op : RelativeOp) (address : ℕ) → Aligned (RefersFar op address)
+aligned_far (RelativeOp.LoadAddress r) address at from to code whole = elim code [ ]
+aligned_far RelativeOp.Jump address at from to code whole = aligned_refers _ _ at from to code.leaves whole
+aligned_far RelativeOp.Call address at from to code whole = aligned_refers _ _ at from to code.leaves whole
+aligned_far (RelativeOp.JumpIf c) address at from to code whole =
+    aligned_refers _ _ at from to code.leaves whole
+aligned_far (RelativeOp.JumpIfNear c) address at from to code whole =
+    aligned_refers _ _ at from to code.leaves whole
+
+aligned_symbol : (op : RelativeOp) (symbol : Symbol) → Aligned (RefersToSymbol op symbol)
+aligned_symbol op symbol at from to code whole = elim code [
+  | RefersToAddress.from_near near ↦ aligned_near op _ at from to near whole
+  | RefersToAddress.from_far far ↦ aligned_far op _ at from to far whole
+]
+
+aligned_branches : (condition : Condition) (address : ℕ) → Aligned (Branches condition address)
+aligned_branches condition address at from to it whole = elim it [
+  | inl far ↦ aligned_refers _ _ at from to far whole
+  | inr near ↦ aligned_refers _ _ at from to near whole
+]
+
+pub aligned_jump : (code : ℕ) (address : ℕ) → Aligned (JumpCode code address)
+aligned_jump code address at from to it whole = by_kind (eqb code 16 || eqb code 17) refl
+  where
+    not_always : (always : Bool) → always ≡ false
+        → cond always (RefersTo RelativeOp.Jump address) (Branches (condition_of code) address)
+            at from to
+        → Branches (condition_of code) address at from to
+    not_always false _ branches = branches
+    not_always true is _ = absurd (grind_qf only is)
+    always_is : (always : Bool) → always ≡ true
+        → cond always (RefersTo RelativeOp.Jump address) (Branches (condition_of code) address)
+            at from to
+        → RefersTo RelativeOp.Jump address at from to
+    always_is true _ refers = refers
+    always_is false is _ = absurd (grind_qf only is)
+
+    by_kind : (always : Bool) → (eqb code 16 || eqb code 17) ≡ always → to % 4 ≡ 0
+    by_kind true is =
+        aligned_refers RelativeOp.Jump address at from to
+            (always_is (eqb code 16 || eqb code 17) is it) whole
+    by_kind false is = aligned_branches (condition_of code) address at from to
+        (not_always (eqb code 16 || eqb code 17) is it) whole
+
+pub aligned_item : (item : Item) → Aligned (ItemCode item)
+aligned_item (Item.One instruction) = aligned_ordered instruction
+aligned_item (Item.Refer op symbol) = aligned_symbol op symbol
+

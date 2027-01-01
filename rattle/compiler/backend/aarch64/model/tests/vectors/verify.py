@@ -139,6 +139,8 @@ def form_of(inst):
     """The constructor and, for the ones that have an operation or a width first, that: `Alu AddFlags`."""
     words = inst.replace('(', '').replace(')', '').split()
     head = words[0]
+    if head in ('VectorLanes', 'VectorShift', 'VectorPermute'):
+        return ' '.join(words[:3])
     if head in ('Alu', 'Alu32', 'AluImm', 'AluImm32', 'AluShifted', 'Shift', 'Shift32', 'ShiftImm', 'ShiftImm32', 'Mul', 'Mul32', 'Bits',
                 'BitsOn32', 'Float', 'Atomic', 'Set', 'Select', 'StorePair', 'LoadPair') and len(words) > 1:
         if head == 'Float' and words[1] == 'FRound':
@@ -209,7 +211,7 @@ def cmd_check(cases_dir, vec_dir):
                 problems.append('%s: %s wrote outside the window' % (c[0], c[3]))
             if v[8] != '-' and len(v[8].split()[0]) != len(v[6].split(':')[1]):
                 problems.append('%s: memout and memin differ in size' % c[0])
-            if (kind == 'SVC') != (v[2] == 'Syscall'):
+            if (kind == 'SVC') != (v[2].split()[0] in ('Syscall', 'SyscallNamed')):
                 problems.append('%s: %s ended as %s' % (c[0], c[3], end))
         print('%-8s %5d vectors   %s' % (cls, len(vecs), '   '.join('%s %d' % kv for kv in sorted(outcomes.items()))))
         for p in problems[:10]:
@@ -497,6 +499,8 @@ hand('adr: gives the address of the instruction plus 3', 'adr x5, .+3', 'Relativ
 hand('adrp: gives the page of the instruction plus one', 'adrp x0, .+4096', 'Relative (LoadPage X0) 1', {'x0': 9}, {'x0': (SLOT & ~0xFFF) + 0x1000})
 hand('svc: is not run. The state is the one before it, at the next instruction', 'svc #0', 'Syscall',
      {'x0': 1, 'x1': 2, 'x8': 0x7FFF, 'nzcv': 0b1010}, {}, end='SVC')
+hand('svc #n: a named system call is not run either', 'svc #4660', 'SyscallNamed 4660',
+     {'x0': 1, 'x1': 2, 'x8': 0x7FFF, 'nzcv': 0b0101}, {}, end='SVC')
 hand('udf: is an illegal instruction at SLOT', 'udf #0', 'Undefined', {'x0': 1}, {}, end='SIGILL:1:%x' % SLOT, pc=0)
 hand('brk: is a trap at SLOT', 'brk #0', 'Breakpoint', {'x0': 1}, {}, end='SIGTRAP:1:%x' % SLOT, pc=0)
 hand('msr/mrs: the thread pointer is a register of its own', 'mrs x0, tpidr_el0', 'ReadThreadPointer X0',
@@ -626,11 +630,26 @@ def cmd_reference(vec_dir):
             want = sum(bin(x).count('1') << (8 * b) for b, x in enumerate(data)) if w[0] == 'CountBytes' else sum(data) & 0xFF
         elif w[0] == 'MoveVector':
             want = wide(w[2])
+        elif w[0] not in ('VectorPermute', 'VectorBits'):
+            # The model is what checks these.
+            continue
+        elif w[0] == 'VectorPermute':
+            bits = {'Bits8': 8, 'Bits16': 16, 'Bits32': 32, 'Bits64': 64}[w[2]]
+            a, b = ([wide(x) >> i & ((1 << bits) - 1) for i in range(0, 128, bits)] for x in (w[4], w[5]))
+            half, odd = len(a) // 2, w[1] in ('UnzipOdd', 'TransposeOdd')
+            if w[1] in ('ZipLow', 'ZipHigh'):
+                low = 0 if w[1] == 'ZipLow' else half
+                lanes = [x for pair in zip(a[low:low + half], b[low:low + half]) for x in pair]
+            elif w[1] in ('UnzipEven', 'UnzipOdd'):
+                lanes = a[odd::2] + b[odd::2]
+            else:
+                lanes = [x for pair in zip(a[odd::2], b[odd::2]) for x in pair]
+            want = sum(x << (bits * i) for i, x in enumerate(lanes))
         else:
             a, b = wide(w[3]), wide(w[4])
             want = {'VectorAnd': a & b, 'VectorAndNot': a & ~b & ((1 << 128) - 1), 'VectorOr': a | b, 'VectorXor': a ^ b}[w[1]]
         checked[w[0]] = checked.get(w[0], 0) + 1
-        got = o[w[1 if w[0] != 'VectorBits' else 2].lower()]
+        got = o[w[{'VectorBits': 2, 'VectorPermute': 3}.get(w[0], 1)].lower()]
         if got != want:
             wrong += 1
             print('wrong: %s %s: wanted %x, got %x' % (r[0], r[3], want, got))

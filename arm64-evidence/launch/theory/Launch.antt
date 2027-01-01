@@ -1,0 +1,211 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The recorded launch, in the terms of the process model.
+use ArmLaunch.Observed
+use ArmLaunch.Observed.{Load, Range}
+use X86.Base.Address.{Contents, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, false, max, modNat, mulNat, none, some, subNat, true,
+  !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌,
+}
+use X86.State.Regs.{Gpr, Gpr-number, UserRegs}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Elf
+use X86User.Abi.Elf.{Elf, File, Image}
+use X86User.Abi.Errno.{EPERM}
+use X86User.Abi.Limits.{TASK_UNMAPPED_BASE, stackShift}
+use X86User.Abi.Signal.{SS_DISABLE}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Execve.Loaded.{Launch, Launch-baseBelow, ProcessImage}
+use X86User.Linux.Execve.Stack
+use X86User.Linux.Execve.Stack.{loaderAuxKeys}
+use X86User.Linux.Interface.{Auxv}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Settings
+use X86User.Linux.State.{Boot, PageMap, SeccompFilter-allowAll, UserPage}
+use X86User.Linux.State.PageState.{normal}
+
+-- ## From numbers to the model's words
+
+unfoldable pub strings : List (List Nat) → List (List Byte)
+strings items = List.map (List.map (Bits.ofNat 8)) items
+
+unfoldable pub entries : List (Nat × Nat) → Auxv
+entries items = List.map (λ y. (Bits.ofNat 64 y.0, Bits.ofNat 64 y.1)) items
+
+-- Byte `i` of little-endian words.
+unfoldable pub byteIn : (words : List Nat) (i : Nat) → Byte
+byteIn words i = Bits.ofNat 8 (List.getD words (i / 8) 0 / 2 ^ (8 * (i % 8)))
+
+unfoldable pub segmentOf : Load → Elf.Segment
+segmentOf (addr, memSize, offset, fileSize, readable, writable, executable) = record {
+  addr = addr;
+  memSize = memSize;
+  offset = offset;
+  fileSize = fileSize;
+  readable = readable;
+  writable = writable;
+  executable = executable;
+}
+
+unfoldable pub pageOf : (r : Range) (page : Nat) → UserPage
+pageOf (first, _, frame, readable, writable, executable) page = record {
+  frame = frame + (page - first);
+  readable = readable;
+  writable = writable;
+  executable = executable;
+  state = normal;
+}
+
+unfoldable pub pageIn : (ranges : List Range) (page : Nat) → Option UserPage
+pageIn [] page = none
+pageIn (r ∷ rest) page =
+    if r.0 ≤ᵇ page && page <ᵇ r.0 + r.1 then some (pageOf r page) else pageIn rest page
+
+-- ## What the launch was given
+
+unfoldable pub launch : Launch
+unfolding loaderAuxKeys
+launch = record {
+  path = List.map (Bits.ofNat 8) Observed.path;
+  args = strings Observed.args;
+  env = strings Observed.env;
+  stackLimit = Bits.ofNat 64 Observed.stackLimit;
+  auxv = List.filter (λ y. ! List.contains loaderAuxKeys y.0) (entries Observed.auxv);
+  blocked = Bits.ofNat 64 Observed.blocked;
+  ignored = Bits.ofNat 64 Observed.ignored;
+  seccomp = SeccompFilter-allowAll;
+  interpreter = record { size = 0; byte = λ _. 0 # 8 };
+  fixedLayout = false;
+  descriptors = Observed.descriptors;
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+}
+
+-- The program's file, with any bytes after its headers. `emit.py` compared all of them with memory.
+unfoldable pub file : (body : Nat → Byte) → File
+file body = record {
+  size = Observed.fileSize;
+  byte = λ i. if i <ᵇ 8 * 57 then byteIn Observed.headers i else body i;
+}
+
+unfoldable pub elf : Elf
+elf = record {
+  kind = Elf.Kind.dyn;
+  entry = Observed.pc - Observed.base;
+  segments = List.map segmentOf Observed.segments;
+  emptySegments = [];
+  alignments = List.map (λ _. 65536) Observed.segments;
+  phdr = 64;
+  phnum = 7;
+  executableStack = false;
+  interpreter = none;
+}
+
+-- Linux as it is usually built, with any vDSO of the size that was mapped.
+unfoldable pub boot : (maxCpu : Nat) (vdso : Nat → Byte) (calls : List (Nat × Sysno)) → Boot
+boot maxCpu vdso calls = record {
+  settings = Settings.usual maxCpu;
+  la57 = false;
+  vdsoFile = some (record {
+    size = Bits.ofNat 30 ((Observed.vdsoStop - Observed.vdsoCode) * pageBytes);
+    byte = vdso;
+    entries = calls;
+    aboveStack = false;
+  });
+  xfeatures = 0 # 64;
+  fsgsbase = false;
+}
+
+-- ## What Linux made of it
+
+-- The random bytes are where the auxiliary vector says, and the strings where the first argument does.
+unfoldable pub layout : Stack.Layout
+layout =
+    let at = Option.getD (List.lookup 25 Observed.auxv) 0 in
+    let word : Nat → Nat = λ i. List.getD Observed.stack ((at - Observed.sp) / 8 + i) 0 in
+    record {
+      random = Bits.ofNat 128 (word 0 + 2 ^ 64 * word 1);
+      randomAddr = at;
+      stringsAddr = List.getD Observed.stack 1 0;
+    }
+
+unfoldable pub regs : UserRegs
+regs = record {
+  gpr = Table.ofFn λ g. Bits.ofNat 64 (List.getD Observed.general (Gpr-number g) 0);
+  sp = Bits.ofNat 64 Observed.sp;
+  pc = Bits.ofNat 64 Observed.pc;
+  nzcv = Bits.ofNat 4 Observed.nzcv;
+  vec = Table.ofFn λ v. Bits.ofNat 128 (List.getD Observed.vectors (Bits.toNat v) 0);
+  tpidr = Bits.ofNat 64 Observed.tpidr;
+  fpcr = Bits.ofNat 64 Observed.fpcr;
+  fpsr = Bits.ofNat 64 Observed.fpsr;
+}
+
+-- Below `sp` the stack held zeros.
+unfoldable pub stackByte : (a : Nat) → Byte
+stackByte a = if Observed.sp ≤ᵇ a then byteIn Observed.stack (a - Observed.sp) else 0 # 8
+
+-- By frame: the image, the vDSO's data (which nothing may read), its code, and the stack.
+unfoldable pub contents : (body vdso : Nat → Byte) → Contents
+contents body vdso = Table.ofFn λ a.
+    if a <ᵇ Observed.fileSize then (file body).byte a
+    else if Observed.vdsoFrame * pageBytes ≤ᵇ a && a <ᵇ Observed.stackFrame * pageBytes
+    then vdso (a - Observed.vdsoFrame * pageBytes)
+    else if Observed.stackFrame * pageBytes ≤ᵇ a && a <ᵇ Observed.frames * pageBytes
+    then stackByte (a - Observed.stackFrame * pageBytes + Observed.stackLow * pageBytes)
+    else 0 # 8
+
+-- Linux does not show the bases of its search for room, so these two are inferred: the search went down
+-- from the higher end of the program and the vDSO, and both bases move by the same distance.
+unfoldable pub mmapBase : Nat
+mmapBase = max Observed.vdsoStop ((Observed.base + Elf.stop elf) / pageBytes)
+
+unfoldable pub legacyBase : (maxCpu : Nat) → Nat
+legacyBase maxCpu =
+    Launch-baseBelow launch (Settings.usual maxCpu) stackShift
+    + TASK_UNMAPPED_BASE / pageBytes
+    - mmapBase
+
+unfoldable pub process :
+    (maxCpu : Nat) (body vdso : Nat → Byte) (calls : List (Nat × Sysno)) → ProcessImage
+process maxCpu body vdso calls = record {
+  program = record { file = file body; elf = elf; base = Observed.base };
+  interpreter = none;
+  pages = Table.ofFn (pageIn Observed.ranges);
+  frames = Observed.frames;
+  contents = contents body vdso;
+  regs = regs;
+  auxv = entries Observed.auxv;
+  stackTop = Observed.stackTop;
+  stackLow = Observed.stackLow;
+  brk = Observed.brk;
+  mmapBase = mmapBase;
+  legacyBase = legacyBase maxCpu;
+  vdso = PageRange.span Observed.vdsoData Observed.vdsoStop;
+  vdsoEntries =
+      List.map (λ y. (Bits.ofNat 64 (Observed.vdsoCode * pageBytes + y.0), y.1)) calls;
+  pid = Bits.ofNat 64 Observed.pid;
+  altStackFlags = SS_DISABLE;
+  xsaveSize = 512;
+}
+
+-- `unfolding ArmLaunch.Launch.all` evaluates the recorded launch.
+unfoldable pub all : Unit {0}
+unfolding
+  Observed.path Observed.args Observed.env Observed.auxv Observed.general Observed.vectors
+  Observed.sp Observed.pc Observed.tpidr Observed.fpcr Observed.fpsr Observed.brk Observed.pid
+  Observed.nzcv Observed.stackLimit Observed.blocked Observed.ignored Observed.descriptors
+  Observed.ranges Observed.frames Observed.base Observed.stackLow Observed.stackTop
+  Observed.stackFrame Observed.vdsoData Observed.vdsoDataFrame Observed.vdsoCode Observed.vdsoStop Observed.vdsoFrame
+  Observed.fileSize Observed.headers Observed.segments Observed.stack strings entries byteIn
+  segmentOf pageOf pageIn launch file elf boot layout regs stackByte contents mmapBase legacyBase
+  process
+all = tt

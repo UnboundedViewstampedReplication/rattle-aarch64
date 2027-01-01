@@ -7,7 +7,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-BACKEND = Path(__file__).resolve().parent / "rattle/compiler/backend/aarch64"
+ROOT = Path(__file__).resolve().parent
+BACKEND = ROOT / "rattle/compiler/backend/aarch64"
 RUNTIME = BACKEND / "runtime"
 
 
@@ -57,6 +58,26 @@ def main():
     if not count:
         sys.exit("No system calls found")
     print(f"{count} system call entries match the generated specification")
+
+    # The Mac build stops at a compiler graph that macos/optimizer/capture.py doesn't list.
+    subprocess.run([sys.executable, "-B", "macos/optimizer/test_optimizer.py", "-q",
+                    "Optimizer.test_graph"], cwd=ROOT, check=True)
+    print(run(ROOT / "arm64-evidence/syscalls", "check.py").decode().strip())
+
+    # The packages of the small backend's proofs are generated; a change of their sources has to be taken over.
+    packages = subprocess.run([sys.executable, "-IB", "rattle/bootstrap/aarch64/mini/packages.py", "--check"],
+                              cwd=ROOT, capture_output=True, text=True)
+    if packages.returncode:
+        sys.exit(f"rattle/bootstrap/aarch64/mini/packages.py --check:\n{(packages.stdout or packages.stderr).strip()}")
+    print("The generated packages of the mini proofs match their sources")
+
+    # Each recorded run names the hashes of what it checked. A later change of a source has to be run again.
+    for record in ("wc/status.py", "wc/cases/cases.py", "ow/status.py", "ow/receipts.py"):
+        done = subprocess.run([sys.executable, "-B", record], cwd=ROOT / "arm64-evidence",
+                              capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"arm64-evidence/{record}: {(done.stderr or done.stdout).strip().splitlines()[-1]}")
+    print("The records of arm64-evidence/wc and ow match their sources")
 
     # The linter can report differences with a zero exit status.
     report = run(RUNTIME, "tests/spec_lint.py").decode().splitlines()

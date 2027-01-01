@@ -1,6 +1,6 @@
 # A model of the AArch64 instructions that the compiler emits
 
-This is the AnTT library `A64`. It says what each instruction of `Instruction` (the type of `../../assembler/src/instruction.rt`) does to a thread's registers and memory, and which word it is. Nothing here is proved yet beyond `antt check`. A hardware recording is what tests it (unit B1, B2), and the round trip of the encoder is unit B3.
+This is the AnTT library `A64`. It says what each instruction of `Instruction` (the type of `../../assembler/src/instruction.rt`) does to a thread's registers and memory, and which word it is. A hardware recording tests it (`../tests/vectors`), and `src/Proofs/RoundTrip.antt` proves the round trip of the encoder.
 
 It is not a model of the whole architecture: no exception levels, no paging, no system registers but `TPIDR_EL0`, `FPCR` and `FPSR`, no exclusive monitor. A word that is not an instruction of the type has no meaning here.
 
@@ -14,7 +14,7 @@ It is not a model of the whole architecture: no exception levels, no paging, no 
 | `src/Conditions.antt` | `holds`: whether a condition holds of the flags |
 | `src/Insn/{Int,Mem,Atomic,Branch,Float,Vector}.antt` | One group each: `exec`, `access_of`, `decode` |
 | `src/Insn/IntOps.antt`, `src/Insn/FloatLib.antt` | Helpers of the integer group (arithmetic on numbers, flags, bit counts, `condition_of`, `or_else`) and of the float group (IEEE results, NaN and `FPSR` rules, on `RattleIeee`) |
-| `src/Proofs/RoundTrip.antt` and `src/Proofs/RoundTrip/` | The round trip of the encoder: `decode (word_of (encode i))` is a canonical form of `i`, and `run_word (word_of (encode i)) s = exec i s` (unit B3, in progress) |
+| `src/Proofs/RoundTrip.antt` and `src/Proofs/RoundTrip/` | The round trip of the encoder: `decode (word_of (encode i))` is a canonical form of `i`, and `run_word (word_of (encode i)) s = exec i s` |
 | `src/Step.antt` | `exec`, `access_of`, `decode` and `run_word`, which ask each group in turn |
 | `src/Harness.antt` | `state_of` and `summary`: states and outcomes as lists of numbers |
 | `src/Tests/{Smoke,Int,Mem,Atomic,Branch,Float,Vector}.antt` | `Smoke` runs one word end to end. The others are each group's hand cases, by `refl`, worked out from the manual |
@@ -33,16 +33,14 @@ It is not a model of the whole architecture: no exception levels, no paging, no 
 
 The number 31 means the stack pointer in some places and the zero register in others, as the architecture says. `Instructions.antt` and `instruction.rt` say which for each instruction: `Mov` and the address of a load or store use the stack pointer, `AluImm` does for the source and, unless it sets flags, for the destination, and the other register forms use zero. Read with `read_zr` or `read_sp`, and write with `write_zr` or `write_sp`. A write to the zero register is lost.
 
-## Writing a group
+## Adding an instruction
 
-1. Fill `exec`, `access_of` and `decode` of your file. They answer `none` for an instruction that is not yours, so `Step` goes on to the next group. An instruction that two groups answer is a mistake: `coverage.sh` shows what nobody has.
-2. `decode` is the inverse of `encode` (`Rattle.a64_assembler.specs.Encoding`) for the words that it writes. It takes the bits with `field word low width` and the register with `register_of`. It need not decode a word that `encode` never writes, and it must not decode a word that is another group's. The round trip says `exec (decode (encode i)) = exec i` (unit B3).
-3. Where the architecture leaves a result unspecified, don't pick one. Answer `faulted unmodelled`, and tell proof-map.
-4. Put helpers and lemmas in your own file under `src/Insn/` (for example `src/Insn/IntLemmas.antt`) and add it to `src/Insn.antt`. Don't change `Base`, `State`, `Registers`, `Conditions`, `Step` or `Harness`. Ask proof-map, which owns them.
-5. Check with `check.sh` in the container, in the tree that `rattle-sync` copies, for example:
+1. Fill `exec`, `access_of` and `decode` of its group's file. They answer `none` for an instruction of another group, so `Step` goes on to the next one. No instruction has two groups; `coverage.sh` shows those with none.
+2. `decode` is the inverse of `encode` (`Rattle.a64_assembler.specs.Encoding`) for the words that it writes. It takes the bits with `field word low width` and the register with `register_of`. It need not decode a word that `encode` never writes. The round trip says `exec (decode (encode i)) = exec i`.
+3. Where the architecture leaves a result unspecified, don't pick one. Answer `faulted unmodelled`.
+4. Check with `check.sh`. From `rattle/`, after `cargo build --release -p antt` in `../antt`, `bootstrap/mounts/generate.sh` and `MOUNTS_OUT=build/mounts-proofs MOUNTS_EXTRA=modules-proofs bootstrap/mounts/generate.sh`:
 
-        rattle-sync
-        docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/model/a64 && AGENT=<you> ./check.sh'
+        ANTT=$PWD/../antt/target/release/antt compiler/backend/aarch64/model/a64/check.sh
 
    The result is the line `1 library checked together: … N declaration(s) admitted, 0 not`. No hole, no axiom.
 

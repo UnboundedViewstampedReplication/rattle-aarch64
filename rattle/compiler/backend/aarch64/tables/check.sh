@@ -4,17 +4,16 @@
 
 # check.sh [PATH]: checks `specs/` and `lemmas/` of the AArch64 table runtime, mounted as `Rattle.tables`,
 # and runs `tests/stubs/check.py`, which says that `specs/Stubs.antt` is the code of `src/stubs.rt`. Run it
-# in the container, in the tree that `rattle-sync` has written, with AGENT=<name>. PATH is a file or folder of
+# in a checkout on ARM64 Linux. PATH is a file or folder of
 # the project's `src/`, as `virtual/check.sh` takes it, and then the test doesn't run. BINARY is an
 # executable that the compiler linked, for the test of the emitted code; without it, build/rattle if it is
 # there. The mounts and the check are those of `virtual/check.sh`, whose variables apply.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-: "${AGENT:?set AGENT=<your name>, which names the scratch folder /home/dev/agents/<name>/tables}"
-export CHECK_DIR=${CHECK_DIR:-/home/dev/agents/$AGENT/tables}
-export ANTT=${ANTT:-/work/rattle/rattle/build/cargo/release/antt}
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-/home/dev/agents/proof-shared/cache}
+export CHECK_DIR=${CHECK_DIR:-$here/../../../../build/check/tables}
+export ANTT=${ANTT:-$here/../../../../../antt/target/release/antt}
+export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$here/../../../../build/antt-cache}
 if [ $# -gt 0 ]; then
   exec "$here/../virtual/check.sh" "tables:$1"
 fi

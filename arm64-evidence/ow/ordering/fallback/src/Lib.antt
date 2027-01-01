@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A scalar access of unknown alignment retains its original addressing
+-- mode. DMB ISH changes ordering, not the access, width or alignment test.
+use A64.Insn.Mem as Mem
+from A64.Base use wrap
+from A64.Insn.Atomic use is_31
+from A64.Registers use effective, write_zr
+from A64.State use
+    Fault, Outcome, State, advance, faulted, fence, misaligned_stack, stepped, trapped
+from A64.Step use access_of, exec
+from OrderedFragment.Lower use Transfer, read, write
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Address, Barrier, Instruction, Load, Register, Store, Width
+from Rattle.apart.specs.Apart use mark_of, weak
+from Rattle.apart.specs.Suffices use
+    Before, Effect, Execution, Exists, InOrder, Op, a_fence, a_read, a_write, at_once,
+    barrier, fence as full, load, of_fence, read as reading, store, through, to_fence,
+    write as writing
+from native.Nat use mod-add-mod
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub scalar : Transfer → Width → Register → Address → Instruction
+scalar read w r a = Load w r a
+scalar write w r a = Store w a r
+
+abbrev pub code : Instruction → List Instruction
+code i = [ Barrier, i, Barrier ]
+
+-- A fault or a trap suspends execution. Keep the unexecuted suffix.
+abbrev pub run : List Instruction → State → Outcome × List Instruction
+run [] s = (stepped s, [])
+run (i ∷ rest) s = elim (exec i s) [
+  | stepped t ↦ run rest t
+  | trapped why t ↦ (trapped why t, rest)
+  | faulted why ↦ (faulted why, rest)
+]
+
+abbrev pub shifted : Outcome → Outcome × List Instruction
+shifted (stepped t) = (stepped (advance (advance t)), [])
+shifted (faulted why) = (faulted why, [ Barrier ])
+shifted (trapped why t) = (trapped why (advance t), [ Barrier ])
+
+-- In the ZR case the write discards its value. This too commutes with PC.
+write_pc : (r : Register) (value : ℕ) (s : State)
+    → write_zr r value (advance s) ≡ advance (write_zr r value s)
+write_pc r value s = by_field (is_31 r) refl
+  where
+    by_field : (b : Bool) → is_31 r ≡ b
+        → write_zr r value (advance s) ≡ advance (write_zr r value s)
+    by_field true h = rw h refl
+    by_field false h = rw h refl
+
+abbrev finish : Outcome → Outcome × List Instruction
+finish (stepped t) = run [ Barrier ] t
+finish (faulted why) = (faulted why, [ Barrier ])
+finish (trapped why t) = (trapped why t, [ Barrier ])
+
+stacks : (ok : Bool) (x y : State) → y ≡ advance x
+    → finish (cond ok (stepped (advance y)) (faulted misaligned_stack))
+        ≡ shifted (cond ok (stepped (advance x)) (faulted misaligned_stack))
+stacks false _ _ _ = refl
+stacks true _ _ eq = rw eq refl
+
+pub refines : (op : Transfer) (w : Width) (r : Register) (a : Address) (s : State)
+    → run (code (scalar op w r a)) s ≡ shifted (exec (scalar op w r a) s)
+refines read w r a s =
+    let count = Mem.bytes_of w in
+    let at = effective a s in
+    stacks (Mem.stack_ok a.base s) (Mem.load_into r count at s)
+      (Mem.load_into r count at (advance s)) (write_pc r _ s)
+refines write w r a s =
+    let count = Mem.bytes_of w in
+    let at = effective a s in
+    stacks (Mem.stack_ok a.base s) (Mem.store_from r count at s)
+      (Mem.store_from r count at (advance s)) refl
+
+pub success : (op : Transfer) (w : Width) (r : Register) (a : Address) (s t : State)
+    → exec (scalar op w r a) s ≡ stepped t
+    → (run (code (scalar op w r a)) s ≡ (stepped (advance (advance t)), []))
+      × ((advance (advance t)).pc ≡ wrap (t.pc + 8))
+success op w r a s t done =
+    let add : t.pc + 4 + 4 ≡ t.pc + 8 = omega in
+    (refines op w r a s ∙ ap shifted done, mod-add-mod (t.pc + 4) (2 ^ 64) 4 ∙ ap wrap add)
+
+pub failure : (op : Transfer) (w : Width) (r : Register) (a : Address) (s : State) (why : Fault)
+    → exec (scalar op w r a) s ≡ faulted why
+    → run (code (scalar op w r a)) s ≡ (faulted why, [ Barrier ])
+failure op w r a s why failed = refines op w r a s ∙ ap shifted failed
+
+-- The access remains weak in Apart. The barriers are full fence events,
+-- unmarked because they do not themselves access a byte.
+pub marks : (op : Transfer) (w : Width) (r : Register) (a : Address) (s t : State)
+    → (access_of Barrier s ≡ some fence)
+      × (mark_of Barrier s ≡ none)
+      × (access_of (scalar op w r a) (advance s) ≡ access_of (scalar op w r a) s)
+      × (mark_of (scalar op w r a) (advance s) ≡ some weak)
+      × (access_of Barrier t ≡ some fence)
+      × (mark_of Barrier t ≡ none)
+marks read _ _ _ _ _ = (refl, refl, refl, refl, refl, refl)
+marks write _ _ _ _ _ = (refl, refl, refl, refl, refl, refl)
+
+-- Suffices is bytewise. For each represented byte, the two full fences
+-- put its effect between earlier and later effects of this thread.
+abbrev pub byte_op : Transfer → ℕ → ℕ → List ℕ → Op
+byte_op read address _ _ = load address weak
+byte_op write address value needs = store address value weak needs
+
+abbrev pub effect : Transfer → ℕ → Effect
+effect read = reading
+effect write = writing
+
+mod _ (start : ℕ → ℕ) (x : Execution) where
+  exists : (op : Transfer) (k address value : ℕ) (needs : List ℕ)
+      → k < x.count → x.does k ≡ byte_op op address value needs
+      → Exists start x (effect op k)
+  exists read k address value needs limit mid = a_read k address limit (rw mid refl)
+  exists write k address value needs limit mid = a_write k address value limit (rw mid refl)
+
+  pub ordered : (op : Transfer) (address value : ℕ) (needs : List ℕ)
+      (a b : Effect) (left k right : ℕ)
+      → Exists start x a → Exists start x b
+      → left < x.count → x.does left ≡ barrier
+      → k < x.count → x.does k ≡ byte_op op address value needs
+      → right < x.count → x.does right ≡ barrier
+      → InOrder start x a (full left)
+      → InOrder start x (full left) (effect op k)
+      → InOrder start x (effect op k) (full right)
+      → InOrder start x (full right) b
+      → Before start x a (effect op k) × Before start x (effect op k) b × Before start x a b
+  ordered op address value needs a b left k right ea eb ll lf kl mid rl rf al lk kr rb =
+      let ek = exists op k address value needs kl mid in
+      let end : Before start x (effect op k) b = through ek (to_fence kr refl)
+          (at_once (a_fence right rl rf) eb (of_fence rb refl)) in
+      (through ea (to_fence al refl) (at_once (a_fence left ll lf) ek (of_fence lk refl)),
+       end, through ea (to_fence al refl) (through (a_fence left ll lf) (of_fence lk refl) end))

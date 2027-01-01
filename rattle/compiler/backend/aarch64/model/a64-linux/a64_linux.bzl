@@ -134,7 +134,7 @@ def _a64_linux_model_impl(rctx):
     _overlay(rctx, refinement.get_child("linux"), [proofs.get_child("linux")], "linux/", folders)
 
     listed = "linux/specs/Lib.antt"
-    rctx.file(listed, rctx.read(listed) + "pub mod CallNumbers\n", executable = False)
+    rctx.file(listed, rctx.read(listed) + "pub mod CallNumbers\npub mod ReadBack\n", executable = False)
 
     rctx.delete("locked")
     rctx.file("BUILD.bazel", "".join([

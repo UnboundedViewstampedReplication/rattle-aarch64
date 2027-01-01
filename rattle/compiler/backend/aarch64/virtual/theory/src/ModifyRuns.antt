@@ -1,0 +1,1289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Follows.antt`'s `Lowers` for `Modify` and `ModifyUnary`: what each operation does to `x15`
+-- between the load and the store of `InPlace.antt`.
+
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Core64 as C
+use A64Small.Flags64 as Fl
+use A64Small.Machine64 as N64
+from A64Small.Core64 use Core64, read_sp, read_zr, set_flags, set_register
+from A64Small.Machine64 use CanExecute64, access_of64, execute64
+from Rattle.a64_assembler.specs.Encoding use number, reg_field
+from Rattle.assembler.specs.Encoding use SourceInRange
+from Rattle.assembler.specs.Instructions use
+    AluOp, Condition, Imm, Indexed, Mem, Modify, ModifyUnary, Reg, Register, Source, UnaryOp, Width
+from Rattle.assembler.specs.Lowering use
+    flags_code, is_memory, is_sp, load_word, machine_op, real, sets_test, top_code, unary_ops, word_at
+from RattleIntegers.Integer use ℤ, negsuc, pos
+from A64Chip.Basics use load_lt
+from VirtualTheory.Addressing use
+    Keeps, load_word_plain, load_word_runs, load_word_straight, read_zr_of, run_cons, run_nil, straight_append,
+    on_bool, straight_alu_imm, straight_move_not, straight_move_zero, vregs
+from VirtualTheory.Alu use
+    adds_step, alu_reg_step, carry_of, field_of_real, no_borrow_of, subs_step
+from VirtualTheory.ArithmeticRuns use small_source
+from VirtualTheory.AtTop use Held, Narrow, at_top, top_code_runs
+from VirtualTheory.CarriedRuns use added32, borrowed32
+from VirtualTheory.Flags use
+    FlagsAgree, agree_added, agree_added_negative, agree_borrowed, agree_compared, agree_compared_negative,
+    agree_unknown
+from VirtualTheory.Forms use agree_counted, agree_tested, agree_top, alu32_step, low_ones, straight_alu32, straight_alu_imm32, tst32_step, tst64_step,
+    zero_step
+from VirtualTheory.InPlace use Body, Loaded, in_place_runs
+from VirtualTheory.MovesRuns use not_sp_of
+from VirtualTheory.Moves use Matches, word_of_agrees
+from VirtualTheory.Shifts use shift_imm_step
+from VirtualTheory.Skeleton use AllStraight, makes_access, run_append, run_code
+from VirtualTheory.Steps use
+    Runs, plain_runs, quiet, runs_append, runs_nil, one, straight_shift_imm
+from VirtualTheory.Skeleton use Straight
+from VirtualTheory.Straight use straight_alu
+from VirtualTheory.Words32 use
+    agree_added32_plain, agree_added_negative32, agree_compared32, agree_compared_negative32, add32_step, sub32_step
+from RattleFunction.Processor use Rights, plain
+from Prim.Native.Nat use ◌≤◌, bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use bit_and-le_left, bit_and_self, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Straight pieces
+
+-- `u` is `t` but for `x15`, `x16` and the flags.
+record Only (t u : Core64) : Type 0 where
+  registers : (r : A.Register) → eqb (number r) 15 ≡ false → eqb (number r) 16 ≡ false
+      → u.register r ≡ t.register r
+  vector : u.vector ≡ t.vector
+  upper : u.upper ≡ t.upper
+  tpidr : u.tpidr ≡ t.tpidr
+  memory : u.bytes ≡ t.bytes
+
+only_then : {t u v : Core64} → Only t u → Only u v → Only t v
+only_then a b = record {
+  registers = λ r h k. b.registers r h k ∙ a.registers r h k;
+  vector = b.vector ∙ a.vector;
+  upper = b.upper ∙ a.upper;
+  tpidr = b.tpidr ∙ a.tpidr;
+  memory = b.memory ∙ a.memory;
+}
+
+-- Code that takes `t` to `u`, with no access.
+record Piece (code : List A.Instruction) (t u : Core64) : Type 0 where
+  straight : AllStraight code
+  ready : (virtual : Rights) → Runs virtual code t
+  run : run_code code t ≡ u
+  only : Only t u
+
+then : (xs ys : List A.Instruction) {t u v : Core64} → Piece xs t u → Piece ys u v → Piece (xs ++ ys) t v
+then xs ys a b = record {
+  straight = straight_append xs a.straight b.straight;
+  ready = λ virtual. runs_append virtual xs ys _ (a.ready virtual) (subst (λ (s : Core64). Runs virtual ys s) (sym a.run) (b.ready virtual));
+  run = run_append xs ys _ ∙ ap (λ (s : Core64). run_code ys s) a.run ∙ b.run;
+  only = only_then a.only b.only;
+}
+
+nothing : (t : Core64) → Piece [] t t
+unfolding AllStraight run_code
+nothing t = record {
+  straight = tt;
+  ready = λ virtual. runs_nil virtual t;
+  run = refl;
+  only = record {
+    registers = λ r h k. refl; vector = refl; upper = refl; tpidr = refl; memory = refl;
+  };
+}
+
+single : (j : A.Instruction) (t u : Core64) → Straight j → execute64 j 0 0 t ≡ u
+    → ((from : ℕ) → CanExecute64 j (from + 4) t) → makes_access j ≡ false → access_of64 j t ≡ none
+    → Only t u → Piece [ j ] t u
+single j t u straight step can quiet_access nothing_read only = record {
+  straight = one _ straight;
+  ready = λ virtual. quiet virtual j [] t can quiet_access nothing_read (runs_nil virtual _);
+  run = run_cons _ _ t ∙ run_nil _ ∙ step;
+  only = only;
+}
+
+-- `x15` gets `v`, with these flags.
+to15 : (v : ℕ) (f : Fl.Flags64) (t : Core64) → Only t (set_flags f (set_register A.X15 v t))
+to15 v f t = record {
+  registers = λ r h k. rw h refl;
+  vector = refl; upper = refl; tpidr = refl; memory = refl;
+}
+
+moved15 : (v : ℕ) (t : Core64) → Only t (set_register A.X15 v t)
+moved15 v t = record {
+  registers = λ r h k. rw h refl;
+  vector = refl; upper = refl; tpidr = refl; memory = refl;
+}
+
+moved16 : (v : ℕ) (t : Core64) → Only t (set_register A.X16 v t)
+moved16 v t = record {
+  registers = λ r h k. rw k refl;
+  vector = refl; upper = refl; tpidr = refl; memory = refl;
+}
+
+body_of : (code : List A.Instruction) (bytes result : ℕ) (flags : V.Flags) (t u : Core64) → Piece code t u
+    → u.register A.X15 % 256 ^ bytes ≡ result % 256 ^ bytes → FlagsAgree flags u.flags
+    → Body code bytes result flags t
+body_of code bytes result flags t u p value agree = record {
+  straight = p.straight;
+  ready = p.ready;
+  value = rw (p.run) value;
+  registers = λ r h k. rw (p.run) (p.only.registers r h k);
+  vector = rw (p.run) p.only.vector;
+  upper = rw (p.run) p.only.upper;
+  tpidr = rw (p.run) p.only.tpidr;
+  memory = rw (p.run) p.only.memory;
+  agree = rw (p.run) agree;
+}
+
+-- ## Widths
+
+data Wide : Width → Type 0 where
+  four : Wide Width.Bits32
+  eight : Wide Width.Bits64
+
+low : (w : Width) (r : ℕ) → (r % 2 ^ V.bit_count w) % 256 ^ V.byte_count w ≡ r % 256 ^ V.byte_count w
+low Width.Bits8 r = grind
+low Width.Bits16 r = grind
+low Width.Bits32 r = grind
+low Width.Bits64 r = grind
+
+loaded_below : (w : Width) (a : ℕ) (bytes : ℕ → ℕ)
+    → V.load (V.byte_count w) a bytes < 2 ^ V.bit_count w
+unfolding V.load
+loaded_below Width.Bits8 a bytes = omega only (load_lt 1 a bytes)
+loaded_below Width.Bits16 a bytes = omega only (load_lt 2 a bytes)
+loaded_below Width.Bits32 a bytes = omega only (load_lt 4 a bytes)
+loaded_below Width.Bits64 a bytes = omega only (load_lt 8 a bytes)
+
+-- ## The source, at hand
+
+-- A register that has the source's low bytes, after `before`.
+record Operand (w : Width) (from : Source) (y : ℕ) (t : Core64) : Type 0 where
+  before : List A.Instruction
+  source : A.Register
+  state : Core64
+  piece : Piece before t state
+  held : read_zr source state % 2 ^ V.bit_count w ≡ y
+  small : read_zr source state < 2 ^ 64
+  x15 : state.register A.X15 ≡ t.register A.X15
+  flags : state.flags ≡ t.flags
+
+in_register : (w : Width) → Wide w → (r : Register) → is_sp (real r) ≡ false → (s : V.Core) (t : Core64)
+    → t.register (real r) ≡ s.register r → s.register r < 2 ^ 64
+    → Operand w (Reg r) (V.operand_word w (Reg r) s) t
+in_register w wide r nsp s t same small =
+    let read = read_zr_of (real r) t (field_of_real r nsp) ∙ same in
+    record {
+      before = [];
+      source = real r;
+      state = t;
+      piece = nothing t;
+      held = rw (read) refl;
+      small = rw (read) small;
+      x15 = refl;
+      flags = refl;
+    }
+
+number_word : (w : Width) → Wide w → (n : ℤ)
+    → (word_at w n % 2 ^ 64) % 2 ^ V.bit_count w ≡ V.immediate_word n % 2 ^ V.bit_count w
+unfolding L.word_at
+number_word _ Wide.four n = rw (word_of_agrees n) (grind)
+number_word _ Wide.eight n = rw (word_of_agrees n) (grind)
+
+in_scratch : (w : Width) → Wide w → (n : ℤ) (s : V.Core) (t : Core64)
+    → Operand w (Imm n) (V.operand_word w (Imm n) s) t
+in_scratch w wide n s t =
+    let word = word_at w n in
+    let done = load_word_runs A.X16 word t refl in
+    let u = run_code (load_word A.X16 word) t in
+    record {
+      before = load_word A.X16 word;
+      source = A.X16;
+      state = u;
+      piece = record {
+        straight = load_word_straight A.X16 word;
+        ready = λ virtual. plain_runs virtual _ (load_word_plain A.X16 word) t;
+        run = refl;
+        only = record {
+          registers = λ r h k. done.keeps.registers r (grind_qf);
+          vector = ap (λ it. it.0) done.keeps.vector;
+          upper = ap (λ it. it.1) done.keeps.vector;
+          tpidr = done.keeps.tpidr;
+          memory = done.keeps.bytes;
+        };
+      };
+      held = rw (read_zr_of A.X16 u refl, done.has_value) (number_word w wide n);
+      small = rw (read_zr_of A.X16 u refl, done.has_value) (grind);
+      x15 = done.keeps.registers A.X15 grind_qf;
+      flags = done.keeps.flags;
+    }
+
+-- ## One operation on `x15` at 4 or 8 bytes
+
+-- What `adcs` and `sbcs` read in `C`: the virtual carry `k`, or its opposite.
+abbrev CarryIn : AluOp → ℕ → Core64 → Type 0
+CarryIn AluOp.Adc k t = (N64.carry_in t ≡ k) × (Fl.is_known A.AboveOrEqual t.flags ≡ true)
+CarryIn AluOp.Sbb k t = (N64.carry_in t ≡ 1 - k) × (Fl.is_known A.AboveOrEqual t.flags ≡ true)
+CarryIn _ _ _ = Unit
+
+-- The body of the operation `op` at this width, with the right operand in `source`.
+abbrev Full : AluOp → Width → (wanted : Bool) → (x y k : ℕ) → Core64 → A.Register → Type 0
+Full op w wanted x y k t source =
+    Body ([ L.alu_at w (machine_op op) A.X15 A.X15 source ] ++ flags_code op w A.X15 wanted)
+      (V.byte_count w) (V.carried_result op w x y k)
+      (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x y k)) t
+
+-- An operation whose own instruction sets the flags.
+flagging : (j : A.Instruction) (bytes result : ℕ) (flags : V.Flags) (t : Core64) (v : ℕ) (f : Fl.Flags64)
+    → Straight j → execute64 j 0 0 t ≡ set_flags f (set_register A.X15 v t)
+    → ((from : ℕ) → CanExecute64 j (from + 4) t) → makes_access j ≡ false → access_of64 j t ≡ none
+    → v % 256 ^ bytes ≡ result % 256 ^ bytes → FlagsAgree flags f
+    → Body [ j ] bytes result flags t
+flagging j bytes result flags t v f straight step can quiet_access nothing_read value agree =
+    body_of [ j ] bytes result flags t _
+      (single j t _ straight step can quiet_access nothing_read (to15 v f t)) value agree
+
+of_small : (w : Width) (v : ℕ) → v < 2 ^ V.bit_count w → v % 2 ^ V.bit_count w ≡ v
+of_small w v h = grind (h)
+
+tested_again : (w : Width) → Wide w → (u : Core64) (v : ℕ) → u.register A.X15 ≡ v → v < 2 ^ V.bit_count w
+    → Piece [ L.alu_at w A.AndFlags A.Zr A.X15 A.X15 ] u (set_flags (Fl.masked (V.bit_count w) v) u)
+unfolding L.alu_at
+tested_again _ Wide.eight u v held small =
+    let both : bit_and v v ≡ v = bit_and_self v in
+    single (A.Alu A.AndFlags A.Zr A.X15 A.X15) u _ (straight_alu _ _ _ _)
+      (tst64_step A.X15 A.X15 u ∙ rw (read_zr_of A.X15 u refl, held, both) refl)
+      (λ from. tt) refl refl
+      (record { registers = λ r h k. refl; vector = refl; upper = refl; tpidr = refl; memory = refl })
+tested_again _ Wide.four u v held small =
+    let both : bit_and v v ≡ v = bit_and_self v in
+    let read : read_zr A.X15 u % 2 ^ 32 ≡ v = rw (read_zr_of A.X15 u refl, held) (grind (small)) in
+    single (A.Alu32 A.AndFlags A.Zr A.X15 A.X15) u _ (straight_alu32 _ _ _ _)
+      (tst32_step A.X15 A.X15 u ∙ rw (read, both) refl)
+      (λ from. tt) refl refl
+      (record { registers = λ r h k. refl; vector = refl; upper = refl; tpidr = refl; memory = refl })
+
+-- `orr` and `eor` leave the flags: where they are read, `ands` of the result with itself makes them.
+logical : (w : Width) → Wide w → (wanted : Bool) (j : A.Instruction) (result : ℕ) (t : Core64) (v : ℕ)
+    → Straight j → execute64 j 0 0 t ≡ set_register A.X15 v t
+    → ((from : ℕ) → CanExecute64 j (from + 4) t) → makes_access j ≡ false → access_of64 j t ≡ none
+    → v ≡ result → v < 2 ^ V.bit_count w
+    → Body ([ j ] ++ cond wanted [ L.alu_at w A.AndFlags A.Zr A.X15 A.X15 ] []) (V.byte_count w) result
+        (V.unless_unread wanted true
+          (V.tested (eqb result 0) (leb (2 ^ (V.bit_count w - 1)) result))) t
+logical w wide false j result t v straight step can quiet_access nothing_read same small =
+    body_of [ j ] _ result _ t _
+      (single j t _ straight step can quiet_access nothing_read (moved15 v t))
+      (ap (λ (z : ℕ). z % 256 ^ V.byte_count w) same) (agree_unknown _)
+logical w wide true j result t v straight step can quiet_access nothing_read same small =
+    let u = set_register A.X15 v t in
+    let f = Fl.masked (V.bit_count w) v in
+    let first = single j t u straight step can quiet_access nothing_read (moved15 v t) in
+    let second = tested_again w wide u v refl small in
+    let both = then [ j ] [ L.alu_at w A.AndFlags A.Zr A.X15 A.X15 ] first second in
+    body_of _ _ result _ t _ both (ap (λ (z : ℕ). z % 256 ^ V.byte_count w) same)
+      (rw (sym same) (agree_tested (V.bit_count w) v _ _
+        (ap (λ (z : ℕ). eqb z 0) (of_small w v small))
+        (ap (λ (z : ℕ). leb (2 ^ (V.bit_count w - 1)) z) (of_small w v small))))
+
+-- An operation whose own instruction sets the flags has no `flags_code`.
+unflagged : (wanted : Bool) (j : A.Instruction) (bytes result : ℕ) (flags : V.Flags) (t : Core64)
+    → Body [ j ] bytes result flags t
+    → Body ([ j ] ++ cond wanted [] []) bytes result (V.unless_unread wanted false flags) t
+unflagged true j bytes result flags t b = b
+unflagged false j bytes result flags t b = b
+
+full : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (source : A.Register) (x y k : ℕ) (t : Core64)
+    → L.is_compare op ≡ false → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w
+    → read_zr source t % 2 ^ V.bit_count w ≡ y → read_zr source t < 2 ^ 64 → y < 2 ^ V.bit_count w
+    → k ≤ 1 → CarryIn op k t
+    → Full op w wanted x y k t source
+unfolding L.alu_at L.machine_op
+full AluOp.Cmp w wide wanted source x y k t noc hx sx hy sy by sk carry = absurd (false≢true (sym noc))
+full AluOp.Add _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    let a : x * 1 ≡ x = omega in
+    let b : y * 1 ≡ y = omega in
+    let none_in : x + y + 0 ≡ x + y = omega in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu A.AddFlags A.X15 A.X15 source) _ _ _ t ((x + y) % 2 ^ 64) (Fl.added 64 x y 0)
+      (straight_alu _ _ _ _) (alu_reg_step A.AddFlags A.X15 A.X15 source t refl ∙ rw (left, right) refl)
+      (λ from. tt) refl refl (low Width.Bits64 (x + y))
+      (rw (a, b) (rw (sym none_in) (agree_added x y 0 (grind (sx)) (grind (by))))))
+full AluOp.Adc _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    let a : x * 1 ≡ x = omega in
+    let b : y * 1 ≡ y = omega in
+    let same : (x + y + k) * 1 ≡ x + y + k = omega in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu A.AddCarryFlags A.X15 A.X15 source) _ _ _ t ((x + y + k) % 2 ^ 64) (Fl.added 64 x y k)
+      (straight_alu _ _ _ _) (alu_reg_step A.AddCarryFlags A.X15 A.X15 source t refl ∙ rw (left, right, carry.0) refl)
+      (λ from. carry.1) refl refl (low Width.Bits64 (x + y + k))
+      (rw (a, b, same) (agree_added x y k (grind (sx)) (grind (by)))))
+full AluOp.Sub _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let ym : y % 2 ^ 64 ≡ y = grind (by) in
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    let a : x * 1 ≡ x = omega in
+    let b : y * 1 ≡ y = omega in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu A.SubFlags A.X15 A.X15 source) _ _ _ t ((x + (2 ^ 64 - y)) % 2 ^ 64) (Fl.compared x y)
+      (straight_alu _ _ _ _) (alu_reg_step A.SubFlags A.X15 A.X15 source t refl ∙ rw (left, right, ym) refl)
+      (λ from. tt) refl refl (low Width.Bits64 (x + (2 ^ 64 - y)))
+      (rw (a, b) (agree_compared x y (grind (sx)) (grind (by)))))
+full AluOp.Sbb _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    let word : (x + (2 ^ 65 - y - k)) % 2 ^ 64 ≡ (x + Fl.invert_bits 64 y + (1 - k)) % 2 ^ 64 = grind in
+    let a : x * 1 ≡ x = omega in
+    let b : y * 1 ≡ y = omega in
+    let c : k * 1 ≡ k = omega in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu A.SubBorrowFlags A.X15 A.X15 source) _ _ _ t ((x + Fl.invert_bits 64 y + (1 - k)) % 2 ^ 64) (Fl.added 64 x (Fl.invert_bits 64 y) (1 - k))
+      (straight_alu _ _ _ _) (alu_reg_step A.SubBorrowFlags A.X15 A.X15 source t refl ∙ rw (left, right, carry.0) refl)
+      (λ from. carry.1) refl refl (ap (λ (z : ℕ). z % 256 ^ 8) (sym word) ∙ low Width.Bits64 (x + (2 ^ 65 - y - k)))
+      (rw (a, b, c) (agree_borrowed x y k (grind (sx)) (grind (by)) sk)))
+full AluOp.And _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    let small : bit_and x y < 2 ^ 64 = omega (bit_and-le_left x y, sx) in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu A.AndFlags A.X15 A.X15 source) _ _ _ t (bit_and x y) (Fl.masked 64 (bit_and x y))
+      (straight_alu _ _ _ _) (alu_reg_step A.AndFlags A.X15 A.X15 source t refl ∙ rw (left, right) refl)
+      (λ from. tt) refl refl refl
+      (agree_tested 64 (bit_and x y) _ _
+        (ap (λ (z : ℕ). eqb z 0) (of_small Width.Bits64 _ small))
+        (ap (λ (z : ℕ). leb (2 ^ (64 - 1)) z) (of_small Width.Bits64 _ small))))
+full AluOp.Or _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    logical Width.Bits64 Wide.eight wanted (A.Alu A.Or A.X15 A.X15 source) (bit_or x y) t (bit_or x y)
+      (straight_alu _ _ _ _) (alu_reg_step A.Or A.X15 A.X15 source t refl ∙ rw (left, right) refl)
+      (λ from. tt) refl refl refl (bit_or-lt-two-pow 64 x y sx by)
+full AluOp.Xor _ Wide.eight wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ hx in
+    let right : read_zr source t ≡ y = grind (hy, sy) in
+    logical Width.Bits64 Wide.eight wanted (A.Alu A.Xor A.X15 A.X15 source) (bit_xor x y) t (bit_xor x y)
+      (straight_alu _ _ _ _) (alu_reg_step A.Xor A.X15 A.X15 source t refl ∙ rw (left, right) refl)
+      (λ from. tt) refl refl refl (bit_xor-lt-two-pow 64 x y sx by)
+full AluOp.Add _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu32 A.AddFlags A.X15 A.X15 source) _ _ _ t ((x + y) % 2 ^ 32) (Fl.added 32 x y 0)
+      (straight_alu32 _ _ _ _) (alu32_step A.AddFlags A.X15 A.X15 source t refl ∙ rw (left, hy) refl)
+      (λ from. tt) refl refl (low Width.Bits32 (x + y))
+      (agree_added32_plain x y (grind (sx)) (grind (by))))
+full AluOp.Adc _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu32 A.AddCarryFlags A.X15 A.X15 source) _ _ _ t ((x + y + k) % 2 ^ 32) (Fl.added 32 x y k)
+      (straight_alu32 _ _ _ _) (alu32_step A.AddCarryFlags A.X15 A.X15 source t refl ∙ rw (left, hy, carry.0) refl)
+      (λ from. carry.1) refl refl (low Width.Bits32 (x + y + k))
+      (added32 x y k (grind (sx)) (grind (by)) sk))
+full AluOp.Sub _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let ym : y % 2 ^ 32 ≡ y = grind (by) in
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu32 A.SubFlags A.X15 A.X15 source) _ _ _ t ((x + (2 ^ 32 - y)) % 2 ^ 32) (Fl.compared32 x y)
+      (straight_alu32 _ _ _ _) (alu32_step A.SubFlags A.X15 A.X15 source t refl ∙ rw (left, hy, ym) refl)
+      (λ from. tt) refl refl (low Width.Bits32 (x + (2 ^ 32 - y)))
+      (agree_compared32 x y (grind (sx)) (grind (by))))
+full AluOp.Sbb _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    let word : (x + (2 ^ 33 - y - k)) % 2 ^ 32 ≡ (x + Fl.invert_bits 32 y + (1 - k)) % 2 ^ 32 = grind in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu32 A.SubBorrowFlags A.X15 A.X15 source) _ _ _ t ((x + Fl.invert_bits 32 y + (1 - k)) % 2 ^ 32) (Fl.added 32 x (Fl.invert_bits 32 y) (1 - k))
+      (straight_alu32 _ _ _ _) (alu32_step A.SubBorrowFlags A.X15 A.X15 source t refl ∙ rw (left, hy, carry.0) refl)
+      (λ from. carry.1) refl refl (ap (λ (z : ℕ). z % 256 ^ 4) (sym word) ∙ low Width.Bits32 (x + (2 ^ 33 - y - k)))
+      (borrowed32 x y k (grind (sx)) (grind (by)) sk))
+full AluOp.And _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    let small : bit_and x y < 2 ^ 32 = omega (bit_and-le_left x y, sx) in
+    unflagged wanted _ _ _ _ t (flagging (A.Alu32 A.AndFlags A.X15 A.X15 source) _ _ _ t (bit_and x y) (Fl.masked 32 (bit_and x y))
+      (straight_alu32 _ _ _ _) (alu32_step A.AndFlags A.X15 A.X15 source t refl ∙ rw (left, hy) refl)
+      (λ from. tt) refl refl refl
+      (agree_tested 32 (bit_and x y) _ _
+        (ap (λ (z : ℕ). eqb z 0) (of_small Width.Bits32 _ small))
+        (ap (λ (z : ℕ). leb (2 ^ (32 - 1)) z) (of_small Width.Bits32 _ small))))
+full AluOp.Or _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    logical Width.Bits32 Wide.four wanted (A.Alu32 A.Or A.X15 A.X15 source) (bit_or x y) t (bit_or x y)
+      (straight_alu32 _ _ _ _) (alu32_step A.Or A.X15 A.X15 source t refl ∙ rw (left, hy) refl)
+      (λ from. tt) refl refl refl (bit_or-lt-two-pow 32 x y sx by)
+full AluOp.Xor _ Wide.four wanted source x y k t noc hx sx hy sy by sk carry =
+    let left : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, hx) (grind (sx)) in
+    logical Width.Bits32 Wide.four wanted (A.Alu32 A.Xor A.X15 A.X15 source) (bit_xor x y) t (bit_xor x y)
+      (straight_alu32 _ _ _ _) (alu32_step A.Xor A.X15 A.X15 source t refl ∙ rw (left, hy) refl)
+      (λ from. tt) refl refl refl (bit_xor-lt-two-pow 32 x y sx by)
+
+-- ## The right operand is a number that the instruction holds
+
+unsome : {a b : List A.Instruction} → some a ≡ some b → a ≡ b
+unsome {a} {b} e = ap (λ (o : Option (List A.Instruction)). elim o [ none ↦ a | some c ↦ c ]) e
+
+none_is_not_some : {a : List A.Instruction} → none ≡ some a → ⊥
+none_is_not_some e =
+    subst (λ (o : Option (List A.Instruction)). elim o [ none ↦ Unit | some _ ↦ ⊥ ]) e tt
+
+record Number (wide adding : Bool) (op : AluOp) (n : ℤ) (code : List A.Instruction) : Type 0 where
+  field : ℕ
+  shifted : Bool
+  is_code : code ≡ L.immediate_of wide op A.X15 adding n field shifted
+  is_magnitude : N64.immediate field shifted ≡ L.magnitude n
+  bound : L.magnitude n < 16777216
+
+held_immediate : (wide adding : Bool) (op : AluOp) (n : ℤ) (code : List A.Instruction)
+    → L.immediate_with wide op A.X15 adding n ≡ some code → Number wide adding op n code
+held_immediate wide adding op n code found =
+    elim (on_bool (ltb (L.magnitude n) 4096)) [
+      | inl e ↦
+          let same = unsome (rw (e) at found) in
+          record {
+            field = L.magnitude n;
+            shifted = false;
+            is_code = sym same;
+            is_magnitude = refl;
+            bound = grind (e);
+          }
+      | inr e ↦
+          elim (on_bool (eqb (L.magnitude n % 4096) 0 && ltb (L.magnitude n / 4096) 4096)) [
+            | inl f ↦
+                let same = unsome (rw (e, f) at found) in
+                record {
+                  field = L.magnitude n / 4096;
+                  shifted = true;
+                  is_code = sym same;
+                  is_magnitude = grind (f);
+                  bound = grind (f);
+                }
+            | inr f ↦ absurd (none_is_not_some (rw (e, f) at found))
+          ]
+    ]
+
+word_negative : (w : Width) → Wide w → (j : ℕ) → j + 1 < 16777216
+    → V.immediate_word (negsuc j) % 2 ^ V.bit_count w ≡ 2 ^ V.bit_count w - (j + 1)
+word_negative _ Wide.four j h = grind (h)
+word_negative _ Wide.eight j h = grind (h)
+
+word_positive : (w : Width) → Wide w → (k : ℕ) → k < 16777216
+    → V.immediate_word (pos k) % 2 ^ V.bit_count w ≡ k
+word_positive _ Wide.four k h = grind (h)
+word_positive _ Wide.eight k h = grind (h)
+
+abbrev immediate_at : Width → A.AluOp → (field : ℕ) → Bool → A.Instruction
+immediate_at Width.Bits32 op field sh = A.AluImm32 op A.X15 A.X15 field sh
+immediate_at _ op field sh = A.AluImm op A.X15 A.X15 field sh
+
+abbrev native_compared : Width → (x m : ℕ) → Fl.Flags64
+native_compared Width.Bits32 x m = Fl.compared32 x m
+native_compared _ x m = Fl.compared x m
+
+read_sp15 : (t : Core64) → read_sp A.X15 t ≡ t.register A.X15
+read_sp15 t = refl
+
+-- `adds` of the number on `x15`.
+immediate_adds : (w : Width) → Wide w → (field : ℕ) (sh : Bool) (x m : ℕ) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → N64.immediate field sh ≡ m
+    → (result : ℕ) (flags : V.Flags)
+    → ((x + m) % 2 ^ V.bit_count w) % 256 ^ V.byte_count w ≡ result % 256 ^ V.byte_count w
+    → FlagsAgree flags (Fl.added (V.bit_count w) x m 0)
+    → Body [ immediate_at w A.AddFlags field sh ] (V.byte_count w) result flags t
+immediate_adds _ Wide.eight field sh x m t hx sx held result flags value agree =
+    flagging (A.AluImm A.AddFlags A.X15 A.X15 field sh) _ result flags t ((x + m) % 2 ^ 64)
+      (Fl.added 64 x m 0) (straight_alu_imm _ _ _ _ _)
+      (adds_step A.X15 A.X15 field sh t ∙ rw (read_sp15 t, hx, held) refl)
+      (λ from. tt) refl refl value agree
+immediate_adds _ Wide.four field sh x m t hx sx held result flags value agree =
+    let read : read_sp A.X15 t % 2 ^ 32 ≡ x = rw (read_sp15 t, hx) (grind (sx)) in
+    flagging (A.AluImm32 A.AddFlags A.X15 A.X15 field sh) _ result flags t ((x + m) % 2 ^ 32)
+      (Fl.added 32 x m 0) (straight_alu_imm32 _ _ _ _ _)
+      (add32_step A.X15 field sh t refl ∙ rw (read, held) refl)
+      (λ from. tt) refl refl value agree
+
+immediate_subs : (w : Width) → Wide w → (field : ℕ) (sh : Bool) (x m : ℕ) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → N64.immediate field sh ≡ m → m < 16777216
+    → (result : ℕ) (flags : V.Flags)
+    → ((x + (2 ^ V.bit_count w - m)) % 2 ^ V.bit_count w) % 256 ^ V.byte_count w
+      ≡ result % 256 ^ V.byte_count w
+    → FlagsAgree flags (native_compared w x m)
+    → Body [ immediate_at w A.SubFlags field sh ] (V.byte_count w) result flags t
+immediate_subs _ Wide.eight field sh x m t hx sx held small result flags value agree =
+    let word : (x + (2 ^ 64 - m % 2 ^ 64)) % 2 ^ 64 ≡ (x + (2 ^ 64 - m)) % 2 ^ 64 = grind (small) in
+    flagging (A.AluImm A.SubFlags A.X15 A.X15 field sh) _ result flags t ((x + (2 ^ 64 - m)) % 2 ^ 64)
+      (Fl.compared x m) (straight_alu_imm _ _ _ _ _)
+      (subs_step A.X15 A.X15 field sh t ∙ rw (read_sp15 t, hx, held, word) refl)
+      (λ from. tt) refl refl value agree
+immediate_subs _ Wide.four field sh x m t hx sx held small result flags value agree =
+    let read : read_sp A.X15 t % 2 ^ 32 ≡ x = rw (read_sp15 t, hx) (grind (sx)) in
+    let word : (x + (2 ^ 32 - m % 2 ^ 32)) % 2 ^ 32 ≡ (x + (2 ^ 32 - m)) % 2 ^ 32 = grind (small) in
+    flagging (A.AluImm32 A.SubFlags A.X15 A.X15 field sh) _ result flags t ((x + (2 ^ 32 - m)) % 2 ^ 32)
+      (Fl.compared32 x m) (straight_alu_imm32 _ _ _ _ _)
+      (sub32_step A.X15 field sh t refl ∙ rw (read, held, word) refl)
+      (λ from. tt) refl refl value agree
+
+-- `add` of a number that one instruction holds: a negative one is a subtract.
+add_number : (w : Width) → Wide w → (n : ℤ) (field : ℕ) (sh : Bool) (x k : ℕ) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → N64.immediate field sh ≡ L.magnitude n
+    → L.magnitude n < 16777216
+    → Body (L.immediate_of (not (L.is_w32 w)) AluOp.Add A.X15 true n field sh) (V.byte_count w)
+        (V.carried_result AluOp.Add w x (V.immediate_word n % 2 ^ V.bit_count w) k)
+        (V.carried_flags AluOp.Add w x (V.immediate_word n % 2 ^ V.bit_count w) k) t
+add_number _ Wide.eight (pos m) field sh x k t hx sx held small =
+    let same = word_positive Width.Bits64 Wide.eight m small in
+    let a : x * 1 ≡ x = omega in
+    let b : m * 1 ≡ m = omega in
+    let none_in : x + m + 0 ≡ x + m = omega in
+    rw (same)
+      (immediate_adds Width.Bits64 Wide.eight field sh x m t hx sx held _ _ (low Width.Bits64 (x + m))
+        (rw (a, b) (rw (sym none_in) (agree_added x m 0 (grind (sx)) (grind (small))))))
+add_number _ Wide.four (pos m) field sh x k t hx sx held small =
+    let same = word_positive Width.Bits32 Wide.four m small in
+    rw (same)
+      (immediate_adds Width.Bits32 Wide.four field sh x m t hx sx held _ _ (low Width.Bits32 (x + m))
+        (agree_added32_plain x m (grind (sx)) (grind (small))))
+add_number _ Wide.eight (negsuc j) field sh x k t hx sx held small =
+    let m = j + 1 in
+    let same = word_negative Width.Bits64 Wide.eight j small in
+    let a : x * 1 ≡ x = omega in
+    let b : (2 ^ 64 - m) * 1 ≡ 2 ^ 64 - m = omega in
+    rw (same)
+      (immediate_subs Width.Bits64 Wide.eight field sh x m t hx sx held small _ _
+        (low Width.Bits64 (x + (2 ^ 64 - m)))
+        (rw (a, b) (agree_added_negative x m (grind (sx)) (grind) (grind (small)))))
+add_number _ Wide.four (negsuc j) field sh x k t hx sx held small =
+    let m = j + 1 in
+    let same = word_negative Width.Bits32 Wide.four j small in
+    rw (same)
+      (immediate_subs Width.Bits32 Wide.four field sh x m t hx sx held small _ _
+        (low Width.Bits32 (x + (2 ^ 32 - m)))
+        (agree_added_negative32 x m (grind (sx)) (grind) (grind (small))))
+
+sub_number : (w : Width) → Wide w → (n : ℤ) (field : ℕ) (sh : Bool) (x k : ℕ) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → N64.immediate field sh ≡ L.magnitude n
+    → L.magnitude n < 16777216
+    → Body (L.immediate_of (not (L.is_w32 w)) AluOp.Sub A.X15 false n field sh) (V.byte_count w)
+        (V.carried_result AluOp.Sub w x (V.immediate_word n % 2 ^ V.bit_count w) k)
+        (V.carried_flags AluOp.Sub w x (V.immediate_word n % 2 ^ V.bit_count w) k) t
+sub_number _ Wide.eight (pos m) field sh x k t hx sx held small =
+    let same = word_positive Width.Bits64 Wide.eight m small in
+    let a : x * 1 ≡ x = omega in
+    let b : m * 1 ≡ m = omega in
+    rw (same)
+      (immediate_subs Width.Bits64 Wide.eight field sh x m t hx sx held small _ _
+        (low Width.Bits64 (x + (2 ^ 64 - m)))
+        (rw (a, b) (agree_compared x m (grind (sx)) (grind (small)))))
+sub_number _ Wide.four (pos m) field sh x k t hx sx held small =
+    let same = word_positive Width.Bits32 Wide.four m small in
+    rw (same)
+      (immediate_subs Width.Bits32 Wide.four field sh x m t hx sx held small _ _
+        (low Width.Bits32 (x + (2 ^ 32 - m)))
+        (agree_compared32 x m (grind (sx)) (grind (small))))
+sub_number _ Wide.eight (negsuc j) field sh x k t hx sx held small =
+    let m = j + 1 in
+    let same = word_negative Width.Bits64 Wide.eight j small in
+    let a : x * 1 ≡ x = omega in
+    let b : (2 ^ 64 - m) * 1 ≡ 2 ^ 64 - m = omega in
+    let value : (x + m) % 2 ^ 64 ≡ (x + (2 ^ 64 - (2 ^ 64 - m))) % 2 ^ 64 = grind (small) in
+    rw (same)
+      (immediate_adds Width.Bits64 Wide.eight field sh x m t hx sx held _ _
+        (ap (λ (z : ℕ). z % 256 ^ 8) value ∙ low Width.Bits64 (x + (2 ^ 64 - (2 ^ 64 - m))))
+        (rw (a, b) (agree_compared_negative x m (grind (sx)) (grind) (grind (small)))))
+sub_number _ Wide.four (negsuc j) field sh x k t hx sx held small =
+    let m = j + 1 in
+    let same = word_negative Width.Bits32 Wide.four j small in
+    let value : (x + m) % 2 ^ 32 ≡ (x + (2 ^ 32 - (2 ^ 32 - m))) % 2 ^ 32 = grind (small) in
+    rw (same)
+      (immediate_adds Width.Bits32 Wide.four field sh x m t hx sx held _ _
+        (ap (λ (z : ℕ). z % 256 ^ 4) value ∙ low Width.Bits32 (x + (2 ^ 32 - (2 ^ 32 - m))))
+        (agree_compared_negative32 x m (grind (sx)) (grind) (grind (small))))
+
+-- ## `full_code`
+
+-- The same body, after code that leaves `x15` and the flags.
+after : (before rest : List A.Instruction) (bytes result : ℕ) (flags : V.Flags) (t u : Core64)
+    → Piece before t u → Body rest bytes result flags u → Body (before ++ rest) bytes result flags t
+after before rest bytes result flags t u p b =
+    let split : run_code (before ++ rest) t ≡ run_code rest u =
+        run_append before rest t ∙ ap (λ (s : Core64). run_code rest s) p.run in
+    record {
+      straight = straight_append before p.straight b.straight;
+      ready = λ virtual.
+          runs_append virtual before rest t (p.ready virtual) (subst (λ (s : Core64). Runs virtual rest s) (sym p.run) (b.ready virtual));
+      value = rw (split) b.value;
+      registers = λ r h k. rw (split) (b.registers r h k ∙ p.only.registers r h k);
+      vector = rw (split) (b.vector ∙ p.only.vector);
+      upper = rw (split) (b.upper ∙ p.only.upper);
+      tpidr = rw (split) (b.tpidr ∙ p.only.tpidr);
+      memory = rw (split) (b.memory ∙ p.only.memory);
+      agree = rw (split) b.agree;
+    }
+
+-- The chip's `C` is the carry that the operation takes.
+carry_kept : (op : AluOp) (k : ℕ) (t u : Core64) → u.flags ≡ t.flags → CarryIn op k t → CarryIn op k u
+carry_kept AluOp.Adc k t u e h = rw (e) h
+carry_kept AluOp.Sbb k t u e h = rw (e) h
+carry_kept AluOp.Add k t u e h = tt
+carry_kept AluOp.Sub k t u e h = tt
+carry_kept AluOp.And k t u e h = tt
+carry_kept AluOp.Or k t u e h = tt
+carry_kept AluOp.Xor k t u e h = tt
+carry_kept AluOp.Cmp k t u e h = tt
+
+through : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (from : Source) (x y k : ℕ) (t : Core64)
+    → L.is_compare op ≡ false → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → y < 2 ^ V.bit_count w
+    → k ≤ 1 → CarryIn op k t → (o : Operand w from y t)
+    → Body (o.before ++ ([ L.alu_at w (machine_op op) A.X15 A.X15 o.source ] ++ flags_code op w A.X15 wanted))
+        (V.byte_count w) (V.carried_result op w x y k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x y k)) t
+through op w wide wanted from x y k t noc hx sx sy sk carry o =
+    after o.before _ _ _ _ t o.state o.piece
+      (full op w wide wanted o.source x y k o.state noc (o.x15 ∙ hx) sx o.held o.small sy sk
+        (carry_kept op k t o.state o.flags carry))
+
+-- ## `Modify` of 4 or 8 bytes
+
+associates : (a b c : List A.Instruction) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+associates [] b c = refl
+associates (i ∷ rest) b c = ap (λ (l : List A.Instruction). i ∷ l) (associates rest b c)
+
+operand_below : (w : Width) → Wide w → (from : Source) (s : V.Core)
+    → V.operand_word w from s < 2 ^ V.bit_count w
+unfolding V.load
+operand_below _ Wide.four (Reg r) s = grind
+operand_below _ Wide.eight (Reg r) s = grind
+operand_below _ Wide.four (Imm n) s = grind
+operand_below _ Wide.eight (Imm n) s = grind
+operand_below w wide (Mem a) s = loaded_below w _ _
+operand_below w wide (Indexed a) s = loaded_below w _ _
+
+-- The source is a register or a number that goes to `x16` first.
+through_code : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (from : Source) (x y k : ℕ) (t : Core64)
+    → L.is_compare op ≡ false → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → y < 2 ^ V.bit_count w
+    → k ≤ 1 → CarryIn op k t → (o : Operand w from y t)
+    → L.right_code (machine_op op) w A.X15 from
+      ≡ o.before ++ [ L.alu_at w (machine_op op) A.X15 A.X15 o.source ]
+    → Body (L.right_code (machine_op op) w A.X15 from ++ flags_code op w A.X15 wanted)
+        (V.byte_count w) (V.carried_result op w x y k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x y k)) t
+through_code op w wide wanted from x y k t noc hx sx sy sk carry o code =
+    let tail = flags_code op w A.X15 wanted in
+    let same : L.right_code (machine_op op) w A.X15 from ++ tail
+          ≡ o.before ++ ([ L.alu_at w (machine_op op) A.X15 A.X15 o.source ] ++ tail) =
+        ap (λ (l : List A.Instruction). l ++ tail) code ∙ associates o.before _ tail in
+    rw (same) (through op w wide wanted from x y k t noc hx sx sy sk carry o)
+
+by_register : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (r : Register) (x k : ℕ) (s : V.Core)
+    (t : Core64) → L.is_compare op ≡ false → is_sp (real r) ≡ false → t.register (real r) ≡ s.register r
+    → s.register r < 2 ^ 64 → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → k ≤ 1 → CarryIn op k t
+    → Body (L.right_code (machine_op op) w A.X15 (Reg r) ++ flags_code op w A.X15 wanted)
+        (V.byte_count w) (V.carried_result op w x (V.operand_word w (Reg r) s) k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x (V.operand_word w (Reg r) s) k)) t
+unfolding in_register
+by_register op w wide wanted r x k s t noc nsp same small hx sx sk carry =
+    through_code op w wide wanted (Reg r) x _ k t noc hx sx (operand_below w wide (Reg r) s) sk carry
+      (in_register w wide r nsp s t same small) refl
+
+by_number_word : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (n : ℤ) (x k : ℕ) (s : V.Core)
+    (t : Core64) → L.is_compare op ≡ false → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → k ≤ 1
+    → CarryIn op k t
+    → Body (L.right_code (machine_op op) w A.X15 (Imm n) ++ flags_code op w A.X15 wanted)
+        (V.byte_count w) (V.carried_result op w x (V.operand_word w (Imm n) s) k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x (V.operand_word w (Imm n) s) k)) t
+unfolding in_scratch
+by_number_word op w wide wanted n x k s t noc hx sx sk carry =
+    through_code op w wide wanted (Imm n) x _ k t noc hx sx (operand_below w wide (Imm n) s) sk carry
+      (in_scratch w wide n s t) refl
+
+-- What an immediate source takes: one instruction where the number fits, or `x16`.
+add_or_sub : (w : Width) → Wide w → (wanted : Bool) (n : ℤ) (x k : ℕ) (s : V.Core) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → k ≤ 1
+    → (o : Option (List A.Instruction)) → L.immediate (not (L.is_w32 w)) AluOp.Add A.X15 n ≡ o
+    → Body (L.full_code AluOp.Add w A.X15 (Imm n) ++ flags_code AluOp.Add w A.X15 wanted)
+        (V.byte_count w) (V.carried_result AluOp.Add w x (V.operand_word w (Imm n) s) k)
+        (V.unless_unread wanted false (V.carried_flags AluOp.Add w x (V.operand_word w (Imm n) s) k)) t
+unfolding L.full_code
+add_or_sub w wide wanted n x k s t hx sx sk none found =
+    rw (found) (by_number_word AluOp.Add w wide wanted n x k s t refl hx sx sk tt)
+add_or_sub w wide wanted n x k s t hx sx sk (some code) found =
+    let h = held_immediate (not (L.is_w32 w)) true AluOp.Add n code found in
+    let b = add_number w wide n h.field h.shifted x k t hx sx h.is_magnitude h.bound in
+    rw (found, h.is_code) (unflagged wanted _ _ _ _ t b)
+
+take : (w : Width) → Wide w → (wanted : Bool) (n : ℤ) (x k : ℕ) (s : V.Core) (t : Core64)
+    → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → k ≤ 1
+    → (o : Option (List A.Instruction)) → L.immediate (not (L.is_w32 w)) AluOp.Sub A.X15 n ≡ o
+    → Body (L.full_code AluOp.Sub w A.X15 (Imm n) ++ flags_code AluOp.Sub w A.X15 wanted)
+        (V.byte_count w) (V.carried_result AluOp.Sub w x (V.operand_word w (Imm n) s) k)
+        (V.unless_unread wanted false (V.carried_flags AluOp.Sub w x (V.operand_word w (Imm n) s) k)) t
+unfolding L.full_code
+take w wide wanted n x k s t hx sx sk none found =
+    rw (found) (by_number_word AluOp.Sub w wide wanted n x k s t refl hx sx sk tt)
+take w wide wanted n x k s t hx sx sk (some code) found =
+    let h = held_immediate (not (L.is_w32 w)) false AluOp.Sub n code found in
+    let b = sub_number w wide n h.field h.shifted x k t hx sx h.is_magnitude h.bound in
+    rw (found, h.is_code) (unflagged wanted _ _ _ _ t b)
+
+wide_modify : (op : AluOp) (w : Width) → Wide w → (wanted : Bool) (from : Source) (x k : ℕ) (s : V.Core)
+    (t : Core64) → L.is_compare op ≡ false → L.is_plain from ≡ true → Matches s t
+    → ((r : Register) → s.register r < 2 ^ 64) → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w → k ≤ 1
+    → CarryIn op k t
+    → Body (L.full_code op w A.X15 from ++ flags_code op w A.X15 wanted)
+        (V.byte_count w) (V.carried_result op w x (V.operand_word w from s) k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x (V.operand_word w from s) k)) t
+unfolding L.full_code
+wide_modify op w wide wanted (Mem a) x k s t noc is_plain m words hx sx sk carry =
+    absurd (false≢true is_plain)
+wide_modify op w wide wanted (Indexed a) x k s t noc is_plain m words hx sx sk carry =
+    absurd (false≢true is_plain)
+wide_modify op w wide wanted (Reg r) x k s t noc is_plain m words hx sx sk carry =
+    by_register op w wide wanted r x k s t noc (not_sp_of r is_plain) (m.registers r) (words r) hx sx sk carry
+wide_modify AluOp.Add w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    add_or_sub w wide wanted n x k s t hx sx sk _ refl
+wide_modify AluOp.Sub w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    take w wide wanted n x k s t hx sx sk _ refl
+wide_modify AluOp.Cmp w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    absurd (false≢true (sym noc))
+wide_modify AluOp.Adc w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    by_number_word AluOp.Adc w wide wanted n x k s t noc hx sx sk carry
+wide_modify AluOp.Sbb w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    by_number_word AluOp.Sbb w wide wanted n x k s t noc hx sx sk carry
+wide_modify AluOp.And w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    by_number_word AluOp.And w wide wanted n x k s t noc hx sx sk carry
+wide_modify AluOp.Or w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    by_number_word AluOp.Or w wide wanted n x k s t noc hx sx sk carry
+wide_modify AluOp.Xor w wide wanted (Imm n) x k s t noc is_plain m words hx sx sk carry =
+    by_number_word AluOp.Xor w wide wanted n x k s t noc hx sx sk carry
+
+-- ## `Modify` of 1 or 2 bytes: at the top of 64 bits
+
+shift_x15 : (op : A.ShiftOp) (up v r : ℕ) (t : Core64) → t.register A.X15 ≡ v
+    → N64.shifted_word 64 op v up ≡ r
+    → Piece [ A.ShiftImm op A.X15 A.X15 up ] t (set_register A.X15 r t)
+shift_x15 op up v r t held same =
+    single (A.ShiftImm op A.X15 A.X15 up) t _ (straight_shift_imm _ _ _ _)
+      (shift_imm_step op A.X15 A.X15 up t refl
+        ∙ ap (λ (z : ℕ). set_register A.X15 (N64.shifted_word 64 op z up) t)
+            (read_zr_of A.X15 t refl ∙ held)
+        ∙ ap (λ (z : ℕ). set_register A.X15 z t) same)
+      (λ from. tt) refl refl (moved15 r t)
+
+narrow_same : (op : AluOp) (w : Width) (x y k : ℕ) → L.is_carrying op ≡ false
+    → (V.carried_result op w x y k ≡ V.narrow_result op w x y)
+      × (V.carried_flags op w x y k ≡ V.narrow_flags op w x y)
+narrow_same AluOp.Adc w x y k h = absurd (false≢true (sym h))
+narrow_same AluOp.Sbb w x y k h = absurd (false≢true (sym h))
+narrow_same AluOp.Add w x y k h = (refl, refl)
+narrow_same AluOp.Sub w x y k h = (refl, refl)
+narrow_same AluOp.Cmp w x y k h = (refl, refl)
+narrow_same AluOp.And w x y k h = (refl, refl)
+narrow_same AluOp.Or w x y k h = (refl, refl)
+narrow_same AluOp.Xor w x y k h = (refl, refl)
+
+below_width : (w : Width) (r : ℕ) → r % 2 ^ V.bit_count w < 2 ^ V.bit_count w
+below_width Width.Bits8 r = grind
+below_width Width.Bits16 r = grind
+below_width Width.Bits32 r = grind
+below_width Width.Bits64 r = grind
+
+at_top_modify : (op : AluOp) (w : Width) → Narrow w → (up : ℕ) (wanted : Bool) (from : Source)
+    (x y k : ℕ) (t : Core64) → L.is_compare op ≡ false → L.is_carrying op ≡ false
+    → x < 2 ^ V.bit_count w → y < 2 ^ V.bit_count w → t.register A.X15 ≡ x
+    → N64.shifted_word 64 A.Left x up ≡ at_top w x
+    → ((v : ℕ) → v < 2 ^ V.bit_count w → N64.shifted_word 64 A.Right (at_top w v) up ≡ v)
+    → Held w from y (set_register A.X15 (at_top w x) t)
+    → Body (A.ShiftImm A.Left A.X15 A.X15 up
+          ∷ (top_code op w from wanted ++ [ A.ShiftImm A.Right A.X15 A.X15 up ]))
+        (V.byte_count w) (V.carried_result op w x y k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x y k)) t
+at_top_modify op w narrow up wanted from x y k t noc plain_op sx sy hx raises lowers held =
+    let t1 = set_register A.X15 (at_top w x) t in
+    let code = top_code op w from wanted in
+    let same = narrow_same op w x y k plain_op in
+    let v = V.narrow_result op w x y % 2 ^ V.bit_count w in
+    let at15 : t1.register A.X15 ≡ at_top w x = refl in
+    let done = top_code_runs (plain (λ _. false) (λ _. false)) op w narrow from wanted x y t1 sx sy plain_op
+          at15 held in
+    let u = run_code code t1 in
+    let top : Piece code t1 u = record {
+          straight = done.straight;
+          ready = λ virtual.
+              (top_code_runs virtual op w narrow from wanted x y t1 sx sy plain_op at15 held).ready;
+          run = refl;
+          only = record {
+            registers = done.others;
+            vector = fun_ext (λ b. ap (λ h. h.0) (done.vector b));
+            upper = fun_ext (λ b. ap (λ h. h.1) (done.vector b));
+            tpidr = done.tpidr;
+            memory = done.bytes;
+          };
+        } in
+    let first = shift_x15 A.Left up x (at_top w x) t hx raises in
+    let small : v < 2 ^ V.bit_count w = below_width w (V.narrow_result op w x y) in
+    let last = shift_x15 A.Right up (at_top w v) v u (done.value noc) (lowers v small) in
+    let all = then [ A.ShiftImm A.Left A.X15 A.X15 up ] _ first
+          (then code [ A.ShiftImm A.Right A.X15 A.X15 up ] top last) in
+    body_of _ _ _ _ t _ all
+      (low w (V.narrow_result op w x y) ∙ ap (λ (z : ℕ). z % 256 ^ V.byte_count w) (sym same.0))
+      (rw (same.1) done.flags)
+
+narrow_word : (w : Width) → Narrow w → (r : Register) (s : V.Core) (z : ℕ) → z ≡ s.register r
+    → z % 2 ^ V.bit_count w ≡ V.operand_word w (Reg r) s
+narrow_word _ Narrow.byte r s z h = rw h refl
+narrow_word _ Narrow.two r s z h = rw h refl
+
+-- A register or a number at the top of `x16`.
+held_at_top : (w : Width) → Narrow w → (from : Source) (s : V.Core) (t : Core64) → L.is_plain from ≡ true
+    → Matches s t → (v : ℕ)
+    → Held w from (V.operand_word w from s) (set_register A.X15 v t)
+held_at_top w narrow (Mem a) s t is_plain m v = absurd (false≢true is_plain)
+held_at_top w narrow (Indexed a) s t is_plain m v = absurd (false≢true is_plain)
+held_at_top _ Narrow.byte (Imm n) s t is_plain m v = refl
+held_at_top _ Narrow.two (Imm n) s t is_plain m v = refl
+held_at_top w narrow (Reg r) s t is_plain m v =
+    let nsp = not_sp_of r is_plain in
+    let apart : eqb (number (real r)) 15 ≡ false = grind_qf in
+    let kept : (set_register A.X15 v t).register (real r) ≡ t.register (real r) = rw apart refl in
+    (nsp, narrow_word w narrow r s _ (kept ∙ m.registers r), λ e. false≢true (grind_qf only (apart, e)))
+
+operand_below_width : (w : Width) (from : Source) (s : V.Core) → L.is_plain from ≡ true
+    → V.operand_word w from s < 2 ^ V.bit_count w
+operand_below_width w (Mem a) s is_plain = absurd (false≢true is_plain)
+operand_below_width w (Indexed a) s is_plain = absurd (false≢true is_plain)
+operand_below_width w (Reg r) s is_plain = below_width w _
+operand_below_width w (Imm n) s is_plain = below_width w _
+
+narrow_modify : (op : AluOp) (w : Width) → Narrow w → (wanted : Bool) (from : Source) (x k : ℕ)
+    (s : V.Core) (t : Core64) → L.is_compare op ≡ false → L.is_carrying op ≡ false → L.is_plain from ≡ true
+    → Matches s t → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w
+    → Body (L.modify_ops op w from wanted)
+        (V.byte_count w) (V.carried_result op w x (V.operand_word w from s) k)
+        (V.unless_unread wanted (V.is_or_xor op) (V.carried_flags op w x (V.operand_word w from s) k)) t
+unfolding L.modify_ops
+narrow_modify op _ Narrow.byte wanted from x k s t noc plain_op is_plain m hx sx =
+    at_top_modify op Width.Bits8 Narrow.byte 56 wanted from x _ k t noc plain_op sx
+      (operand_below_width Width.Bits8 from s is_plain) hx (grind (sx)) (λ v h. grind (h))
+      (held_at_top Width.Bits8 Narrow.byte from s t is_plain m _)
+narrow_modify op _ Narrow.two wanted from x k s t noc plain_op is_plain m hx sx =
+    at_top_modify op Width.Bits16 Narrow.two 48 wanted from x _ k t noc plain_op sx
+      (operand_below_width Width.Bits16 from s is_plain) hx (grind (sx)) (λ v h. grind (h))
+      (held_at_top Width.Bits16 Narrow.two from s t is_plain m _)
+
+-- ## `ModifyUnary`
+
+abbrev unary_result : UnaryOp → Width → (x : ℕ) → ℕ
+unary_result UnaryOp.Not w x = 2 ^ V.bit_count w - 1 - x
+unary_result UnaryOp.Neg w x = 2 ^ V.bit_count w - x
+unary_result UnaryOp.Inc w x = x + 1
+unary_result UnaryOp.Dec w x = x + (2 ^ V.bit_count w - 1)
+unary_result UnaryOp.Swap _ x = x
+
+abbrev unary_flags : UnaryOp → Width → (x : ℕ) → V.Flags → V.Flags
+unary_flags UnaryOp.Not _ _ flags = flags
+unary_flags UnaryOp.Neg w x _ = V.compared 0 (x * 2 ^ (64 - V.bit_count w))
+unary_flags UnaryOp.Inc w x _ =
+    V.counted (x * 2 ^ (64 - V.bit_count w)) ((2 ^ V.bit_count w - 1) * 2 ^ (64 - V.bit_count w))
+unary_flags UnaryOp.Dec w x _ = V.counted (x * 2 ^ (64 - V.bit_count w)) (2 ^ (64 - V.bit_count w))
+unary_flags UnaryOp.Swap _ _ flags = flags
+
+abbrev Unary_body : UnaryOp → Width → (x : ℕ) → V.Flags → Core64 → Type 0
+Unary_body op w x flags t =
+    Body (unary_ops op w) (V.byte_count w) (unary_result op w x) (unary_flags op w x flags) t
+
+flipped : (k x : ℕ) → x < 2 ^ k → bit_xor x (2 ^ k - 1) ≡ 2 ^ k - 1 - x
+flipped k x small = rw (low_ones k x) grind
+
+-- `x16` gets `k`, then `eor` with it.
+ones_in : (j : A.Instruction) (k : ℕ) (t : Core64) → Straight j → execute64 j 0 0 t ≡ set_register A.X16 k t
+    → ((from : ℕ) → CanExecute64 j (from + 4) t) → makes_access j ≡ false → access_of64 j t ≡ none
+    → Piece [ j ] t (set_register A.X16 k t)
+ones_in j k t straight step can quiet_access nothing_read =
+    single j t _ straight step can quiet_access nothing_read (moved16 k t)
+
+not_body : (j flip : A.Instruction) (w : Width) (x k : ℕ) (flags : V.Flags) (t : Core64)
+    → Piece [ j ] t (set_register A.X16 k t)
+    → Piece [ flip ] (set_register A.X16 k t)
+        (set_register A.X15 (bit_xor x (2 ^ V.bit_count w - 1)) (set_register A.X16 k t))
+    → x < 2 ^ V.bit_count w → FlagsAgree flags t.flags
+    → Body [ j, flip ] (V.byte_count w) (2 ^ V.bit_count w - 1 - x) flags t
+not_body j flip w x k flags t first second small agree =
+    body_of _ _ _ _ t _ (then [ j ] [ flip ] first second)
+      (ap (λ (z : ℕ). z % 256 ^ V.byte_count w) (flipped (V.bit_count w) x small)) agree
+
+eor64 : (x k : ℕ) (t : Core64) → t.register A.X15 ≡ x → t.register A.X16 ≡ k
+    → execute64 (A.Alu A.Xor A.X15 A.X15 A.X16) 0 0 t ≡ set_register A.X15 (bit_xor x k) t
+eor64 x k t a b =
+    alu_reg_step A.Xor A.X15 A.X15 A.X16 t refl
+    ∙ rw (read_zr_of A.X15 t refl, read_zr_of A.X16 t refl, a, b) refl
+
+eor32 : (x k m : ℕ) (t : Core64) → t.register A.X15 ≡ x → t.register A.X16 ≡ k → x % 2 ^ 32 ≡ x
+    → k % 2 ^ 32 ≡ m
+    → execute64 (A.Alu32 A.Xor A.X15 A.X15 A.X16) 0 0 t ≡ set_register A.X15 (bit_xor x m) t
+eor32 x k m t a b c d =
+    alu32_step A.Xor A.X15 A.X15 A.X16 t refl
+    ∙ rw (read_zr_of A.X15 t refl, read_zr_of A.X16 t refl, a, b, c, d) refl
+
+flip64 : (x k : ℕ) (t : Core64) → t.register A.X15 ≡ x → t.register A.X16 ≡ k
+    → Piece [ A.Alu A.Xor A.X15 A.X15 A.X16 ] t (set_register A.X15 (bit_xor x k) t)
+flip64 x k t a b =
+    single (A.Alu A.Xor A.X15 A.X15 A.X16) t _ (straight_alu _ _ _ _) (eor64 x k t a b) (λ from. tt)
+      refl refl (moved15 _ t)
+
+unary_not : (w : Width) (x : ℕ) (flags : V.Flags) (t : Core64) → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w
+    → FlagsAgree flags t.flags → Unary_body UnaryOp.Not w x flags t
+unfolding L.unary_ops L.complement
+unary_not Width.Bits8 x flags t held small agree =
+    let u = set_register A.X16 255 t in
+    not_body (A.MovZero A.X16 255 0) (A.Alu A.Xor A.X15 A.X15 A.X16) Width.Bits8 x 255 flags t
+      (ones_in (A.MovZero A.X16 255 0) 255 t (straight_move_zero _ _ _) (zero_step A.X16 255 0 t refl)
+        (λ from. tt) refl refl)
+      (flip64 x 255 u held refl) small agree
+unary_not Width.Bits16 x flags t held small agree =
+    let u = set_register A.X16 65535 t in
+    not_body (A.MovZero A.X16 65535 0) (A.Alu A.Xor A.X15 A.X15 A.X16) Width.Bits16 x 65535 flags t
+      (ones_in (A.MovZero A.X16 65535 0) 65535 t (straight_move_zero _ _ _)
+        (zero_step A.X16 65535 0 t refl) (λ from. tt) refl refl)
+      (flip64 x 65535 u held refl) small agree
+unary_not Width.Bits64 x flags t held small agree =
+    let k : ℕ = 18446744073709551615 in
+    let u = set_register A.X16 k t in
+    not_body (A.MovNot A.X16 0 0) (A.Alu A.Xor A.X15 A.X15 A.X16) Width.Bits64 x k flags t
+      (ones_in (A.MovNot A.X16 0 0) k t (straight_move_not _ _ _) refl (λ from. tt) refl refl)
+      (flip64 x k u held refl) small agree
+unary_not Width.Bits32 x flags t held small agree =
+    let k : ℕ = 18446744073709551615 in
+    let u = set_register A.X16 k t in
+    let narrow : x % 2 ^ 32 ≡ x = grind (small) in
+    let step = eor32 x k (2 ^ 32 - 1) u held refl narrow grind in
+    not_body (A.MovNot A.X16 0 0) (A.Alu32 A.Xor A.X15 A.X15 A.X16) Width.Bits32 x k flags t
+      (ones_in (A.MovNot A.X16 0 0) k t (straight_move_not _ _ _) refl (λ from. tt) refl refl)
+      (single (A.Alu32 A.Xor A.X15 A.X15 A.X16) u _ (straight_alu32 _ _ _ _) step (λ from. tt)
+        refl refl (moved15 _ u))
+      small agree
+
+-- `neg` of 1 or 2 bytes: at the top of 64 bits.
+top_neg : (w : Width) (up x : ℕ) (t : Core64) → t.register A.X15 ≡ x
+    → N64.shifted_word 64 A.Left x up ≡ x * 2 ^ up → x * 2 ^ up < 2 ^ 64
+    → (N64.shifted_word 64 A.Right ((2 ^ 64 - x * 2 ^ up) % 2 ^ 64) up) % 256 ^ V.byte_count w
+      ≡ (2 ^ V.bit_count w - x) % 256 ^ V.byte_count w
+    → Body [ A.ShiftImm A.Left A.X15 A.X15 up, A.Alu A.SubFlags A.X15 A.Zr A.X15,
+          A.ShiftImm A.Right A.X15 A.X15 up ]
+        (V.byte_count w) (2 ^ V.bit_count w - x) (V.compared 0 (x * 2 ^ up)) t
+top_neg w up x t held raised fits value =
+    let a = x * 2 ^ up in
+    let t1 = set_register A.X15 a t in
+    let v = (2 ^ 64 - a) % 2 ^ 64 in
+    let f = Fl.compared 0 a in
+    let t2 = set_flags f (set_register A.X15 v t1) in
+    let r = N64.shifted_word 64 A.Right v up in
+    let first = shift_x15 A.Left up x a t held raised in
+    let read : read_zr A.X15 t1 ≡ a = read_zr_of A.X15 t1 refl in
+    let same : (0 + (2 ^ 64 - a % 2 ^ 64)) % 2 ^ 64 ≡ v = grind (fits) in
+    let second : Piece [ A.Alu A.SubFlags A.X15 A.Zr A.X15 ] t1 t2 =
+        single (A.Alu A.SubFlags A.X15 A.Zr A.X15) t1 t2 (straight_alu _ _ _ _)
+          (alu_reg_step A.SubFlags A.X15 A.Zr A.X15 t1 refl ∙ rw (read, same) refl)
+          (λ from. tt) refl refl (to15 v f t1) in
+    let third = shift_x15 A.Right up v r t2 refl refl in
+    let all = then [ A.ShiftImm A.Left A.X15 A.X15 up ] _ first
+          (then [ A.Alu A.SubFlags A.X15 A.Zr A.X15 ] [ A.ShiftImm A.Right A.X15 A.X15 up ] second third) in
+    body_of _ _ _ _ t _ all value (agree_compared 0 a grind fits)
+
+unary_neg : (w : Width) (x : ℕ) (flags : V.Flags) (t : Core64) → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w
+    → Unary_body UnaryOp.Neg w x flags t
+unfolding L.unary_ops L.negate L.top_negate
+unary_neg Width.Bits64 x flags t held small =
+    let read : read_zr A.X15 t ≡ x = read_zr_of A.X15 t refl ∙ held in
+    let v = (2 ^ 64 - x) % 2 ^ 64 in
+    let same : (0 + (2 ^ 64 - x % 2 ^ 64)) % 2 ^ 64 ≡ v = grind (small) in
+    let one : x * 1 ≡ x = omega in
+    flagging (A.Alu A.SubFlags A.X15 A.Zr A.X15) _ _ _ t v (Fl.compared 0 x) (straight_alu _ _ _ _)
+      (alu_reg_step A.SubFlags A.X15 A.Zr A.X15 t refl ∙ rw (read, same) refl)
+      (λ from. tt) refl refl (low Width.Bits64 (2 ^ 64 - x))
+      (rw (one) (agree_compared 0 x grind (grind (small))))
+unary_neg Width.Bits32 x flags t held small =
+    let read : read_zr A.X15 t % 2 ^ 32 ≡ x = rw (read_zr_of A.X15 t refl, held) (grind (small)) in
+    let v = (2 ^ 32 - x) % 2 ^ 32 in
+    let same : (0 + (2 ^ 32 - x % 2 ^ 32)) % 2 ^ 32 ≡ v = grind (small) in
+    flagging (A.Alu32 A.SubFlags A.X15 A.Zr A.X15) _ _ _ t v (Fl.compared32 0 x)
+      (straight_alu32 _ _ _ _)
+      (alu32_step A.SubFlags A.X15 A.Zr A.X15 t refl ∙ rw (read, same) refl)
+      (λ from. tt) refl refl (low Width.Bits32 (2 ^ 32 - x)) (agree_top x (grind (small)))
+unary_neg Width.Bits8 x flags t held small = top_neg Width.Bits8 56 x t held (grind (small)) (grind (small))
+    (grind (small))
+unary_neg Width.Bits16 x flags t held small = top_neg Width.Bits16 48 x t held (grind (small)) (grind (small))
+    (grind (small))
+
+-- `inc` and `dec` of 1 or 2 bytes: one, at the top of 64 bits, goes to `x16`.
+top_count : (mop : A.AluOp) (w : Width) (up x v : ℕ) (f : Fl.Flags64) (t : Core64) → t.register A.X15 ≡ x
+    → N64.shifted_word 64 A.Left x up ≡ x * 2 ^ up → 2 ^ up % 2 ^ 64 ≡ 2 ^ up
+    → ((u : Core64) → u.register A.X15 ≡ x * 2 ^ up → u.register A.X16 ≡ 2 ^ up
+        → Piece [ A.Alu mop A.X15 A.X15 A.X16 ] u (set_flags f (set_register A.X15 v u)))
+    → (result : ℕ) (flags : V.Flags)
+    → (N64.shifted_word 64 A.Right v up) % 256 ^ V.byte_count w ≡ result % 256 ^ V.byte_count w
+    → FlagsAgree flags f
+    → Body (A.ShiftImm A.Left A.X15 A.X15 up
+          ∷ (load_word A.X16 (2 ^ up)
+            ++ [ A.Alu mop A.X15 A.X15 A.X16, A.ShiftImm A.Right A.X15 A.X15 up ]))
+        (V.byte_count w) result flags t
+top_count mop w up x v f t held raised one step result flags value agree =
+    let a = x * 2 ^ up in
+    let t1 = set_register A.X15 a t in
+    let load = load_word A.X16 (2 ^ up) in
+    let done = load_word_runs A.X16 (2 ^ up) t1 refl in
+    let t2 = run_code load t1 in
+    let t3 = set_flags f (set_register A.X15 v t2) in
+    let r = N64.shifted_word 64 A.Right v up in
+    let first = shift_x15 A.Left up x a t held raised in
+    let loaded : Piece load t1 t2 = record {
+          straight = load_word_straight A.X16 (2 ^ up);
+          ready = λ virtual. plain_runs virtual _ (load_word_plain A.X16 (2 ^ up)) t1;
+          run = refl;
+          only = record {
+            registers = λ reg h k. done.keeps.registers reg (grind_qf);
+            vector = ap (λ it. it.0) done.keeps.vector;
+            upper = ap (λ it. it.1) done.keeps.vector;
+            tpidr = done.keeps.tpidr;
+            memory = done.keeps.bytes;
+          };
+        } in
+    let at15 : t2.register A.X15 ≡ a = done.keeps.registers A.X15 grind_qf in
+    let adds = step t2 at15 (done.has_value ∙ one) in
+    let last = shift_x15 A.Right up v r t3 refl refl in
+    let all = then [ A.ShiftImm A.Left A.X15 A.X15 up ] _ first
+          (then load _ loaded
+            (then [ A.Alu mop A.X15 A.X15 A.X16 ] [ A.ShiftImm A.Right A.X15 A.X15 up ] adds last)) in
+    body_of _ _ _ _ t _ all value agree
+
+unary_count : (adding : Bool) (w : Width) (x : ℕ) (flags : V.Flags) (t : Core64) → t.register A.X15 ≡ x
+    → x < 2 ^ V.bit_count w → Unary_body (cond adding UnaryOp.Inc UnaryOp.Dec) w x flags t
+unfolding L.unary_ops L.step L.top_step
+unary_count true Width.Bits64 x flags t held small =
+    let read : read_sp A.X15 t ≡ x = held in
+    let v = (x + 1) % 2 ^ 64 in
+    let f = Fl.added 64 x 1 0 in
+    flagging (A.AluImm A.AddFlags A.X15 A.X15 1 false) _ _ _ t v f (straight_alu_imm _ _ _ _ _)
+      (adds_step A.X15 A.X15 1 false t ∙ rw (read) refl)
+      (λ from. tt) refl refl (low Width.Bits64 (x + 1))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. refl) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count false Width.Bits64 x flags t held small =
+    let read : read_sp A.X15 t ≡ x = held in
+    let v = (x + (2 ^ 64 - 1)) % 2 ^ 64 in
+    let f = Fl.compared x 1 in
+    flagging (A.AluImm A.SubFlags A.X15 A.X15 1 false) _ _ _ t v f (straight_alu_imm _ _ _ _ _)
+      (subs_step A.X15 A.X15 1 false t ∙ rw (read) refl)
+      (λ from. tt) refl refl (low Width.Bits64 (x + (2 ^ 64 - 1)))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. Fl.compared_holds c _ _ (grind (small)) grind) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count true Width.Bits32 x flags t held small =
+    let read : read_sp A.X15 t % 2 ^ 32 ≡ x = rw (read_sp15 t, held) (grind (small)) in
+    let v = (x + 1) % 2 ^ 32 in
+    let f = Fl.added 32 x 1 0 in
+    flagging (A.AluImm32 A.AddFlags A.X15 A.X15 1 false) _ _ _ t v f (straight_alu_imm32 _ _ _ _ _)
+      (add32_step A.X15 1 false t refl ∙ rw (read) refl)
+      (λ from. tt) refl refl (low Width.Bits32 (x + 1))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. refl) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count false Width.Bits32 x flags t held small =
+    let read : read_sp A.X15 t % 2 ^ 32 ≡ x = rw (read_sp15 t, held) (grind (small)) in
+    let v = (x + (2 ^ 32 - 1)) % 2 ^ 32 in
+    let f = Fl.compared32 x 1 in
+    flagging (A.AluImm32 A.SubFlags A.X15 A.X15 1 false) _ _ _ t v f (straight_alu_imm32 _ _ _ _ _)
+      (sub32_step A.X15 1 false t refl ∙ rw (read) refl)
+      (λ from. tt) refl refl (low Width.Bits32 (x + (2 ^ 32 - 1)))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. Fl.compared32_holds c _ _ (grind (small)) grind) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count true Width.Bits8 x flags t held small =
+    let a = x * 2 ^ 56 in
+    let v = (a + 2 ^ 56) % 2 ^ 64 in
+    let f = Fl.added 64 a (2 ^ 56) 0 in
+    top_count A.AddFlags Width.Bits8 56 x v f t held (grind (small)) grind
+      (λ u p q. single (A.Alu A.AddFlags A.X15 A.X15 A.X16) u _ (straight_alu _ _ _ _)
+        (alu_reg_step A.AddFlags A.X15 A.X15 A.X16 u refl ∙ rw (read_zr_of A.X15 u refl, read_zr_of A.X16 u refl, p, q) refl)
+        (λ from. tt) refl refl (to15 _ _ u))
+      _ _ (grind (small))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. refl) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count true Width.Bits16 x flags t held small =
+    let a = x * 2 ^ 48 in
+    let v = (a + 2 ^ 48) % 2 ^ 64 in
+    let f = Fl.added 64 a (2 ^ 48) 0 in
+    top_count A.AddFlags Width.Bits16 48 x v f t held (grind (small)) grind
+      (λ u p q. single (A.Alu A.AddFlags A.X15 A.X15 A.X16) u _ (straight_alu _ _ _ _)
+        (alu_reg_step A.AddFlags A.X15 A.X15 A.X16 u refl ∙ rw (read_zr_of A.X15 u refl, read_zr_of A.X16 u refl, p, q) refl)
+        (λ from. tt) refl refl (to15 _ _ u))
+      _ _ (grind (small))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. refl) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count false Width.Bits8 x flags t held small =
+    let a = x * 2 ^ 56 in
+    let v = (a + (2 ^ 64 - 2 ^ 56)) % 2 ^ 64 in
+    let f = Fl.compared a (2 ^ 56) in
+    top_count A.SubFlags Width.Bits8 56 x v f t held (grind (small)) grind
+      (λ u p q. single (A.Alu A.SubFlags A.X15 A.X15 A.X16) u _ (straight_alu _ _ _ _)
+        (alu_reg_step A.SubFlags A.X15 A.X15 A.X16 u refl ∙ rw (read_zr_of A.X15 u refl, read_zr_of A.X16 u refl, p, q) refl)
+        (λ from. tt) refl refl (to15 _ _ u))
+      _ _ (grind (small))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. Fl.compared_holds c _ _ (grind (small)) grind) (grind (small)) (grind (small))
+        (grind (small)))
+unary_count false Width.Bits16 x flags t held small =
+    let a = x * 2 ^ 48 in
+    let v = (a + (2 ^ 64 - 2 ^ 48)) % 2 ^ 64 in
+    let f = Fl.compared a (2 ^ 48) in
+    top_count A.SubFlags Width.Bits16 48 x v f t held (grind (small)) grind
+      (λ u p q. single (A.Alu A.SubFlags A.X15 A.X15 A.X16) u _ (straight_alu _ _ _ _)
+        (alu_reg_step A.SubFlags A.X15 A.X15 A.X16 u refl ∙ rw (read_zr_of A.X15 u refl, read_zr_of A.X16 u refl, p, q) refl)
+        (λ from. tt) refl refl (to15 _ _ u))
+      _ _ (grind (small))
+      (agree_counted _ _ (grind (small)) grind f (λ c. refl) (λ c. Fl.compared_holds c _ _ (grind (small)) grind) (grind (small)) (grind (small))
+        (grind (small)))
+
+-- ## The two lowerings
+
+-- What `CanExecute` asks of the virtual flags.
+abbrev Known : AluOp → V.Flags → Type 0
+Known AluOp.Adc flags = V.is_known Condition.Carry flags ≡ true
+Known AluOp.Sbb flags = V.is_known Condition.Below flags ≡ true
+Known _ _ = Unit
+
+carry_in_of : (op : AluOp) (flags : V.Flags) (t : Core64) → FlagsAgree flags t.flags → Known op flags
+    → CarryIn op (V.carry_taken op flags) t
+unfolding FlagsAgree
+carry_in_of AluOp.Adc flags t agree known =
+    (carry_of {n2 = t} agree refl known, (agree Condition.Carry known).0)
+carry_in_of AluOp.Sbb flags t agree known =
+    (no_borrow_of {n2 = t} agree refl known, (agree Condition.Below known).0)
+carry_in_of AluOp.Add flags t agree known = tt
+carry_in_of AluOp.Sub flags t agree known = tt
+carry_in_of AluOp.And flags t agree known = tt
+carry_in_of AluOp.Or flags t agree known = tt
+carry_in_of AluOp.Xor flags t agree known = tt
+carry_in_of AluOp.Cmp flags t agree known = tt
+
+known_of : (op : AluOp) (w : Width) (at from : Source) (wanted : Bool) (next : ℕ) (s : V.Core)
+    → V.CanExecute (Modify op w at from wanted) next s → Known op s.flags
+known_of AluOp.Adc w at from wanted next s can = can
+known_of AluOp.Sbb w at from wanted next s can = can
+known_of AluOp.Add w at from wanted next s can = tt
+known_of AluOp.Sub w at from wanted next s can = tt
+known_of AluOp.And w at from wanted next s can = tt
+known_of AluOp.Or w at from wanted next s can = tt
+known_of AluOp.Xor w at from wanted next s can = tt
+known_of AluOp.Cmp w at from wanted next s can = tt
+
+carry_small : (op : AluOp) (flags : V.Flags) → V.carry_taken op flags ≤ 1
+unfolding V.bit
+carry_small AluOp.Adc flags =
+    elim (on_bool (V.test Condition.Carry flags)) [ | inl e ↦ rw e grind | inr e ↦ rw e grind ]
+carry_small AluOp.Sbb flags =
+    elim (on_bool (V.test Condition.Below flags)) [ | inl e ↦ rw e grind | inr e ↦ rw e grind ]
+carry_small AluOp.Add flags = omega
+carry_small AluOp.Sub flags = omega
+carry_small AluOp.And flags = omega
+carry_small AluOp.Or flags = omega
+carry_small AluOp.Xor flags = omega
+carry_small AluOp.Cmp flags = omega
+
+not_compare : (op : AluOp) (w : Width) → L.is_modify op w ≡ true → L.is_compare op ≡ false
+not_compare op w h = grind_qf
+
+not_carrying : (op : AluOp) (w : Width) → L.is_wide w ≡ false → L.is_modify op w ≡ true
+    → L.is_carrying op ≡ false
+not_carrying op w narrow h = grind_qf
+
+modify_body : (op : AluOp) (w : Width) (wanted : Bool) (from : Source) (s : V.Core) (t : Core64)
+    (x : ℕ) → L.is_modify op w ≡ true → L.is_plain from ≡ true → Loaded s t x (V.byte_count w)
+    → x < 2 ^ V.bit_count w → Known op s.flags
+    → Body (L.modify_ops op w from wanted) (V.byte_count w)
+        (V.carried_result op w x (V.operand_word w from s) (V.carry_taken op s.flags))
+        (V.unless_unread wanted (V.is_or_xor op)
+          (V.carried_flags op w x (V.operand_word w from s) (V.carry_taken op s.flags))) t
+unfolding L.modify_ops
+modify_body op Width.Bits8 wanted from s t x modifies plain_source loaded small known =
+    narrow_modify op Width.Bits8 Narrow.byte wanted from x (V.carry_taken op s.flags) s t (not_compare op Width.Bits8 modifies)
+      (not_carrying op Width.Bits8 refl modifies) plain_source loaded.matches loaded.value small
+modify_body op Width.Bits16 wanted from s t x modifies plain_source loaded small known =
+    narrow_modify op Width.Bits16 Narrow.two wanted from x (V.carry_taken op s.flags) s t (not_compare op Width.Bits16 modifies)
+      (not_carrying op Width.Bits16 refl modifies) plain_source loaded.matches loaded.value small
+modify_body op Width.Bits32 wanted from s t x modifies plain_source loaded small known =
+    wide_modify op Width.Bits32 Wide.four wanted from x (V.carry_taken op s.flags) s t (not_compare op Width.Bits32 modifies) plain_source
+      loaded.matches loaded.words loaded.value small (carry_small op s.flags)
+      (carry_in_of op s.flags t loaded.flags known)
+modify_body op Width.Bits64 wanted from s t x modifies plain_source loaded small known =
+    wide_modify op Width.Bits64 Wide.eight wanted from x (V.carry_taken op s.flags) s t (not_compare op Width.Bits64 modifies) plain_source
+      loaded.matches loaded.words loaded.value small (carry_small op s.flags)
+      (carry_in_of op s.flags t loaded.flags known)
+
+pub lowers_modify : (op : AluOp) (w : Width) (at from : Source) (wanted : Bool)
+    → F.Lowers (Modify op w at from wanted)
+unfolding L.lower_spec
+lowers_modify op w at from wanted = record {
+  runs = λ place start end readable writable s n in_range placed user starts can allows.
+      let ok = in_range.0 in
+      let memory : is_memory at ≡ true = grind_qf only ok in
+      let plain_source : L.is_plain from ≡ true = grind_qf only ok in
+      let modifies : L.is_modify op w ≡ true = grind_qf only ok in
+      let address = V.place_address at s in
+      let x = V.load (V.byte_count w) address s.bytes in
+      let known = known_of op w at from wanted end s can in
+      in_place_runs place readable writable w at (L.modify_ops op w from wanted)
+        (V.carried_result op w x (V.operand_word w from s) (V.carry_taken op s.flags)) s
+        (V.execute (Modify op w at from wanted) end 0 s) start end n memory
+        (small_source at in_range.1.0) placed starts allows.0 allows.1
+        (λ t loaded. modify_body op w wanted from s t x modifies plain_source loaded
+            (loaded_below w address s.bytes) known)
+        (λ r. refl) refl refl refl
+        (λ n' represents. F.arrived (0, tt, refl, represents));
+}
+
+unary_lowers_at : (op : UnaryOp) (w : Width) (at : Source)
+    → ((x : ℕ) (flags : V.Flags) (t : Core64) → t.register A.X15 ≡ x → x < 2 ^ V.bit_count w
+        → FlagsAgree flags t.flags → Unary_body op w x flags t)
+    → ((end : ℕ) (s : V.Core) → (V.execute (ModifyUnary op w at) end 0 s).flags
+        ≡ unary_flags op w (V.load (V.byte_count w) (V.place_address at s) s.bytes) s.flags)
+    → ((end : ℕ) (s : V.Core) → (V.execute (ModifyUnary op w at) end 0 s).bytes
+        ≡ V.stored (V.byte_count w) (V.place_address at s)
+            (unary_result op w (V.load (V.byte_count w) (V.place_address at s) s.bytes)) s.bytes)
+    → ((end : ℕ) (s : V.Core) (r : Register) → (V.execute (ModifyUnary op w at) end 0 s).register r
+        ≡ s.register r)
+    → ((end : ℕ) (s : V.Core) → vregs (V.execute (ModifyUnary op w at) end 0 s) ≡ vregs s)
+    → ((end : ℕ) (s : V.Core) → (V.execute (ModifyUnary op w at) end 0 s).link ≡ s.link)
+    → F.Lowers (ModifyUnary op w at)
+unfolding L.lower_spec
+unary_lowers_at op w at body flags bytes registers vector link = record {
+  runs = λ place start end readable writable s n in_range placed user starts can allows.
+      let ok = in_range.0 in
+      let memory : is_memory at ≡ true = grind_qf only ok in
+      let address = V.place_address at s in
+      let x = V.load (V.byte_count w) address s.bytes in
+      in_place_runs place readable writable w at (unary_ops op w) (unary_result op w x) s
+        (V.execute (ModifyUnary op w at) end 0 s) start end n memory (small_source at in_range.1) placed
+        starts allows.0 allows.1
+        (λ t loaded.
+            subst (λ (f : V.Flags). Body (unary_ops op w) (V.byte_count w) (unary_result op w x) f t)
+              (sym (flags end s))
+              (body x s.flags t loaded.value (loaded_below w address s.bytes) loaded.flags))
+        (registers end s) (bytes end s) (vector end s) (link end s)
+        (λ n' represents. F.arrived (0, tt, refl, represents));
+}
+
+pub lowers_modify_unary : (op : UnaryOp) (w : Width) (at : Source) → F.Lowers (ModifyUnary op w at)
+unfolding L.lower_spec V.unary_in_place
+lowers_modify_unary UnaryOp.Not w at =
+    unary_lowers_at UnaryOp.Not w at (λ x flags t h small agree. unary_not w x flags t h small agree)
+      (λ end s. refl) (λ end s. refl) (λ end s r. refl) (λ end s. refl) (λ end s. refl)
+lowers_modify_unary UnaryOp.Neg w at =
+    unary_lowers_at UnaryOp.Neg w at (λ x flags t h small agree. unary_neg w x flags t h small)
+      (λ end s. refl) (λ end s. refl) (λ end s r. refl) (λ end s. refl) (λ end s. refl)
+lowers_modify_unary UnaryOp.Inc w at =
+    unary_lowers_at UnaryOp.Inc w at (λ x flags t h small agree. unary_count true w x flags t h small)
+      (λ end s. refl) (λ end s. refl) (λ end s r. refl) (λ end s. refl) (λ end s. refl)
+lowers_modify_unary UnaryOp.Dec w at =
+    unary_lowers_at UnaryOp.Dec w at (λ x flags t h small agree. unary_count false w x flags t h small)
+      (λ end s. refl) (λ end s. refl) (λ end s r. refl) (λ end s. refl) (λ end s. refl)
+lowers_modify_unary UnaryOp.Swap w at = record {
+  runs = λ place start end readable writable s n in_range placed user starts can allows.
+      absurd (false≢true (grind_qf only (in_range.0)));
+}

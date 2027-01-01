@@ -1,6 +1,6 @@
 # The AArch64 wrapper, run
 
-A generic function's code at O3 starts with a wrapper, which sets aside what only its table can measure and then calls the body (`lowering/src/shared/wrapper.rt` for x86-64, `wrapper_a64.rt` for AArch64). Nothing reaches the AArch64 wrapper from a build yet, since AArch64 builds no code at O3. So this test lowers generic functions, and runs the wrapper that each gets, on AArch64.
+A generic function's code at O3 starts with a wrapper, which sets aside what only its table can measure and then calls the body (`lowering/src/shared/wrapper.rt`, for AArch64 the one in `aarch64/o3/lowering`). This test lowers generic functions, and runs the wrapper that each gets, on AArch64.
 
 | File | What it does |
 |---|---|
@@ -19,11 +19,11 @@ The cases:
 | `on the stack` | A buffer, and three words that come on the stack |
 | `both` | Buffers, and the nested storage |
 
-Each case runs with the table ready, and with the table's first slot empty, so that the wrapper starts it. `run.c` repeats the x86-64 wrapper's arithmetic from `wrapper.rt`, and checks:
+Each case runs with the table ready, and with the table's first slot empty, so that the wrapper starts it. `run.c` repeats the x86-64 wrapper's arithmetic from `wrapper.rt`, with `sp` on 16 after each buffer and each chain, and checks:
 
 - the body is called once, with its arguments, `x7` and the floats as they were, and `x6` at `x29`;
 - the frame record, the list's size, the table, each buffer and where the storage ends, as the list has them;
-- `sp` at the call is the x86-64 wrapper's, rounded down to 16, and the stack words are where they were;
+- `sp` at the call is that arithmetic's, and the stack words are where they were;
 - `x19`, `x20`, `x21`, `x27`, `x28`, `x29` and `sp` are what they were after the return;
 - each number that the wrapper compares with the limit (`x27`) overflows when the limit is one above it, and none does when the limit is the lowest of them.
 

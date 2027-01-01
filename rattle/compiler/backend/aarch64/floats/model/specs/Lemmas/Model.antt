@@ -1,0 +1,855 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model of the processor gives, at FPCR 0, the words that `arm64_floats` says. Each theorem is
+-- about one instruction of the model and reads: where `RattleIeee`'s result is a NaN, the word is the
+-- one that `arm64_floats` chooses from the operands' patterns, and else it is the result's pattern.
+-- That is the shape of MIR's `arith` and `fused`.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use
+    Double, FAdd, FDiv, FMul, FRound, FSqrt, FSub, Precision, Rounding, Single
+from Rattle.wide_run.specs.Run use least_quiet
+from Rattle.arm64_floats.specs.Floats use arm64_nan, arm64_nan3, infinite, invalid_product, signals, zero
+from Rattle.a64_model.specs.Insn.FloatLib use
+    Done, direction, format_of, by_zero, divides_by_zero, exact_add, exact_div, exact_mul, flags_of, sqrt_flags, fused, is_quiet_nan, is_infinite, is_zero, nan_of2, nan_of3, operate, pack, product_invalid,
+    one_operand, invalid, done,
+    quieted, signaling, two_operands, unpack, width_of, Done, exact_mul_add
+use RattleIeee.Arithmetic as Arithmetic
+from RattleIeee.Bits use hid, nan_bits, of_bits, of_fields, ones, quiet, to_bits, top
+from RattleIeee.Float use Float, Format, binary32, binary64, canonical_nan, fin, inf, is_nan, nan, neg
+from RattleLemmas.Floats use quieted as quieted_bits
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleSep.Proofs.Ieee.Nan use
+    add_canonical, div_canonical, is_nan-to_whole, mul_add_canonical, mul_canonical, sqrt_canonical,
+    sub_canonical, to_whole_canonical
+from RattleTriples.Tests use T
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, or-true, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Word : Precision → ℕ → Type 0
+Word p a = a < 2 ^ width_of p
+
+-- ## One operand's pattern
+
+pub unpack_is : (p : Precision) (a : ℕ) → Word p a → unpack p a ≡ of_bits (format_of p) a
+unpack_is Single a fits = let same : a % 2 ^ 32 ≡ a = omega in ap (of_bits binary32) same
+unpack_is Double a fits = let same : a % 2 ^ 64 ≡ a = omega in ap (of_bits binary64) same
+
+-- ## NaNs as patterns and as floats
+
+nan_field : (f : Format) (a : ℕ) → nan_bits f a ≡ true
+    → (a % top f / hid f ≡ ones f) × (a % hid f ≡ 0 → ⊥)
+nan_field binary32 a h = grind_qf only h
+nan_field binary64 a h = grind_qf only h
+
+pub of_nan : (p : Precision) (a : ℕ) → nan_bits (format_of p) a ≡ true
+    → let f = format_of p in
+      of_bits f a ≡ nan (leb (top f) a) (leb (quiet f) (a % hid f)) (a % hid f % quiet f)
+unfolding of_bits of_fields
+of_nan Single a h =
+    let field = nan_field binary32 a h in
+    grind_qf only (field.0, field.1)
+of_nan Double a h =
+    let field = nan_field binary64 a h in
+    grind_qf only (field.0, field.1)
+
+not_signaling : (x : Float) → is_nan x ≡ false → signaling x ≡ false
+not_signaling (nan _ _ _) h = absurd (false≢true (sym h))
+not_signaling (inf _) _ = refl
+not_signaling (fin _ _ _) _ = refl
+
+not_quiet : (q t : ℕ) → not (leb q t) ≡ ltb t q
+not_quiet q t = grind_qf
+
+pub signals_is : (p : Precision) (a : ℕ)
+    → signals (format_of p) a ≡ signaling (of_bits (format_of p) a)
+signals_is p a = by (nan_bits (format_of p) a) refl
+  where
+    by : (b : Bool) → nan_bits (format_of p) a ≡ b
+        → signals (format_of p) a ≡ signaling (of_bits (format_of p) a)
+    by true h =
+        ap (λ n. n && ltb (a % hid (format_of p)) (quiet (format_of p))) h
+        ∙ sym (not_quiet _ _) ∙ sym (ap signaling (of_nan p a h))
+    by false h =
+        ap (λ n. n && ltb (a % hid (format_of p)) (quiet (format_of p))) h
+        ∙ sym (not_signaling _ (sym (nan_bits_is (format_of p) a) ∙ h))
+
+-- The quiet NaN that a NaN pattern stands for, packed, is the pattern with its quiet digit set.
+nan_word : (p : Precision) (a : ℕ) → Word p a → nan_bits (format_of p) a ≡ true
+    → let f = format_of p in
+      pack p (nan (leb (top f) a) true (a % hid f % quiet f)) ≡ quieted_bits f a
+unfolding pack to_bits quieted_bits
+nan_word Single a fits h =
+    let field = nan_field binary32 a h in grind_qf only (fits, field.0)
+nan_word Double a fits h =
+    let field = nan_field binary64 a h in grind_qf only (fits, field.0)
+
+pub quiet_word : (p : Precision) (a : ℕ) → Word p a → nan_bits (format_of p) a ≡ true
+    → pack p (quieted (of_bits (format_of p) a)) ≡ quieted_bits (format_of p) a
+quiet_word p a fits h = ap (λ x. pack p (quieted x)) (of_nan p a h) ∙ nan_word p a fits h
+
+-- What the theorems need of an operand: the pattern that `arm64_floats` is asked about, and the float
+-- that the model reads.
+pub record Operand (p : Precision) (a : ℕ) (x : Float) : Type 0 where
+  pub signal : signals (format_of p) a ≡ signaling x
+  pub is_one : nan_bits (format_of p) a ≡ is_nan x
+  pub word : is_nan x ≡ true → quieted_bits (format_of p) a ≡ pack p (quieted x)
+
+pub operand : (p : Precision) (a : ℕ) → Word p a → Operand p a (of_bits (format_of p) a)
+operand p a fits = record {
+  signal = signals_is p a;
+  is_one = nan_bits_is (format_of p) a;
+  word = λ h. sym (quiet_word p a fits (nan_bits_is (format_of p) a ∙ h));
+}
+
+nothing : (p : Precision) → signals (format_of p) 0 ≡ false
+nothing Single = refl
+nothing Double = refl
+
+none_is : (p : Precision) → nan_bits (format_of p) 0 ≡ false
+none_is Single = refl
+none_is Double = refl
+
+-- MIR asks about the second operand only if it is a NaN, and about 0 else.
+pub second : (p : Precision) (b : ℕ) → Word p b
+    → Operand p (cond (nan_bits (format_of p) b) b 0) (of_bits (format_of p) b)
+second p b fits = by (nan_bits (format_of p) b) refl
+  where
+    by : (n : Bool) → nan_bits (format_of p) b ≡ n
+        → Operand p (cond n b 0) (of_bits (format_of p) b)
+    by true _ = operand p b fits
+    by false h =
+        let number = sym (nan_bits_is (format_of p) b) ∙ h in
+        record {
+          signal = nothing p ∙ sym (not_signaling _ number);
+          is_one = none_is p ∙ sym number;
+          word = λ n. absurd (false≢true (sym number ∙ n));
+        }
+
+-- ## Two operands
+
+picked : (sa sb na nb : Bool) (qa qb other : ℕ) → ℕ
+picked sa sb na nb qa qb other = cond sa qa (cond sb qb (cond na qa (cond nb qb other)))
+
+picked_same : {sa sa' sb sb' na na' nb nb' : Bool} (qa qb other : ℕ) → sa ≡ sa' → sb ≡ sb'
+    → na ≡ na' → nb ≡ nb' → picked sa sb na nb qa qb other ≡ picked sa' sb' na' nb' qa qb other
+picked_same qa qb other e1 e2 e3 e4 = rw (e1, e2, e3, e4) refl
+
+chosen : (p : Precision) {a b : ℕ} {x y : Float} → Operand p a x → Operand p b y
+    → let f = format_of p in
+      arm64_nan f a b
+        ≡ picked (signaling x) (signaling y) (is_nan x) (is_nan y) (quieted_bits f a)
+            (quieted_bits f b) (least_quiet f)
+unfolding picked
+chosen p one two = picked_same _ _ _ one.signal two.signal one.is_one two.is_one
+
+pub picks : (p : Precision) {a b : ℕ} (x y : Float) → Operand p a x → Operand p b y
+    → (k : Float → Float → Done)
+    → (two_operands p x y k).bits
+      ≡ cond (is_nan x || is_nan y) (arm64_nan (format_of p) a b) (k x y).bits
+unfolding two_operands nan_of2 picked
+picks p (nan s1 false v1) (nan s2 false v2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 false v1) (nan s2 true v2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 false v1) (inf s2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 false v1) (fin s2 m2 e2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 true v1) (nan s2 false v2) one two k =
+    sym (chosen p one two ∙ two.word refl)
+picks p (nan s1 true v1) (nan s2 true v2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 true v1) (inf s2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (nan s1 true v1) (fin s2 m2 e2) one two k =
+    sym (chosen p one two ∙ one.word refl)
+picks p (inf s1) (nan s2 false v2) one two k =
+    sym (chosen p one two ∙ two.word refl)
+picks p (inf s1) (nan s2 true v2) one two k =
+    sym (chosen p one two ∙ two.word refl)
+picks p (inf s1) (inf s2) one two k =
+    refl
+picks p (inf s1) (fin s2 m2 e2) one two k =
+    refl
+picks p (fin s1 m1 e1) (nan s2 false v2) one two k =
+    sym (chosen p one two ∙ two.word refl)
+picks p (fin s1 m1 e1) (nan s2 true v2) one two k =
+    sym (chosen p one two ∙ two.word refl)
+picks p (fin s1 m1 e1) (inf s2) one two k =
+    refl
+picks p (fin s1 m1 e1) (fin s2 m2 e2) one two k =
+    refl
+
+default : (p : Precision) (a b : ℕ) → signals (format_of p) a ≡ false
+    → signals (format_of p) b ≡ false → nan_bits (format_of p) a ≡ false
+    → nan_bits (format_of p) b ≡ false → arm64_nan (format_of p) a b ≡ pack p canonical_nan
+unfolding arm64_nan pack to_bits
+default Single a b sa sb na nb = rw (sa, sb, na, nb) refl
+default Double a b sa sb na nb = rw (sa, sb, na, nb) refl
+
+-- Where the result is a NaN, `arm64_floats` says which, and else the word is its pattern.
+pub binary_word : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → (g : Float → Float → Float) (k : Float → Float → Done)
+    → ((x y : Float) → (k x y).bits ≡ pack p (g x y))
+    → ((x y : Float) → is_nan x || is_nan y ≡ true → is_nan (g x y) ≡ true)
+    → ((x y : Float) → T (is_nan (g x y)) → g x y ≡ canonical_nan)
+    → let f = format_of p in
+      let r = g (of_bits f a) (of_bits f b) in
+      let other = cond (nan_bits f b) b 0 in
+      (two_operands p (unpack p a) (unpack p b) k).bits
+        ≡ cond (is_nan r) (arm64_nan f a other) (to_bits f r)
+binary_word p a b fits_a fits_b g k made spreads canonical =
+    ap (λ x. (two_operands p x (unpack p b) k).bits) (unpack_is p a fits_a)
+    ∙ ap (λ y. (two_operands p (of_bits (format_of p) a) y k).bits) (unpack_is p b fits_b)
+    ∙ picks p (of_bits (format_of p) a) (of_bits (format_of p) b) (operand p a fits_a)
+        (second p b fits_b) k
+    ∙ by (is_nan (of_bits (format_of p) a) || is_nan (of_bits (format_of p) b)) refl
+  where
+    by : (n : Bool) → is_nan (of_bits (format_of p) a) || is_nan (of_bits (format_of p) b) ≡ n
+        → let f = format_of p in
+          let x = of_bits f a in
+          let y = of_bits f b in
+          let other = cond (nan_bits f b) b 0 in
+          cond n (arm64_nan f a other) (k x y).bits
+            ≡ cond (is_nan (g x y)) (arm64_nan f a other) (to_bits f (g x y))
+    by true h =
+        sym
+          (ap (λ n. cond n (arm64_nan (format_of p) a (cond (nan_bits (format_of p) b) b 0))
+                  (to_bits (format_of p) (g (of_bits (format_of p) a) (of_bits (format_of p) b))))
+            (spreads _ _ h))
+    by false h =
+        made _ _
+        ∙ invalid (is_nan (g (of_bits (format_of p) a) (of_bits (format_of p) b))) refl
+      where
+        invalid : (n : Bool) → is_nan (g (of_bits (format_of p) a) (of_bits (format_of p) b)) ≡ n
+            → let f = format_of p in
+              let r = g (of_bits f a) (of_bits f b) in
+              let other = cond (nan_bits f b) b 0 in
+              pack p r ≡ cond n (arm64_nan f a other) (to_bits f r)
+        invalid false _ = refl
+        invalid true e =
+            ap (pack p) (canonical _ _ (subst (λ n. T n) (sym e) tt))
+            ∙ sym (numbers (is_nan (of_bits (format_of p) a)) (is_nan (of_bits (format_of p) b)) refl
+              refl)
+          where
+            numbers : (m n : Bool) → is_nan (of_bits (format_of p) a) ≡ m
+                → is_nan (of_bits (format_of p) b) ≡ n
+                → arm64_nan (format_of p) a (cond (nan_bits (format_of p) b) b 0)
+                  ≡ pack p canonical_nan
+            numbers false false na nb =
+                default p a (cond (nan_bits (format_of p) b) b 0)
+                  ((operand p a fits_a).signal ∙ not_signaling _ na)
+                  ((second p b fits_b).signal ∙ not_signaling _ nb)
+                  ((operand p a fits_a).is_one ∙ na) ((second p b fits_b).is_one ∙ nb)
+            numbers true _ na nb = absurd (cc only (h, na))
+            numbers false true na nb = absurd (cc only (h, na, nb))
+
+-- ## The operations
+
+pub add_spreads : (f : Format) (x y : Float) → is_nan x || is_nan y ≡ true
+    → is_nan (Arithmetic.add f x y) ≡ true
+add_spreads f (nan _ _ _) _ _ = refl
+add_spreads f _ (nan _ _ _) _ = refl
+add_spreads f _ _ h = absurd (cc only h)
+
+pub sub_spreads : (f : Format) (x y : Float) → is_nan x || is_nan y ≡ true
+    → is_nan (Arithmetic.sub f x y) ≡ true
+sub_spreads f (nan _ _ _) _ _ = refl
+sub_spreads f _ (nan _ _ _) _ = refl
+sub_spreads f _ _ h = absurd (cc only h)
+
+pub mul_spreads : (f : Format) (x y : Float) → is_nan x || is_nan y ≡ true
+    → is_nan (Arithmetic.mul f x y) ≡ true
+mul_spreads f (nan _ _ _) _ _ = refl
+mul_spreads f _ (nan _ _ _) _ = refl
+mul_spreads f _ _ h = absurd (cc only h)
+
+pub div_spreads : (f : Format) (x y : Float) → is_nan x || is_nan y ≡ true
+    → is_nan (Arithmetic.div f x y) ≡ true
+div_spreads f (nan _ _ _) _ _ = refl
+div_spreads f _ (nan _ _ _) _ = refl
+div_spreads f _ _ h = absurd (cc only h)
+
+pub add_word : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.add f (of_bits f a) (of_bits f b) in
+      (operate FAdd p a b).bits
+        ≡ cond (is_nan r) (arm64_nan f a (cond (nan_bits f b) b 0)) (to_bits f r)
+unfolding operate
+add_word p a b fits_a fits_b =
+    binary_word p a b fits_a fits_b (Arithmetic.add (format_of p))
+      (λ x y.
+         let r = Arithmetic.add (format_of p) x y in
+         done (pack p r)
+           (flags_of (format_of p) (exact_add x y) r))
+      (λ x y. refl)
+      (add_spreads (format_of p)) (add_canonical (format_of p))
+
+pub sub_word : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.sub f (of_bits f a) (of_bits f b) in
+      (operate FSub p a b).bits
+        ≡ cond (is_nan r) (arm64_nan f a (cond (nan_bits f b) b 0)) (to_bits f r)
+unfolding operate
+sub_word p a b fits_a fits_b =
+    binary_word p a b fits_a fits_b (Arithmetic.sub (format_of p))
+      (λ x y.
+         let r = Arithmetic.sub (format_of p) x y in
+         done (pack p r)
+           (flags_of (format_of p) (exact_add x (neg y)) r))
+      (λ x y. refl)
+      (sub_spreads (format_of p)) (sub_canonical (format_of p))
+
+pub mul_word : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.mul f (of_bits f a) (of_bits f b) in
+      (operate FMul p a b).bits
+        ≡ cond (is_nan r) (arm64_nan f a (cond (nan_bits f b) b 0)) (to_bits f r)
+unfolding operate
+mul_word p a b fits_a fits_b =
+    binary_word p a b fits_a fits_b (Arithmetic.mul (format_of p))
+      (λ x y.
+         let r = Arithmetic.mul (format_of p) x y in
+         done (pack p r)
+           (flags_of (format_of p) (exact_mul x y) r))
+      (λ x y. refl)
+      (mul_spreads (format_of p)) (mul_canonical (format_of p))
+
+pub div_word : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.div f (of_bits f a) (of_bits f b) in
+      (operate FDiv p a b).bits
+        ≡ cond (is_nan r) (arm64_nan f a (cond (nan_bits f b) b 0)) (to_bits f r)
+unfolding operate
+div_word p a b fits_a fits_b =
+    binary_word p a b fits_a fits_b (Arithmetic.div (format_of p))
+      (λ x y.
+         let r = Arithmetic.div (format_of p) x y in
+         done (pack p r)
+           (cond (divides_by_zero x y) by_zero (flags_of (format_of p) (exact_div x y) r)))
+      (λ x y. refl)
+      (div_spreads (format_of p)) (div_canonical (format_of p))
+
+self : (p : Precision) (a : ℕ) → Word p a → is_nan (of_bits (format_of p) a) ≡ true
+    → arm64_nan (format_of p) a a ≡ pack p (quieted (of_bits (format_of p) a))
+unfolding arm64_nan
+self p a fits h = by (signals (format_of p) a) refl
+  where
+    by : (n : Bool) → signals (format_of p) a ≡ n
+        → cond n (quieted_bits (format_of p) a)
+            (cond n (quieted_bits (format_of p) a)
+              (cond (nan_bits (format_of p) a) (quieted_bits (format_of p) a)
+                (cond (nan_bits (format_of p) a) (quieted_bits (format_of p) a)
+                  (least_quiet (format_of p)))))
+          ≡ pack p (quieted (of_bits (format_of p) a))
+    by true _ = (operand p a fits).word h
+    by false _ =
+        ap (λ n. cond n (quieted_bits (format_of p) a)
+                  (cond n (quieted_bits (format_of p) a) (least_quiet (format_of p))))
+          ((operand p a fits).is_one ∙ h)
+        ∙ (operand p a fits).word h
+
+-- An operation on one float reads the second operand, and MIR names it twice.
+pub unary_word : (p : Precision) (a : ℕ) → Word p a
+    → (g : Float → Float) (k : Float → Done)
+    → ((x : Float) → (k x).bits ≡ pack p (g x))
+    → ((x : Float) → is_nan x ≡ true → is_nan (g x) ≡ true)
+    → ((x : Float) → T (is_nan (g x)) → g x ≡ canonical_nan)
+    → let f = format_of p in
+      let r = g (of_bits f a) in
+      (one_operand p (unpack p a) k).bits ≡ cond (is_nan r) (arm64_nan f a a) (to_bits f r)
+unfolding one_operand
+unary_word p a fits g k made spreads canonical =
+    ap (λ x. (cond (is_nan x) (done (pack p (quieted x)) (cond (signaling x) invalid 0)) (k x)).bits)
+      (unpack_is p a fits)
+    ∙ by (is_nan (of_bits (format_of p) a)) refl
+  where
+    by : (n : Bool) → is_nan (of_bits (format_of p) a) ≡ n
+        → let f = format_of p in
+          let x = of_bits f a in
+          (cond n (done (pack p (quieted x)) (cond (signaling x) invalid 0)) (k x)).bits
+            ≡ cond (is_nan (g x)) (arm64_nan f a a) (to_bits f (g x))
+    by true h =
+        sym (self p a fits h)
+        ∙ sym
+          (ap (λ n. cond n (arm64_nan (format_of p) a a)
+                  (to_bits (format_of p) (g (of_bits (format_of p) a))))
+            (spreads _ h))
+    by false h =
+        made _ ∙ invalid_case (is_nan (g (of_bits (format_of p) a))) refl
+      where
+        invalid_case : (n : Bool) → is_nan (g (of_bits (format_of p) a)) ≡ n
+            → let f = format_of p in
+              let r = g (of_bits f a) in
+              pack p r ≡ cond n (arm64_nan f a a) (to_bits f r)
+        invalid_case false _ = refl
+        invalid_case true e =
+            ap (pack p) (canonical _ (subst (λ n. T n) (sym e) tt))
+            ∙ sym (default p a a ((operand p a fits).signal ∙ not_signaling _ h)
+              ((operand p a fits).signal ∙ not_signaling _ h) ((operand p a fits).is_one ∙ h)
+              ((operand p a fits).is_one ∙ h))
+
+pub sqrt_spreads : (f : Format) (x : Float) → is_nan x ≡ true → is_nan (Arithmetic.sqrt f x) ≡ true
+sqrt_spreads f (nan _ _ _) _ = refl
+sqrt_spreads f _ h = absurd (cc only h)
+
+pub sqrt_word : (p : Precision) (a b : ℕ) → Word p a
+    → let f = format_of p in
+      let r = Arithmetic.sqrt f (of_bits f a) in
+      (operate FSqrt p a b).bits ≡ cond (is_nan r) (arm64_nan f a a) (to_bits f r)
+unfolding operate
+sqrt_word p a b fits =
+    unary_word p a fits (Arithmetic.sqrt (format_of p))
+      (λ x. let r = Arithmetic.sqrt (format_of p) x in done (pack p r) (sqrt_flags x r))
+      (λ x. refl) (sqrt_spreads (format_of p))
+      (sqrt_canonical (format_of p))
+
+pub round_word : (way : Rounding) (p : Precision) (a b : ℕ) → Word p a
+    → let f = format_of p in
+      let r = Arithmetic.to_whole (direction way) f (of_bits f a) in
+      (operate (FRound way) p a b).bits ≡ cond (is_nan r) (arm64_nan f a a) (to_bits f r)
+unfolding operate
+round_word way p a b fits =
+    unary_word p a fits (Arithmetic.to_whole (direction way) (format_of p))
+      (λ x. done (pack p (Arithmetic.to_whole (direction way) (format_of p) x)) 0)
+      (λ x. refl)
+      (λ x h. is_nan-to_whole (direction way) (format_of p) x ∙ h)
+      (to_whole_canonical (direction way) (format_of p))
+
+-- ## Three operands
+
+zero_is : (x : Float) → zero x ≡ is_zero x
+zero_is (nan _ _ _) = refl
+zero_is (inf _) = refl
+zero_is (fin _ _ _) = refl
+
+infinite_is : (x : Float) → infinite x ≡ is_infinite x
+infinite_is (nan _ _ _) = refl
+infinite_is (inf _) = refl
+infinite_is (fin _ _ _) = refl
+
+invalid_is : (f : Format) (a b : ℕ)
+    → invalid_product f a b ≡ product_invalid (of_bits f a) (of_bits f b)
+invalid_is f a b =
+    rw (infinite_is (of_bits f a), infinite_is (of_bits f b), zero_is (of_bits f a),
+        zero_is (of_bits f b)) refl
+
+picked3 : (inv sc sa sb nc na nb : Bool) (qc qa qb other : ℕ) → ℕ
+picked3 inv sc sa sb nc na nb qc qa qb other =
+    cond inv other
+      (cond sc qc
+        (cond sa qa (cond sb qb (cond nc qc (cond na qa (cond nb qb other))))))
+
+picked3_same : {i i' sc sc' sa sa' sb sb' nc nc' na na' nb nb' : Bool} (qc qa qb other : ℕ)
+    → i ≡ i' → sc ≡ sc' → sa ≡ sa' → sb ≡ sb' → nc ≡ nc' → na ≡ na' → nb ≡ nb'
+    → picked3 i sc sa sb nc na nb qc qa qb other ≡ picked3 i' sc' sa' sb' nc' na' nb' qc qa qb other
+picked3_same qc qa qb other e1 e2 e3 e4 e5 e6 e7 = rw (e1, e2, e3, e4, e5, e6, e7) refl
+
+and_false : (b : Bool) → b && false ≡ false
+and_false true = refl
+and_false false = refl
+
+-- A product with a NaN factor is never the invalid one; this form computes to that.
+guarded : (x y : Float) → product_invalid x y ≡ not (is_nan x || is_nan y) && product_invalid x y
+guarded (nan _ _ _) _ = refl
+guarded (inf _) (nan _ _ _) = refl
+guarded (fin s m e) (nan _ _ _) = and_false (is_zero (fin s m e))
+guarded (inf _) (inf _) = refl
+guarded (inf _) (fin _ _ _) = refl
+guarded (fin _ _ _) (inf _) = refl
+guarded (fin _ _ _) (fin _ _ _) = refl
+
+chosen3 : (p : Precision) {a b c : ℕ} {x y z : Float} → Operand p a x → Operand p b y
+    → Operand p c z → invalid_product (format_of p) a b ≡ product_invalid x y
+    → let f = format_of p in
+      arm64_nan3 f a b c
+        ≡ picked3
+            (is_nan z && cond (signaling z) false true
+              && (not (is_nan x || is_nan y) && product_invalid x y))
+            (signaling z)
+            (signaling x) (signaling y) (is_nan z) (is_nan x) (is_nan y) (quieted_bits f c)
+            (quieted_bits f a) (quieted_bits f b) (least_quiet f)
+unfolding picked3 arm64_nan3
+chosen3 p {a} {b} {c} {x} {y} {z} first second third product =
+    let inv
+        : (nan_bits (format_of p) c && cond (signals (format_of p) c) false true
+              && invalid_product (format_of p) a b)
+          ≡ (is_nan z && cond (signaling z) false true
+              && (not (is_nan x || is_nan y) && product_invalid x y)) =
+      rw (third.signal, third.is_one, product ∙ guarded x y) refl in
+    picked3_same _ _ _ _
+      inv
+      third.signal first.signal second.signal third.is_one first.is_one second.is_one
+
+both : (i : Bool) {u v w t : ℕ} → u ≡ v → w ≡ t → cond i u w ≡ cond i v t
+both i e1 e2 = rw (e1, e2) refl
+
+bits_cond : (i : Bool) (u v : Done) → (cond i u v).bits ≡ cond i u.bits v.bits
+bits_cond true _ _ = refl
+bits_cond false _ _ = refl
+
+canonical_is : (p : Precision) → least_quiet (format_of p) ≡ pack p canonical_nan
+unfolding pack to_bits
+canonical_is Single = refl
+canonical_is Double = refl
+
+pub picks3 : (p : Precision) {a b c : ℕ} (x y z : Float) → Operand p a x → Operand p b y
+    → Operand p c z → invalid_product (format_of p) a b ≡ product_invalid x y
+    → (cond (is_quiet_nan z && (not (is_nan x || is_nan y) && product_invalid x y)) (done (pack p canonical_nan) invalid)
+        (elim (nan_of3 z x y) [
+          | some r ↦ done (pack p r) (cond (signaling z || signaling x || signaling y) invalid 0)
+          | none ↦
+              let r = Arithmetic.mul_add (format_of p) x y z in
+              done (pack p r) (flags_of (format_of p) (exact_mul_add x y z) r)
+        ])).bits
+      ≡ cond (is_nan x || is_nan y || is_nan z) (arm64_nan3 (format_of p) a b c)
+          (pack p (Arithmetic.mul_add (format_of p) x y z))
+unfolding nan_of3 picked3 is_quiet_nan
+picks3 p (nan s1 false v1) (nan s2 false v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 false v1) (nan s2 false v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (nan s2 false v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (nan s2 false v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (nan s2 true v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 false v1) (nan s2 true v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (nan s2 true v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (nan s2 true v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (inf s2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 false v1) (inf s2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (inf s2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (inf s2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (fin s2 m2 e2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 false v1) (fin s2 m2 e2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (fin s2 m2 e2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 false v1) (fin s2 m2 e2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (nan s2 false v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (nan s2 false v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (nan s1 true v1) (nan s2 false v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (nan s1 true v1) (nan s2 false v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (nan s1 true v1) (nan s2 true v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (nan s2 true v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (nan s2 true v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (nan s2 true v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (inf s2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (inf s2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (inf s2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (inf s2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (fin s2 m2 e2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (fin s2 m2 e2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (nan s1 true v1) (fin s2 m2 e2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (nan s1 true v1) (fin s2 m2 e2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ one.word refl)
+picks3 p (inf s1) (nan s2 false v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (inf s1) (nan s2 false v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (inf s1) (nan s2 false v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (inf s1) (nan s2 false v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (inf s1) (nan s2 true v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (inf s1) (nan s2 true v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (inf s1) (nan s2 true v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (inf s1) (nan s2 true v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (inf s1) (inf s2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (inf s1) (inf s2) (nan s3 true v3) one two three product =
+    bits_cond (product_invalid (inf s1) (inf s2)) (done (pack p canonical_nan) invalid)
+      (done (pack p (quieted (nan s3 true v3)))
+        (cond (signaling (nan s3 true v3) || signaling (inf s1) || signaling (inf s2)) invalid 0))
+    ∙ sym
+      (chosen3 p one two three product
+        ∙ both (product_invalid (inf s1) (inf s2)) (canonical_is p) (three.word refl))
+picks3 p (inf s1) (inf s2) (inf s3) one two three product =
+    refl
+picks3 p (inf s1) (inf s2) (fin s3 m3 e3) one two three product =
+    refl
+picks3 p (inf s1) (fin s2 m2 e2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (inf s1) (fin s2 m2 e2) (nan s3 true v3) one two three product =
+    bits_cond (product_invalid (inf s1) (fin s2 m2 e2)) (done (pack p canonical_nan) invalid)
+      (done (pack p (quieted (nan s3 true v3)))
+        (cond (signaling (nan s3 true v3) || signaling (inf s1) || signaling (fin s2 m2 e2)) invalid 0))
+    ∙ sym
+      (chosen3 p one two three product
+        ∙ both (product_invalid (inf s1) (fin s2 m2 e2)) (canonical_is p) (three.word refl))
+picks3 p (inf s1) (fin s2 m2 e2) (inf s3) one two three product =
+    refl
+picks3 p (inf s1) (fin s2 m2 e2) (fin s3 m3 e3) one two three product =
+    refl
+picks3 p (fin s1 m1 e1) (nan s2 false v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 false v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 false v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 false v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 true v2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 true v2) (nan s3 true v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 true v2) (inf s3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (fin s1 m1 e1) (nan s2 true v2) (fin s3 m3 e3) one two three product =
+    sym (chosen3 p one two three product ∙ two.word refl)
+picks3 p (fin s1 m1 e1) (inf s2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (fin s1 m1 e1) (inf s2) (nan s3 true v3) one two three product =
+    bits_cond (product_invalid (fin s1 m1 e1) (inf s2)) (done (pack p canonical_nan) invalid)
+      (done (pack p (quieted (nan s3 true v3)))
+        (cond (signaling (nan s3 true v3) || signaling (fin s1 m1 e1) || signaling (inf s2)) invalid 0))
+    ∙ sym
+      (chosen3 p one two three product
+        ∙ both (product_invalid (fin s1 m1 e1) (inf s2)) (canonical_is p) (three.word refl))
+picks3 p (fin s1 m1 e1) (inf s2) (inf s3) one two three product =
+    refl
+picks3 p (fin s1 m1 e1) (inf s2) (fin s3 m3 e3) one two three product =
+    refl
+picks3 p (fin s1 m1 e1) (fin s2 m2 e2) (nan s3 false v3) one two three product =
+    sym (chosen3 p one two three product ∙ three.word refl)
+picks3 p (fin s1 m1 e1) (fin s2 m2 e2) (nan s3 true v3) one two three product =
+    bits_cond (product_invalid (fin s1 m1 e1) (fin s2 m2 e2)) (done (pack p canonical_nan) invalid)
+      (done (pack p (quieted (nan s3 true v3)))
+        (cond (signaling (nan s3 true v3) || signaling (fin s1 m1 e1) || signaling (fin s2 m2 e2)) invalid 0))
+    ∙ sym
+      (chosen3 p one two three product
+        ∙ both (product_invalid (fin s1 m1 e1) (fin s2 m2 e2)) (canonical_is p) (three.word refl))
+picks3 p (fin s1 m1 e1) (fin s2 m2 e2) (inf s3) one two three product =
+    refl
+picks3 p (fin s1 m1 e1) (fin s2 m2 e2) (fin s3 m3 e3) one two three product =
+    refl
+
+pub mul_add_spreads : (f : Format) (x y z : Float) → is_nan x || is_nan y || is_nan z ≡ true
+    → is_nan (Arithmetic.mul_add f x y z) ≡ true
+mul_add_spreads f (nan _ _ _) _ _ _ = refl
+mul_add_spreads f _ (nan _ _ _) _ _ = refl
+mul_add_spreads f (fin _ _ _) (fin _ _ _) (nan _ _ _) _ = refl
+mul_add_spreads f x y (nan sign is_quiet payload) _ =
+    add_spreads f (Arithmetic.mul f x y) (nan sign is_quiet payload)
+      (or-true (is_nan (Arithmetic.mul f x y)))
+mul_add_spreads f _ _ _ h = absurd (cc only h)
+
+default3 : (p : Precision) (a b c : ℕ) {x y z : Float} → Operand p a x → Operand p b y
+    → Operand p c z → is_nan x ≡ false → is_nan y ≡ false → is_nan z ≡ false
+    → arm64_nan3 (format_of p) a b c ≡ pack p canonical_nan
+unfolding arm64_nan3
+default3 p a b c first second third nx ny nz =
+    let na = first.is_one ∙ nx in
+    let nb = second.is_one ∙ ny in
+    let nc = third.is_one ∙ nz in
+    let sa = first.signal ∙ not_signaling _ nx in
+    let sb = second.signal ∙ not_signaling _ ny in
+    let sc = third.signal ∙ not_signaling _ nz in
+    rw (sa, sb, sc, na, nb, nc) (canonical_is p)
+
+-- `a * b + c`: the model takes the addend first.
+pub fused_word : (p : Precision) (a b c : ℕ) → Word p a → Word p b → Word p c
+    → let f = format_of p in
+      let r = Arithmetic.mul_add f (of_bits f a) (of_bits f b) (of_bits f c) in
+      (fused p c a b).bits ≡ cond (is_nan r) (arm64_nan3 f a b c) (to_bits f r)
+unfolding fused
+fused_word p a b c fits_a fits_b fits_c =
+    let f = format_of p in
+    let x = of_bits f a in
+    let y = of_bits f b in
+    let z = of_bits f c in
+    let first = operand p a fits_a in
+    let second = operand p b fits_b in
+    let third = operand p c fits_c in
+    ap (λ u.
+          (cond (is_quiet_nan u && product_invalid (unpack p a) (unpack p b))
+              (done (pack p canonical_nan) invalid)
+              (elim (nan_of3 u (unpack p a) (unpack p b)) [
+                | some r ↦
+                    done (pack p r)
+                      (cond (signaling u || signaling (unpack p a) || signaling (unpack p b))
+                        invalid 0)
+                | none ↦
+                    let r = Arithmetic.mul_add (format_of p) (unpack p a) (unpack p b) u in
+                    done (pack p r)
+                      (flags_of (format_of p) (exact_mul_add (unpack p a) (unpack p b) u) r)
+              ])).bits)
+      (unpack_is p c fits_c)
+    ∙ rw (unpack_is p a fits_a, unpack_is p b fits_b)
+        (ap (λ i.
+              (cond (is_quiet_nan z && i) (done (pack p canonical_nan) invalid)
+                  (elim (nan_of3 z x y) [
+                    | some r ↦
+                        done (pack p r)
+                          (cond (signaling z || signaling x || signaling y) invalid 0)
+                    | none ↦
+                        let r = Arithmetic.mul_add (format_of p) x y z in
+                        done (pack p r) (flags_of (format_of p) (exact_mul_add x y z) r)
+                  ])).bits)
+            (guarded x y)
+          ∙ picks3 p x y z first second third (invalid_is f a b))
+    ∙ by (is_nan x || is_nan y || is_nan z) refl
+  where
+    by : (n : Bool)
+        → is_nan (of_bits (format_of p) a) || is_nan (of_bits (format_of p) b)
+            || is_nan (of_bits (format_of p) c) ≡ n
+        → let f = format_of p in
+          let r = Arithmetic.mul_add f (of_bits f a) (of_bits f b) (of_bits f c) in
+          cond n (arm64_nan3 f a b c) (pack p r) ≡ cond (is_nan r) (arm64_nan3 f a b c) (to_bits f r)
+    by true h =
+        let f = format_of p in
+        let r = Arithmetic.mul_add f (of_bits f a) (of_bits f b) (of_bits f c) in
+        sym
+          (ap (λ n. cond n (arm64_nan3 f a b c) (to_bits f r))
+            (mul_add_spreads f _ _ _ h))
+    by false h = invalid_case (is_nan r) refl
+      where
+        r : Float
+        r = Arithmetic.mul_add (format_of p) (of_bits (format_of p) a) (of_bits (format_of p) b)
+          (of_bits (format_of p) c)
+        invalid_case : (n : Bool) → is_nan r ≡ n
+            → pack p r ≡ cond n (arm64_nan3 (format_of p) a b c) (to_bits (format_of p) r)
+        invalid_case false _ = refl
+        invalid_case true e =
+            ap (pack p)
+              (mul_add_canonical (format_of p) (of_bits (format_of p) a) (of_bits (format_of p) b)
+                (of_bits (format_of p) c) (subst (λ n. T n) (sym e) tt))
+            ∙ sym (numbers (is_nan (of_bits (format_of p) a)) (is_nan (of_bits (format_of p) b))
+              (is_nan (of_bits (format_of p) c)) refl refl refl)
+          where
+            numbers : (l m n : Bool) → is_nan (of_bits (format_of p) a) ≡ l
+                → is_nan (of_bits (format_of p) b) ≡ m → is_nan (of_bits (format_of p) c) ≡ n
+                → arm64_nan3 (format_of p) a b c ≡ pack p canonical_nan
+            numbers false false false na nb nc =
+                default3 p a b c (operand p a fits_a) (operand p b fits_b) (operand p c fits_c)
+                  na nb nc
+            numbers true _ _ na nb nc = absurd (cc only (h, na))
+            numbers false true _ na nb nc = absurd (cc only (h, na, nb))
+            numbers false false true na nb nc = absurd (cc only (h, na, nb, nc))
+
+-- ## A result, said as a float
+--
+-- The word of an operation is the result's if that is a number, and else it is some NaN.
+
+either : (f : Format) (c : Bool) {u v : ℕ} → (c ≡ true → nan_bits f u ≡ true)
+    → nan_bits f v ≡ true → nan_bits f (cond c u v) ≡ true
+either f true taken _ = taken refl
+either f false _ passed = passed
+
+pub made_quiet : (f : Format) (a : ℕ) → nan_bits f a ≡ true → nan_bits f (quieted_bits f a) ≡ true
+unfolding quieted_bits
+made_quiet binary32 a h =
+    let field = nan_field binary32 a h in
+    grind_qf only (field.0, field.1)
+made_quiet binary64 a h =
+    let field = nan_field binary64 a h in
+    grind_qf only (field.0, field.1)
+
+signals_nan : (f : Format) (a : ℕ) → signals f a ≡ true → nan_bits f a ≡ true
+signals_nan f a h = by (nan_bits f a) refl
+  where
+    by : (n : Bool) → nan_bits f a ≡ n → nan_bits f a ≡ true
+    by true e = e
+    by false e = absurd (false≢true (sym (ap (λ n. n && ltb (a % hid f) (quiet f)) e) ∙ h))
+
+default_is_nan : (p : Precision) → nan_bits (format_of p) (least_quiet (format_of p)) ≡ true
+default_is_nan Single = refl
+default_is_nan Double = refl
+
+chosen_is_nan : (p : Precision) (a b : ℕ)
+    → nan_bits (format_of p) (arm64_nan (format_of p) a b) ≡ true
+unfolding arm64_nan
+chosen_is_nan p a b =
+    let f = format_of p in
+    either f (signals f a) (λ s. made_quiet f a (signals_nan f a s))
+      (either f (signals f b) (λ s. made_quiet f b (signals_nan f b s))
+        (either f (nan_bits f a) (made_quiet f a)
+          (either f (nan_bits f b) (made_quiet f b) (default_is_nan p))))
+
+as_float : (f : Format) (n : Bool) {w u v : ℕ} → nan_bits f u ≡ true → w ≡ cond n u v
+    → cond n (nan_bits f w ≡ true) (w ≡ v)
+as_float f true h e = ap (nan_bits f) e ∙ h
+as_float f false _ e = e
+
+pub add_has : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.add f (of_bits f a) (of_bits f b) in
+      cond (is_nan r) (nan_bits f (operate FAdd p a b).bits ≡ true)
+        ((operate FAdd p a b).bits ≡ to_bits f r)
+add_has p a b fits_a fits_b =
+    let f = format_of p in
+    as_float f (is_nan (Arithmetic.add f (of_bits f a) (of_bits f b)))
+      (chosen_is_nan p a (cond (nan_bits f b) b 0)) (add_word p a b fits_a fits_b)
+
+pub sub_has : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.sub f (of_bits f a) (of_bits f b) in
+      cond (is_nan r) (nan_bits f (operate FSub p a b).bits ≡ true)
+        ((operate FSub p a b).bits ≡ to_bits f r)
+sub_has p a b fits_a fits_b =
+    let f = format_of p in
+    as_float f (is_nan (Arithmetic.sub f (of_bits f a) (of_bits f b)))
+      (chosen_is_nan p a (cond (nan_bits f b) b 0)) (sub_word p a b fits_a fits_b)
+
+pub mul_has : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.mul f (of_bits f a) (of_bits f b) in
+      cond (is_nan r) (nan_bits f (operate FMul p a b).bits ≡ true)
+        ((operate FMul p a b).bits ≡ to_bits f r)
+mul_has p a b fits_a fits_b =
+    let f = format_of p in
+    as_float f (is_nan (Arithmetic.mul f (of_bits f a) (of_bits f b)))
+      (chosen_is_nan p a (cond (nan_bits f b) b 0)) (mul_word p a b fits_a fits_b)
+
+pub div_has : (p : Precision) (a b : ℕ) → Word p a → Word p b
+    → let f = format_of p in
+      let r = Arithmetic.div f (of_bits f a) (of_bits f b) in
+      cond (is_nan r) (nan_bits f (operate FDiv p a b).bits ≡ true)
+        ((operate FDiv p a b).bits ≡ to_bits f r)
+div_has p a b fits_a fits_b =
+    let f = format_of p in
+    as_float f (is_nan (Arithmetic.div f (of_bits f a) (of_bits f b)))
+      (chosen_is_nan p a (cond (nan_bits f b) b 0)) (div_word p a b fits_a fits_b)
+
+pub sqrt_has : (p : Precision) (a b : ℕ) → Word p a
+    → let f = format_of p in
+      let r = Arithmetic.sqrt f (of_bits f a) in
+      cond (is_nan r) (nan_bits f (operate FSqrt p a b).bits ≡ true)
+        ((operate FSqrt p a b).bits ≡ to_bits f r)
+sqrt_has p a b fits =
+    let f = format_of p in
+    as_float f (is_nan (Arithmetic.sqrt f (of_bits f a))) (chosen_is_nan p a a)
+      (sqrt_word p a b fits)

@@ -6,15 +6,19 @@
 //! instructions (`emit_native`, `jump_native`, `refer_native`), which go to the same code.
 //!
 //! It tracks which instruction last set the flags, and whether `rdx` is known, as far as the code
-//! since the last label shows. An instruction that wants more than the lowering gives is refused
-//! with a panic, so that the generator never writes code that differs from what x86-64 does. The
-//! table in `lib.rt` says what each flag-setting instruction allows.
+//! since the last label shows. An instruction that wants more than the lowering gives is refused: it
+//! isn't written, and `finish` fails from then on, so that the generator never hands out code that
+//! differs from what x86-64 does. The table in `lib.rt` says what each flag-setting instruction
+//! allows.
 
 ghost { from Rattle.assembler.specs.Assembler use Draft, IsValid };
 ghost { from Rattle.a64_assembler.specs.Assembler use Jumpable };
-ghost { from Rattle.assembler.specs.Assembler use native_op };
+ghost { from Rattle.assembler.specs.Assembler use is_after_cmp, native_op };
+ghost { from Rattle.a64_assembler.specs.Labels use AllFar };
 ghost { from Rattle.assembler.specs.Encoding use RattleRange };
-ghost { from Rattle.assembler.specs.Lowering use is_lowered };
+ghost { from Rattle.assembler.specs.Lowering use Addressed, NeedsNoFlags, is_lowered };
+ghost { from Rattle.assembler.specs.Lowering use is_conditional, refers_freely };
+ghost { from Rattle.assembler.specs.Assembler use Stays };
 ghost { from native.List use length };
 ghost { from std.Logic use ◌⊎◌ };
 ghost { from std.Bool use true };
@@ -23,14 +27,15 @@ ghost { from Rattle.object.specs.Code use AreInside };
 ghost { from Rattle.object.types use Branch26, Low12, Page21 };
 ghost { from Rattle.a64_assembler.specs.Loaded use is_branch };
 ghost { from Rattle.assembler.specs.Assembler use IsLinkable, is_entry };
+ghost { from Rattle.assembler.specs.Assembler use IsOrdered };
 ghost { from Prim.Native.Nat use ◌%◌ };
 
 use crate::lower::{
-    add_offset, check, condition, load_word, lower_instruction, reach, real,
+    add_offset, check, condition, load_word, lower_instruction, lower_ordered_checked, reach, real,
 };
 use crate::instruction::{
-    AluOp, Condition, Instruction, Label, LockedOp, Register, RelativeOp, Source, TooLarge, Unbound,
-    Unfaithful, Width, UnaryOp};
+    AluOp, BitChange, CarryFrom, Condition, Factor, Instruction, Label, LockedOp, Register, RelativeOp,
+    ShiftKind, Source, TooLarge, Unbound, Unfaithful, Width, UnaryOp};
 use a64_assembler::{
     Address as NativeAddress, Assembler as Inner, Instruction as Native, Register as NativeRegister,
     RelativeOp as NativeJump,
@@ -49,6 +54,12 @@ enum Flags {
     Added,
     /// `And`, `Or` or `Xor`.
     Logical,
+    /// `ShiftMemory`: zero and the sign. x86-64's overflow and carry aren't the lowering's.
+    Shifted,
+    /// `Inc` or `Dec`, which keep the carry on x86-64 and not here.
+    Counted,
+    /// `ImulChecked`, the other checked products and a compare-exchange, of which only zero is known.
+    Product,
     /// `Ucomis`.
     Floats,
     /// An instruction that sets them on x86-64 and not here, or a call.
@@ -62,6 +73,8 @@ enum Rdx {
     Zero,
     /// It is the sign of `rax`, as `Cqo` leaves it.
     Sign,
+    /// Its low half is the sign of `eax`, as `Cdq` leaves it.
+    Sign32,
 }
 
 #[derive(Drop)]
@@ -90,7 +103,7 @@ fn branch(op: RelativeOp) -> NativeJump
 {
     match op {
         RelativeOp::Jump => NativeJump::Branch,
-        RelativeOp::JumpIf(c) => NativeJump::BranchIf(condition(c)),
+        RelativeOp::JumpIf(c) | RelativeOp::JumpIfNear(c) => NativeJump::BranchIf(condition(c)),
         RelativeOp::Call => NativeJump::BranchLink,
         RelativeOp::LoadAddress(r) => NativeJump::LoadAddress(real(r)),
     }
@@ -102,7 +115,7 @@ fn same(a: Register, b: Register) -> bool {
 
 /// The numbers of an instruction fit their types, which the specs of its bytes ask for.
 #[inline(always)]
-fn in_range(instruction: Instruction)
+pub fn in_range(instruction: Instruction)
     requires { is_lowered instruction ≡ true }
     ensures { RattleRange instruction }
 {
@@ -113,15 +126,97 @@ fn in_range(instruction: Instruction)
         | Instruction::Mov32(_, from)
         | Instruction::Alu32(_, _, from)
         | Instruction::Test(_, _, from)
+        | Instruction::Combine(_, _, _, from)
+        | Instruction::CompareMemory(_, _, _, from)
         | Instruction::Imul32(_, from)
-        | Instruction::Extend(_, _, from, _) => match from {
+        | Instruction::ImulChecked(_, _, _, from)
+        | Instruction::Extend(_, _, from, _)
+        | Instruction::FloatFrom(_, _, _, _, from)
+        | Instruction::VectorFrom(_, _, _, from)
+        | Instruction::MulAddFrom(_, _, _, from)
+        | Instruction::UcomisFrom(_, _, from)
+        | Instruction::IntToFloatFrom(_, _, _, from)
+        | Instruction::FloatToIntFrom(_, _, _, from)
+        | Instruction::FloatToFloatFrom(_, _, from) => match from {
             Source::Reg(_) => return,
             Source::Mem(_) => return,
             Source::Imm(_) => return,
             Source::Indexed(_) => return,
         },
         Instruction::Unary(_, _, _) => return,
+        Instruction::Modify(_, _, at, from, _)
+        | Instruction::Carried(_, _, at, from, _)
+        | Instruction::CompareAt(_, at, from)
+        | Instruction::TestAt(_, at, from) => {
+            match at {
+                Source::Reg(_) => {}
+                Source::Mem(_) => {}
+                Source::Imm(_) => {}
+                Source::Indexed(_) => {}
+            }
+            match from {
+                Source::Reg(_) => return,
+                Source::Mem(_) => return,
+                Source::Imm(_) => return,
+                Source::Indexed(_) => return,
+            }
+        }
+        Instruction::ModifyUnary(_, _, from)
+        | Instruction::ShiftMemory(_, _, from, _, _)
+        | Instruction::ShiftClMemory(_, _, from)
+        | Instruction::CmovMemory(_, _, _, from)
+        | Instruction::CmovMemoryEither(_, _, _, _, from)
+        | Instruction::ShiftByMemory(_, _, _, from, _)
+        | Instruction::Andn(_, _, from, _)
+        | Instruction::AluAtTop(_, _, _, from, _)
+        | Instruction::RorxTo(_, _, from, _)
+        | Instruction::BitsFrom(_, _, _, from, _)
+        | Instruction::MulWide(_, _, from, _)
+        | Instruction::MulxFrom(_, _, _, from) => match from {
+            Source::Reg(_) => return,
+            Source::Mem(_) => return,
+            Source::Imm(_) => return,
+            Source::Indexed(_) => return,
+        },
+        Instruction::ImulFrom(_, _, from, factor, _) => {
+            match factor {
+                Factor::ByRegister => {}
+                Factor::ByNumber(_) => {}
+            }
+            match from {
+                Source::Reg(_) => return,
+                Source::Mem(_) => return,
+                Source::Imm(_) => return,
+                Source::Indexed(_) => return,
+            }
+        }
+        Instruction::StoreImmIndexed(_, _, _) => return,
+        Instruction::Bit(_, _, _, _) => return,
+        Instruction::CompareImm(_, _, left, _) => match left {
+            Source::Reg(_) => return,
+            Source::Mem(_) => return,
+            Source::Imm(_) => return,
+            Source::Indexed(_) => return,
+        },
+        Instruction::StoreLink(_) => return,
+        Instruction::LoadLink(_) => return,
+        Instruction::ShiftBy(_, _, _, _, _) => return,
+        Instruction::ToXmm32(_, _) => return,
+        Instruction::Exchange(_, _) => return,
+        Instruction::Cdq => return,
+        Instruction::Div32(_) => return,
+        Instruction::Idiv32(_) => return,
+        Instruction::MulSigned(_) => return,
+        Instruction::MulChecked(_) => return,
+        Instruction::MulSignedChecked(_) => return,
+        Instruction::RolBy(_, _, _, _) => return,
         Instruction::StoreImm(_, _, _) => return,
+        Instruction::AluNarrow(_, _, _, from) => match from {
+            Source::Reg(_) => return,
+            Source::Mem(_) => return,
+            Source::Imm(_) => return,
+            Source::Indexed(_) => return,
+        },
         Instruction::MovAbs(_, _) => return,
         Instruction::Lea(_, _) => return,
         Instruction::LeaWide(_, _) => return,
@@ -137,12 +232,18 @@ fn in_range(instruction: Instruction)
         Instruction::ShiftImm(_, _, _) => return,
         Instruction::Rorx(_, _) => return,
         Instruction::Set(_, _) => return,
+        Instruction::SetWhole(_, _) => return,
+        Instruction::SetEither(_, _, _) => return,
+        Instruction::Mulx(_, _, _, _) => return,
         Instruction::Cmov(_, _, _) => return,
         Instruction::Bits(_, _, _) => return,
         Instruction::Locked(_, _, _, _) => return,
         Instruction::ToXmm(_, _) => return,
         Instruction::FromXmm(_, _, _) => return,
         Instruction::Float(_, _, _, _) => return,
+        Instruction::PushPair(_, _) => return,
+        Instruction::PopPair(_, _) => return,
+        Instruction::FloatThree(_, _, _, _, _) => return,
         Instruction::MulAdd(_, _, _, _) => return,
         Instruction::Ucomis(_, _, _) => return,
         Instruction::IntToFloat(_, _, _) => return,
@@ -162,6 +263,16 @@ fn in_range(instruction: Instruction)
         Instruction::LoadIndexed(_, _, _) => return,
         Instruction::StoreIndexed(_, _, _) => return,
         Instruction::LeaIndexed(_, _) => return,
+        Instruction::LeaScaled(_, _, _, _) => return,
+        Instruction::LowestBit(_, _, _, _) => return,
+        Instruction::DivideBy(_, _, _) => return,
+        Instruction::PackBits(_, _, _, _, _) => return,
+        Instruction::DivideLong(_, from) => match from {
+            Source::Reg(_) => return,
+            Source::Mem(_) => return,
+            Source::Imm(_) => return,
+            Source::Indexed(_) => return,
+        },
         Instruction::InsertBits(_, _, _, _) => return,
         Instruction::ExtractBits(_, _, _, _, _) => return,
         Instruction::StoreRelease(_, _, _) => return,
@@ -172,13 +283,43 @@ fn in_range(instruction: Instruction)
         Instruction::MoveFloat(_, _) => return,
         Instruction::LoadVector(_, _) => return,
         Instruction::StoreVector(_, _) => return,
+        Instruction::LoadVectorIndexed(_, _) => return,
+        Instruction::StoreVectorIndexed(_, _) => return,
         Instruction::MoveVector(_, _) => return,
+        Instruction::VectorLogic(_, _, _, _) => return,
+        Instruction::VectorLanewise(_, _, _, _, _) => return,
+        Instruction::VectorLaneShift(_, _, _, _, _) => return,
+        Instruction::VectorFloatwise(_, _, _, _, _) => return,
+        Instruction::VectorShuffle(_, _, _, _, _) => return,
+        Instruction::VectorRepeat(_, _, _) => return,
+        Instruction::VectorShiftAll(_, _, _, _, _) => return,
+        Instruction::VectorShiftBy(_, _, _, _, _) => return,
+        Instruction::VectorBlend(_, _, _) => return,
+        Instruction::VectorSigns(_, _, _) => return,
+        Instruction::VectorOrder(_, _, _) => return,
+        Instruction::VectorJoin(_, _, _, _) => return,
+        Instruction::VectorPick(_, _, _, _, _) => return,
+        Instruction::VectorDistance(_, _, _) => return,
+        Instruction::VectorMulPairs(_, _, _) => return,
+        Instruction::VectorMulEven(_, _, _) => return,
+        Instruction::VectorFromInts(_, _) => return,
+        Instruction::VectorPack(_, _, _, _, _) => return,
+        Instruction::VectorUnequal(_, _, _, _) => return,
+        Instruction::VectorMagnitude(_, _, _) => return,
+        Instruction::VectorMulAdd(_, _, _, _) => return,
+        Instruction::VectorExtend(_, _, _) => return,
         Instruction::ClearFloat(_) => return,
         Instruction::IntToFloat32(_, _, _) => return,
         Instruction::FloatToInt32(_, _, _) => return,
         Instruction::EnterFrame => return,
         Instruction::LeaveFrame => return,
         Instruction::Fence => return,
+        Instruction::Prefetch(at) => match at {
+            Source::Reg(_) => return,
+            Source::Mem(_) => return,
+            Source::Imm(_) => return,
+            Source::Indexed(_) => return,
+        },
         Instruction::LoadAcquire(_, _, _) => return,
     }
 }
@@ -187,19 +328,26 @@ fn in_range(instruction: Instruction)
 fn writes(instruction: Instruction, r: Register) -> bool {
     match instruction {
         Instruction::Unary(_, _, t)
+        | Instruction::Combine(_, _, t, _)
+        | Instruction::AluNarrow(_, _, t, _)
         | Instruction::Mov(t, _)
         | Instruction::Mov32(t, _)
         | Instruction::Extend(t, _, _, _)
         | Instruction::LoadIndexed(t, _, _)
         | Instruction::LeaIndexed(t, _)
+        | Instruction::LeaScaled(t, ..)
+        | Instruction::LowestBit(_, _, t, _)
+        | Instruction::PackBits(_, _, t, _, _)
         | Instruction::InsertBits(t, _, _, _)
         | Instruction::ExtractBits(t, _, _, _, _)
         | Instruction::Imul32(t, _)
+        | Instruction::ImulChecked(_, t, _, _)
         | Instruction::Shift32(_, t)
         | Instruction::ShiftImm32(_, t, _)
         | Instruction::Rorx32(t, _)
         | Instruction::Bits32(_, t, _)
         | Instruction::FloatToInt32(_, t, _)
+        | Instruction::FloatToIntFrom(_, _, t, _)
         | Instruction::MovAbs(t, _)
         | Instruction::Lea(t, _)
         | Instruction::LeaWide(t, _)
@@ -212,16 +360,45 @@ fn writes(instruction: Instruction, r: Register) -> bool {
         | Instruction::ShiftImm(_, t, _)
         | Instruction::Rorx(t, _)
         | Instruction::Set(_, t)
+        | Instruction::SetWhole(_, t)
+        | Instruction::SetEither(_, _, t)
         | Instruction::Cmov(_, t, _)
         | Instruction::Bits(_, t, _)
+        | Instruction::CmovMemory(_, _, t, _)
+        | Instruction::CmovMemoryEither(_, _, _, t, _)
+        | Instruction::ShiftByMemory(_, _, t, _, _)
+        | Instruction::Andn(_, t, _, _)
+        | Instruction::RorxTo(t, _, _, _)
+        | Instruction::BitsFrom(_, _, t, _, _)
+        | Instruction::ImulFrom(_, t, _, _, _)
         | Instruction::FromXmm(_, t, _)
         | Instruction::FloatToInt(_, t, _)
         | Instruction::Relative(RelativeOp::LoadAddress(t), _) => same(t, r),
         Instruction::Alu(op, t, _) | Instruction::Alu32(op, t, _) => {
             !matches!(op, AluOp::Cmp) && same(t, r)
         }
-        Instruction::Cqo => same(Register::Rdx, r),
-        Instruction::Mul(_) | Instruction::Div(_) | Instruction::Idiv(_) => {
+        Instruction::Cqo | Instruction::Cdq => same(Register::Rdx, r),
+        Instruction::Bit(change, _, t, _) => !matches!(change, BitChange::BitRead) && same(t, r),
+        Instruction::AluAtTop(op, _, t, _, _) => !matches!(op, AluOp::Cmp) && same(t, r),
+        Instruction::Carried(_, _, at, _, _) => match at {
+            Source::Reg(t) => same(t, r),
+            _ => false,
+        },
+        Instruction::MulxFrom(_, high, low, _) => same(high, r) || same(low, r),
+        Instruction::ShiftBy(_, _, t, _, _) | Instruction::RolBy(_, t, _, _) => same(t, r),
+        Instruction::Exchange(a, b) => same(a, r) || same(b, r),
+        Instruction::Mulx(_, high, low, _) => same(high, r) || same(low, r),
+        Instruction::Mul(_)
+        | Instruction::MulSigned(_)
+        | Instruction::MulChecked(_)
+        | Instruction::MulSignedChecked(_)
+        | Instruction::MulWide(_, _, _, _)
+        | Instruction::Div(_)
+        | Instruction::Idiv(_)
+        | Instruction::Div32(_)
+        | Instruction::Idiv32(_)
+        | Instruction::DivideBy(..)
+        | Instruction::DivideLong(..) => {
             same(Register::Rax, r) || same(Register::Rdx, r)
         }
         Instruction::Locked(op, _, _, t) => match op {
@@ -248,6 +425,8 @@ fn accepts(flags: Flags, c: Condition) -> bool {
                 | Condition::FloatLessOrEqual
                 | Condition::FloatGreater
                 | Condition::FloatGreaterOrEqual
+                | Condition::FloatBelow
+                | Condition::FloatBelowOrEqual
                 | Condition::FloatEqual
                 | Condition::FloatNotEqual
         ),
@@ -261,15 +440,37 @@ fn accepts(flags: Flags, c: Condition) -> bool {
                 | Condition::Greater
                 | Condition::Carry
                 | Condition::NoCarry
+                | Condition::Overflow
+                | Condition::NoOverflow
         ),
-        Flags::Logical => matches!(
+        Flags::Counted => matches!(
             c,
-            Condition::Equal
+            Condition::Negative
+                | Condition::NotNegative
+                | Condition::Equal
                 | Condition::NotEqual
                 | Condition::Less
                 | Condition::GreaterOrEqual
                 | Condition::LessOrEqual
                 | Condition::Greater
+                | Condition::Overflow
+                | Condition::NoOverflow
+        ),
+        Flags::Product => matches!(c, Condition::Equal | Condition::NotEqual),
+        Flags::Logical => matches!(
+            c,
+            Condition::Negative
+                | Condition::NotNegative
+                | Condition::Equal
+                | Condition::NotEqual
+                | Condition::Less
+                | Condition::GreaterOrEqual
+                | Condition::LessOrEqual
+                | Condition::Greater
+        ),
+        Flags::Shifted => matches!(
+            c,
+            Condition::Negative | Condition::NotNegative | Condition::Equal | Condition::NotEqual
         ),
         Flags::Floats => matches!(
             c,
@@ -279,6 +480,8 @@ fn accepts(flags: Flags, c: Condition) -> bool {
                 | Condition::FloatLessOrEqual
                 | Condition::FloatGreater
                 | Condition::FloatGreaterOrEqual
+                | Condition::FloatBelow
+                | Condition::FloatBelowOrEqual
                 | Condition::FloatEqual
                 | Condition::FloatNotEqual
         ),
@@ -288,6 +491,7 @@ fn accepts(flags: Flags, c: Condition) -> bool {
 
 impl Assembler {
     ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+    ghost { from Rattle.assembler.specs.Instructions use AluOp, Instruction, RelativeOp };
     ghost { from RattleLemmas.Results use IfOk, IsOk };
     ghost {
       from Rattle.assembler.specs.Assembler use
@@ -312,6 +516,15 @@ impl Assembler {
         self.inner.offset()
     }
 
+    fn refuse(&mut self)
+        ensures refused { self.new.failed ≡ true }
+        ensures labels { Settles self.old self.new }
+        ensures size { AddsAtMost self.old self.new 4 }
+    {
+        self.inner.is_valid();
+        self.inner.refuse();
+    }
+
     /// Whether the flags, as the last instruction left them, give this test as x86-64's do.
     fn can_test(&self, c: Condition) -> Result<(), Unfaithful> {
         if accepts(self.flags, c) {
@@ -321,30 +534,82 @@ impl Assembler {
     }
 
     /// Whether the instruction would do what x86-64's does, after what came before it.
-    fn can_emit(&self, instruction: Instruction) -> Result<(), Unfaithful> {
+    fn can_emit(&self, instruction: Instruction) -> Result<(), Unfaithful>
+        ensures open { NeedsNoFlags instruction ≡ true → IsOk result }
+        ensures open_addressed { Addressed instruction ≡ true → IsOk result }
+    {
         check(instruction)?;
         match instruction {
+            Instruction::SetEither(first, second, _) => {
+                self.can_test(first)?;
+                self.can_test(second)
+            }
+            Instruction::CmovMemoryEither(first, second, _, _, _) => {
+                self.can_test(first)?;
+                self.can_test(second)
+            }
+            Instruction::Carried(_, _, _, _, carry) => match carry {
+                CarryFrom::CarryOn(c) => self.can_test(c),
+                // The lowering reads `C` as it is for an `adc`, which only a logical instruction clears.
+                CarryFrom::CarryClear => {
+                    if matches!(self.flags, Flags::Logical) {
+                        Ok(())
+                    } else {
+                        Err(Unfaithful { why: "Carried with no carry comes after a logical instruction" })
+                    }
+                }
+            },
             Instruction::Set(c, _)
+            | Instruction::CmovMemory(c, _, _, _)
+            | Instruction::SetWhole(c, _)
             | Instruction::Cmov(c, _, _)
-            | Instruction::Relative(RelativeOp::JumpIf(c), _) => self.can_test(c),
-            Instruction::Alu(AluOp::Adc, _, _) | Instruction::Alu32(AluOp::Adc, _, _) => {
+            | Instruction::Relative(RelativeOp::JumpIf(c), _)
+            | Instruction::Relative(RelativeOp::JumpIfNear(c), _) => self.can_test(c),
+            Instruction::Alu(AluOp::Adc, _, _)
+            | Instruction::Alu32(AluOp::Adc, _, _)
+            | Instruction::Modify(AluOp::Adc, _, _, _, _) => {
                 // A carry from an add is the same flag here, and one from a subtract is its opposite.
-                if matches!(self.flags, Flags::Subtracted | Flags::Floats | Flags::Spoiled) {
+                if matches!(
+                    self.flags,
+                    Flags::Subtracted
+                        | Flags::Shifted
+                        | Flags::Counted
+                        | Flags::Product
+                        | Flags::Floats
+                        | Flags::Spoiled
+                ) {
                     return Err(Unfaithful {
                         why: "Adc needs the carry of an Add, an Adc or a logical instruction",
                     });
                 }
                 Ok(())
             }
-            Instruction::Alu(AluOp::Sbb, _, _) | Instruction::Alu32(AluOp::Sbb, _, _) => {
-                if matches!(self.flags, Flags::Added | Flags::Logical | Flags::Floats | Flags::Spoiled) {
+            Instruction::Alu(AluOp::Sbb, _, _)
+            | Instruction::Alu32(AluOp::Sbb, _, _)
+            | Instruction::Modify(AluOp::Sbb, _, _, _, _) => {
+                if matches!(
+                    self.flags,
+                    Flags::Added
+                        | Flags::Logical
+                        | Flags::Shifted
+                        | Flags::Counted
+                        | Flags::Product
+                        | Flags::Floats
+                        | Flags::Spoiled
+                ) {
                     return Err(Unfaithful { why: "Sbb needs the borrow of a Cmp, a Sub or an Sbb" });
                 }
                 Ok(())
             }
-            Instruction::Div(_) => {
+            Instruction::Div(_) | Instruction::Div32(_) => {
                 if !matches!(self.rdx, Rdx::Zero) {
                     return Err(Unfaithful { why: "Div needs rdx to be set to 0 right before" });
+                }
+                Ok(())
+            }
+            Instruction::Idiv32(_) => {
+                if !matches!(self.rdx, Rdx::Sign32) {
+                    return Err(Unfaithful { why: "Idiv32 needs edx from a Cdq right before" });
                 }
                 Ok(())
             }
@@ -374,29 +639,100 @@ impl Assembler {
                     }
                 };
             }
-            Instruction::Test(..) => self.flags = Flags::Logical,
+            Instruction::Test(..) | Instruction::TestAt(..) | Instruction::Andn(..) => self.flags = Flags::Logical,
+            Instruction::Modify(op, _, _, _, wanted) | Instruction::AluAtTop(op, _, _, _, wanted) => {
+                self.flags = match op {
+                    AluOp::Add | AluOp::Adc => Flags::Added,
+                    AluOp::Sub | AluOp::Sbb | AluOp::Cmp => Flags::Subtracted,
+                    AluOp::And => Flags::Logical,
+                    AluOp::Or | AluOp::Xor => {
+                        if wanted {
+                            Flags::Logical
+                        } else {
+                            Flags::Spoiled
+                        }
+                    }
+                };
+            }
+            Instruction::Carried(op, ..) => {
+                self.flags = match op {
+                    AluOp::Sbb => Flags::Subtracted,
+                    _ => Flags::Added,
+                };
+            }
+            Instruction::ModifyUnary(op, _, _) => match op {
+                UnaryOp::Neg => self.flags = Flags::Subtracted,
+                UnaryOp::Inc | UnaryOp::Dec => self.flags = Flags::Counted,
+                UnaryOp::Not | UnaryOp::Swap => {}
+            },
+            Instruction::ShiftMemory(kind, _, _, _, wanted) => {
+                self.flags = match kind {
+                    ShiftKind::ShiftedAs(_) if wanted => Flags::Shifted,
+                    _ => Flags::Spoiled,
+                };
+            }
+            Instruction::BitsFrom(_, _, _, _, wanted) => {
+                self.flags = if wanted { Flags::Logical } else { Flags::Spoiled };
+            }
+            Instruction::ImulFrom(_, _, _, _, wanted) | Instruction::MulWide(_, _, _, wanted) => {
+                self.flags = if wanted { Flags::Product } else { Flags::Spoiled };
+            }
+            // x86-64 keeps the others here, and the lowering gives them only the carry.
+            Instruction::ShiftClMemory(..) | Instruction::Bit(..) => self.flags = Flags::Spoiled,
+            Instruction::CompareImm(op, ..) => {
+                self.flags = match op {
+                    AluOp::Cmp => Flags::Subtracted,
+                    _ => Flags::Logical,
+                };
+            }
+            Instruction::CompareAt(..) => self.flags = Flags::Subtracted,
+            Instruction::CompareMemory(op, ..) => {
+                self.flags = match op {
+                    AluOp::Cmp => Flags::Subtracted,
+                    _ => Flags::Logical,
+                };
+            }
+            Instruction::AluNarrow(op, ..) => {
+                self.flags = match op {
+                    AluOp::Add | AluOp::Adc => Flags::Added,
+                    AluOp::Sub | AluOp::Sbb | AluOp::Cmp => Flags::Subtracted,
+                    AluOp::And | AluOp::Or | AluOp::Xor => Flags::Logical,
+                };
+            }
             Instruction::Unary(op, _, _) => match op {
                 UnaryOp::Neg => self.flags = Flags::Subtracted,
-                UnaryOp::Inc | UnaryOp::Dec => self.flags = Flags::Logical,
+                UnaryOp::Inc | UnaryOp::Dec => self.flags = Flags::Counted,
                 // Neither x86-64 nor the lowering changes them.
                 UnaryOp::Not | UnaryOp::Swap => {}
             },
-            Instruction::Ucomis(..) => self.flags = Flags::Floats,
-            Instruction::Locked(LockedOp::CompareSwap, ..) => self.flags = Flags::Subtracted,
+            Instruction::Ucomis(..) | Instruction::UcomisFrom(..) => self.flags = Flags::Floats,
+            Instruction::ImulChecked(..)
+            | Instruction::MulChecked(_)
+            | Instruction::MulSignedChecked(_) => self.flags = Flags::Product,
+            // The lowering compares the old value with `rax`, the other way round from x86-64, so only
+            // equality says the same.
+            Instruction::Locked(LockedOp::CompareSwap, ..) => self.flags = Flags::Product,
             // x86-64 sets the flags here and the lowering doesn't.
             Instruction::Locked(LockedOp::Add, ..)
             | Instruction::Imul(..)
             | Instruction::Mul(_)
             | Instruction::Div(_)
             | Instruction::Idiv(_)
+            | Instruction::Div32(_)
+            | Instruction::Idiv32(_)
+            | Instruction::MulSigned(_)
             | Instruction::Shift(..)
             | Instruction::ShiftImm(..)
             | Instruction::Bits(..)
+            | Instruction::LowestBit(..)
+            | Instruction::DivideBy(..)
+            | Instruction::DivideLong(..)
             | Instruction::Imul32(..)
             | Instruction::Shift32(..)
             | Instruction::ShiftImm32(..)
             | Instruction::Bits32(..)
             | Instruction::FloatToInt32(..)
+            | Instruction::FloatToIntFrom(..)
             | Instruction::FloatToInt(..)
             | Instruction::CallIndirect(_)
             | Instruction::Relative(RelativeOp::Call, _) => self.flags = Flags::Spoiled,
@@ -415,8 +751,10 @@ impl Assembler {
             self.rdx = Rdx::Zero;
         } else if matches!(instruction, Instruction::Cqo) {
             self.rdx = Rdx::Sign;
+        } else if matches!(instruction, Instruction::Cdq) {
+            self.rdx = Rdx::Sign32;
         } else if writes(instruction, Register::Rdx)
-            || (matches!(self.rdx, Rdx::Sign) && writes(instruction, Register::Rax))
+            || (matches!(self.rdx, Rdx::Sign | Rdx::Sign32) && writes(instruction, Register::Rax))
         {
             self.rdx = Rdx::Unknown;
         }
@@ -427,8 +765,10 @@ impl Assembler {
     pub fn try_emit(&mut self, instruction: Instruction) -> Result<(), Unfaithful>
         ensures appends { IfOk result λ _. Appends self.old self.new (Is instruction) }
         ensures labels { IfOk result λ _. Settles self.old self.new }
-        ensures size { IfOk result λ _. AddsAtMost self.old self.new 60 }
+        ensures size { IfOk result λ _. AddsAtMost self.old self.new 96 }
         ensures refused { IsOk result ⊎ (self.new ≡ self.old) }
+        ensures sound { NeedsNoFlags instruction ≡ true → IsOk result × Stays self.old self.new }
+        ensures addressed { Addressed instruction ≡ true → IsOk result × Stays self.old self.new }
     {
         self.inner.is_valid();
         self.can_emit(instruction)?;
@@ -438,15 +778,37 @@ impl Assembler {
         Ok(())
     }
 
-    /// The same, and it panics if the instruction can't be written faithfully.
+    /// Quick's integer loads and stores may name shared data. Keep the
+    /// virtual flags and refusal rules while selecting ordered transfers.
+    /// The baseline emitter keeps its original exact-code contract.
+    pub fn try_emit_ordered(&mut self, instruction: Instruction) -> Result<(), Unfaithful>
+        ensures appends { IfOk result λ _. Appends self.old self.new (IsOrdered instruction) }
+        ensures labels { IfOk result λ _. Settles self.old self.new }
+        ensures size { IfOk result λ _. AddsAtMost self.old self.new 96 }
+        ensures refused { IsOk result ⊎ (self.new ≡ self.old) }
+        ensures sound { NeedsNoFlags instruction ≡ true → IsOk result × Stays self.old self.new }
+    {
+        self.inner.is_valid();
+        self.can_emit(instruction)?;
+        check(instruction)?;
+        lower_ordered_checked(&mut self.inner, instruction);
+        self.inner.is_valid();
+        in_range(instruction);
+        self.note(instruction);
+        Ok(())
+    }
+
+    /// The same, and `finish` fails from here on if the instruction can't be written faithfully.
     #[inline(always)]
     pub fn emit(&mut self, instruction: Instruction)
         ensures appends { Appends self.old self.new (Is instruction) }
         ensures labels { Settles self.old self.new }
-        ensures size { AddsAtMost self.old self.new 60 }
+        ensures size { AddsAtMost self.old self.new 96 }
+        ensures sound { NeedsNoFlags instruction ≡ true → Stays self.old self.new }
+        ensures addressed { Addressed instruction ≡ true → Stays self.old self.new }
     {
-        if let Err(refusal) = self.try_emit(instruction) {
-            panic!("{}", refusal.why);
+        if self.try_emit(instruction).is_err() {
+            self.refuse();
         }
     }
 
@@ -483,13 +845,26 @@ impl Assembler {
         ensures labels { IfOk result λ _. Settles self.old self.new }
         ensures size { IfOk result λ _. AddsAtMost self.old self.new 8 }
         ensures refused { IsOk result ⊎ (self.new ≡ self.old) }
+        ensures free { refers_freely op ≡ true → IsOk result × Stays self.old self.new }
+        ensures first {
+            self.old ≡ empty → is_conditional op ≡ true → IsOk result × Stays self.old self.new
+        }
     {
         self.inner.is_valid();
         match op {
             RelativeOp::LoadAddress(Register::Rsp) => {
                 return Err(Unfaithful { why: "LoadAddress can't write rsp: adrp and add read it as two registers" })
             }
-            RelativeOp::JumpIf(c) => self.can_test(c)?,
+            RelativeOp::JumpIf(c) => {
+                // Every lowered instruction takes room (`takes_room`, `takes_room_ordered`),
+                // so before the first byte none has set the flags.
+                if self.inner.offset() != 0 {
+                    self.can_test(c)?;
+                }
+            }
+            RelativeOp::JumpIfNear(_) => {
+                return Err(Unfaithful { why: "a symbol may be farther than a b.cond reaches" })
+            }
             RelativeOp::Call => {
                 self.flags = Flags::Spoiled;
                 self.rdx = Rdx::Unknown;
@@ -505,9 +880,11 @@ impl Assembler {
         ensures appends { Appends self.old self.new (RefersToSymbol op symbol) }
         ensures labels { Settles self.old self.new }
         ensures size { AddsAtMost self.old self.new 8 }
+        ensures free { refers_freely op ≡ true → Stays self.old self.new }
+        ensures first { self.old ≡ empty → is_conditional op ≡ true → Stays self.old self.new }
     {
-        if let Err(refusal) = self.try_refer(op, symbol) {
-            panic!("{}", refusal.why);
+        if self.try_refer(op, symbol).is_err() {
+            self.refuse();
         }
     }
 
@@ -530,20 +907,25 @@ impl Assembler {
         ensures labels { IfOk result λ _. Settles self.old self.new }
         ensures size { IfOk result λ _. AddsAtMost self.old self.new 8 }
         ensures refused { IsOk result ⊎ (self.new ≡ self.old) }
+        ensures sound { op ≡ RelativeOp.Jump → IsOk result × Stays self.old self.new }
     {
         self.inner.is_valid();
         match op {
             RelativeOp::LoadAddress(Register::Rsp) => {
                 return Err(Unfaithful { why: "LoadAddress can't write rsp: adrp and add read it as two registers" })
             }
-            RelativeOp::JumpIf(c) => self.can_test(c)?,
+            RelativeOp::JumpIf(c) | RelativeOp::JumpIfNear(c) => self.can_test(c)?,
             RelativeOp::Call => {
                 self.flags = Flags::Spoiled;
                 self.rdx = Rdx::Unknown;
             }
             _ => {}
         }
-        self.inner.jump(branch(op), label);
+        if let RelativeOp::JumpIfNear(_) = op {
+            self.inner.near_jump(branch(op), label);
+        } else {
+            self.inner.jump(branch(op), label);
+        }
         Ok(())
     }
 
@@ -552,10 +934,31 @@ impl Assembler {
         ensures appends { Appends self.old self.new (RefersToLabel op label) }
         ensures labels { Settles self.old self.new }
         ensures size { AddsAtMost self.old self.new 8 }
+        ensures sound { op ≡ RelativeOp.Jump → Stays self.old self.new }
     {
-        if let Err(refusal) = self.try_jump(op, label) {
-            panic!("{}", refusal.why);
+        if self.try_jump(op, label).is_err() {
+            self.refuse();
         }
+    }
+
+    /// `Cmp` and the jump on its result, which asks nothing of the flags from before. It is for the
+    /// conditions that a subtraction gives, for which `jump` after a `Cmp` refuses nothing.
+    pub fn compare_and_jump(&mut self, left: Register, right: Source, condition: Condition, label: Label)
+        requires integer { is_after_cmp condition ≡ true }
+        requires { IsMade self.old label }
+        ensures appends {
+            Appends self.old self.new
+              (Is (Instruction.Alu AluOp.Cmp left right) ▹ RefersToLabel (RelativeOp.JumpIf condition) label)
+        }
+        ensures labels { Settles self.old self.new }
+        ensures size { AddsAtMost self.old self.new 104 }
+        ensures sound {
+            NeedsNoFlags (Instruction.Alu AluOp.Cmp left right) ≡ true → Stays self.old self.new
+        }
+    {
+        self.emit(Instruction::Alu(AluOp::Cmp, left, right));
+        self.inner.is_valid();
+        self.inner.jump(branch(RelativeOp::JumpIf(condition)), label);
     }
 
     /// The same for AArch64's own forms.
@@ -567,17 +970,11 @@ impl Assembler {
         self.inner.jump(op, label);
     }
 
-    /// A conditional branch on AArch64's flags that reaches only 1 MiB, for a short loop.
-    pub fn near_jump_native(&mut self, op: NativeJump, label: Label)
-        requires { IsMade self.old label }
-        ensures labels { Settles self.old self.new }
-    {
-        self.inner.near_jump(op, label);
-    }
-
     pub fn new_label(&mut self) -> Unbound
         ensures appends { Appends self.old self.new Nothing }
         ensures labels { Opens self.old self.new result }
+        ensures sticky { self.new.failed ≡ self.old.failed }
+        ensures far { AllFar self.old → AllFar self.new }
         ensures size { AddsAtMost self.old self.new 0 }
     {
         self.inner.is_valid();
@@ -588,6 +985,8 @@ impl Assembler {
     pub fn label_here(&mut self) -> Label
         ensures appends { Appends self.old self.new (Binds result) }
         ensures labels { Settles self.old self.new × IsMade self.new result }
+        ensures sticky { self.new.failed ≡ self.old.failed }
+        ensures far { AllFar self.old → AllFar self.new }
         ensures size { AddsAtMost self.old self.new 0 }
     {
         self.inner.is_valid();
@@ -601,6 +1000,8 @@ impl Assembler {
         requires { IsOpen self.old unbound }
         ensures appends { Appends self.old self.new (Binds unbound) }
         ensures labels { Closes self.old self.new unbound }
+        ensures sticky { self.new.failed ≡ self.old.failed }
+        ensures far { AllFar self.old → AllFar self.new }
         ensures size { AddsAtMost self.old self.new 0 }
     {
         self.inner.is_valid();
@@ -649,19 +1050,23 @@ impl Assembler {
         }
         // Only one way: a jump of more than 128 MiB, and an instruction with no word, fail too.
         ensures fits { IsOk result → (length self.now.code.bytes ≤ MAX_OFFSET) }
+        // Nothing that was refused is left out of code that is handed out.
+        ensures nothing_refused { IsOk result → (self.now.failed ≡ false) }
     {
         self.inner.is_valid();
         self.inner.finish()
     }
 
-    /// The same for code that is small and whose labels are all bound, such as a routine's. It
-    /// panics if `finish` fails.
+    /// The same for code that is small and whose labels are all bound, such as a routine's,
+    /// where nothing was refused. It can't fail.
     pub fn finish_short<level l>(&self) -> Code
     where
         l >= 1,
         logic l
         requires complete { IsComplete self.now }
-        requires short { length self.now.code.bytes ≤ MAX_OFFSET }
+        requires sound { self.now.failed ≡ false }
+        requires far { AllFar self.now }
+        requires short { length self.now.code.bytes < 2 ^ 27 }
         ensures meets {
             (fragment : Fragment) → Appends empty self.now fragment → Meets result fragment
         }
@@ -686,7 +1091,7 @@ impl Assembler {
         self.inner.is_valid();
         match self.inner.finish() {
             Ok(code) => code,
-            Err(_) => panic!("the code can't be finished"),
+            Err(_) => unreachable!(),
         }
     }
 
@@ -724,6 +1129,9 @@ impl Assembler {
         ensures branch_entries {
             IfOk result λ code. All (λ r. is_branch r.field ≡ true → is_entry r.target ≡ true) code.relocations
         }
+        ensures nothing_refused {
+            IsOk result → (self.old.failed ≡ false) × (rest.now.failed ≡ false)
+        }
     {
         self.append(&rest.finish()?);
         self.finish()
@@ -737,6 +1145,9 @@ impl Assembler {
         ensures labels { Settles self.old self.new }
         ensures size {
             length self.new.code.bytes ≡ length self.old.code.bytes + length code.now.bytes
+        }
+        ensures keeps {
+            length self.new.code.bytes < 2147483647 → self.new.failed ≡ self.old.failed
         }
     {
         // Brings out that its relocations are inside it.

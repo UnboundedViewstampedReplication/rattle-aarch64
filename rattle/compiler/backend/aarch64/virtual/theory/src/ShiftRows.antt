@@ -1,0 +1,1668 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lowerings of `VectorShiftAll` and `VectorShiftBy`. For the first the count is kept from going past the width, its low byte is put in
+-- every byte, negated to go right, and each lane is shifted by it.
+
+use A64Small.Machine64 as M
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use Rattle.assembler.specs.Follows as F
+from A64.Insn.Vector use built, combined, lane, lane_at, lane_bits, lane_count, lanes, lanewise, permuted, picked, selected
+from A64Small.Core64 use Core64, set_halves, set_register, set_vector, set_vector128, vector128
+from A64Small.Machine64 use execute64
+from native.Bits use
+    bit_and-div-two-pow, bit_and-le_left, bit_and-mod-two-pow, bit_xor-div-two-pow, bit_xor-lt-two-pow,
+    bit_xor-zero, bit_xor_cancel_left, bit_xor_comm, two-pow-pos, bit_and-two-pow-sub-one,
+    bit_and-zero, bit_xor-mod-two-pow, bit_xor_cancel_right, bit_xor_self
+from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, mul_comm, mod-eq_of_lt, mul-le-mul, pow-add, pow-le-pow_right, mul-mod_left, zero-mod
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌≤◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use fp_number, number
+from Rattle.assembler.specs.Instructions use
+    Instruction, LaneShiftOp, LaneShl, LaneShr, LaneSar, LaneWidth, Lanes16, Lanes32, Lanes64, Lanes8, Register, VectorShiftAll, VectorShiftBy, Xmm
+from Rattle.assembler.specs.Lanes use in_half, on_lanes, shift_by_word, shift_word, shifted_lane, width_bits
+from Rattle.assembler.specs.Lowering use float, real
+from RattleFunction.Processor use plain
+from VirtualTheory.FloatRuns use represents_halves, suits_any
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Writes that keep what is represented
+
+represents_x16 : {s : V.Core} {n : Core64} (word : ℕ) → F.Represents s n
+    → F.Represents s (set_register A.X16 word n)
+represents_x16 {s} {n} word rep = record {
+  registers = λ q. rw (not_x16 q) (rep.registers q);
+  xmm = rep.xmm;
+  uppers = rep.uppers;
+  link = rep.link;
+  flags = rep.flags;
+  bytes = rep.bytes;
+}
+  where
+    not_x16 : (q : Register) → eqb (number (real q)) (number A.X16) ≡ false
+    not_x16 q = grind_qf
+
+-- `v16` to `v19` are no virtual registers.
+represents_scratch : {s : V.Core} {n : Core64} (v : A.Fp) (low high : ℕ)
+    → ((x : Xmm) → eqb (fp_number (float x)) (fp_number v) ≡ false) → F.Represents s n
+    → F.Represents s (set_halves v low high n)
+represents_scratch v low high apart rep = record {
+  registers = rep.registers;
+  xmm = λ x. rw (apart x) (rep.xmm x);
+  uppers = λ x. rw (apart x) (rep.uppers x);
+  link = rep.link;
+  flags = rep.flags;
+  bytes = rep.bytes;
+}
+
+not_v16 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V16) ≡ false
+not_v16 x = grind_qf
+
+not_v17 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V17) ≡ false
+not_v17 x = grind_qf
+
+not_v18 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V18) ≡ false
+not_v18 x = grind_qf
+
+not_v19 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V19) ≡ false
+not_v19 x = grind_qf
+
+-- ## The count
+
+abbrev pub whole : ℕ → ℕ
+whole v = v % 2 ^ 64 + 2 ^ 64 * (v / 2 ^ 64 % 2 ^ 64)
+
+-- What a half of a written register reads.
+whole_low : (v : ℕ) → whole v % 2 ^ 64 ≡ v % 2 ^ 64
+whole_low v = omega
+
+whole_high : (v : ℕ) → whole v / 2 ^ 64 % 2 ^ 64 ≡ v / 2 ^ 64 % 2 ^ 64
+whole_high v = omega
+
+abbrev pub clamp : (k c : ℕ) → ℕ
+clamp k c = cond (ltb k c) k c
+
+abbrev above : (k x : ℕ) → ℕ
+above k x = lanewise A.LanesUnsignedGreater A.Bits64 x (k + 2 ^ 64 * 0)
+
+abbrev kept : (k x : ℕ) → ℕ
+kept k x = selected (whole (above k x)) (k + 2 ^ 64 * 0) x
+
+above_low : (k c c' : ℕ) → k ≤ 64 → c < 2 ^ 64
+    → whole (above k (c + 2 ^ 64 * c')) % 2 ^ 64 ≡ cond (ltb k c) (2 ^ 64 - 1) 0
+unfolding lanes
+above_low k c c' small fits =
+    let x = c + 2 ^ 64 * c' in
+    let y = k + 2 ^ 64 * 0 in
+    let xl : x % 2 ^ 64 ≡ c = omega in
+    let yl : y % 2 ^ 64 ≡ k = omega in
+    let again : (c % 2 ^ 64 ≡ c) × (k % 2 ^ 64 ≡ k) = (omega, omega) in
+    let first : whole (above k x) % 2 ^ 64 ≡ above k x % 2 ^ 64 = omega in
+    let half : lanes (lane A.LanesUnsignedGreater 64) 64 1 (x % 2 ^ 64) (y % 2 ^ 64)
+        ≡ cond (ltb k c) (2 ^ 64 - 1) 0 % 2 ^ 64 + 2 ^ 64 * 0 =
+      ap₂ (λ (p q : ℕ). lanes (lane A.LanesUnsignedGreater 64) 64 1 p q) xl yl
+        ∙ ap₂ (λ (p q : ℕ). cond (ltb q p) (2 ^ 64 - 1) 0 % 2 ^ 64 + 2 ^ 64 * 0) again.0 again.1 in
+    first ∙ pick (ltb k c) (above k x) (lanes (lane A.LanesUnsignedGreater 64) 64 1 (x / 2 ^ 64) (y / 2 ^ 64))
+      (ap (λ (v : ℕ). v + 2 ^ 64 * lanes (lane A.LanesUnsignedGreater 64) 64 1 (x / 2 ^ 64) (y / 2 ^ 64)) half)
+  where
+    pick : (far : Bool) (word upper : ℕ) → word ≡ cond far (2 ^ 64 - 1) 0 % 2 ^ 64 + 2 ^ 64 * 0 + 2 ^ 64 * upper
+        → word % 2 ^ 64 ≡ cond far (2 ^ 64 - 1) 0
+    pick false word upper h = grind (h)
+    pick true word upper h = grind (h)
+
+selected_low : (d n m : ℕ) → selected d n m % 2 ^ 64 ≡ selected (d % 2 ^ 64) (n % 2 ^ 64) (m % 2 ^ 64)
+selected_low d n m =
+    bit_xor-mod-two-pow 64 m (bit_and (bit_xor n m) d)
+    ∙ ap (λ (v : ℕ). bit_xor (m % 2 ^ 64) v)
+        (bit_and-mod-two-pow 64 (bit_xor n m) d
+         ∙ ap (λ (v : ℕ). bit_and v (d % 2 ^ 64)) (bit_xor-mod-two-pow 64 n m))
+
+selected_pick : (b : Bool) (n m : ℕ) → n < 2 ^ 64 → m < 2 ^ 64
+    → selected (cond b (2 ^ 64 - 1) 0) n m ≡ cond b n m
+selected_pick false n m hn hm =
+    ap (λ (v : ℕ). bit_xor m v) (bit_and-zero (bit_xor n m)) ∙ bit_xor_zero m
+  where
+    bit_xor_zero : (a : ℕ) → bit_xor a 0 ≡ a
+    bit_xor_zero a = sym (ap (λ (v : ℕ). bit_xor a v) (bit_xor_self a)) ∙ native.Bits.bit_xor_cancel_left a a
+selected_pick true n m hn hm =
+    let below : bit_xor n m < 2 ^ 64 = native.Bits.bit_xor-lt-two-pow 64 n m hn hm in
+    let all : bit_and (bit_xor n m) (2 ^ 64 - 1) ≡ bit_xor n m =
+      bit_and-two-pow-sub-one 64 (bit_xor n m) ∙ omega in
+    ap (λ (v : ℕ). bit_xor m v) (all ∙ native.Bits.bit_xor_comm n m) ∙ native.Bits.bit_xor_cancel_left m n
+
+kept_low : (k c c' : ℕ) → k ≤ 64 → c < 2 ^ 64 → whole (kept k (c + 2 ^ 64 * c')) % 2 ^ 64 ≡ clamp k c
+kept_low k c c' small fits =
+    let x = c + 2 ^ 64 * c' in
+    let a = whole (above k x) in
+    let first : whole (kept k x) % 2 ^ 64 ≡ kept k x % 2 ^ 64 = omega in
+    let dl : a % 2 ^ 64 ≡ cond (ltb k c) (2 ^ 64 - 1) 0 = above_low k c c' small fits in
+    let nl : (k + 2 ^ 64 * 0) % 2 ^ 64 ≡ k = omega in
+    let ml : x % 2 ^ 64 ≡ c = omega in
+    first ∙ selected_low a (k + 2 ^ 64 * 0) x
+      ∙ ap₂ (λ (u v : ℕ). selected u v (x % 2 ^ 64)) dl nl
+      ∙ ap (λ (v : ℕ). selected (cond (ltb k c) (2 ^ 64 - 1) 0) k v) ml
+      ∙ selected_pick (ltb k c) k c (omega) fits
+
+-- ## Lanes of a half, and what the chip's words are made of them
+
+abbrev lanes_of : A.LanesOp → LaneWidth → (a b : ℕ) → ℕ
+lanes_of op w a b = lanes (lane op (width_bits w)) (width_bits w) (in_half w) a b
+
+by_width : (op : A.LanesOp) (w : LaneWidth) (x y : ℕ)
+    → lanewise op (L.lane_width w) x y
+      ≡ lanes_of op w (x % 2 ^ 64) (y % 2 ^ 64) + 2 ^ 64 * lanes_of op w (x / 2 ^ 64) (y / 2 ^ 64)
+by_width op Lanes8 x y = refl
+by_width op Lanes16 x y = refl
+by_width op Lanes32 x y = refl
+by_width op Lanes64 x y = refl
+
+-- `v` in each of `count` lanes of `k` bits.
+abbrev pub repeated_in : (k v count : ℕ) → ℕ
+repeated_in k v zero = 0
+repeated_in k v (suc count) = v + 2 ^ k * repeated_in k v count
+
+-- Every lane of `b` is `v`.
+abbrev pub Every : (k v count b : ℕ) → Type 0
+Every k v zero b = Unit
+Every k v (suc count) b = (b % 2 ^ k ≡ v) × Every k v count (b / 2 ^ k)
+
+uniform : (f : ℕ → ℕ → ℕ) (k u v count a b : ℕ) → Every k u count a → Every k v count b
+    → lanes f k count a b ≡ repeated_in k (f u v % 2 ^ k) count
+unfolding lanes
+uniform f k u v zero a b x y = refl
+uniform f k u v (suc count) a b x y =
+    ap₂ (λ (one rest : ℕ). one + 2 ^ k * rest)
+      (ap₂ (λ (p q : ℕ). f p q % 2 ^ k) x.0 y.0)
+      (uniform f k u v count (a / 2 ^ k) (b / 2 ^ k) x.1 y.1)
+
+-- A `zip1` of a register with itself doubles its lowest lane.
+zip_8 : (x v : ℕ) → x % 2 ^ 8 ≡ v → permuted A.ZipLow A.Bits8 x x % 2 ^ 16 ≡ v + 2 ^ 8 * v
+unfolding built
+zip_8 x v low = omega
+
+zip_16 : (x v : ℕ) → x % 2 ^ 16 ≡ v → permuted A.ZipLow A.Bits16 x x % 2 ^ 32 ≡ v + 2 ^ 16 * v
+unfolding built
+zip_16 x v low = omega
+
+zip_32 : (x v : ℕ) → x % 2 ^ 32 ≡ v → permuted A.ZipLow A.Bits32 x x % 2 ^ 64 ≡ v + 2 ^ 32 * v
+unfolding built
+zip_32 x v low = omega
+
+zip_64 : (x v : ℕ) → x % 2 ^ 64 ≡ v → v < 2 ^ 64
+    → whole (permuted A.ZipLow A.Bits64 x x) ≡ v + 2 ^ 64 * v
+unfolding built
+zip_64 x v low small = omega
+
+-- ## The count in every byte
+
+abbrev spread_bytes : ℕ → ℕ
+spread_bytes t =
+    let one = whole (permuted A.ZipLow A.Bits8 t t) in
+    let two = whole (permuted A.ZipLow A.Bits16 one one) in
+    let three = whole (permuted A.ZipLow A.Bits32 two two) in
+    whole (permuted A.ZipLow A.Bits64 three three)
+
+abbrev pub in_each : ℕ → ℕ
+in_each b = b * 0x0101010101010101
+
+spread_is : (t b : ℕ) → t % 256 ≡ b → b < 256 → spread_bytes t ≡ in_each b + 2 ^ 64 * in_each b
+spread_is t b low small =
+    let one = whole (permuted A.ZipLow A.Bits8 t t) in
+    let h1 : one % 2 ^ 16 ≡ b + 2 ^ 8 * b = omega (zip_8 t b (omega)) in
+    let two = whole (permuted A.ZipLow A.Bits16 one one) in
+    let v2 = b + 2 ^ 8 * b in
+    let h2 : two % 2 ^ 32 ≡ v2 + 2 ^ 16 * v2 = omega (zip_16 one v2 h1) in
+    let three = whole (permuted A.ZipLow A.Bits32 two two) in
+    let v3 = v2 + 2 ^ 16 * v2 in
+    let h3 : three % 2 ^ 64 ≡ in_each b = omega (zip_32 two v3 h2) in
+    zip_64 three (in_each b) h3 (omega)
+
+negated_is : (b : ℕ) → b < 256
+    → whole (lanewise A.LanesSub A.Bits8 0 (in_each b + 2 ^ 64 * in_each b))
+      ≡ in_each ((256 - b) % 256) + 2 ^ 64 * in_each ((256 - b) % 256)
+negated_is b small =
+    let x = in_each b + 2 ^ 64 * in_each b in
+    let xl : x % 2 ^ 64 ≡ in_each b = omega in
+    let xh : x / 2 ^ 64 ≡ in_each b = omega in
+    let none : Every 8 0 8 0 = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt)))))))) in
+    let all : Every 8 b 8 (in_each b) = (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt)))))))) in
+    let d = (256 - b) % 256 in
+    let half : lanes_of A.LanesSub Lanes8 0 (in_each b) ≡ in_each d =
+      uniform (lane A.LanesSub 8) 8 0 b 8 0 (in_each b) none all ∙ grind in
+    let both : lanewise A.LanesSub A.Bits8 0 x ≡ in_each d + 2 ^ 64 * in_each d =
+      by_width A.LanesSub Lanes8 0 x
+        ∙ ap₂ (λ (u v : ℕ). lanes_of A.LanesSub Lanes8 0 u + 2 ^ 64 * lanes_of A.LanesSub Lanes8 0 v) xl xh
+        ∙ ap (λ (u : ℕ). u + 2 ^ 64 * u) half in
+    let fits : in_each d < 2 ^ 64 = omega in
+    ap whole both ∙ omega
+
+-- ## The lanes
+
+-- Every lane of `b`, for `count` lanes of `k` bits, has `low` in its low byte.
+abbrev pub Counts : (k low count b : ℕ) → Type 0
+Counts k low zero b = Unit
+Counts k low (suc count) b = (b % 2 ^ k % 256 ≡ low) × Counts k low count (b / 2 ^ k)
+
+counted : (f : ℕ → ℕ → ℕ) (g : ℕ → ℕ) (k low : ℕ)
+    → ((x y : ℕ) → x < 2 ^ k → y % 256 ≡ low → f x y % 2 ^ k ≡ g x % 2 ^ k)
+    → (count a b : ℕ) → Counts k low count b
+    → lanes f k count a b ≡ on_lanes (λ (x _ : ℕ). g x) k count a a
+unfolding lanes on_lanes
+counted f g k low same zero a b all = refl
+counted f g k low same (suc count) a b all =
+    let small : a % 2 ^ k < 2 ^ k = grind in
+    ap₂ (λ (one rest : ℕ). one + 2 ^ k * rest) (same (a % 2 ^ k) (b % 2 ^ k) small all.0)
+      (counted f g k low same count (a / 2 ^ k) (b / 2 ^ k) all.1)
+
+counts8 : (low : ℕ) → low < 256 → Counts 8 low 8 (in_each low)
+counts8 low h = (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))
+
+counts16 : (low : ℕ) → low < 256 → Counts 16 low 4 (in_each low)
+counts16 low h = (omega, (omega, (omega, (omega, tt))))
+
+counts32 : (low : ℕ) → low < 256 → Counts 32 low 2 (in_each low)
+counts32 low h = (omega, (omega, tt))
+
+counts64 : (low : ℕ) → low < 256 → Counts 64 low 1 (in_each low)
+counts64 low h = (omega, tt)
+
+-- A lane shifted right by its width or more has nothing left.
+gone : (x k e : ℕ) → x < 2 ^ k → k ≤ e → x / 2 ^ e ≡ 0
+gone x k e small far =
+    let more : 2 ^ k ≤ 2 ^ e = pow-le-pow_right {n = 2} (omega) far in
+    div-eq_of_lt (omega only (small, more))
+
+-- The low byte of the count the chip shifts by.
+abbrev pub count_byte : LaneShiftOp → (k c : ℕ) → ℕ
+count_byte LaneShl k c = clamp k c
+count_byte LaneShr k c = (256 - clamp k c) % 256
+count_byte LaneSar k c = (256 - clamp k c) % 256
+
+abbrev pub shift_op : LaneShiftOp → A.LanesOp
+shift_op LaneShl = A.LanesShift
+shift_op LaneShr = A.LanesShift
+shift_op LaneSar = A.LanesSignedShift
+
+lane_shl : (k c x y : ℕ) → k ≤ 64 → x < 2 ^ k → y % 256 ≡ clamp k c
+    → (far : Bool) → ltb k c ≡ far
+    → lane A.LanesShift k x y % 2 ^ k ≡ shifted_lane LaneShl k c x % 2 ^ k
+lane_shl k c x y small fits byte true is_far =
+    let low : y % 256 ≡ k = byte ∙ rw is_far refl in
+    let near : ltb c k ≡ false = grind in
+    let none : x * 2 ^ k % 2 ^ k ≡ 0 % 2 ^ k = mul-mod_left x (2 ^ k) ∙ sym (zero-mod (2 ^ k)) in
+    let near128 : ltb k 128 ≡ true = grind in
+    rw (low, near, near128) none
+lane_shl k c x y small fits byte false is_far =
+    let low : y % 256 ≡ c = byte ∙ rw is_far refl in
+    let near128 : ltb c 128 ≡ true = grind in
+    rw (low, near128) (pick (ltb c k) refl)
+  where
+    pick : (at : Bool) → ltb c k ≡ at → x * 2 ^ c % 2 ^ k ≡ cond at (x * 2 ^ c) 0 % 2 ^ k
+    pick true h = refl
+    pick false h =
+        let same : c ≡ k = grind in
+        rw same (mul-mod_left x (2 ^ k) ∙ sym (zero-mod (2 ^ k)))
+
+lane_shr : (k c x y : ℕ) → 8 ≤ k → k ≤ 64 → x < 2 ^ k → y % 256 ≡ (256 - clamp k c) % 256
+    → (far : Bool) → ltb k c ≡ far → (none : Bool) → eqb c 0 ≡ none
+    → lane A.LanesShift k x y % 2 ^ k ≡ shifted_lane LaneShr k c x % 2 ^ k
+lane_shr k c x y wide small fits byte true is_far true is_none = absurd (grind)
+lane_shr k c x y wide small fits byte true is_far false is_none =
+    let low : y % 256 ≡ 256 - k = byte ∙ rw is_far (omega) in
+    let high : ltb (256 - k) 128 ≡ false = grind in
+    let back : 256 - (256 - k) ≡ k = omega in
+    let near : ltb c k ≡ false = grind in
+    rw (low, high, back, near, gone x k k fits (omega)) refl
+lane_shr k c x y wide small fits byte false is_far true is_none =
+    let zeroed : c ≡ 0 = grind in
+    let low : y % 256 ≡ 0 = byte ∙ rw (is_far, zeroed) refl in
+    let near : ltb c k ≡ true = grind in
+    let left : x * 2 ^ 0 ≡ x / 2 ^ 0 = omega in
+    rw (low, near, zeroed) (ap (λ (v : ℕ). v % 2 ^ k) left)
+lane_shr k c x y wide small fits byte false is_far false is_none =
+    let some : 0 < c = grind in
+    let inside : c ≤ k = grind in
+    let low : y % 256 ≡ 256 - c = byte ∙ rw is_far (omega) in
+    let high : ltb (256 - c) 128 ≡ false = grind in
+    let back : 256 - (256 - c) ≡ c = omega in
+    (rw (low, high, back) (ap (λ (v : ℕ). v % 2 ^ k) (pick (ltb c k) refl)))
+  where
+    pick : (at : Bool) → ltb c k ≡ at → x / 2 ^ c ≡ cond at (x / 2 ^ c) 0
+    pick true h = refl
+    pick false h =
+        let far : k ≤ c = grind in
+        gone x k c fits far
+
+lane_sar : (k c x y : ℕ) → 8 ≤ k → k ≤ 64 → x < 2 ^ k → y % 256 ≡ (256 - clamp k c) % 256
+    → (far : Bool) → ltb k c ≡ far → (none : Bool) → eqb c 0 ≡ none
+    → lane A.LanesSignedShift k x y % 2 ^ k ≡ shifted_lane LaneSar k c x % 2 ^ k
+lane_sar k c x y wide small fits byte true is_far true is_none = absurd (grind)
+lane_sar k c x y wide small fits byte true is_far false is_none =
+    let low : y % 256 ≡ 256 - k = byte ∙ rw is_far (omega) in
+    let high : ltb (256 - k) 128 ≡ false = grind in
+    let back : 256 - (256 - k) ≡ k = omega in
+    let other : 2 ^ k - 1 - x < 2 ^ k = grind in
+    let past : k ≤ c = grind in
+    rw (low, high, back,
+        gone x k k fits (omega), gone x k c fits past,
+        gone (2 ^ k - 1 - x) k k other (omega), gone (2 ^ k - 1 - x) k c other past) refl
+lane_sar k c x y wide small fits byte false is_far true is_none =
+    let zeroed : c ≡ 0 = grind in
+    let low : y % 256 ≡ 0 = byte ∙ rw (is_far, zeroed) refl in
+    let unmoved : x ≡ cond (ltb x (2 ^ (k - 1))) (x / 2 ^ c) (2 ^ k - 1 - (2 ^ k - 1 - x) / 2 ^ c) =
+      rw zeroed (grind) in
+    let left : x * 2 ^ 0 ≡ x = omega in
+    rw low (ap (λ (v : ℕ). v % 2 ^ k) (left ∙ unmoved))
+lane_sar k c x y wide small fits byte false is_far false is_none =
+    let some : 0 < c = grind in
+    let inside : c ≤ k = grind in
+    let low : y % 256 ≡ 256 - c = byte ∙ rw is_far (omega) in
+    let high : ltb (256 - c) 128 ≡ false = grind in
+    let back : 256 - (256 - c) ≡ c = omega in
+    rw (low, high, back) refl
+
+lane_shifts : (op : LaneShiftOp) (k c x y : ℕ) → 8 ≤ k → k ≤ 64 → x < 2 ^ k
+    → y % 256 ≡ count_byte op k c
+    → lane (shift_op op) k x y % 2 ^ k ≡ shifted_lane op k c x % 2 ^ k
+lane_shifts LaneShl k c x y wide small fits byte = lane_shl k c x y small fits byte (ltb k c) refl
+lane_shifts LaneShr k c x y wide small fits byte =
+    lane_shr k c x y wide small fits byte (ltb k c) refl (eqb c 0) refl
+lane_shifts LaneSar k c x y wide small fits byte =
+    lane_sar k c x y wide small fits byte (ltb k c) refl (eqb c 0) refl
+
+byte_small : (op : LaneShiftOp) (k c : ℕ) → k ≤ 64 → count_byte op k c < 256
+byte_small LaneShl k c small = grind
+byte_small LaneShr k c small = grind
+byte_small LaneSar k c small = grind
+
+half_shifts : (op : LaneShiftOp) (w : LaneWidth) (c a : ℕ)
+    → lanes_of (shift_op op) w a (in_each (count_byte op (width_bits w) c)) ≡ shift_word op w c a
+half_shifts op Lanes8 c a =
+    counted _ (shifted_lane op 8 c) 8 (count_byte op 8 c)
+      (λ x y fits byte. lane_shifts op 8 c x y (omega) (omega) fits byte) 8 a _
+      (counts8 (count_byte op 8 c) (byte_small op 8 c (omega)))
+half_shifts op Lanes16 c a =
+    counted _ (shifted_lane op 16 c) 16 (count_byte op 16 c)
+      (λ x y fits byte. lane_shifts op 16 c x y (omega) (omega) fits byte) 4 a _
+      (counts16 (count_byte op 16 c) (byte_small op 16 c (omega)))
+half_shifts op Lanes32 c a =
+    counted _ (shifted_lane op 32 c) 32 (count_byte op 32 c)
+      (λ x y fits byte. lane_shifts op 32 c x y (omega) (omega) fits byte) 2 a _
+      (counts32 (count_byte op 32 c) (byte_small op 32 c (omega)))
+half_shifts op Lanes64 c a =
+    counted _ (shifted_lane op 64 c) 64 (count_byte op 64 c)
+      (λ x y fits byte. lane_shifts op 64 c x y (omega) (omega) fits byte) 1 a _
+      (counts64 (count_byte op 64 c) (byte_small op 64 c (omega)))
+
+half_fits : (op : LaneShiftOp) (w : LaneWidth) (c a : ℕ) → shift_word op w c a < 2 ^ 64
+half_fits op Lanes8 c a = VirtualTheory.Lanes.on_lanes_below (λ (x _ : ℕ). shifted_lane op 8 c x) 8 8 a a
+half_fits op Lanes16 c a = VirtualTheory.Lanes.on_lanes_below (λ (x _ : ℕ). shifted_lane op 16 c x) 16 4 a a
+half_fits op Lanes32 c a = VirtualTheory.Lanes.on_lanes_below (λ (x _ : ℕ). shifted_lane op 32 c x) 32 2 a a
+half_fits op Lanes64 c a = VirtualTheory.Lanes.on_lanes_below (λ (x _ : ℕ). shifted_lane op 64 c x) 64 1 a a
+
+shifted_halves : (op : LaneShiftOp) (w : LaneWidth) (c a a' : ℕ) → a < 2 ^ 64 → a' < 2 ^ 64
+    → let b = count_byte op (width_bits w) c in
+      let word = lanewise (shift_op op) (L.lane_width w) (a + 2 ^ 64 * a') (in_each b + 2 ^ 64 * in_each b) in
+      (word % 2 ^ 64 ≡ shift_word op w c a) × (word / 2 ^ 64 % 2 ^ 64 ≡ shift_word op w c a')
+shifted_halves op w c a a' ha ha' =
+    let b = count_byte op (width_bits w) c in
+    let small : b < 256 = byte_small op (width_bits w) c (bound w) in
+    let al : (a + 2 ^ 64 * a') % 2 ^ 64 ≡ a = omega in
+    let ah : (a + 2 ^ 64 * a') / 2 ^ 64 ≡ a' = omega in
+    let bl : (in_each b + 2 ^ 64 * in_each b) % 2 ^ 64 ≡ in_each b = omega in
+    let bh : (in_each b + 2 ^ 64 * in_each b) / 2 ^ 64 ≡ in_each b = omega in
+    let both : lanewise (shift_op op) (L.lane_width w) (a + 2 ^ 64 * a') (in_each b + 2 ^ 64 * in_each b)
+        ≡ shift_word op w c a + 2 ^ 64 * shift_word op w c a' =
+      by_width (shift_op op) w _ _
+        ∙ ap₂ (λ (u v : ℕ). u + 2 ^ 64 * v)
+            (ap₂ (lanes_of (shift_op op) w) al bl ∙ half_shifts op w c a)
+            (ap₂ (lanes_of (shift_op op) w) ah bh ∙ half_shifts op w c a') in
+    let one = half_fits op w c a in
+    let two = half_fits op w c a' in
+    (ap (λ (x : ℕ). x % 2 ^ 64) both ∙ omega, ap (λ (x : ℕ). x / 2 ^ 64 % 2 ^ 64) both ∙ omega)
+  where
+    bound : (v : LaneWidth) → width_bits v ≤ 64
+    bound Lanes8 = omega
+    bound Lanes16 = omega
+    bound Lanes32 = omega
+    bound Lanes64 = omega
+
+
+-- ## The run
+
+abbrev pair : ℕ → ℕ → ℕ
+pair u v = u + 2 ^ 64 * v
+
+-- The count is in `v16`, in every byte: `b` is the count, or the width if the count is past it.
+abbrev Spread : (at : N.Placement) → (readable writable : (address : ℕ) → Bool)
+    → List A.Instruction → Instruction → (end : ℕ) → V.Core → (b : ℕ) → Type 0
+Spread at readable writable rest i end s b =
+    (pc : ℕ) → (m : Core64) → F.Placed at rest pc end → F.Represents s m
+    → m.vector A.V16 ≡ in_each b → m.upper A.V16 ≡ in_each b
+    → F.Runs at (plain readable writable) (F.After i end s) false pc m
+
+-- A `movz` of a width in `x16`, moved to a vector register, is the width.
+width_read : (k : ℕ) → k ≤ 64 → M.float_part A.Double (k * 2 ^ (16 * 0)) ≡ k
+width_read k small = grind
+
+count_is : (b k c : ℕ) → k ≤ 64 → b ≡ clamp k c → (t : ℕ) → t % 2 ^ 64 ≡ b → t % 256 ≡ b
+count_is b k c small is_b t low =
+    let bound : clamp k c ≤ k = grind in
+    omega only (bound, small, is_b, low)
+
+-- The eight instructions before the shift.
+all_count : (at : N.Placement) (rest : List A.Instruction) (i : Instruction) (end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64) (start k : ℕ) (count : Xmm)
+    → k ≤ 64 → F.Starts s n
+    → F.Placed at
+        ([ A.MovZero A.X16 k 0, A.ToFp A.Double A.V18 A.X16,
+           A.VectorLanes A.LanesUnsignedGreater A.Bits64 A.V17 (float count) A.V18,
+           A.VectorSelect A.V17 A.V18 (float count),
+           A.VectorPermute A.ZipLow A.Bits8 A.V16 A.V17 A.V17, A.VectorPermute A.ZipLow A.Bits16 A.V16 A.V16 A.V16,
+           A.VectorPermute A.ZipLow A.Bits32 A.V16 A.V16 A.V16, A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 ]
+          ++ rest) start end
+    → Spread at readable writable rest i end s (clamp k (s.xmm count))
+    → F.Runs at (plain readable writable) (F.After i end s) true start n
+unfolding F.Placed
+all_count at rest i end readable writable s n start k count small starts placed onward =
+    let rep = starts.represents in
+    let c = s.xmm count in
+    let c' = s.uppers count in
+    let b = clamp k c in
+    let fits : c < 2 ^ 64 = rw (← rep.xmm count) (starts.vector (float count)) in
+    let j1 = A.MovZero A.X16 k 0 in
+    let n1 = execute64 j1 (start + 4) 0 n in
+    let rep1 : F.Represents s n1 = represents_x16 _ rep in
+    let j2 = A.ToFp A.Double A.V18 A.X16 in
+    let n2 = execute64 j2 (start + 4 + 4) 0 n1 in
+    let rep2 : F.Represents s n2 = represents_scratch A.V18 _ _ not_v18 rep1 in
+    let j3 = A.VectorLanes A.LanesUnsignedGreater A.Bits64 A.V17 (float count) A.V18 in
+    let n3 = execute64 j3 (start + 4 + 4 + 4) 0 n2 in
+    let rep3 : F.Represents s n3 = represents_scratch A.V17 _ _ not_v17 rep2 in
+    let j4 = A.VectorSelect A.V17 A.V18 (float count) in
+    let n4 = execute64 j4 (start + 4 + 4 + 4 + 4) 0 n3 in
+    let rep4 : F.Represents s n4 = represents_scratch A.V17 _ _ not_v17 rep3 in
+    let j5 = A.VectorPermute A.ZipLow A.Bits8 A.V16 A.V17 A.V17 in
+    let n5 = execute64 j5 (start + 4 + 4 + 4 + 4 + 4) 0 n4 in
+    let rep5 : F.Represents s n5 = represents_scratch A.V16 _ _ not_v16 rep4 in
+    let j6 = A.VectorPermute A.ZipLow A.Bits16 A.V16 A.V16 A.V16 in
+    let n6 = execute64 j6 (start + 4 + 4 + 4 + 4 + 4 + 4) 0 n5 in
+    let rep6 : F.Represents s n6 = represents_scratch A.V16 _ _ not_v16 rep5 in
+    let j7 = A.VectorPermute A.ZipLow A.Bits32 A.V16 A.V16 A.V16 in
+    let n7 = execute64 j7 (start + 4 + 4 + 4 + 4 + 4 + 4 + 4) 0 n6 in
+    let rep7 : F.Represents s n7 = represents_scratch A.V16 _ _ not_v16 rep6 in
+    let j8 = A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 in
+    let n8 = execute64 j8 (start + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4) 0 n7 in
+    let rep8 : F.Represents s n8 = represents_scratch A.V16 _ _ not_v16 rep7 in
+    let x = c + 2 ^ 64 * c' in
+    let held : n2.vector A.V18 ≡ k = width_read k small in
+    let second : vector128 (float count) n2 ≡ x = ap₂ pair (rep2.xmm count) (rep2.uppers count) in
+    let third : vector128 (float count) n3 ≡ x = ap₂ pair (rep3.xmm count) (rep3.uppers count) in
+    let limit : vector128 A.V18 n2 ≡ k + 2 ^ 64 * 0 = ap (λ (v : ℕ). v + 2 ^ 64 * 0) held in
+    let again : vector128 A.V18 n3 ≡ k + 2 ^ 64 * 0 = limit in
+    let t = vector128 A.V17 n4 in
+    let chosen : t ≡ whole (kept k x) =
+      ap₂ (λ (u l : ℕ). whole (selected (whole (lanewise A.LanesUnsignedGreater A.Bits64 u l))
+          (vector128 A.V18 n3) (vector128 (float count) n3))) second limit
+      ∙ ap₂ (λ (l v : ℕ). whole (selected (whole (above k x)) l v)) again third in
+    let first : t % 2 ^ 64 ≡ b = ap (λ (v : ℕ). v % 2 ^ 64) chosen ∙ kept_low k c c' small fits in
+    let all : spread_bytes t ≡ in_each b + 2 ^ 64 * in_each b =
+      spread_is t b (count_is b k c small refl t first) (grind) in
+    let low : n8.vector A.V16 ≡ in_each b = sym (whole_low _) ∙ ap (λ (v : ℕ). v % 2 ^ 64) all ∙ omega in
+    let high : n8.upper A.V16 ≡ in_each b = sym (whole_high _) ∙ ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) all ∙ omega in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+    F.step j5 placed.1.1.1.1.0 tt tt (suits_any readable writable j5) (λ r5 g5.
+    F.step j6 placed.1.1.1.1.1.0 tt tt (suits_any readable writable j6) (λ r6 g6.
+    F.step j7 placed.1.1.1.1.1.1.0 tt tt (suits_any readable writable j7) (λ r7 g7.
+    F.step j8 placed.1.1.1.1.1.1.1.0 tt tt (suits_any readable writable j8) (λ r8 g8.
+    onward _ n8 placed.1.1.1.1.1.1.1.1 rep8 low high))))))))
+
+-- The shift and the move to the destination, from the count in `v16`.
+all_shift : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (s : V.Core)
+    (op : LaneShiftOp) (w : LaneWidth) (to from count : Xmm) (end pc : ℕ) (m : Core64) (b : ℕ)
+    → b ≡ count_byte op (width_bits w) (s.xmm count) → ((y : Xmm) → s.xmm y < 2 ^ 64)
+    → ((y : Xmm) → s.uppers y < 2 ^ 64)
+    → F.Placed at
+        [ A.VectorLanes (shift_op op) (L.lane_width w) A.V17 (float from) A.V16, A.MoveVector (float to) A.V17 ]
+        pc end
+    → F.Represents s m → m.vector A.V16 ≡ in_each b → m.upper A.V16 ≡ in_each b
+    → F.Runs at (plain readable writable) (F.After (VectorShiftAll op w to from count) end s) false pc m
+unfolding F.Placed
+all_shift at readable writable s op w to from count end pc m b byte xs us placed rep low high =
+    let c = s.xmm count in
+    let bb = count_byte op (width_bits w) c in
+    let j1 = A.VectorLanes (shift_op op) (L.lane_width w) A.V17 (float from) A.V16 in
+    let m1 = execute64 j1 (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V17 _ _ not_v17 rep in
+    let j2 = A.MoveVector (float to) A.V17 in
+    let a = s.xmm from in
+    let a' = s.uppers from in
+    let down = shift_word op w c a in
+    let up = shift_word op w c a' in
+    let source : vector128 (float from) m ≡ a + 2 ^ 64 * a' = ap₂ pair (rep.xmm from) (rep.uppers from) in
+    let counts : vector128 A.V16 m ≡ in_each bb + 2 ^ 64 * in_each bb =
+      ap₂ pair (low ∙ ap in_each byte) (high ∙ ap in_each byte) in
+    let halves = shifted_halves op w c a a' (xs from) (us from) in
+    let word : lanewise (shift_op op) (L.lane_width w) (vector128 (float from) m) (vector128 A.V16 m)
+        ≡ lanewise (shift_op op) (L.lane_width w) (a + 2 ^ 64 * a') (in_each bb + 2 ^ 64 * in_each bb) =
+      ap₂ (lanewise (shift_op op) (L.lane_width w)) source counts in
+    let lower : m1.vector A.V17 ≡ down = ap (λ (v : ℕ). v % 2 ^ 64) word ∙ halves.0 in
+    let upper : m1.upper A.V17 ≡ up = ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) word ∙ halves.1 in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+      F.arrived
+        (0, tt, sym placed.1.1,
+         subst
+           (λ (it : ℕ × ℕ). F.Represents (V.set_halves to down up s) (set_halves (float to) it.0 it.1 m1))
+           (sym (ap₂ (λ (x y : ℕ). (x, y)) lower upper))
+           (represents_halves to down up rep1))))
+
+-- `v16 = 0 - v16`, by bytes, ahead of a shift to the right.
+all_negate : (at : N.Placement) (rest : List A.Instruction) (i : Instruction) (end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (b pc : ℕ) (m : Core64) → b < 256
+    → F.Placed at
+        ([ A.VectorBits A.VectorXor A.V19 A.V19 A.V19, A.VectorLanes A.LanesSub A.Bits8 A.V16 A.V19 A.V16 ]
+          ++ rest) pc end
+    → F.Represents s m → m.vector A.V16 ≡ in_each b → m.upper A.V16 ≡ in_each b
+    → Spread at readable writable rest i end s ((256 - b) % 256)
+    → F.Runs at (plain readable writable) (F.After i end s) false pc m
+unfolding F.Placed
+all_negate at rest i end readable writable s b pc m small placed rep low high onward =
+    let j1 = A.VectorBits A.VectorXor A.V19 A.V19 A.V19 in
+    let m1 = execute64 j1 (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V19 _ _ not_v19 rep in
+    let j2 = A.VectorLanes A.LanesSub A.Bits8 A.V16 A.V19 A.V16 in
+    let m2 = execute64 j2 (pc + 4 + 4) 0 m1 in
+    let rep2 : F.Represents s m2 = represents_scratch A.V16 _ _ not_v16 rep1 in
+    let v = vector128 A.V19 m in
+    let nothing : vector128 A.V19 m1 ≡ 0 =
+      ap whole (bit_xor_self v) in
+    let counts : vector128 A.V16 m1 ≡ in_each b + 2 ^ 64 * in_each b = ap₂ pair low high in
+    let value : whole (lanewise A.LanesSub A.Bits8 (vector128 A.V19 m1) (vector128 A.V16 m1))
+        ≡ in_each ((256 - b) % 256) + 2 ^ 64 * in_each ((256 - b) % 256) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesSub A.Bits8 x y)) nothing counts ∙ negated_is b small in
+    let d = in_each ((256 - b) % 256) in
+    let fits : d < 2 ^ 64 = omega in
+    let low2 : m2.vector A.V16 ≡ d = sym (whole_low _) ∙ ap (λ (u : ℕ). u % 2 ^ 64) value ∙ omega in
+    let high2 : m2.upper A.V16 ≡ d = sym (whole_high _) ∙ ap (λ (u : ℕ). u / 2 ^ 64 % 2 ^ 64) value ∙ omega in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+      onward _ m2 placed.1.1 rep2 low2 high2))
+
+width_small : (w : LaneWidth) → width_bits w ≤ 64
+width_small Lanes8 = omega
+width_small Lanes16 = omega
+width_small Lanes32 = omega
+width_small Lanes64 = omega
+
+pub vector_shift_all_runs : (op : LaneShiftOp) (w : LaneWidth) (to from count : Xmm) (at : N.Placement)
+    (start end : ℕ) (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorShiftAll op w to from count)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorShiftAll op w to from count) end s) true start n
+unfolding L.lower_spec
+vector_shift_all_runs LaneShl w to from count at start end readable writable s n placed starts =
+    all_count at _ (VectorShiftAll LaneShl w to from count) end readable writable s n start (width_bits w) count (width_small w) starts placed
+      (λ pc m rest rep_m low high.
+        all_shift at readable writable s LaneShl w to from count end pc m _ refl
+          (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+          (λ y. rw (← starts.represents.uppers y) (starts.upper (float y)))
+          rest rep_m low high)
+vector_shift_all_runs LaneShr w to from count at start end readable writable s n placed starts =
+    all_count at _ (VectorShiftAll LaneShr w to from count) end readable writable s n start (width_bits w) count (width_small w) starts placed
+      (λ pc m rest rep_m low high.
+        all_negate at _ (VectorShiftAll LaneShr w to from count) end readable writable s _ pc m
+          (byte_small LaneShl (width_bits w) (s.xmm count) (width_small w)) rest rep_m low high
+          (λ pc' m' rest' rep' low' high'.
+            all_shift at readable writable s LaneShr w to from count end pc' m' _ refl
+              (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+              (λ y. rw (← starts.represents.uppers y) (starts.upper (float y)))
+              rest' rep' low' high'))
+vector_shift_all_runs LaneSar w to from count at start end readable writable s n placed starts =
+    all_count at _ (VectorShiftAll LaneSar w to from count) end readable writable s n start (width_bits w) count (width_small w) starts placed
+      (λ pc m rest rep_m low high.
+        all_negate at _ (VectorShiftAll LaneSar w to from count) end readable writable s _ pc m
+          (byte_small LaneShl (width_bits w) (s.xmm count) (width_small w)) rest rep_m low high
+          (λ pc' m' rest' rep' low' high'.
+            all_shift at readable writable s LaneSar w to from count end pc' m' _ refl
+              (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+              (λ y. rw (← starts.represents.uppers y) (starts.upper (float y)))
+              rest' rep' low' high'))
+
+pub vector_shift_all_lowers : (op : LaneShiftOp) (w : LaneWidth) (to from count : Xmm)
+    → F.Lowers (VectorShiftAll op w to from count)
+vector_shift_all_lowers op w to from count = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_shift_all_runs op w to from count at start end readable writable s n placed starts;
+}
+
+-- ## `VectorShiftBy`: each lane's count is the whole lane
+
+-- The number with `v`, below the lane's size, in each lane of a half.
+abbrev filled : LaneWidth → ℕ → ℕ
+filled Lanes8 v = v * 0x0101010101010101
+filled Lanes16 v = v * 0x0001000100010001
+filled Lanes32 v = v + 2 ^ 32 * v
+filled Lanes64 v = v
+
+abbrev spread_by : LaneWidth → ℕ → ℕ
+spread_by Lanes8 t =
+    let one = whole (permuted A.ZipLow A.Bits8 t t) in
+    let two = whole (permuted A.ZipLow A.Bits16 one one) in
+    let three = whole (permuted A.ZipLow A.Bits32 two two) in
+    whole (permuted A.ZipLow A.Bits64 three three)
+spread_by Lanes16 t =
+    let one = whole (permuted A.ZipLow A.Bits16 t t) in
+    let two = whole (permuted A.ZipLow A.Bits32 one one) in
+    whole (permuted A.ZipLow A.Bits64 two two)
+spread_by Lanes32 t =
+    let one = whole (permuted A.ZipLow A.Bits32 t t) in
+    whole (permuted A.ZipLow A.Bits64 one one)
+spread_by Lanes64 t = whole (permuted A.ZipLow A.Bits64 t t)
+
+-- One lane of `ShiftBy`, in a lane of `k` bits, from the count's lane `c`.
+abbrev pub past : (k c : ℕ) → ℕ
+past k c = cond (ltb (k - 1) c) (2 ^ k - 1) 0
+
+abbrev pub by_count : LaneShiftOp → (k c : ℕ) → ℕ
+by_count LaneShl k c = c
+by_count LaneShr k c = (2 ^ k - c) % 2 ^ k
+by_count LaneSar k c = (2 ^ k - cond (ltb (k - 1) c) (k - 1) c) % 2 ^ k
+
+-- `g` of each lane of `c`, for `count` lanes of `k` bits.
+abbrev each : (g : ℕ → ℕ) (k count c : ℕ) → ℕ
+each g k count c = on_lanes (λ (x _ : ℕ). g x) k count c c
+
+lanes_is : (f : ℕ → ℕ → ℕ) (k count a b : ℕ) → lanes f k count a b ≡ on_lanes f k count a b
+unfolding lanes on_lanes
+lanes_is f k zero a b = refl
+lanes_is f k (suc count) a b =
+    ap (λ (rest : ℕ). f (a % 2 ^ k) (b % 2 ^ k) % 2 ^ k + 2 ^ k * rest)
+      (lanes_is f k count (a / 2 ^ k) (b / 2 ^ k))
+
+against : (f : ℕ → ℕ → ℕ) (g : ℕ → ℕ) (k v : ℕ) → ((x : ℕ) → x < 2 ^ k → f x v % 2 ^ k ≡ g x % 2 ^ k)
+    → (count a b : ℕ) → Every k v count b → lanes f k count a b ≡ each g k count a
+unfolding lanes on_lanes
+against f g k v same zero a b all = refl
+against f g k v same (suc count) a b all =
+    let small : a % 2 ^ k < 2 ^ k = grind in
+    let one : f (a % 2 ^ k) (b % 2 ^ k) % 2 ^ k ≡ g (a % 2 ^ k) % 2 ^ k =
+      ap (λ (y : ℕ). f (a % 2 ^ k) y % 2 ^ k) all.0 ∙ same (a % 2 ^ k) small in
+    ap₂ (λ (low rest : ℕ). low + 2 ^ k * rest) one
+      (against f g k v same count (a / 2 ^ k) (b / 2 ^ k) all.1)
+
+below_rest : (k one rest : ℕ) → one < 2 ^ k → (one + 2 ^ k * rest) % 2 ^ k ≡ one
+below_rest k one rest h = grind
+
+above_rest : (k one rest : ℕ) → one < 2 ^ k → (one + 2 ^ k * rest) / 2 ^ k ≡ rest
+above_rest k one rest h = grind
+
+composed : (f : ℕ → ℕ → ℕ) (g : ℕ → ℕ) (k count a c : ℕ)
+    → lanes f k count a (each g k count c) ≡ on_lanes (λ (x y : ℕ). f x (g y % 2 ^ k)) k count a c
+unfolding lanes on_lanes
+composed f g k zero a c = refl
+composed f g k (suc count) a c =
+    let one = g (c % 2 ^ k) % 2 ^ k in
+    let rest = each g k count (c / 2 ^ k) in
+    let small : one < 2 ^ k = grind in
+    ap₂ (λ (y r : ℕ). f (a % 2 ^ k) y % 2 ^ k + 2 ^ k * r)
+      (below_rest k one rest small)
+      (ap (lanes f k count (a / 2 ^ k)) (above_rest k one rest small)
+       ∙ composed f g k count (a / 2 ^ k) (c / 2 ^ k))
+
+negated : (k count c : ℕ)
+    → lanes (lane A.LanesSub k) k count 0 c ≡ each (λ (y : ℕ). (2 ^ k - y) % 2 ^ k) k count c
+unfolding lanes on_lanes
+negated k zero c = refl
+negated k (suc count) c =
+    let zeroed : 0 % 2 ^ k ≡ 0 = grind in
+    let still : 0 / 2 ^ k ≡ 0 = grind in
+    let low : lane A.LanesSub k (0 % 2 ^ k) (c % 2 ^ k) % 2 ^ k ≡ (2 ^ k - c % 2 ^ k) % 2 ^ k % 2 ^ k =
+      ap (λ (x : ℕ). lane A.LanesSub k x (c % 2 ^ k) % 2 ^ k) zeroed ∙ grind in
+    ap₂ (λ (l r : ℕ). l + 2 ^ k * r) low
+      (ap (λ (z : ℕ). lanes (lane A.LanesSub k) k count z (c / 2 ^ k)) still ∙ negated k count (c / 2 ^ k))
+
+each_each : (f g : ℕ → ℕ) (k count c : ℕ)
+    → each f k count (each g k count c) ≡ each (λ (y : ℕ). f (g y % 2 ^ k)) k count c
+unfolding on_lanes
+each_each f g k zero c = refl
+each_each f g k (suc count) c =
+    let one = g (c % 2 ^ k) % 2 ^ k in
+    let rest = each g k count (c / 2 ^ k) in
+    let small : one < 2 ^ k = grind in
+    ap₂ (λ (y r : ℕ). f y % 2 ^ k + 2 ^ k * r)
+      (below_rest k one rest small)
+      (ap (λ (z : ℕ). each f k count z) (above_rest k one rest small) ∙ each_each f g k count (c / 2 ^ k))
+
+agreeing : (f g : ℕ → ℕ → ℕ) (k : ℕ) → ((x y : ℕ) → x < 2 ^ k → y < 2 ^ k → f x y % 2 ^ k ≡ g x y % 2 ^ k)
+    → (count a b : ℕ) → on_lanes f k count a b ≡ on_lanes g k count a b
+unfolding on_lanes
+agreeing f g k same zero a b = refl
+agreeing f g k same (suc count) a b =
+    let small : a % 2 ^ k < 2 ^ k = grind in
+    let small' : b % 2 ^ k < 2 ^ k = grind in
+    ap₂ (λ (one rest : ℕ). one + 2 ^ k * rest) (same (a % 2 ^ k) (b % 2 ^ k) small small')
+      (agreeing f g k same count (a / 2 ^ k) (b / 2 ^ k))
+
+and_split : (k p P q Q : ℕ) → p < 2 ^ k → q < 2 ^ k
+    → bit_and (p + 2 ^ k * P) (q + 2 ^ k * Q) ≡ bit_and p q + 2 ^ k * bit_and P Q
+and_split k p P q Q hp hq =
+    let x = p + 2 ^ k * P in
+    let y = q + 2 ^ k * Q in
+    let z = bit_and x y in
+    let low : z % 2 ^ k ≡ bit_and p q =
+      bit_and-mod-two-pow k x y ∙ ap₂ bit_and (below_rest k p P hp) (below_rest k q Q hq) in
+    let high : z / 2 ^ k ≡ bit_and P Q =
+      bit_and-div-two-pow k x y ∙ ap₂ bit_and (above_rest k p P hp) (above_rest k q Q hq) in
+    let parts : z ≡ z % 2 ^ k + 2 ^ k * (z / 2 ^ k) = grind in
+    parts ∙ ap₂ (λ (l h : ℕ). l + 2 ^ k * h) low high
+
+xor_split : (k p P q Q : ℕ) → p < 2 ^ k → q < 2 ^ k
+    → bit_xor (p + 2 ^ k * P) (q + 2 ^ k * Q) ≡ bit_xor p q + 2 ^ k * bit_xor P Q
+xor_split k p P q Q hp hq =
+    let x = p + 2 ^ k * P in
+    let y = q + 2 ^ k * Q in
+    let z = bit_xor x y in
+    let low : z % 2 ^ k ≡ bit_xor p q =
+      bit_xor-mod-two-pow k x y ∙ ap₂ bit_xor (below_rest k p P hp) (below_rest k q Q hq) in
+    let high : z / 2 ^ k ≡ bit_xor P Q =
+      bit_xor-div-two-pow k x y ∙ ap₂ bit_xor (above_rest k p P hp) (above_rest k q Q hq) in
+    let parts : z ≡ z % 2 ^ k + 2 ^ k * (z / 2 ^ k) = grind in
+    parts ∙ ap₂ (λ (l h : ℕ). l + 2 ^ k * h) low high
+
+-- Clearing the lanes that a mask of the lanes of `c` marks.
+cleared : (f : ℕ → ℕ → ℕ) (m : ℕ → ℕ) (k count a c size : ℕ) → size ≡ 2 ^ (k * count)
+    → bit_and (on_lanes f k count a c) (size - 1 - each m k count c)
+      ≡ on_lanes (λ (x y : ℕ). bit_and (f x y % 2 ^ k) (2 ^ k - 1 - m y % 2 ^ k)) k count a c
+unfolding on_lanes
+cleared f m k zero a c size is_size =
+    let one : size ≡ 1 = is_size ∙ grind in
+    let none : size - 1 - 0 ≡ 0 = rw one (omega) in
+    ap (bit_and 0) none ∙ bit_and-zero 0
+cleared f m k (suc count) a c size is_size =
+    let p = f (a % 2 ^ k) (c % 2 ^ k) % 2 ^ k in
+    let q = m (c % 2 ^ k) % 2 ^ k in
+    let P = on_lanes f k count (a / 2 ^ k) (c / 2 ^ k) in
+    let Q = each m k count (c / 2 ^ k) in
+    let top = 2 ^ (k * count) in
+    let hp : p < 2 ^ k = grind in
+    let hq : q < 2 ^ k = grind in
+    let hQ : Q < top = VirtualTheory.Lanes.on_lanes_below (λ (x _ : ℕ). m x) k count (c / 2 ^ k) (c / 2 ^ k) in
+    let split : k * suc count ≡ k + k * count = grind in
+    let whole_size : size ≡ 2 ^ k * top = is_size ∙ ap (λ (e : ℕ). 2 ^ e) split ∙ pow-add 2 k (k * count) in
+    let room : 2 ^ k * (Q + 1) ≤ 2 ^ k * top =
+      mul-le-mul {n₁ = 2 ^ k} {m₁ = Q + 1} {n₂ = 2 ^ k} {m₂ = top} (omega only) (omega only hQ) in
+    let d = top - 1 - Q in
+    let up : top ≡ Q + 1 + d = omega only (hQ) in
+    let spread : 2 ^ k * top ≡ 2 ^ k * Q + 2 ^ k + 2 ^ k * d = ap (λ (t : ℕ). 2 ^ k * t) up ∙ grind in
+    let turned : size - 1 - (q + 2 ^ k * Q) ≡ (2 ^ k - 1 - q) + 2 ^ k * d = omega only (spread, whole_size, hq) in
+    let hr : 2 ^ k - 1 - q < 2 ^ k = omega in
+    ap (bit_and (p + 2 ^ k * P)) turned
+      ∙ and_split k p P (2 ^ k - 1 - q) (top - 1 - Q) hp hr
+      ∙ ap₂ (λ (l h : ℕ). l + 2 ^ k * h)
+          (sym (mod-eq_of_lt (below_and k p (2 ^ k - 1 - q) hp)))
+          (cleared f m k count (a / 2 ^ k) (c / 2 ^ k) top refl)
+  where
+    below_and : (k p r : ℕ) → p < 2 ^ k → bit_and p r < 2 ^ k
+    below_and k p r h = omega (bit_and-le_left p r)
+
+-- Where a lane of the mask is set the lane of `b` is taken, and elsewhere that of `c`.
+pick_lane : (k : ℕ) (far : Bool) (v y : ℕ) → v < 2 ^ k → y < 2 ^ k
+    → selected (cond far (2 ^ k - 1) 0) v y ≡ cond far v y
+pick_lane k false v y hv hy =
+    ap (λ (z : ℕ). bit_xor y z) (bit_and-zero (bit_xor v y)) ∙ bit_xor-zero y
+pick_lane k true v y hv hy =
+    let below : bit_xor v y < 2 ^ k = bit_xor-lt-two-pow k v y hv hy in
+    let all : bit_and (bit_xor v y) (2 ^ k - 1) ≡ bit_xor v y =
+      bit_and-two-pow-sub-one k (bit_xor v y) ∙ mod-eq_of_lt below in
+    ap (λ (z : ℕ). bit_xor y z) (all ∙ bit_xor_comm v y) ∙ bit_xor_cancel_left y v
+
+chosen : (k v top : ℕ) → v < 2 ^ k → (count b c : ℕ) → c < 2 ^ (k * count) → b < 2 ^ (k * count)
+    → Every k v count b
+    → selected (each (λ (y : ℕ). cond (ltb top y) (2 ^ k - 1) 0) k count c) b c
+      ≡ each (λ (y : ℕ). cond (ltb top y) v y) k count c
+unfolding on_lanes
+chosen k v top hv zero b c hc hb all =
+    let none : c ≡ 0 = grind in
+    ap (λ (z : ℕ). bit_xor c z) (bit_and-zero (bit_xor b c)) ∙ bit_xor-zero c ∙ none
+chosen k v top hv (suc count) b c hc hb all =
+    let y = c % 2 ^ k in
+    let C = c / 2 ^ k in
+    let B = b / 2 ^ k in
+    let q = cond (ltb top y) (2 ^ k - 1) 0 % 2 ^ k in
+    let Q = each (λ (z : ℕ). cond (ltb top z) (2 ^ k - 1) 0) k count C in
+    let hy : y < 2 ^ k = grind in
+    let split : k * suc count ≡ k + k * count = grind in
+    let size : 2 ^ (k * suc count) ≡ 2 ^ k * 2 ^ (k * count) =
+      ap (λ (e : ℕ). 2 ^ e) split ∙ pow-add 2 k (k * count) in
+    let hC : C < 2 ^ (k * count) =
+      (div-lt_iff_lt-mul {k = 2 ^ k} {x = c} {y = 2 ^ (k * count)} (two-pow-pos k)).1
+        (subst (λ (z : ℕ). c < z) (size ∙ mul_comm (2 ^ k) (2 ^ (k * count))) hc) in
+    let hB : B < 2 ^ (k * count) =
+      (div-lt_iff_lt-mul {k = 2 ^ k} {x = b} {y = 2 ^ (k * count)} (two-pow-pos k)).1
+        (subst (λ (z : ℕ). b < z) (size ∙ mul_comm (2 ^ k) (2 ^ (k * count))) hb) in
+    let c_is : c ≡ y + 2 ^ k * C = grind in
+    let b_is : b ≡ v + 2 ^ k * B = grind (all.0) in
+    let kept_q : q ≡ cond (ltb top y) (2 ^ k - 1) 0 = mod-eq_of_lt (mask_small (ltb top y)) in
+    let hq : q < 2 ^ k = grind in
+    let one : bit_xor v y < 2 ^ k = bit_xor-lt-two-pow k v y hv hy in
+    let two : bit_and (bit_xor v y) q < 2 ^ k = omega (bit_and-le_left (bit_xor v y) q, one) in
+    let inner : bit_xor b c ≡ bit_xor v y + 2 ^ k * bit_xor B C =
+      ap₂ bit_xor b_is c_is ∙ xor_split k v B y C hv hy in
+    let middle : bit_and (bit_xor b c) (q + 2 ^ k * Q)
+        ≡ bit_and (bit_xor v y) q + 2 ^ k * bit_and (bit_xor B C) Q =
+      ap (λ (z : ℕ). bit_and z (q + 2 ^ k * Q)) inner ∙ and_split k (bit_xor v y) (bit_xor B C) q Q one hq in
+    let outer : selected (q + 2 ^ k * Q) b c ≡ selected q v y + 2 ^ k * selected Q B C =
+      ap₂ bit_xor c_is middle
+        ∙ xor_split k y C (bit_and (bit_xor v y) q) (bit_and (bit_xor B C) Q) hy two in
+    let low : selected q v y ≡ cond (ltb top y) v y % 2 ^ k =
+      ap (λ (z : ℕ). selected z v y) kept_q ∙ pick_lane k (ltb top y) v y hv hy
+        ∙ sym (mod-eq_of_lt (either (ltb top y))) in
+    outer ∙ ap₂ (λ (l r : ℕ). l + 2 ^ k * r) low (chosen k v top hv count B C hC hB all.1)
+  where
+    mask_small : (far : Bool) → cond far (2 ^ k - 1) 0 < 2 ^ k
+    mask_small false = grind
+    mask_small true = grind
+
+    either : (far : Bool) → cond far v (c % 2 ^ k) < 2 ^ k
+    either false = grind
+    either true = grind (hv)
+
+-- ## The lanes of `ShiftBy`, in one half
+
+under : (w : LaneWidth) → width_bits w < 2 ^ width_bits w
+under Lanes8 = grind
+under Lanes16 = grind
+under Lanes32 = grind
+under Lanes64 = grind
+
+neg_byte : (w : LaneWidth) (m : ℕ) → m < width_bits w
+    → (2 ^ width_bits w - m) % 2 ^ width_bits w % 256 ≡ (256 - clamp (width_bits w) m) % 256
+neg_byte Lanes8 m h = let e : clamp 8 m ≡ m = grind in grind
+neg_byte Lanes16 m h = let e : clamp 16 m ≡ m = grind in grind
+neg_byte Lanes32 m h = let e : clamp 32 m ≡ m = grind in grind
+neg_byte Lanes64 m h = let e : clamp 64 m ≡ m = grind in grind
+
+width_wide : (w : LaneWidth) → 8 ≤ width_bits w
+width_wide Lanes8 = omega
+width_wide Lanes16 = omega
+width_wide Lanes32 = omega
+width_wide Lanes64 = omega
+
+byte_is : (w : LaneWidth) (y : ℕ) → y ≤ width_bits w → y % 256 ≡ clamp (width_bits w) y
+byte_is w y h =
+    let small : width_bits w ≤ 64 = width_small w in
+    let e : clamp (width_bits w) y ≡ y = grind in
+    omega
+
+by_left : (w : LaneWidth) (x y : ℕ) → x < 2 ^ width_bits w → y < 2 ^ width_bits w
+    → bit_and (lane A.LanesShift (width_bits w) x y % 2 ^ width_bits w)
+          (2 ^ width_bits w - 1 - past (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w
+      ≡ shifted_lane LaneShl (width_bits w) y x % 2 ^ width_bits w
+by_left w x y hx hy = pick (ltb (width_bits w - 1) y) refl
+  where
+    pick : (far : Bool) → ltb (width_bits w - 1) y ≡ far
+        → bit_and (lane A.LanesShift (width_bits w) x y % 2 ^ width_bits w)
+              (2 ^ width_bits w - 1 - past (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w
+          ≡ shifted_lane LaneShl (width_bits w) y x % 2 ^ width_bits w
+    pick true h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let kept : past k y % 2 ^ k ≡ 2 ^ k - 1 = rw h (grind) in
+        let none : 2 ^ k - 1 - past k y % 2 ^ k ≡ 0 = rw kept (omega) in
+        let gone_far : ltb y k ≡ false = grind in
+        rw (none, bit_and-zero (lane A.LanesShift k x y % 2 ^ k), gone_far) refl
+    pick false h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let kept : past k y % 2 ^ k ≡ 0 = rw h (grind) in
+        let all : 2 ^ k - 1 - past k y % 2 ^ k ≡ 2 ^ k - 1 = rw kept (omega) in
+        let inside : y ≤ k = grind in
+        let shifted_is = lane_shl k y x y (width_small w) hx (byte_is w y inside) (ltb k y) refl in
+        ap (λ (z : ℕ). bit_and (lane A.LanesShift k x y % 2 ^ k) z % 2 ^ k) all
+          ∙ ap (λ (z : ℕ). z % 2 ^ k) (bit_and-two-pow-sub-one k (lane A.LanesShift k x y % 2 ^ k))
+          ∙ grind (shifted_is)
+
+by_right : (w : LaneWidth) (x y : ℕ) → x < 2 ^ width_bits w → y < 2 ^ width_bits w
+    → bit_and (lane A.LanesShift (width_bits w) x (by_count LaneShr (width_bits w) y % 2 ^ width_bits w)
+            % 2 ^ width_bits w)
+          (2 ^ width_bits w - 1 - past (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w
+      ≡ shifted_lane LaneShr (width_bits w) y x % 2 ^ width_bits w
+by_right w x y hx hy = pick (ltb (width_bits w - 1) y) refl
+  where
+    pick : (far : Bool) → ltb (width_bits w - 1) y ≡ far
+        → bit_and (lane A.LanesShift (width_bits w) x (by_count LaneShr (width_bits w) y % 2 ^ width_bits w)
+                % 2 ^ width_bits w)
+              (2 ^ width_bits w - 1 - past (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w
+          ≡ shifted_lane LaneShr (width_bits w) y x % 2 ^ width_bits w
+    pick true h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let kept : past k y % 2 ^ k ≡ 2 ^ k - 1 = rw h (grind) in
+        let none : 2 ^ k - 1 - past k y % 2 ^ k ≡ 0 = rw kept (omega) in
+        let gone_far : ltb y k ≡ false = grind in
+        let turned = by_count LaneShr k y % 2 ^ k in
+        rw (none, bit_and-zero (lane A.LanesShift k x turned % 2 ^ k), gone_far) refl
+    pick false h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let turned = by_count LaneShr k y % 2 ^ k in
+        let kept : past k y % 2 ^ k ≡ 0 = rw h (grind) in
+        let all : 2 ^ k - 1 - past k y % 2 ^ k ≡ 2 ^ k - 1 = rw kept (omega) in
+        let inside : y < k = grind in
+        let again : turned ≡ (2 ^ k - y) % 2 ^ k = grind in
+        let byte : turned % 256 ≡ (256 - clamp k y) % 256 = ap (λ (z : ℕ). z % 256) again ∙ neg_byte w y inside in
+        let shifted_is =
+          lane_shr k y x turned wide (width_small w) hx byte (ltb k y) refl (eqb y 0) refl in
+        ap (λ (z : ℕ). bit_and (lane A.LanesShift k x turned % 2 ^ k) z % 2 ^ k) all
+          ∙ ap (λ (z : ℕ). z % 2 ^ k) (bit_and-two-pow-sub-one k (lane A.LanesShift k x turned % 2 ^ k))
+          ∙ grind (shifted_is)
+
+abbrev pub capped : (k y : ℕ) → ℕ
+capped k y = cond (ltb (k - 1) y) (k - 1) y
+
+by_signed : (w : LaneWidth) (x y : ℕ) → x < 2 ^ width_bits w → y < 2 ^ width_bits w
+    → lane A.LanesSignedShift (width_bits w) x
+          ((2 ^ width_bits w - capped (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w % 2 ^ width_bits w)
+          % 2 ^ width_bits w
+      ≡ shifted_lane LaneSar (width_bits w) y x % 2 ^ width_bits w
+by_signed w x y hx hy = pick (ltb (width_bits w - 1) y) refl
+  where
+    same : (far : Bool) → ltb (width_bits w - 1) y ≡ far
+        → shifted_lane LaneSar (width_bits w) (capped (width_bits w) y) x ≡ shifted_lane LaneSar (width_bits w) y x
+    same false h = rw h refl
+    same true h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let past_it : k - 1 ≤ y = grind in
+        let other : 2 ^ k - 1 - x < 2 ^ k = grind in
+        let cap : capped k y ≡ k - 1 = rw h refl in
+        ap (λ (z : ℕ). shifted_lane LaneSar k z x) cap ∙ signs (ltb x (2 ^ (k - 1))) refl
+      where
+        signs : (positive : Bool) → ltb x (2 ^ (width_bits w - 1)) ≡ positive
+            → shifted_lane LaneSar (width_bits w) (width_bits w - 1) x ≡ shifted_lane LaneSar (width_bits w) y x
+        signs true p =
+            let k = width_bits w in
+            let small : x < 2 ^ (k - 1) = grind in
+            let past_it : k - 1 ≤ y = grind in
+            rw (p, gone x (k - 1) (k - 1) small (omega), gone x (k - 1) y small past_it) refl
+        signs false p =
+            let k = width_bits w in
+            let past_it : k - 1 ≤ y = grind in
+            let halves : 2 ^ k ≡ 2 * 2 ^ (k - 1) = grind in
+            let small : 2 ^ k - 1 - x < 2 ^ (k - 1) = grind in
+            rw (p, gone (2 ^ k - 1 - x) (k - 1) (k - 1) small (omega),
+                gone (2 ^ k - 1 - x) (k - 1) y small past_it) refl
+
+    pick : (far : Bool) → ltb (width_bits w - 1) y ≡ far
+        → lane A.LanesSignedShift (width_bits w) x
+              ((2 ^ width_bits w - capped (width_bits w) y % 2 ^ width_bits w) % 2 ^ width_bits w
+                % 2 ^ width_bits w) % 2 ^ width_bits w
+          ≡ shifted_lane LaneSar (width_bits w) y x % 2 ^ width_bits w
+    pick far h =
+        let k = width_bits w in
+        let wide : 8 ≤ k = width_wide w in
+        let m = capped k y in
+        let inside : m < k = grind in
+        let below : k < 2 ^ k = under w in
+        let fits : m % 2 ^ k ≡ m = mod-eq_of_lt (omega) in
+        let turned = (2 ^ k - m % 2 ^ k) % 2 ^ k % 2 ^ k in
+        let again : turned ≡ (2 ^ k - m) % 2 ^ k = grind (fits) in
+        let byte : turned % 256 ≡ (256 - clamp k m) % 256 = ap (λ (z : ℕ). z % 256) again ∙ neg_byte w m inside in
+        let shifted_is =
+          lane_sar k m x turned wide (width_small w) hx byte (ltb k m) refl (eqb m 0) refl in
+        shifted_is ∙ ap (λ (z : ℕ). z % 2 ^ k) (same far h)
+
+
+half_size : (w : LaneWidth) → 2 ^ 64 ≡ 2 ^ (width_bits w * in_half w)
+half_size Lanes8 = refl
+half_size Lanes16 = refl
+half_size Lanes32 = refl
+half_size Lanes64 = refl
+
+left_half : (w : LaneWidth) (a c : ℕ)
+    → bit_and (lanes_of A.LanesShift w a c) (2 ^ 64 - 1 - each (past (width_bits w)) (width_bits w) (in_half w) c)
+      ≡ shift_by_word LaneShl w a c
+left_half w a c =
+    let k = width_bits w in
+    let n = in_half w in
+    ap (λ (z : ℕ). bit_and z (2 ^ 64 - 1 - each (past k) k n c)) (lanes_is (lane A.LanesShift k) k n a c)
+      ∙ cleared (lane A.LanesShift k) (past k) k n a c (2 ^ 64) (half_size w)
+      ∙ agreeing _ _ k (λ x y hx hy. by_left w x y hx hy) n a c
+
+right_half : (w : LaneWidth) (a c : ℕ)
+    → bit_and (lanes_of A.LanesShift w a (lanes_of A.LanesSub w 0 c))
+          (2 ^ 64 - 1 - each (past (width_bits w)) (width_bits w) (in_half w) c)
+      ≡ shift_by_word LaneShr w a c
+right_half w a c =
+    let k = width_bits w in
+    let n = in_half w in
+    let turned : lanes_of A.LanesShift w a (lanes_of A.LanesSub w 0 c)
+        ≡ on_lanes (λ (x y : ℕ). lane A.LanesShift k x (by_count LaneShr k y % 2 ^ k)) k n a c =
+      ap (λ (z : ℕ). lanes (lane A.LanesShift k) k n a z) (negated k n c)
+        ∙ composed (lane A.LanesShift k) (by_count LaneShr k) k n a c in
+    ap (λ (z : ℕ). bit_and z (2 ^ 64 - 1 - each (past k) k n c)) turned
+      ∙ cleared (λ (x y : ℕ). lane A.LanesShift k x (by_count LaneShr k y % 2 ^ k)) (past k) k n a c (2 ^ 64)
+          (half_size w)
+      ∙ agreeing _ _ k (λ x y hx hy. by_right w x y hx hy) n a c
+
+signed_half : (w : LaneWidth) (a c last : ℕ) → c < 2 ^ 64 → last < 2 ^ 64
+    → Every (width_bits w) (width_bits w - 1) (in_half w) last
+    → lanes_of A.LanesSignedShift w a
+          (lanes_of A.LanesSub w 0 (selected (each (past (width_bits w)) (width_bits w) (in_half w) c) last c))
+      ≡ shift_by_word LaneSar w a c
+signed_half w a c last hc hl all =
+    let k = width_bits w in
+    let n = in_half w in
+    let below : k < 2 ^ k = under w in
+    let wide : 8 ≤ k = width_wide w in
+    let top : k - 1 < 2 ^ k = omega in
+    let lowest : selected (each (past k) k n c) last c ≡ each (capped k) k n c =
+      chosen k (k - 1) (k - 1) top n last c (subst (λ (z : ℕ). c < z) (half_size w) hc)
+        (subst (λ (z : ℕ). last < z) (half_size w) hl) all in
+    let turned : lanes_of A.LanesSub w 0 (selected (each (past k) k n c) last c)
+        ≡ each (λ (y : ℕ). (2 ^ k - capped k y % 2 ^ k) % 2 ^ k) k n c =
+      ap (λ (z : ℕ). lanes (lane A.LanesSub k) k n 0 z) lowest
+        ∙ negated k n (each (capped k) k n c)
+        ∙ each_each (λ (y : ℕ). (2 ^ k - y) % 2 ^ k) (capped k) k n c in
+    ap (λ (z : ℕ). lanes (lane A.LanesSignedShift k) k n a z) turned
+      ∙ composed (lane A.LanesSignedShift k) (λ (y : ℕ). (2 ^ k - capped k y % 2 ^ k) % 2 ^ k) k n a c
+      ∙ agreeing _ _ k (λ x y hx hy. by_signed w x y hx hy) n a c
+
+-- ## The registers of `ShiftBy`
+
+both : (op : A.LanesOp) (w : LaneWidth) (a a' b b' : ℕ) → a < 2 ^ 64 → a' < 2 ^ 64 → b < 2 ^ 64 → b' < 2 ^ 64
+    → whole (lanewise op (L.lane_width w) (a + 2 ^ 64 * a') (b + 2 ^ 64 * b'))
+      ≡ lanes_of op w a b % 2 ^ 64 + 2 ^ 64 * (lanes_of op w a' b' % 2 ^ 64)
+both op w a a' b b' ha ha' hb hb' =
+    let al : (a + 2 ^ 64 * a') % 2 ^ 64 ≡ a = omega in
+    let ah : (a + 2 ^ 64 * a') / 2 ^ 64 ≡ a' = omega in
+    let bl : (b + 2 ^ 64 * b') % 2 ^ 64 ≡ b = omega in
+    let bh : (b + 2 ^ 64 * b') / 2 ^ 64 ≡ b' = omega in
+    let split : lanewise op (L.lane_width w) (a + 2 ^ 64 * a') (b + 2 ^ 64 * b')
+        ≡ lanes_of op w a b + 2 ^ 64 * lanes_of op w a' b' =
+      by_width op w _ _
+        ∙ ap₂ (λ (u v : ℕ). u + 2 ^ 64 * v)
+            (ap₂ (lanes_of op w) al bl) (ap₂ (lanes_of op w) ah bh) in
+    let one = fits w a b in
+    let two = fits w a' b' in
+    ap whole split ∙ grind (one, two)
+  where
+    fits : (v : LaneWidth) (x y : ℕ) → lanes_of op v x y < 2 ^ 64
+    fits v x y =
+        rw (lanes_is (lane op (width_bits v)) (width_bits v) (in_half v) x y, half_size v)
+          (VirtualTheory.Lanes.on_lanes_below (lane op (width_bits v)) (width_bits v) (in_half v) x y)
+
+half_below64 : (f : ℕ → ℕ → ℕ) (w : LaneWidth) (a b : ℕ) → on_lanes f (width_bits w) (in_half w) a b < 2 ^ 64
+half_below64 f w a b =
+    rw (half_size w) (VirtualTheory.Lanes.on_lanes_below f (width_bits w) (in_half w) a b)
+
+lanes_below64 : (op : A.LanesOp) (w : LaneWidth) (a b : ℕ) → lanes_of op w a b < 2 ^ 64
+lanes_below64 op w a b =
+    rw (lanes_is (lane op (width_bits w)) (width_bits w) (in_half w) a b)
+      (half_below64 (lane op (width_bits w)) w a b)
+
+not_in : (l l' r r' : ℕ) → l < 2 ^ 64 → l' < 2 ^ 64 → r < 2 ^ 64 → r' < 2 ^ 64
+    → whole (combined A.VectorAndNot (l + 2 ^ 64 * l') (r + 2 ^ 64 * r'))
+      ≡ bit_and l (2 ^ 64 - 1 - r) + 2 ^ 64 * bit_and l' (2 ^ 64 - 1 - r')
+not_in l l' r r' hl hl' hr hr' =
+    let flipped : 2 ^ 128 - 1 - (r + 2 ^ 64 * r') ≡ (2 ^ 64 - 1 - r) + 2 ^ 64 * (2 ^ 64 - 1 - r') = omega in
+    let halves =
+      VirtualTheory.Lanes.both_halves bit_and bit_and-mod-two-pow bit_and-div-two-pow l l'
+        (2 ^ 64 - 1 - r) (2 ^ 64 - 1 - r') hl hl' (omega) (omega) in
+    ap (λ (z : ℕ). whole (bit_and (l + 2 ^ 64 * l') z)) flipped
+      ∙ ap₂ (λ (x y : ℕ). x + 2 ^ 64 * y) halves.0 halves.1
+
+selected_halves : (d d' n n' m m' : ℕ) → d < 2 ^ 64 → n < 2 ^ 64 → m < 2 ^ 64 → d' < 2 ^ 64 → n' < 2 ^ 64
+    → m' < 2 ^ 64
+    → whole (selected (d + 2 ^ 64 * d') (n + 2 ^ 64 * n') (m + 2 ^ 64 * m'))
+      ≡ selected d n m + 2 ^ 64 * selected d' n' m'
+selected_halves d d' n n' m m' hd hn hm hd' hn' hm' =
+    let one : bit_xor n m < 2 ^ 64 = bit_xor-lt-two-pow 64 n m hn hm in
+    let two : bit_and (bit_xor n m) d < 2 ^ 64 = omega (bit_and-le_left (bit_xor n m) d, one) in
+    let one' : bit_xor n' m' < 2 ^ 64 = bit_xor-lt-two-pow 64 n' m' hn' hm' in
+    let two' : bit_and (bit_xor n' m') d' < 2 ^ 64 = omega (bit_and-le_left (bit_xor n' m') d', one') in
+    let low : selected d n m < 2 ^ 64 = bit_xor-lt-two-pow 64 m (bit_and (bit_xor n m) d) hm two in
+    let high : selected d' n' m' < 2 ^ 64 = bit_xor-lt-two-pow 64 m' (bit_and (bit_xor n' m') d') hm' two' in
+    let inner = xor_split 64 n n' m m' hn hm in
+    let middle = and_split 64 (bit_xor n m) (bit_xor n' m') d d' one hd in
+    let outer = xor_split 64 m m' (bit_and (bit_xor n m) d) (bit_and (bit_xor n' m') d') hm two in
+    let all : selected (d + 2 ^ 64 * d') (n + 2 ^ 64 * n') (m + 2 ^ 64 * m')
+        ≡ selected d n m + 2 ^ 64 * selected d' n' m' =
+      ap (λ (z : ℕ). bit_xor (m + 2 ^ 64 * m') (bit_and z (d + 2 ^ 64 * d'))) inner
+        ∙ ap (λ (z : ℕ). bit_xor (m + 2 ^ 64 * m') z) middle
+        ∙ outer in
+    ap whole all ∙ grind (low, high)
+
+-- ## The run of `ShiftBy`
+
+-- The destination gets `v18`.
+moved_out : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (s : V.Core)
+    (op : LaneShiftOp) (w : LaneWidth) (to from counts : Xmm) (end pc : ℕ) (m : Core64)
+    → F.Placed at [ A.MoveVector (float to) A.V18 ] pc end → F.Represents s m
+    → m.vector A.V18 ≡ shift_by_word op w (s.xmm from) (s.xmm counts)
+    → m.upper A.V18 ≡ shift_by_word op w (s.uppers from) (s.uppers counts)
+    → F.Runs at (plain readable writable) (F.After (VectorShiftBy op w to from counts) end s) false pc m
+unfolding F.Placed
+moved_out at readable writable s op w to from counts end pc m placed rep low high =
+    let j = A.MoveVector (float to) A.V18 in
+    let down = shift_by_word op w (s.xmm from) (s.xmm counts) in
+    let up = shift_by_word op w (s.uppers from) (s.uppers counts) in
+    F.step j placed.0 tt tt (suits_any readable writable j) (λ r g.
+      F.arrived
+        (0, tt, sym placed.1,
+         subst
+           (λ (it : ℕ × ℕ). F.Represents (V.set_halves to down up s) (set_halves (float to) it.0 it.1 m))
+           (sym (ap₂ (λ (x y : ℕ). (x, y)) low high))
+           (represents_halves to down up rep)))
+
+-- The count's lanes that are past the width are marked in `v17`, and the width less 1 is in `v16`.
+abbrev Marked : (at : N.Placement) → (readable writable : (address : ℕ) → Bool)
+    → List A.Instruction → Instruction → (end : ℕ) → V.Core → (w : LaneWidth) → Xmm → Type 0
+Marked at readable writable rest i end s w counts =
+    (pc : ℕ) → (m : Core64) → F.Placed at rest pc end → F.Represents s m
+    → m.vector A.V16 ≡ filled w (width_bits w - 1) → m.upper A.V16 ≡ filled w (width_bits w - 1)
+    → m.vector A.V17 ≡ each (past (width_bits w)) (width_bits w) (in_half w) (s.xmm counts)
+    → m.upper A.V17 ≡ each (past (width_bits w)) (width_bits w) (in_half w) (s.uppers counts)
+    → F.Runs at (plain readable writable) (F.After i end s) false pc m
+
+every_last : (w : LaneWidth) → Every (width_bits w) (width_bits w - 1) (in_half w) (filled w (width_bits w - 1))
+every_last Lanes8 = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))
+every_last Lanes16 = (refl, (refl, (refl, (refl, tt))))
+every_last Lanes32 = (refl, (refl, tt))
+every_last Lanes64 = (refl, tt)
+
+last_small : (w : LaneWidth) → filled w (width_bits w - 1) < 2 ^ 64
+last_small Lanes8 = grind
+last_small Lanes16 = grind
+last_small Lanes32 = grind
+last_small Lanes64 = grind
+
+last_is : (w : LaneWidth) → spread_by w (width_bits w - 1 + 2 ^ 64 * 0)
+    ≡ filled w (width_bits w - 1) + 2 ^ 64 * filled w (width_bits w - 1)
+last_is Lanes8 = spread_is (7 + 2 ^ 64 * 0) 7 (omega) (omega)
+last_is Lanes16 =
+    let t = 15 + 2 ^ 64 * 0 in
+    let one = whole (permuted A.ZipLow A.Bits16 t t) in
+    let h1 : one % 2 ^ 32 ≡ 15 + 2 ^ 16 * 15 = omega (zip_16 t 15 (omega)) in
+    let v2 = 15 + 2 ^ 16 * 15 in
+    let two = whole (permuted A.ZipLow A.Bits32 one one) in
+    let h2 : two % 2 ^ 64 ≡ v2 + 2 ^ 32 * v2 = omega (zip_32 one v2 h1) in
+    zip_64 two (v2 + 2 ^ 32 * v2) h2 (omega)
+last_is Lanes32 =
+    let t = 31 + 2 ^ 64 * 0 in
+    let one = whole (permuted A.ZipLow A.Bits32 t t) in
+    let h1 : one % 2 ^ 64 ≡ 31 + 2 ^ 32 * 31 = omega (zip_32 t 31 (omega)) in
+    zip_64 one (31 + 2 ^ 32 * 31) h1 (omega)
+last_is Lanes64 = zip_64 (63 + 2 ^ 64 * 0) 63 (omega) (omega)
+
+-- The compare, after the spread.
+marked : (at : N.Placement) (rest : List A.Instruction) (i : Instruction) (end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (w : LaneWidth) (counts : Xmm) (pc : ℕ)
+    (m : Core64) → ((y : Xmm) → s.xmm y < 2 ^ 64) → ((y : Xmm) → s.uppers y < 2 ^ 64)
+    → F.Placed at
+        (A.VectorLanes A.LanesUnsignedGreater (L.lane_width w) A.V17 (float counts) A.V16 ∷ rest) pc end
+    → F.Represents s m
+    → m.vector A.V16 ≡ filled w (width_bits w - 1) → m.upper A.V16 ≡ filled w (width_bits w - 1)
+    → Marked at readable writable rest i end s w counts
+    → F.Runs at (plain readable writable) (F.After i end s) false pc m
+unfolding F.Placed
+marked at rest i end readable writable s w counts pc m xs us placed rep low high onward =
+    let k = width_bits w in
+    let n = in_half w in
+    let last = filled w (k - 1) in
+    let c = s.xmm counts in
+    let c' = s.uppers counts in
+    let j = A.VectorLanes A.LanesUnsignedGreater (L.lane_width w) A.V17 (float counts) A.V16 in
+    let m1 = execute64 j (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V17 _ _ not_v17 rep in
+    let first : vector128 (float counts) m ≡ c + 2 ^ 64 * c' = ap₂ pair (rep.xmm counts) (rep.uppers counts) in
+    let second : vector128 A.V16 m ≡ last + 2 ^ 64 * last = ap₂ pair low high in
+    let word : whole (lanewise A.LanesUnsignedGreater (L.lane_width w) (vector128 (float counts) m)
+          (vector128 A.V16 m))
+        ≡ lanes_of A.LanesUnsignedGreater w c last % 2 ^ 64
+          + 2 ^ 64 * (lanes_of A.LanesUnsignedGreater w c' last % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesUnsignedGreater (L.lane_width w) x y)) first second
+        ∙ both A.LanesUnsignedGreater w c c' last last (xs counts) (us counts) (last_small w) (last_small w) in
+    let one = lanes_below64 A.LanesUnsignedGreater w c last in
+    let two = lanes_below64 A.LanesUnsignedGreater w c' last in
+    let mask : (x : ℕ) → lanes_of A.LanesUnsignedGreater w x last ≡ each (past k) k n x =
+      λ x. against (lane A.LanesUnsignedGreater k) (past k) k (k - 1) (λ y h. refl) n x last (every_last w) in
+    let v1 : m1.vector A.V17 ≡ each (past k) k n c =
+      sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) word ∙ grind (one, two) ∙ mask c in
+    let v2 : m1.upper A.V17 ≡ each (past k) k n c' =
+      sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) word ∙ grind (one, two) ∙ mask c' in
+    F.step j placed.0 tt tt (suits_any readable writable j) (λ r g.
+      onward _ m1 placed.1 rep1 low high v1 v2)
+
+-- `movz`, the move to `v16`, the spread and the compare.
+by_count_marked : (at : N.Placement) (rest : List A.Instruction) (i : Instruction) (end : ℕ)
+    (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64) (start : ℕ) (w : LaneWidth)
+    (counts : Xmm) → F.Starts s n
+    → F.Placed at
+        ([ A.MovZero A.X16 (width_bits w - 1) 0, A.ToFp A.Double A.V16 A.X16 ]
+          ++ L.spread_code w A.V16 A.V16
+          ++ (A.VectorLanes A.LanesUnsignedGreater (L.lane_width w) A.V17 (float counts) A.V16 ∷ rest))
+        start end
+    → Marked at readable writable rest i end s w counts
+    → F.Runs at (plain readable writable) (F.After i end s) true start n
+unfolding F.Placed
+by_count_marked at rest i end readable writable s n start Lanes8 counts starts placed onward =
+    let rep = starts.represents in
+    let k = width_bits Lanes8 in
+    let j1 = A.MovZero A.X16 (k - 1) 0 in
+    let n1 = execute64 j1 (start + 4) 0 n in
+    let rep1 : F.Represents s n1 = represents_x16 _ rep in
+    let j2 = A.ToFp A.Double A.V16 A.X16 in
+    let n2 = execute64 j2 (start + 4 + 4) 0 n1 in
+    let rep2 : F.Represents s n2 = represents_scratch A.V16 _ _ not_v16 rep1 in
+    let j3 = A.VectorPermute A.ZipLow A.Bits8 A.V16 A.V16 A.V16 in
+    let n3 = execute64 j3 (start + 4 + 4 + 4) 0 n2 in
+    let rep3 : F.Represents s n3 = represents_scratch A.V16 _ _ not_v16 rep2 in
+    let j4 = A.VectorPermute A.ZipLow A.Bits16 A.V16 A.V16 A.V16 in
+    let n4 = execute64 j4 (start + 4 + 4 + 4 + 4) 0 n3 in
+    let rep4 : F.Represents s n4 = represents_scratch A.V16 _ _ not_v16 rep3 in
+    let j5 = A.VectorPermute A.ZipLow A.Bits32 A.V16 A.V16 A.V16 in
+    let n5 = execute64 j5 (start + 4 + 4 + 4 + 4 + 4) 0 n4 in
+    let rep5 : F.Represents s n5 = represents_scratch A.V16 _ _ not_v16 rep4 in
+    let j6 = A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 in
+    let n6 = execute64 j6 (start + 4 + 4 + 4 + 4 + 4 + 4) 0 n5 in
+    let rep6 : F.Represents s n6 = represents_scratch A.V16 _ _ not_v16 rep5 in
+    let held : n2.vector A.V16 ≡ k - 1 = width_read (k - 1) (omega) in
+    let limit : vector128 A.V16 n2 ≡ k - 1 + 2 ^ 64 * 0 = ap (λ (v : ℕ). v + 2 ^ 64 * 0) held in
+    let all : spread_by Lanes8 (vector128 A.V16 n2)
+        ≡ filled Lanes8 (k - 1) + 2 ^ 64 * filled Lanes8 (k - 1) =
+      ap (spread_by Lanes8) limit ∙ last_is Lanes8 in
+    let small = last_small Lanes8 in
+    let low : n6.vector A.V16 ≡ filled Lanes8 (k - 1) = sym (whole_low _) ∙ ap (λ (v : ℕ). v % 2 ^ 64) all ∙ grind (small) in
+    let high : n6.upper A.V16 ≡ filled Lanes8 (k - 1) =
+      sym (whole_high _) ∙ ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) all ∙ grind (small) in
+    let xs : (y : Xmm) → s.xmm y < 2 ^ 64 = λ y. rw (← rep.xmm y) (starts.vector (float y)) in
+    let us : (y : Xmm) → s.uppers y < 2 ^ 64 = λ y. rw (← rep.uppers y) (starts.upper (float y)) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+    F.step j5 placed.1.1.1.1.0 tt tt (suits_any readable writable j5) (λ r5 g5.
+    F.step j6 placed.1.1.1.1.1.0 tt tt (suits_any readable writable j6) (λ r6 g6.
+    marked at rest i end readable writable s Lanes8 counts _ n6 xs us placed.1.1.1.1.1.1 rep6 low high onward))))))
+by_count_marked at rest i end readable writable s n start Lanes16 counts starts placed onward =
+    let rep = starts.represents in
+    let k = width_bits Lanes16 in
+    let j1 = A.MovZero A.X16 (k - 1) 0 in
+    let n1 = execute64 j1 (start + 4) 0 n in
+    let rep1 : F.Represents s n1 = represents_x16 _ rep in
+    let j2 = A.ToFp A.Double A.V16 A.X16 in
+    let n2 = execute64 j2 (start + 4 + 4) 0 n1 in
+    let rep2 : F.Represents s n2 = represents_scratch A.V16 _ _ not_v16 rep1 in
+    let j3 = A.VectorPermute A.ZipLow A.Bits16 A.V16 A.V16 A.V16 in
+    let n3 = execute64 j3 (start + 4 + 4 + 4) 0 n2 in
+    let rep3 : F.Represents s n3 = represents_scratch A.V16 _ _ not_v16 rep2 in
+    let j4 = A.VectorPermute A.ZipLow A.Bits32 A.V16 A.V16 A.V16 in
+    let n4 = execute64 j4 (start + 4 + 4 + 4 + 4) 0 n3 in
+    let rep4 : F.Represents s n4 = represents_scratch A.V16 _ _ not_v16 rep3 in
+    let j5 = A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 in
+    let n5 = execute64 j5 (start + 4 + 4 + 4 + 4 + 4) 0 n4 in
+    let rep5 : F.Represents s n5 = represents_scratch A.V16 _ _ not_v16 rep4 in
+    let held : n2.vector A.V16 ≡ k - 1 = width_read (k - 1) (omega) in
+    let limit : vector128 A.V16 n2 ≡ k - 1 + 2 ^ 64 * 0 = ap (λ (v : ℕ). v + 2 ^ 64 * 0) held in
+    let all : spread_by Lanes16 (vector128 A.V16 n2)
+        ≡ filled Lanes16 (k - 1) + 2 ^ 64 * filled Lanes16 (k - 1) =
+      ap (spread_by Lanes16) limit ∙ last_is Lanes16 in
+    let small = last_small Lanes16 in
+    let low : n5.vector A.V16 ≡ filled Lanes16 (k - 1) = sym (whole_low _) ∙ ap (λ (v : ℕ). v % 2 ^ 64) all ∙ grind (small) in
+    let high : n5.upper A.V16 ≡ filled Lanes16 (k - 1) =
+      sym (whole_high _) ∙ ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) all ∙ grind (small) in
+    let xs : (y : Xmm) → s.xmm y < 2 ^ 64 = λ y. rw (← rep.xmm y) (starts.vector (float y)) in
+    let us : (y : Xmm) → s.uppers y < 2 ^ 64 = λ y. rw (← rep.uppers y) (starts.upper (float y)) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+    F.step j5 placed.1.1.1.1.0 tt tt (suits_any readable writable j5) (λ r5 g5.
+    marked at rest i end readable writable s Lanes16 counts _ n5 xs us placed.1.1.1.1.1 rep5 low high onward)))))
+by_count_marked at rest i end readable writable s n start Lanes32 counts starts placed onward =
+    let rep = starts.represents in
+    let k = width_bits Lanes32 in
+    let j1 = A.MovZero A.X16 (k - 1) 0 in
+    let n1 = execute64 j1 (start + 4) 0 n in
+    let rep1 : F.Represents s n1 = represents_x16 _ rep in
+    let j2 = A.ToFp A.Double A.V16 A.X16 in
+    let n2 = execute64 j2 (start + 4 + 4) 0 n1 in
+    let rep2 : F.Represents s n2 = represents_scratch A.V16 _ _ not_v16 rep1 in
+    let j3 = A.VectorPermute A.ZipLow A.Bits32 A.V16 A.V16 A.V16 in
+    let n3 = execute64 j3 (start + 4 + 4 + 4) 0 n2 in
+    let rep3 : F.Represents s n3 = represents_scratch A.V16 _ _ not_v16 rep2 in
+    let j4 = A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 in
+    let n4 = execute64 j4 (start + 4 + 4 + 4 + 4) 0 n3 in
+    let rep4 : F.Represents s n4 = represents_scratch A.V16 _ _ not_v16 rep3 in
+    let held : n2.vector A.V16 ≡ k - 1 = width_read (k - 1) (omega) in
+    let limit : vector128 A.V16 n2 ≡ k - 1 + 2 ^ 64 * 0 = ap (λ (v : ℕ). v + 2 ^ 64 * 0) held in
+    let all : spread_by Lanes32 (vector128 A.V16 n2)
+        ≡ filled Lanes32 (k - 1) + 2 ^ 64 * filled Lanes32 (k - 1) =
+      ap (spread_by Lanes32) limit ∙ last_is Lanes32 in
+    let small = last_small Lanes32 in
+    let low : n4.vector A.V16 ≡ filled Lanes32 (k - 1) = sym (whole_low _) ∙ ap (λ (v : ℕ). v % 2 ^ 64) all ∙ grind (small) in
+    let high : n4.upper A.V16 ≡ filled Lanes32 (k - 1) =
+      sym (whole_high _) ∙ ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) all ∙ grind (small) in
+    let xs : (y : Xmm) → s.xmm y < 2 ^ 64 = λ y. rw (← rep.xmm y) (starts.vector (float y)) in
+    let us : (y : Xmm) → s.uppers y < 2 ^ 64 = λ y. rw (← rep.uppers y) (starts.upper (float y)) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+    marked at rest i end readable writable s Lanes32 counts _ n4 xs us placed.1.1.1.1 rep4 low high onward))))
+by_count_marked at rest i end readable writable s n start Lanes64 counts starts placed onward =
+    let rep = starts.represents in
+    let k = width_bits Lanes64 in
+    let j1 = A.MovZero A.X16 (k - 1) 0 in
+    let n1 = execute64 j1 (start + 4) 0 n in
+    let rep1 : F.Represents s n1 = represents_x16 _ rep in
+    let j2 = A.ToFp A.Double A.V16 A.X16 in
+    let n2 = execute64 j2 (start + 4 + 4) 0 n1 in
+    let rep2 : F.Represents s n2 = represents_scratch A.V16 _ _ not_v16 rep1 in
+    let j3 = A.VectorPermute A.ZipLow A.Bits64 A.V16 A.V16 A.V16 in
+    let n3 = execute64 j3 (start + 4 + 4 + 4) 0 n2 in
+    let rep3 : F.Represents s n3 = represents_scratch A.V16 _ _ not_v16 rep2 in
+    let held : n2.vector A.V16 ≡ k - 1 = width_read (k - 1) (omega) in
+    let limit : vector128 A.V16 n2 ≡ k - 1 + 2 ^ 64 * 0 = ap (λ (v : ℕ). v + 2 ^ 64 * 0) held in
+    let all : spread_by Lanes64 (vector128 A.V16 n2)
+        ≡ filled Lanes64 (k - 1) + 2 ^ 64 * filled Lanes64 (k - 1) =
+      ap (spread_by Lanes64) limit ∙ last_is Lanes64 in
+    let small = last_small Lanes64 in
+    let low : n3.vector A.V16 ≡ filled Lanes64 (k - 1) = sym (whole_low _) ∙ ap (λ (v : ℕ). v % 2 ^ 64) all ∙ grind (small) in
+    let high : n3.upper A.V16 ≡ filled Lanes64 (k - 1) =
+      sym (whole_high _) ∙ ap (λ (v : ℕ). v / 2 ^ 64 % 2 ^ 64) all ∙ grind (small) in
+    let xs : (y : Xmm) → s.xmm y < 2 ^ 64 = λ y. rw (← rep.xmm y) (starts.vector (float y)) in
+    let us : (y : Xmm) → s.uppers y < 2 ^ 64 = λ y. rw (← rep.uppers y) (starts.upper (float y)) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    marked at rest i end readable writable s Lanes64 counts _ n3 xs us placed.1.1.1 rep3 low high onward)))
+
+by_left_run : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (s : V.Core) (w : LaneWidth)
+    (to from counts : Xmm) (end : ℕ) → ((y : Xmm) → s.xmm y < 2 ^ 64) → ((y : Xmm) → s.uppers y < 2 ^ 64)
+    → Marked at readable writable
+        [ A.VectorLanes A.LanesShift (L.lane_width w) A.V18 (float from) (float counts),
+          A.VectorBits A.VectorAndNot A.V18 A.V18 A.V17, A.MoveVector (float to) A.V18 ]
+        (VectorShiftBy LaneShl w to from counts) end s w counts
+unfolding F.Placed
+by_left_run at readable writable s w to from counts end xs us pc m placed rep low high masks masks' =
+    let k = width_bits w in
+    let n = in_half w in
+    let a = s.xmm from in
+    let a' = s.uppers from in
+    let c = s.xmm counts in
+    let c' = s.uppers counts in
+    let M1 = each (past k) k n c in
+    let M2 = each (past k) k n c' in
+    let j1 = A.VectorLanes A.LanesShift (L.lane_width w) A.V18 (float from) (float counts) in
+    let m1 = execute64 j1 (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V18 _ _ not_v18 rep in
+    let j2 = A.VectorBits A.VectorAndNot A.V18 A.V18 A.V17 in
+    let m2 = execute64 j2 (pc + 4 + 4) 0 m1 in
+    let rep2 : F.Represents s m2 = represents_scratch A.V18 _ _ not_v18 rep1 in
+    let source : vector128 (float from) m ≡ a + 2 ^ 64 * a' = ap₂ pair (rep.xmm from) (rep.uppers from) in
+    let count : vector128 (float counts) m ≡ c + 2 ^ 64 * c' = ap₂ pair (rep.xmm counts) (rep.uppers counts) in
+    let l = lanes_of A.LanesShift w a c in
+    let l' = lanes_of A.LanesShift w a' c' in
+    let one = lanes_below64 A.LanesShift w a c in
+    let two = lanes_below64 A.LanesShift w a' c' in
+    let word : whole (lanewise A.LanesShift (L.lane_width w) (vector128 (float from) m) (vector128 (float counts) m))
+        ≡ l % 2 ^ 64 + 2 ^ 64 * (l' % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesShift (L.lane_width w) x y)) source count
+        ∙ both A.LanesShift w a a' c c' (xs from) (us from) (xs counts) (us counts) in
+    let v1 : m1.vector A.V18 ≡ l = sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) word ∙ grind (one, two) in
+    let v2 : m1.upper A.V18 ≡ l' = sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) word ∙ grind (one, two) in
+    let marks : M1 < 2 ^ 64 = half_below64 _ w c c in
+    let marks' : M2 < 2 ^ 64 = half_below64 _ w c' c' in
+    let value : whole (combined A.VectorAndNot (vector128 A.V18 m1) (vector128 A.V17 m1))
+        ≡ bit_and l (2 ^ 64 - 1 - M1) + 2 ^ 64 * bit_and l' (2 ^ 64 - 1 - M2) =
+      ap₂ (λ (x y : ℕ). whole (combined A.VectorAndNot x y)) (ap₂ pair v1 v2) (ap₂ pair masks masks')
+        ∙ not_in l l' M1 M2 one two marks marks' in
+    let small : bit_and l (2 ^ 64 - 1 - M1) < 2 ^ 64 = omega (bit_and-le_left l (2 ^ 64 - 1 - M1), one) in
+    let small' : bit_and l' (2 ^ 64 - 1 - M2) < 2 ^ 64 = omega (bit_and-le_left l' (2 ^ 64 - 1 - M2), two) in
+    let d1 : m2.vector A.V18 ≡ shift_by_word LaneShl w a c =
+      sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) value ∙ grind (small, small') ∙ left_half w a c in
+    let d2 : m2.upper A.V18 ≡ shift_by_word LaneShl w a' c' =
+      sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) value ∙ grind (small, small') ∙ left_half w a' c' in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+      moved_out at readable writable s LaneShl w to from counts end _ m2 placed.1.1 rep2 d1 d2))
+
+by_right_run : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (s : V.Core) (w : LaneWidth)
+    (to from counts : Xmm) (end : ℕ) → ((y : Xmm) → s.xmm y < 2 ^ 64) → ((y : Xmm) → s.uppers y < 2 ^ 64)
+    → Marked at readable writable
+        [ A.VectorBits A.VectorXor A.V19 A.V19 A.V19,
+          A.VectorLanes A.LanesSub (L.lane_width w) A.V18 A.V19 (float counts),
+          A.VectorLanes A.LanesShift (L.lane_width w) A.V18 (float from) A.V18,
+          A.VectorBits A.VectorAndNot A.V18 A.V18 A.V17, A.MoveVector (float to) A.V18 ]
+        (VectorShiftBy LaneShr w to from counts) end s w counts
+unfolding F.Placed
+by_right_run at readable writable s w to from counts end xs us pc m placed rep low high masks masks' =
+    let k = width_bits w in
+    let n = in_half w in
+    let a = s.xmm from in
+    let a' = s.uppers from in
+    let c = s.xmm counts in
+    let c' = s.uppers counts in
+    let M1 = each (past k) k n c in
+    let M2 = each (past k) k n c' in
+    let j1 = A.VectorBits A.VectorXor A.V19 A.V19 A.V19 in
+    let m1 = execute64 j1 (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V19 _ _ not_v19 rep in
+    let j2 = A.VectorLanes A.LanesSub (L.lane_width w) A.V18 A.V19 (float counts) in
+    let m2 = execute64 j2 (pc + 4 + 4) 0 m1 in
+    let rep2 : F.Represents s m2 = represents_scratch A.V18 _ _ not_v18 rep1 in
+    let j3 = A.VectorLanes A.LanesShift (L.lane_width w) A.V18 (float from) A.V18 in
+    let m3 = execute64 j3 (pc + 4 + 4 + 4) 0 m2 in
+    let rep3 : F.Represents s m3 = represents_scratch A.V18 _ _ not_v18 rep2 in
+    let j4 = A.VectorBits A.VectorAndNot A.V18 A.V18 A.V17 in
+    let m4 = execute64 j4 (pc + 4 + 4 + 4 + 4) 0 m3 in
+    let rep4 : F.Represents s m4 = represents_scratch A.V18 _ _ not_v18 rep3 in
+    let nothing : vector128 A.V19 m1 ≡ 0 + 2 ^ 64 * 0 = ap whole (bit_xor_self (vector128 A.V19 m)) in
+    let count : vector128 (float counts) m1 ≡ c + 2 ^ 64 * c' =
+      ap₂ pair (rep1.xmm counts) (rep1.uppers counts) in
+    let zero_small : 0 < 2 ^ 64 = omega in
+    let g = lanes_of A.LanesSub w 0 c in
+    let g' = lanes_of A.LanesSub w 0 c' in
+    let g1s = lanes_below64 A.LanesSub w 0 c in
+    let g2s = lanes_below64 A.LanesSub w 0 c' in
+    let turned : whole (lanewise A.LanesSub (L.lane_width w) (vector128 A.V19 m1) (vector128 (float counts) m1))
+        ≡ g % 2 ^ 64 + 2 ^ 64 * (g' % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesSub (L.lane_width w) x y)) nothing count
+        ∙ both A.LanesSub w 0 0 c c' zero_small zero_small (xs counts) (us counts) in
+    let t1 : m2.vector A.V18 ≡ g = sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) turned ∙ grind (g1s, g2s) in
+    let t2 : m2.upper A.V18 ≡ g' = sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) turned ∙ grind (g1s, g2s) in
+    let source : vector128 (float from) m2 ≡ a + 2 ^ 64 * a' = ap₂ pair (rep2.xmm from) (rep2.uppers from) in
+    let l = lanes_of A.LanesShift w a g in
+    let l' = lanes_of A.LanesShift w a' g' in
+    let one = lanes_below64 A.LanesShift w a g in
+    let two = lanes_below64 A.LanesShift w a' g' in
+    let word : whole (lanewise A.LanesShift (L.lane_width w) (vector128 (float from) m2) (vector128 A.V18 m2))
+        ≡ l % 2 ^ 64 + 2 ^ 64 * (l' % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesShift (L.lane_width w) x y)) source (ap₂ pair t1 t2)
+        ∙ both A.LanesShift w a a' g g' (xs from) (us from) g1s g2s in
+    let v1 : m3.vector A.V18 ≡ l = sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) word ∙ grind (one, two) in
+    let v2 : m3.upper A.V18 ≡ l' = sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) word ∙ grind (one, two) in
+    let marks : M1 < 2 ^ 64 = half_below64 _ w c c in
+    let marks' : M2 < 2 ^ 64 = half_below64 _ w c' c' in
+    let value : whole (combined A.VectorAndNot (vector128 A.V18 m3) (vector128 A.V17 m3))
+        ≡ bit_and l (2 ^ 64 - 1 - M1) + 2 ^ 64 * bit_and l' (2 ^ 64 - 1 - M2) =
+      ap₂ (λ (x y : ℕ). whole (combined A.VectorAndNot x y)) (ap₂ pair v1 v2) (ap₂ pair masks masks')
+        ∙ not_in l l' M1 M2 one two marks marks' in
+    let small : bit_and l (2 ^ 64 - 1 - M1) < 2 ^ 64 = omega (bit_and-le_left l (2 ^ 64 - 1 - M1), one) in
+    let small' : bit_and l' (2 ^ 64 - 1 - M2) < 2 ^ 64 = omega (bit_and-le_left l' (2 ^ 64 - 1 - M2), two) in
+    let d1 : m4.vector A.V18 ≡ shift_by_word LaneShr w a c =
+      sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) value ∙ grind (small, small') ∙ right_half w a c in
+    let d2 : m4.upper A.V18 ≡ shift_by_word LaneShr w a' c' =
+      sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) value ∙ grind (small, small') ∙ right_half w a' c' in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+      moved_out at readable writable s LaneShr w to from counts end _ m4 placed.1.1.1.1 rep4 d1 d2))))
+
+by_signed_run : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (s : V.Core) (w : LaneWidth)
+    (to from counts : Xmm) (end : ℕ) → ((y : Xmm) → s.xmm y < 2 ^ 64) → ((y : Xmm) → s.uppers y < 2 ^ 64)
+    → Marked at readable writable
+        [ A.VectorSelect A.V17 A.V16 (float counts), A.VectorBits A.VectorXor A.V19 A.V19 A.V19,
+          A.VectorLanes A.LanesSub (L.lane_width w) A.V17 A.V19 A.V17,
+          A.VectorLanes A.LanesSignedShift (L.lane_width w) A.V18 (float from) A.V17,
+          A.MoveVector (float to) A.V18 ]
+        (VectorShiftBy LaneSar w to from counts) end s w counts
+unfolding F.Placed
+by_signed_run at readable writable s w to from counts end xs us pc m placed rep low high masks masks' =
+    let k = width_bits w in
+    let n = in_half w in
+    let a = s.xmm from in
+    let a' = s.uppers from in
+    let c = s.xmm counts in
+    let c' = s.uppers counts in
+    let last = filled w (k - 1) in
+    let M1 = each (past k) k n c in
+    let M2 = each (past k) k n c' in
+    let j1 = A.VectorSelect A.V17 A.V16 (float counts) in
+    let m1 = execute64 j1 (pc + 4) 0 m in
+    let rep1 : F.Represents s m1 = represents_scratch A.V17 _ _ not_v17 rep in
+    let j2 = A.VectorBits A.VectorXor A.V19 A.V19 A.V19 in
+    let m2 = execute64 j2 (pc + 4 + 4) 0 m1 in
+    let rep2 : F.Represents s m2 = represents_scratch A.V19 _ _ not_v19 rep1 in
+    let j3 = A.VectorLanes A.LanesSub (L.lane_width w) A.V17 A.V19 A.V17 in
+    let m3 = execute64 j3 (pc + 4 + 4 + 4) 0 m2 in
+    let rep3 : F.Represents s m3 = represents_scratch A.V17 _ _ not_v17 rep2 in
+    let j4 = A.VectorLanes A.LanesSignedShift (L.lane_width w) A.V18 (float from) A.V17 in
+    let m4 = execute64 j4 (pc + 4 + 4 + 4 + 4) 0 m3 in
+    let rep4 : F.Represents s m4 = represents_scratch A.V18 _ _ not_v18 rep3 in
+    let marks : M1 < 2 ^ 64 = half_below64 _ w c c in
+    let marks' : M2 < 2 ^ 64 = half_below64 _ w c' c' in
+    let ls = last_small w in
+    let count : vector128 (float counts) m ≡ c + 2 ^ 64 * c' = ap₂ pair (rep.xmm counts) (rep.uppers counts) in
+    let p = selected M1 last c in
+    let p' = selected M2 last c' in
+    let in1 : bit_and (bit_xor last c) M1 < 2 ^ 64 =
+      omega (bit_and-le_left (bit_xor last c) M1, bit_xor-lt-two-pow 64 last c ls (xs counts)) in
+    let in2 : bit_and (bit_xor last c') M2 < 2 ^ 64 =
+      omega (bit_and-le_left (bit_xor last c') M2, bit_xor-lt-two-pow 64 last c' ls (us counts)) in
+    let ps : p < 2 ^ 64 = bit_xor-lt-two-pow 64 c (bit_and (bit_xor last c) M1) (xs counts) in1 in
+    let ps' : p' < 2 ^ 64 = bit_xor-lt-two-pow 64 c' (bit_and (bit_xor last c') M2) (us counts) in2 in
+    let picked_word : whole (selected (vector128 A.V17 m) (vector128 A.V16 m) (vector128 (float counts) m))
+        ≡ p + 2 ^ 64 * p' =
+      ap (λ (x : ℕ). whole (selected x (vector128 A.V16 m) (vector128 (float counts) m))) (ap₂ pair masks masks')
+        ∙ ap (λ (y : ℕ). whole (selected (M1 + 2 ^ 64 * M2) y (vector128 (float counts) m))) (ap₂ pair low high)
+        ∙ ap (λ (z : ℕ). whole (selected (M1 + 2 ^ 64 * M2) (last + 2 ^ 64 * last) z)) count
+        ∙ selected_halves M1 M2 last last c c' marks ls (xs counts) marks' ls (us counts) in
+    let q1 : m1.vector A.V17 ≡ p = sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) picked_word ∙ grind (ps, ps') in
+    let q2 : m1.upper A.V17 ≡ p' = sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) picked_word ∙ grind (ps, ps') in
+    let nothing : vector128 A.V19 m2 ≡ 0 + 2 ^ 64 * 0 = ap whole (bit_xor_self (vector128 A.V19 m1)) in
+    let zero_small : 0 < 2 ^ 64 = omega in
+    let g = lanes_of A.LanesSub w 0 p in
+    let g' = lanes_of A.LanesSub w 0 p' in
+    let g1s = lanes_below64 A.LanesSub w 0 p in
+    let g2s = lanes_below64 A.LanesSub w 0 p' in
+    let turned : whole (lanewise A.LanesSub (L.lane_width w) (vector128 A.V19 m2) (vector128 A.V17 m2))
+        ≡ g % 2 ^ 64 + 2 ^ 64 * (g' % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesSub (L.lane_width w) x y)) nothing (ap₂ pair q1 q2)
+        ∙ both A.LanesSub w 0 0 p p' zero_small zero_small ps ps' in
+    let t1 : m3.vector A.V17 ≡ g = sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) turned ∙ grind (g1s, g2s) in
+    let t2 : m3.upper A.V17 ≡ g' = sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) turned ∙ grind (g1s, g2s) in
+    let source : vector128 (float from) m3 ≡ a + 2 ^ 64 * a' = ap₂ pair (rep3.xmm from) (rep3.uppers from) in
+    let l = lanes_of A.LanesSignedShift w a g in
+    let l' = lanes_of A.LanesSignedShift w a' g' in
+    let one = lanes_below64 A.LanesSignedShift w a g in
+    let two = lanes_below64 A.LanesSignedShift w a' g' in
+    let word : whole (lanewise A.LanesSignedShift (L.lane_width w) (vector128 (float from) m3) (vector128 A.V17 m3))
+        ≡ l % 2 ^ 64 + 2 ^ 64 * (l' % 2 ^ 64) =
+      ap₂ (λ (x y : ℕ). whole (lanewise A.LanesSignedShift (L.lane_width w) x y)) source (ap₂ pair t1 t2)
+        ∙ both A.LanesSignedShift w a a' g g' (xs from) (us from) g1s g2s in
+    let d1 : m4.vector A.V18 ≡ shift_by_word LaneSar w a c =
+      sym (whole_low _) ∙ ap (λ (z : ℕ). z % 2 ^ 64) word ∙ grind (one, two)
+        ∙ signed_half w a c last (xs counts) ls (every_last w) in
+    let d2 : m4.upper A.V18 ≡ shift_by_word LaneSar w a' c' =
+      sym (whole_high _) ∙ ap (λ (z : ℕ). z / 2 ^ 64 % 2 ^ 64) word ∙ grind (one, two)
+        ∙ signed_half w a' c' last (us counts) ls (every_last w) in
+    F.step j1 placed.0 tt tt (suits_any readable writable j1) (λ r1 g1.
+    F.step j2 placed.1.0 tt tt (suits_any readable writable j2) (λ r2 g2.
+    F.step j3 placed.1.1.0 tt tt (suits_any readable writable j3) (λ r3 g3.
+    F.step j4 placed.1.1.1.0 tt tt (suits_any readable writable j4) (λ r4 g4.
+      moved_out at readable writable s LaneSar w to from counts end _ m4 placed.1.1.1.1 rep4 d1 d2))))
+
+pub vector_shift_by_runs : (op : LaneShiftOp) (w : LaneWidth) (to from counts : Xmm) (at : N.Placement)
+    (start end : ℕ) (readable writable : (address : ℕ) → Bool) (s : V.Core) (n : Core64)
+    → F.Placed at (L.lower_spec (VectorShiftBy op w to from counts)) start end → F.Starts s n
+    → F.Runs at (plain readable writable) (F.After (VectorShiftBy op w to from counts) end s) true start n
+unfolding L.lower_spec
+vector_shift_by_runs LaneShl Lanes8 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShl Lanes8 to from counts) end readable writable s n start Lanes8 counts starts placed
+      (by_left_run at readable writable s Lanes8 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShl Lanes16 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShl Lanes16 to from counts) end readable writable s n start Lanes16 counts starts placed
+      (by_left_run at readable writable s Lanes16 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShl Lanes32 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShl Lanes32 to from counts) end readable writable s n start Lanes32 counts starts placed
+      (by_left_run at readable writable s Lanes32 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShl Lanes64 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShl Lanes64 to from counts) end readable writable s n start Lanes64 counts starts placed
+      (by_left_run at readable writable s Lanes64 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShr Lanes8 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShr Lanes8 to from counts) end readable writable s n start Lanes8 counts starts placed
+      (by_right_run at readable writable s Lanes8 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShr Lanes16 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShr Lanes16 to from counts) end readable writable s n start Lanes16 counts starts placed
+      (by_right_run at readable writable s Lanes16 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShr Lanes32 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShr Lanes32 to from counts) end readable writable s n start Lanes32 counts starts placed
+      (by_right_run at readable writable s Lanes32 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneShr Lanes64 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneShr Lanes64 to from counts) end readable writable s n start Lanes64 counts starts placed
+      (by_right_run at readable writable s Lanes64 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneSar Lanes8 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneSar Lanes8 to from counts) end readable writable s n start Lanes8 counts starts placed
+      (by_signed_run at readable writable s Lanes8 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneSar Lanes16 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneSar Lanes16 to from counts) end readable writable s n start Lanes16 counts starts placed
+      (by_signed_run at readable writable s Lanes16 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneSar Lanes32 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneSar Lanes32 to from counts) end readable writable s n start Lanes32 counts starts placed
+      (by_signed_run at readable writable s Lanes32 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+vector_shift_by_runs LaneSar Lanes64 to from counts at start end readable writable s n placed starts =
+    by_count_marked at _ (VectorShiftBy LaneSar Lanes64 to from counts) end readable writable s n start Lanes64 counts starts placed
+      (by_signed_run at readable writable s Lanes64 to from counts end
+        (λ y. rw (← starts.represents.xmm y) (starts.vector (float y)))
+        (λ y. rw (← starts.represents.uppers y) (starts.upper (float y))))
+
+pub vector_shift_by_lowers : (op : LaneShiftOp) (w : LaneWidth) (to from counts : Xmm)
+    → F.Lowers (VectorShiftBy op w to from counts)
+vector_shift_by_lowers op w to from counts = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      vector_shift_by_runs op w to from counts at start end readable writable s n placed starts;
+}

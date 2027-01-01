@@ -3,14 +3,18 @@
 
 //! What code looks like in an executable that is too large for 32-bit distances.
 
-use crate::programs::{define, define_function, function, link_on, object_of, returns, symbol};
+use a64_assembler::Assembler;
+use a64_assembler::Instruction::Relative;
+use a64_assembler::RelativeOp::{Branch, LoadAddress};
+use adapters::SECOND_PART;
+use crate::programs::{define, define_function, function, link_far_on, link_on, object_of, returns, symbol};
 use crate::reader::{number, range, section, section_header};
 use machine_constants::IS_AARCH64;
 use object::{Code, Contents, Field, Relocation};
 
-const TEXT: usize = 8;
+pub const TEXT: usize = 8;
 
-const BSS: usize = 10;
+pub const BSS: usize = 10;
 
 const R12: u8 = 12;
 
@@ -69,7 +73,7 @@ fn aarch64_executable(zeros: u64, code: usize) -> Vec<u8> {
     link_on(1, vec![object_of(definitions)]).expect("the program links")
 }
 
-fn address(file: &[u8], section: usize) -> usize {
+pub fn address(file: &[u8], section: usize) -> usize {
     number(&section_header(file, section), 16, 8)
 }
 
@@ -218,4 +222,134 @@ fn on_aarch64_code_of_the_reach_of_a_call_has_veneers() {
     let branch_to_x16 = [0x00, 0x02, 0x1F, 0xD6];
     let text = section(&file, TEXT);
     assert!(text.chunks(4).any(|word| word == branch_to_x16));
+}
+
+/// Where the far stub at this offset of the text goes: seven instructions that add the distance from the
+/// first, in four parts of 12 bits.
+pub fn far_target(file: &[u8], stub: usize) -> usize {
+    let text = section(file, TEXT);
+    let word = |index: usize| number(&text, stub + 4 * index, 4);
+    let part = |index: usize| (word(index) >> 10) % 4096;
+    let distance = part(1) | part(2) << 12 | part(4) << 24 | part(5) << 36;
+    let from = address(file, TEXT).wrapping_add(stub);
+
+    if word(1) >> 24 == 0xD1 {
+        from.wrapping_sub(distance)
+    } else {
+        from.wrapping_add(distance)
+    }
+}
+
+/// On AArch64, past what an `adrp` spans, `link_far` sends each `bl` and `adrp` through a stub that
+/// lands on its target. The static here is aligned to 8 GiB, and another one comes after it.
+#[test]
+fn on_aarch64_a_far_stub_lands_on_its_target() {
+    if !IS_AARCH64 {
+        return;
+    }
+    let bytes = vec![
+        0x00, 0x00, 0x00, 0x94, // bl next
+        0x01, 0x00, 0x00, 0x90, // adrp x1, next
+        0x21, 0x00, 0x00, 0x91, // add x1, x1, next
+        0x02, 0x00, 0x00, 0x90, // adrp x2, last
+        0x42, 0x00, 0x00, 0x91, // add x2, x2, last
+    ];
+    let relocations = vec![
+        Relocation::new(0, Field::Branch26, function("next")),
+        Relocation::new(4, Field::Page21, function("next")),
+        Relocation::new(8, Field::Low12, function("next")),
+        Relocation::new(12, Field::Page21, symbol("last")),
+        Relocation::new(16, Field::Low12, symbol("last")),
+    ];
+    let first = Code::checked(&bytes, relocations).expect("the relocations are inside");
+    let definitions = vec![
+        define("first", Contents::Code(first)),
+        define_function("next", returns()),
+        define("wide", Contents::Zeroed(1, 1 << 33)),
+        define("last", Contents::Zeroed(1, 1)),
+    ];
+    let file = link_far_on(vec![object_of(definitions)])
+        .expect("the program links")
+        .to_vec();
+    let text = section(&file, TEXT);
+    let start = address(&file, TEXT);
+    // `wide` starts the zeros, at the first multiple of its alignment. Its slot has room to align it
+    // wherever the section starts, 8 GiB in all, and `last` comes after the slot.
+    let wide = address(&file, BSS).div_ceil(1 << 33) << 33;
+    let last = address(&file, BSS) + (1 << 33);
+    assert!(wide - start > 1 << 32);
+
+    // The stubs follow the code, 32 bytes each, in the order of what they are for. Each instruction
+    // that had one is now a branch to it.
+    assert_eq!(number(&text, 0, 4), 0x9400_0000 + 5);
+    assert_eq!(number(&text, 4, 4), 0x1400_0000 + 12);
+    assert_eq!(number(&text, 12, 4), 0x1400_0000 + 18);
+
+    // The call's stub jumps to `next`, and the pages' stubs compute the pages of `next` and `last`.
+    let next = far_target(&file, 20);
+    assert_eq!(number(&text, next - start, 1), 0xC3);
+    assert_eq!(number(&text, 20 + 28, 4), 0xD61F_0200);
+    assert_eq!(far_target(&file, 52), next / 4096 * 4096);
+    assert_eq!(far_target(&file, 84), last / 4096 * 4096);
+
+    // Each page stub writes its `adrp`'s register, and jumps back to the instruction after it.
+    assert_eq!((number(&text, 52, 4) % 32, number(&text, 84, 4) % 32), (1, 2));
+    for (stub, after) in [(52, 8), (84, 16)] {
+        let back = (after as i64 - (stub + 28) as i64) / 4;
+        assert_eq!(number(&text, stub + 28, 4), 0x1400_0000 + (back as u64 as usize) % (1 << 26));
+    }
+}
+
+/// Where the branch at this offset of the text goes.
+fn branch_target(text: &[u8], at: usize) -> usize {
+    let distance = number(text, at, 4) % (1 << 26);
+    let back = if distance < 1 << 25 { 0 } else { 1 << 26 };
+    at.wrapping_add(distance.wrapping_sub(back).wrapping_mul(4))
+}
+
+/// On AArch64 an adapter that C calls goes to `_enter` with `SECOND_PART` at its second part. The
+/// link puts a veneer or a far stub on that branch, and neither may change the register.
+#[test]
+fn on_aarch64_the_way_to_enter_keeps_the_second_part() {
+    if !IS_AARCH64 {
+        return;
+    }
+    // The end of an adapter's first part: `adr`, to what follows these two, and `b _enter`.
+    let mut asm = Assembler::new();
+    asm.emit(Relative(LoadAddress(SECOND_PART), 8));
+    asm.refer(Branch, function("enter"));
+    let first = asm.finish().ok().expect("the code assembles");
+
+    // Code too large for a branch, so the link has veneers, and then data past what an `adrp` spans,
+    // so the link has far stubs.
+    for far in [false, true] {
+        let filler = if far {
+            define("wide", Contents::Zeroed(1, 1 << 33))
+        } else {
+            define("middle", Contents::Code(Code::new(vec![0; 1 << 27], Vec::new())))
+        };
+        let definitions = vec![
+            define("first", Contents::Code(first.clone())),
+            filler,
+            define_function("enter", returns()),
+        ];
+        let objects = vec![object_of(definitions)];
+        let file = if far {
+            link_far_on(objects).expect("the program links").to_vec()
+        } else {
+            link_on(1, objects).expect("the program links")
+        };
+        let text = section(&file, TEXT);
+        let register = number(&text, 0, 4) % 32;
+
+        // The `b` goes to a stub, which ends in `br` and writes no register that `_enter` reads.
+        let mut at = branch_target(&text, 4);
+        let mut steps = 0;
+        while number(&text, at, 4) & 0xFFFF_FC1F != 0xD61F_0000 {
+            assert!(number(&text, at, 4) % 32 != register, "the stub changes the register");
+            at += 4;
+            steps += 1;
+            assert!(steps < 8, "no stub");
+        }
+    }
 }

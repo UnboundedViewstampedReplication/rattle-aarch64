@@ -7,14 +7,16 @@
 use crate::assemble;
 use crate::places::Places;
 use a64_assembler::{
+    FloatLanesOp, LaneShift, LanesOp,
     AluOp, AtomicOp, Condition, FloatOp, Fp, Instruction as A, Precision, Register as R, RelativeOp,
-    Width as NW, encode,
+    Width as NW, ShiftOp, encode,
 };
 use ids::{FnId, Label};
 use image::Image;
 use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
 use refusal::Outcome;
 use x64::{
+    LaneOp, Mix, Whole,
     AluOp as XAlu, Coding, Cond, FloatOp as XFloat, Imm, Inst, Mem, Op, R15, RAX, RCX, RDX, RDI, RSP,
     Rel, Rm, SyncOp, WideOp, Xm,
 };
@@ -116,7 +118,62 @@ fn is_refused(items: &[Item], labels: usize) -> bool {
     assembled(items, labels).is_err()
 }
 
+#[test]
+fn a_set_after_a_meet_leaves_the_sign_lost() {
+    let items = [
+        op(Op::Alu { op: XAlu::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        jcc(Cond::E, 0),
+        op(Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RDX }, count: 1 }),
+        here(0),
+        op(Op::Set { cond: Cond::E, dst: Rm::Reg { reg: RAX } }),
+        op(Op::Set { cond: Cond::S, dst: Rm::Reg { reg: RCX } }),
+        ret(),
+    ];
+    assert!(!is_refused(&[items[0], items[1], items[2], items[3], items[4], ret()], 1));
+    assert!(is_refused(&items, 1));
+}
+
 // ---- jumps, calls and returns
+
+#[test]
+fn a_jump_that_no_way_reaches_is_still_a_branch_and_leaves_its_label_the_flags() {
+    let items = [
+        op(Op::Alu { op: XAlu::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        jmp(0),
+        here(1),
+        jcc(Cond::A, 0),
+        here(0),
+        jcc(Cond::A, 2),
+        ret(),
+        here(2),
+        ret(),
+    ];
+    let got = assembled(&items, 3).expect("assembled");
+    // `relocate` may wait for a jump's word, so it is written all the same.
+    assert!(got.sizes[3] == 1);
+}
+
+#[test]
+fn what_follows_a_label_whose_address_is_taken_is_written() {
+    let r10 = Reg { n: 10 };
+    let items = [
+        Item::AddrOf {
+            dst: r10,
+            label: Label { id: 0 },
+        },
+        inst(Inst::JmpTo { target: r10 }),
+        here(0),
+        inst(Inst::Pause),
+        ret(),
+    ];
+    let got = assembled(&items, 1).expect("assembled");
+    assert!(got.sizes[3] == 1 && got.sizes[4] == 1);
+}
+
+#[test]
+fn a_label_that_no_item_names_need_not_be_set() {
+    assert!(!is_refused(&[ret()], 1));
+}
 
 #[test]
 fn a_return_is_one_word() {
@@ -133,9 +190,9 @@ fn a_jump_to_the_next_item_is_a_branch_of_one_word() {
 
 #[test]
 fn a_backward_jump_counts_back() {
-    let got = assembled(&[here(0), ret(), jmp(0)], 1).expect("assembled");
+    let got = assembled(&[here(0), inst(Inst::Pause), jmp(0)], 1).expect("assembled");
     // `b .-4`
-    assert!(got.list == vec![0xD65F_03C0, 0x17FF_FFFF]);
+    assert!(got.list == vec![0xD503_203F, 0x17FF_FFFF]);
 }
 
 #[test]
@@ -182,11 +239,11 @@ fn the_address_of_the_pool_is_one_adr() {
 }
 
 #[test]
-fn a_pause_and_a_trap_and_a_clearing_of_upper_halves() {
-    let got = assembled(&[inst(Inst::Pause), inst(Inst::Vzeroupper), inst(Inst::Ud2)], 0)
-        .expect("assembled");
+fn a_pause_and_a_trap_and_no_clearing_of_upper_halves() {
+    let got = assembled(&[inst(Inst::Pause), inst(Inst::Ud2)], 0).expect("assembled");
     assert!(got.list == vec![0xD503_203F, 0]);
-    assert!(got.sizes == vec![1, 0, 1]);
+    assert!(got.sizes == vec![1, 1]);
+    assert!(is_refused(&[inst(Inst::Vzeroupper)], 0));
 }
 
 #[test]
@@ -219,6 +276,14 @@ fn a_label_that_was_never_set_is_refused() {
     assert!(is_refused(&[jmp(1), ret()], 2));
 }
 
+#[test]
+fn an_entry_of_a_label_that_was_never_set_is_refused() {
+    let entry = |table: u32, to: u32| Item::Entry { table: Label { id: table }, to: Label { id: to } };
+    assert!(is_refused(&[here(0), ret(), entry(0, 1)], 2));
+    assert!(is_refused(&[here(1), ret(), entry(0, 1)], 2));
+    assert!(!is_refused(&[here(0), here(1), ret(), entry(0, 1)], 2));
+}
+
 // ---- floats and the flags that they set
 
 fn ucomis(f: Float) -> Item {
@@ -242,7 +307,7 @@ fn branch(c: Condition, distance: u32) -> u32 {
 
 #[test]
 fn the_tests_after_a_float_compare_are_those_of_ordered_floats() {
-    // The four that x86-64 gives false for a NaN, and the two that it gives true.
+    // Two that x86-64 gives false for a NaN, two that it gives true, and the two parities.
     let pairs = [
         (Cond::A, Condition::Greater),
         (Cond::Ae, Condition::GreaterOrEqual),
@@ -276,12 +341,134 @@ fn not_equal_after_a_float_compare_holds_for_no_nan() {
     assert!(got.list[2] == branch(Condition::Ordered, 4));
 }
 
+
+#[test]
+fn a_select_on_unequal_floats_is_one_for_less_and_one_for_greater() {
+    let select = op(Op::Cmov { cond: Cond::Ne, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let got = assembled(&[ucomis(Float::F64), select, ret()], 0).expect("assembled");
+    assert!(got.list.len() == 4);
+    assert!(got.list[1] == word(A::Select(Condition::Negative, R::X9, R::X3, R::X9)));
+    assert!(got.list[2] == word(A::Select(Condition::Greater, R::X9, R::X3, R::X9)));
+}
+
+// Those that hold always or never have no condition of virtual's.
+#[test]
+fn a_float_test_with_no_virtual_condition_is_refused() {
+    for cond in [Cond::S, Cond::L] {
+        assert!(is_refused(&[ucomis(Float::F64), jcc(cond, 0), here(0), ret()], 1));
+    }
+}
+
 #[test]
 fn a_test_with_no_flags_is_refused() {
     assert!(is_refused(&[jcc(Cond::E, 0), here(0), ret()], 1));
     // Not after a call, which leaves them unknown.
     let call = inst(Inst::Call { by: 0 });
     assert!(is_refused(&[ucomis(Float::F64), call, jcc(Cond::A, 0), here(0), ret()], 1));
+}
+
+fn alu(o: XAlu) -> Item {
+    op(Op::Alu { op: o, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } })
+}
+
+// `add`, `inc` and `cmp` are written through the virtual chip, and `adc` and `sbb` by either,
+// which has to be told what the others left in the flags.
+
+#[test]
+fn a_carry_taken_over_an_increment_or_a_decrement_is_refused() {
+    for o in [x64::UnaryOp::Inc, x64::UnaryOp::Dec] {
+        let step = op(Op::Unary { op: o, w: Width::W64, dst: Rm::Reg { reg: RDX } });
+        for first in [XAlu::Add, XAlu::Cmp] {
+            assert!(is_refused(&[alu(first), step, alu(XAlu::Adc), ret()], 0));
+            assert!(is_refused(&[alu(first), step, alu(XAlu::Sbb), ret()], 0));
+        }
+    }
+}
+
+#[test]
+fn a_carry_is_taken_from_a_line_of_the_virtual_chip() {
+    let sizes = |first: XAlu, second: XAlu| assembled(&[alu(first), alu(second), ret()], 0).map(|w| w.sizes[1]);
+    // After `add`, `C` is `CF`: `adc` takes it as it is, and `sbb` needs it the other way round.
+    assert!(matches!(sizes(XAlu::Add, XAlu::Adc), Ok(1)));
+    assert!(matches!(sizes(XAlu::Add, XAlu::Sbb), Ok(3)));
+    // After `cmp`, `C` is the absence of `CF`, which is what `sbb` reads.
+    assert!(matches!(sizes(XAlu::Cmp, XAlu::Adc), Ok(3)));
+    assert!(matches!(sizes(XAlu::Cmp, XAlu::Sbb), Ok(1)));
+    // The same in each of the ways that x86-64 has to write them.
+    for (second, after_add, after_cmp) in [(XAlu::Adc, 1, 3), (XAlu::Sbb, 3, 1)] {
+        let to = op(Op::AluTo { op: second, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX });
+        let number = op(Op::AluImm { op: second, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 0 } });
+        for (first, size) in [(XAlu::Add, after_add), (XAlu::Cmp, after_cmp)] {
+            assert!(matches!(assembled(&[alu(first), to, ret()], 0), Ok(w) if w.sizes[1] == size));
+            // The number is a word of its own.
+            assert!(matches!(assembled(&[alu(first), number, ret()], 0), Ok(w) if w.sizes[1] == size + 1));
+        }
+    }
+}
+
+#[test]
+fn the_sign_is_refused_where_a_shift_meets_a_compare_or_an_addition() {
+    let shift = op(Op::Shift {
+        op: x64::ShiftOp::Shl,
+        s: Size::S64,
+        dst: Rm::Reg { reg: RAX },
+        count: 1,
+    });
+    for first in [XAlu::Add, XAlu::Cmp] {
+        let items = |cond| [alu(first), jcc(Cond::E, 0), shift, here(0), jcc(cond, 1), here(1), ret()];
+        assert!(is_refused(&items(Cond::S), 2));
+        assert!(!is_refused(&items(Cond::E), 2));
+    }
+    assert!(!is_refused(&[shift, jcc(Cond::S, 0), here(0), ret()], 1));
+}
+
+/// x86-64 leaves `SF` undefined after these two, and no state of the flags holds `ZF` alone.
+#[test]
+fn a_test_after_lzcnt_or_tzcnt_is_refused_and_after_popcnt_is_not() {
+    let count = |by| op(Op::Bits { op: by, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let items = |by| [count(by), jcc(Cond::E, 0), here(0), ret()];
+    assert!(is_refused(&items(x64::BitsOp::Lzcnt), 1));
+    assert!(is_refused(&items(x64::BitsOp::Tzcnt), 1));
+    assert!(!is_refused(&items(x64::BitsOp::Popcnt), 1));
+}
+
+#[test]
+fn the_sign_is_read_after_an_increment_and_refused_where_a_compare_meets_an_addition() {
+    for o in [x64::UnaryOp::Inc, x64::UnaryOp::Dec] {
+        let step = op(Op::Unary { op: o, w: Width::W64, dst: Rm::Reg { reg: RDX } });
+        assert!(!is_refused(&[step, jcc(Cond::S, 0), here(0), ret()], 1));
+        assert!(!is_refused(&[step, jcc(Cond::Ns, 0), here(0), ret()], 1));
+    }
+    let items = |cond| [alu(XAlu::Cmp), jcc(Cond::E, 0), alu(XAlu::Add), here(0), jcc(cond, 1), here(1), ret()];
+    assert!(is_refused(&items(Cond::S), 2));
+    assert!(!is_refused(&items(Cond::E), 2));
+}
+
+#[test]
+fn a_signed_order_is_refused_where_an_increment_meets_a_compare() {
+    let items = |first, cond| [first, jcc(Cond::E, 0), alu(XAlu::Cmp), here(0), jcc(cond, 1), here(1), ret()];
+    let inc = || op(Op::Unary { op: x64::UnaryOp::Inc, w: Width::W64, dst: Rm::Reg { reg: RAX } });
+    assert!(is_refused(&items(inc(), Cond::L), 2));
+    assert!(!is_refused(&items(inc(), Cond::E), 2));
+    // An addition and a logical operation leave the order that a compare does.
+    assert!(!is_refused(&items(alu(XAlu::Add), Cond::L), 2));
+    assert!(!is_refused(&items(alu(XAlu::And), Cond::L), 2));
+    // The overflow is kept of one way's own flags alone.
+    assert!(is_refused(&items(alu(XAlu::And), Cond::O), 2));
+}
+
+#[test]
+fn an_increment_after_two_ways_meet_answers_for_itself() {
+    // The label's ways left different flags, and the step sets all of them again but the carry.
+    for o in [x64::UnaryOp::Inc, x64::UnaryOp::Dec] {
+        let step = op(Op::Unary { op: o, w: Width::W64, dst: Rm::Reg { reg: RDX } });
+        let items = |cond| {
+            [alu(XAlu::Cmp), jcc(Cond::E, 0), alu(XAlu::And), here(0), step, jcc(cond, 1), here(1), ret()]
+        };
+        assert!(!is_refused(&items(Cond::O), 2));
+        assert!(!is_refused(&items(Cond::E), 2));
+        assert!(is_refused(&items(Cond::B), 2));
+    }
 }
 
 #[test]
@@ -293,7 +480,7 @@ fn a_float_test_after_a_way_in_that_agrees_is_known() {
         jcc(Cond::A, 2),
         ret(),
         here(1),
-        jcc(Cond::B, 2),
+        jcc(Cond::Ae, 2),
         ret(),
         here(2),
         ret(),
@@ -410,7 +597,7 @@ fn float_loads_and_stores_of_each_precision() {
 }
 
 #[test]
-fn a_float_operation_with_memory_loads_it_into_v16_first() {
+fn a_float_operation_with_memory_loads_it_first() {
     let item = op(Op::FloatArith {
         op: XFloat::Add,
         f: Float::F64,
@@ -419,8 +606,9 @@ fn a_float_operation_with_memory_loads_it_into_v16_first() {
         src: Xm::Mem { mem: base(RDI, 8) },
     });
     let got = assembled(&[item], 0).expect("assembled");
-    assert!(got.list.len() == 2);
-    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V16, a64_assembler::Address { base: R::X0, offset: 8 })));
+    let at = a64_assembler::Address { base: a64_assembler::Register::X0, offset: 8 };
+    assert!(got.sizes[0] == 2);
+    assert!(got.list[0] == word(A::LoadFp(Precision::Double, Fp::V16, at)));
     assert!(got.list[1] == word(A::Float(FloatOp::FAdd, Precision::Double, Fp::V0, Fp::V0, Fp::V16)));
 }
 
@@ -534,22 +722,54 @@ fn a_load_acquires_and_the_others_exchange_add_and_compare_with_both() {
     assert!(got.list[2] == word(A::Atomic(AtomicOp::Swap, NW::Bits32, R::X9, R::X9, at)));
     assert!(got.list[3] == word(A::Atomic(AtomicOp::FetchAdd, NW::Bits16, R::X9, R::X9, at)));
     // The expected number is in `rax`, which gets the old one, and the new one is in `rdx`.
-    assert!(got.list[4] == word(A::Atomic(AtomicOp::CompareSwap, NW::Bits64, R::X9, R::X2, at)));
+    // `virtual` compares in `x16`, and sets the flags that nothing here reads.
+    assert!(got.list.iter().any(|it| *it == word(A::Atomic(AtomicOp::CompareSwap, NW::Bits64, R::X16, R::X2, at))));
 }
 
 #[test]
-fn a_shared_word_at_an_offset_or_an_index_is_addressed_through_x17() {
+fn a_shared_word_at_an_offset_is_addressed_through_x17() {
     let offset = inst(Inst::Sync { op: SyncOp::Load, w: Width::W64, mem: base(RDI, 24), reg: RAX });
-    let indexed = inst(Inst::Sync {
-        op: SyncOp::Swap,
+    let got = assembled(&[offset], 0).expect("assembled");
+    assert!(got.list[0] == word(A::AluImm(AluOp::Add, R::X17, R::X0, 24, false)));
+    assert!(got.list[1] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::X17, offset: 0 })));
+}
+
+/// Items that have no virtual line are not written, so that their function goes to the baseline generator.
+#[test]
+fn an_item_with_no_virtual_line_is_refused() {
+    let at = || Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 };
+    let swap = inst(Inst::Sync { op: SyncOp::Swap, w: Width::W64, mem: at(), reg: RAX });
+    assert!(is_refused(&[swap, ret()], 0));
+    let cmp = op(Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let set = op(Op::Set { cond: Cond::E, dst: Rm::Mem { mem: base(RDI, 0) } });
+    assert!(is_refused(&[cmp, set, ret()], 0));
+    let add = op(Op::Alu { op: x64::AluOp::Add, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } });
+    let adc = op(Op::Alu { op: x64::AluOp::Adc, w: Width::W8, dst: RDX, src: Rm::Reg { reg: RCX } });
+    assert!(is_refused(&[add, adc, ret()], 0));
+}
+
+#[test]
+fn an_acquiring_load_at_an_index_takes_its_address_first() {
+    let load = inst(Inst::Sync {
+        op: SyncOp::Load,
         w: Width::W64,
         mem: Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 },
         reg: RAX,
     });
-    let got = assembled(&[offset, indexed], 0).expect("assembled");
-    assert!(got.list[0] == word(A::AluImm(AluOp::Add, R::X17, R::X0, 24, false)));
-    assert!(got.list[1] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::X17, offset: 0 })));
-    assert!(got.list[2] == word(A::AluShifted(AluOp::Add, R::X17, R::X0, R::X3, 3)));
+    let got = assembled(&[load], 0).expect("assembled");
+    assert!(got.list[0] == word(A::AluShifted(AluOp::Add, R::X9, R::X0, R::X3, 3)));
+    assert!(got.list[1] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::X9, offset: 0 })));
+}
+
+#[test]
+fn a_shared_word_on_the_stack_is_on_the_virtual_chip_too() {
+    let here = inst(Inst::Sync { op: SyncOp::Load, w: Width::W64, mem: base(RSP, 0), reg: RAX });
+    let slot = inst(Inst::Sync { op: SyncOp::Add, w: Width::W64, mem: base(RSP, 16), reg: RAX });
+    let got = assembled(&[here, slot], 0).expect("assembled");
+    assert!(got.list[0] == word(A::LoadAcquire(NW::Bits64, R::X9, a64_assembler::Address { base: R::Sp, offset: 0 })));
+    assert!(got.list[1] == word(A::AluImm(AluOp::Add, R::X17, R::Sp, 16, false)));
+    let at = a64_assembler::Address { base: R::X17, offset: 0 };
+    assert!(got.list[2] == word(A::Atomic(AtomicOp::FetchAdd, NW::Bits64, R::X9, R::X9, at)));
 }
 
 #[test]
@@ -650,6 +870,16 @@ fn a_division_of_a_signed_pair_is_refused() {
     assert!(is_refused(&items, 0));
 }
 
+#[test]
+fn a_divisor_in_memory_is_loaded_and_then_divided_by() {
+    let cdq = op(Op::Cdq { s: Size::S64 });
+    let (in_memory, in_register) = (Rm::Mem { mem: base(RCX, 16) }, Rm::Reg { reg: RDX });
+    let idiv = |src| op(Op::Wide { op: WideOp::Idiv, s: Size::S64, src });
+    let got = assembled(&[cdq, idiv(in_memory), ret()], 0).expect("assembles");
+    let want = assembled(&[cdq, idiv(in_register), ret()], 0).expect("assembles");
+    assert!(got.sizes[1] == want.sizes[1] + 1);
+}
+
 // ---- blocks reached after different instructions have set the flags
 
 const CONDS: [Cond; 16] = [
@@ -682,7 +912,12 @@ fn check_meet(a: Flags, b: Flags) {
     for k in 0..16 {
         let cond = CONDS[k];
         let kept = if three { is_signed(cond) } else { two && reads_zero_or_sign(cond) };
-        assert!(test_of(meet(a, b), cond).is_ok() == kept);
+        // The walk refuses the sign wherever ways met.
+        let is_sign = matches!(cond, Cond::S | Cond::Ns);
+        let met = meet(a, b);
+        let lost = is_sign && crate::walk::reads_lost(met, cond, crate::walk::Way { met: true, odd: false });
+        let answered = crate::control::is_kept(met, cond) && !lost && test_of(met, cond).is_ok();
+        assert!(answered == (kept && !is_sign));
     }
 }
 
@@ -752,6 +987,41 @@ fn after_a_cmp_or_a_test(cond: Cond) -> [Item; 9] {
 }
 
 #[test]
+fn an_order_without_a_sign_after_a_logic_instruction_reads_zero_alone() {
+    for (cond, want) in [(Cond::Be, Condition::Equal), (Cond::A, Condition::NotEqual)] {
+        let got = assembled(&[alu(XAlu::And), jcc(cond, 0), here(0), ret()], 1).expect("assembled");
+        assert!(got.list.len() == 3);
+        assert!(got.list[1] == branch(want, 4));
+    }
+    assert!(is_refused(&[alu(XAlu::And), jcc(Cond::B, 0), here(0), ret()], 1));
+}
+
+#[test]
+fn a_signed_order_after_a_logic_instruction_is_one_branch() {
+    let test = Op::Test { w: Width::W64, a: Rm::Reg { reg: RAX }, b: RCX };
+    let orders = [
+        (Cond::L, Condition::Less),
+        (Cond::Ge, Condition::GreaterOrEqual),
+        (Cond::Le, Condition::LessOrEqual),
+        (Cond::G, Condition::Greater),
+    ];
+    for (cond, expected) in orders {
+        let words = assembled(&[op(test), jcc(cond, 0), here(0), ret()], 1).unwrap();
+        assert!(words.sizes[1] == 1);
+        assert!(words.list[1] == branch(expected, 4));
+    }
+}
+
+#[test]
+fn a_set_of_a_register_that_holds_zero_is_one_word() {
+    let zero = Op::Const { dst: RAX, value: 0 };
+    let cmp = Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RCX, src: Rm::Reg { reg: RCX } };
+    let set = Op::Set { cond: Cond::E, dst: Rm::Reg { reg: RAX } };
+    let words = assembled(&[op(zero), op(cmp), op(set), ret()], 1).unwrap();
+    assert!(words.sizes[2] == 1);
+}
+
+#[test]
 fn a_block_after_a_compare_or_a_test_can_ask_which_is_less() {
     assert!(!is_refused(&after_a_cmp_or_a_test(Cond::L), 3));
 }
@@ -759,4 +1029,1038 @@ fn a_block_after_a_compare_or_a_test_can_ask_which_is_less() {
 #[test]
 fn a_block_after_a_compare_or_a_test_cannot_ask_about_the_carry() {
     assert!(is_refused(&after_a_cmp_or_a_test(Cond::B), 3));
+}
+
+/// No line that `virt.rt` writes is longer than `x64_lower`'s, from the state after a `cmp`, an `add` or a float
+/// compare, whether its flags are read or not.
+#[test]
+fn no_line_of_the_virtual_chip_is_longer_than_x64_lowers() {
+    const RDX: Reg = Reg { n: 2 };
+    let forms = vec![
+        ("movaps", Op::Movaps { dst: machine::Vreg { n: 0 }, src: machine::Vreg { n: 9 } }),
+        ("movaps same", Op::Movaps { dst: machine::Vreg { n: 1 }, src: machine::Vreg { n: 1 } }),
+        ("vecload b16", Op::VecLoad { dst: machine::Vreg { n: 1 }, src: base(RCX, 16) }),
+        ("vecstore b16", Op::VecStore { dst: base(RCX, 16), src: machine::Vreg { n: 1 } }),
+        ("fload F32 b16", Op::FloatLoad { f: Float::F32, dst: machine::Vreg { n: 1 }, src: base(RCX, 16) }),
+        ("fstore F32 b16", Op::FloatStore { f: Float::F32, dst: base(RCX, 16), src: machine::Vreg { n: 1 } }),
+        ("fload F64 b16", Op::FloatLoad { f: Float::F64, dst: machine::Vreg { n: 1 }, src: base(RCX, 16) }),
+        ("fstore F64 b16", Op::FloatStore { f: Float::F64, dst: base(RCX, 16), src: machine::Vreg { n: 1 } }),
+        ("vecload b100000", Op::VecLoad { dst: machine::Vreg { n: 1 }, src: base(RCX, 100000) }),
+        ("vecstore b100000", Op::VecStore { dst: base(RCX, 100000), src: machine::Vreg { n: 1 } }),
+        ("fload F32 b100000", Op::FloatLoad { f: Float::F32, dst: machine::Vreg { n: 1 }, src: base(RCX, 100000) }),
+        ("fstore F32 b100000", Op::FloatStore { f: Float::F32, dst: base(RCX, 100000), src: machine::Vreg { n: 1 } }),
+        ("fload F64 b100000", Op::FloatLoad { f: Float::F64, dst: machine::Vreg { n: 1 }, src: base(RCX, 100000) }),
+        ("fstore F64 b100000", Op::FloatStore { f: Float::F64, dst: base(RCX, 100000), src: machine::Vreg { n: 1 } }),
+        ("vecload i8", Op::VecLoad { dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 } }),
+        ("vecstore i8", Op::VecStore { dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("fload F32 i8", Op::FloatLoad { f: Float::F32, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 } }),
+        ("fstore F32 i8", Op::FloatStore { f: Float::F32, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("fload F64 i8", Op::FloatLoad { f: Float::F64, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 } }),
+        ("fstore F64 i8", Op::FloatStore { f: Float::F64, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("vecload i8+16", Op::VecLoad { dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 } }),
+        ("vecstore i8+16", Op::VecStore { dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 }, src: machine::Vreg { n: 1 } }),
+        ("fload F32 i8+16", Op::FloatLoad { f: Float::F32, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 } }),
+        ("fstore F32 i8+16", Op::FloatStore { f: Float::F32, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 }, src: machine::Vreg { n: 1 } }),
+        ("fload F64 i8+16", Op::FloatLoad { f: Float::F64, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 } }),
+        ("fstore F64 i8+16", Op::FloatStore { f: Float::F64, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X8, disp: 16 }, src: machine::Vreg { n: 1 } }),
+        ("vecload i1", Op::VecLoad { dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 } }),
+        ("vecstore i1", Op::VecStore { dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("fload F32 i1", Op::FloatLoad { f: Float::F32, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 } }),
+        ("fstore F32 i1", Op::FloatStore { f: Float::F32, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("fload F64 i1", Op::FloatLoad { f: Float::F64, dst: machine::Vreg { n: 1 }, src: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 } }),
+        ("fstore F64 i1", Op::FloatStore { f: Float::F64, dst: x64::Mem::Indexed { base: RCX, index: RDX, scale: machine::Scale::X1, disp: 0 }, src: machine::Vreg { n: 1 } }),
+        ("toxmm", Op::ToXmm { s: Size::S64, dst: machine::Vreg { n: 1 }, src: RAX }),
+        ("fromxmm S32", Op::FromXmm { s: Size::S32, dst: RAX, src: machine::Vreg { n: 1 } }),
+        ("shift Shl S32 1", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Shl S32 31", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Shl S32 33", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("shift Shr S32 1", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Shr S32 31", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Shr S32 33", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("shift Sar S32 1", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Sar S32 31", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Sar S32 33", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("cmov S32", Op::Cmov { cond: Cond::E, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("itof F32 S32", Op::IntToFloat { f: Float::F32, s: Size::S32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: Rm::Reg { reg: RAX } }),
+        ("ftoi F32 S32", Op::FloatToInt { f: Float::F32, s: Size::S32, dst: RAX, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 1 } } }),
+        ("itof F64 S32", Op::IntToFloat { f: Float::F64, s: Size::S32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: Rm::Reg { reg: RAX } }),
+        ("ftoi F64 S32", Op::FloatToInt { f: Float::F64, s: Size::S32, dst: RAX, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 1 } } }),
+        ("fromxmm S64", Op::FromXmm { s: Size::S64, dst: RAX, src: machine::Vreg { n: 1 } }),
+        ("shift Shl S64 1", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Shl S64 31", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Shl S64 33", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("shift Shr S64 1", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Shr S64 31", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Shr S64 33", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("shift Sar S64 1", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 1 }),
+        ("shift Sar S64 31", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 31 }),
+        ("shift Sar S64 33", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 33 }),
+        ("cmov S64", Op::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("itof F32 S64", Op::IntToFloat { f: Float::F32, s: Size::S64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: Rm::Reg { reg: RAX } }),
+        ("ftoi F32 S64", Op::FloatToInt { f: Float::F32, s: Size::S64, dst: RAX, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 1 } } }),
+        ("itof F64 S64", Op::IntToFloat { f: Float::F64, s: Size::S64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: Rm::Reg { reg: RAX } }),
+        ("ftoi F64 S64", Op::FloatToInt { f: Float::F64, s: Size::S64, dst: RAX, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 1 } } }),
+        ("set E", Op::Set { cond: Cond::E, dst: Rm::Reg { reg: RAX } }),
+        ("set Ne", Op::Set { cond: Cond::Ne, dst: Rm::Reg { reg: RAX } }),
+        ("set B", Op::Set { cond: Cond::B, dst: Rm::Reg { reg: RAX } }),
+        ("set Ae", Op::Set { cond: Cond::Ae, dst: Rm::Reg { reg: RAX } }),
+        ("set Be", Op::Set { cond: Cond::Be, dst: Rm::Reg { reg: RAX } }),
+        ("set A", Op::Set { cond: Cond::A, dst: Rm::Reg { reg: RAX } }),
+        ("set L", Op::Set { cond: Cond::L, dst: Rm::Reg { reg: RAX } }),
+        ("set O", Op::Set { cond: Cond::O, dst: Rm::Reg { reg: RAX } }),
+        ("cmov O", Op::Cmov { cond: Cond::O, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("set No", Op::Set { cond: Cond::No, dst: Rm::Reg { reg: RAX } }),
+        ("cmov No", Op::Cmov { cond: Cond::No, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("set S", Op::Set { cond: Cond::S, dst: Rm::Reg { reg: RAX } }),
+        ("cmov S", Op::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("set Ns", Op::Set { cond: Cond::Ns, dst: Rm::Reg { reg: RAX } }),
+        ("cmov Ns", Op::Cmov { cond: Cond::Ns, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("set Le", Op::Set { cond: Cond::Le, dst: Rm::Reg { reg: RAX } }),
+        ("cmov Le", Op::Cmov { cond: Cond::Le, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("cmov G", Op::Cmov { cond: Cond::G, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("set G", Op::Set { cond: Cond::G, dst: Rm::Reg { reg: RAX } }),
+        ("Add F32", Op::FloatArith { op: x64::FloatOp::Add, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Sub F32", Op::FloatArith { op: x64::FloatOp::Sub, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Mul F32", Op::FloatArith { op: x64::FloatOp::Mul, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Div F32", Op::FloatArith { op: x64::FloatOp::Div, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Sqrt F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Sqrt }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Trunc F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Trunc }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Floor F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Floor }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Ceil F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Ceil }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Round F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Round }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("RoundEven F32", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::RoundEven }, f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("fma F32", Op::Fma { f: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("ucomis F32", Op::Ucomis { f: Float::F32, a: machine::Vreg { n: 1 }, b: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("ftof F32", Op::FloatToFloat { to: Float::F32, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Add F64", Op::FloatArith { op: x64::FloatOp::Add, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Sub F64", Op::FloatArith { op: x64::FloatOp::Sub, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Mul F64", Op::FloatArith { op: x64::FloatOp::Mul, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Div F64", Op::FloatArith { op: x64::FloatOp::Div, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Sqrt F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Sqrt }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Trunc F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Trunc }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Floor F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Floor }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Ceil F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Ceil }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Round F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::Round }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("RoundEven F64", Op::FloatArith { op: x64::FloatOp::Of { op: machine::FloatUn::RoundEven }, f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("fma F64", Op::Fma { f: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 3 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("ucomis F64", Op::Ucomis { f: Float::F64, a: machine::Vreg { n: 1 }, b: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("ftof F64", Op::FloatToFloat { to: Float::F64, dst: machine::Vreg { n: 1 }, first: machine::Vreg { n: 1 }, src: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } }),
+        ("Add W64 r,r", Op::Alu { op: x64::AluOp::Add, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Add W64 r,m", Op::Alu { op: x64::AluOp::Add, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Add W64 r,1", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Add W64 r,100000", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Add W64 r,-1", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Add W32 r,r", Op::Alu { op: x64::AluOp::Add, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Add W32 r,m", Op::Alu { op: x64::AluOp::Add, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Add W32 r,1", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Add W32 r,100000", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Add W32 r,-1", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("Or W64 r,r", Op::Alu { op: x64::AluOp::Or, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or W64 r,m", Op::Alu { op: x64::AluOp::Or, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Or W64 r,1", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Or W64 r,100000", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Or W64 r,-1", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Or W32 r,r", Op::Alu { op: x64::AluOp::Or, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or W32 r,m", Op::Alu { op: x64::AluOp::Or, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Or W32 r,1", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Or W32 r,100000", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Or W32 r,-1", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("And W64 r,r", Op::Alu { op: x64::AluOp::And, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("And W64 r,m", Op::Alu { op: x64::AluOp::And, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("And W64 r,1", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("And W64 r,100000", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("And W64 r,-1", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("And W32 r,r", Op::Alu { op: x64::AluOp::And, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("And W32 r,m", Op::Alu { op: x64::AluOp::And, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("And W32 r,1", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("And W32 r,100000", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("And W32 r,-1", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("Sub W64 r,r", Op::Alu { op: x64::AluOp::Sub, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sub W64 r,m", Op::Alu { op: x64::AluOp::Sub, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Sub W64 r,1", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Sub W64 r,100000", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Sub W64 r,-1", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Sub W32 r,r", Op::Alu { op: x64::AluOp::Sub, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sub W32 r,m", Op::Alu { op: x64::AluOp::Sub, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Sub W32 r,1", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Sub W32 r,100000", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Sub W32 r,-1", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("Xor W64 r,r", Op::Alu { op: x64::AluOp::Xor, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W64 r,m", Op::Alu { op: x64::AluOp::Xor, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Xor W64 r,1", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Xor W64 r,100000", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Xor W64 r,-1", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Xor W32 r,r", Op::Alu { op: x64::AluOp::Xor, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W32 r,m", Op::Alu { op: x64::AluOp::Xor, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Xor W32 r,1", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Xor W32 r,100000", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Xor W32 r,-1", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("Adc W64 r,r", Op::Alu { op: x64::AluOp::Adc, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Adc W64 r,m", Op::Alu { op: x64::AluOp::Adc, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Adc W32 r,r", Op::Alu { op: x64::AluOp::Adc, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Adc W32 r,m", Op::Alu { op: x64::AluOp::Adc, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Adc W64 r,0", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 0 } }),
+        ("Adc W64 r,1", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Adc W64 r,100000", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Adc W64 r,-1", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Adc W32 r,0", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 0 } }),
+        ("Adc W32 r,1", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Adc W32 r,4294967295", Op::AluImm { op: x64::AluOp::Adc, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("Sbb W64 r,r", Op::Alu { op: x64::AluOp::Sbb, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sbb W64 r,m", Op::Alu { op: x64::AluOp::Sbb, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Sbb W32 r,r", Op::Alu { op: x64::AluOp::Sbb, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sbb W32 r,m", Op::Alu { op: x64::AluOp::Sbb, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Sbb W64 r,0", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 0 } }),
+        ("Sbb W64 r,1", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Sbb W64 r,100000", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Sbb W64 r,-1", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Sbb W32 r,0", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 0 } }),
+        ("Sbb W32 r,1", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Sbb W32 r,4294967295", Op::AluImm { op: x64::AluOp::Sbb, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("mulx S64", Op::Mulx { s: Size::S64, high: RAX, low: RCX, src: Rm::Reg { reg: RDX } }),
+        ("mulx S64 one register", Op::Mulx { s: Size::S64, high: RAX, low: RAX, src: Rm::Reg { reg: RCX } }),
+        ("mulx S32", Op::Mulx { s: Size::S32, high: RAX, low: RCX, src: Rm::Reg { reg: RDX } }),
+        ("mulx S32 one register", Op::Mulx { s: Size::S32, high: RAX, low: RAX, src: Rm::Reg { reg: RCX } }),
+        ("cmp ix X1 0 I8", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("cmp ix X1 0 I16", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X1 0 I32", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I32 { bits: 5 } }),
+        ("cmp ix X1 0 I64", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I64 { value: -5 } }),
+        ("test ix X1 0 I8", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("test ix X1 0 I16", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X1, disp: 0 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X8 0 I8", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("cmp ix X8 0 I16", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X8 0 I32", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I32 { bits: 5 } }),
+        ("cmp ix X8 0 I64", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I64 { value: -5 } }),
+        ("test ix X8 0 I8", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("test ix X8 0 I16", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 0 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X4 -9 I8", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("cmp ix X4 -9 I16", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X4 -9 I32", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I32 { bits: 5 } }),
+        ("cmp ix X4 -9 I64", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I64 { value: -5 } }),
+        ("test ix X4 -9 I8", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("test ix X4 -9 I16", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X4, disp: -9 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X8 100000 I8", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("cmp ix X8 100000 I16", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("cmp ix X8 100000 I32", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I32 { bits: 5 } }),
+        ("cmp ix X8 100000 I64", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I64 { value: -5 } }),
+        ("test ix X8 100000 I8", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I8 { bits: 5 } }),
+        ("test ix X8 100000 I16", Op::TestImm { a: Rm::Mem { mem: x64::Mem::Indexed { base: RCX, index: Reg { n: 2 }, scale: machine::Scale::X8, disp: 100000 } }, imm: x64::Imm::I16 { bits: 5 } }),
+        ("Cmp W64 r,r", Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Cmp W64 r,m", Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Cmp W64 r,1", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 1 } }),
+        ("Cmp W64 r,100000", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Cmp W64 r,-1", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: -1 } }),
+        ("Cmp W32 r,r", Op::Alu { op: x64::AluOp::Cmp, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Cmp W32 r,m", Op::Alu { op: x64::AluOp::Cmp, w: Width::W32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("Cmp W32 r,1", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Cmp W32 r,100000", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Cmp W32 r,-1", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("test W8", Op::Test { w: Width::W8, a: Rm::Reg { reg: RAX }, b: RCX }),
+        ("store W8", Op::Store { w: Width::W8, dst: base(RCX, 16), src: RAX }),
+        ("Neg W8", Op::Unary { op: x64::UnaryOp::Neg, w: Width::W8, dst: Rm::Reg { reg: RAX } }),
+        ("Not W8", Op::Unary { op: x64::UnaryOp::Not, w: Width::W8, dst: Rm::Reg { reg: RAX } }),
+        ("Inc W8", Op::Unary { op: x64::UnaryOp::Inc, w: Width::W8, dst: Rm::Reg { reg: RAX } }),
+        ("Dec W8", Op::Unary { op: x64::UnaryOp::Dec, w: Width::W8, dst: Rm::Reg { reg: RAX } }),
+        ("test W16", Op::Test { w: Width::W16, a: Rm::Reg { reg: RAX }, b: RCX }),
+        ("store W16", Op::Store { w: Width::W16, dst: base(RCX, 16), src: RAX }),
+        ("Neg W16", Op::Unary { op: x64::UnaryOp::Neg, w: Width::W16, dst: Rm::Reg { reg: RAX } }),
+        ("Not W16", Op::Unary { op: x64::UnaryOp::Not, w: Width::W16, dst: Rm::Reg { reg: RAX } }),
+        ("Inc W16", Op::Unary { op: x64::UnaryOp::Inc, w: Width::W16, dst: Rm::Reg { reg: RAX } }),
+        ("Dec W16", Op::Unary { op: x64::UnaryOp::Dec, w: Width::W16, dst: Rm::Reg { reg: RAX } }),
+        ("test W32", Op::Test { w: Width::W32, a: Rm::Reg { reg: RAX }, b: RCX }),
+        ("store W32", Op::Store { w: Width::W32, dst: base(RCX, 16), src: RAX }),
+        ("Neg W32", Op::Unary { op: x64::UnaryOp::Neg, w: Width::W32, dst: Rm::Reg { reg: RAX } }),
+        ("Not W32", Op::Unary { op: x64::UnaryOp::Not, w: Width::W32, dst: Rm::Reg { reg: RAX } }),
+        ("Inc W32", Op::Unary { op: x64::UnaryOp::Inc, w: Width::W32, dst: Rm::Reg { reg: RAX } }),
+        ("Dec W32", Op::Unary { op: x64::UnaryOp::Dec, w: Width::W32, dst: Rm::Reg { reg: RAX } }),
+        ("test W64", Op::Test { w: Width::W64, a: Rm::Reg { reg: RAX }, b: RCX }),
+        ("store W64", Op::Store { w: Width::W64, dst: base(RCX, 16), src: RAX }),
+        ("Neg W64", Op::Unary { op: x64::UnaryOp::Neg, w: Width::W64, dst: Rm::Reg { reg: RAX } }),
+        ("Not W64", Op::Unary { op: x64::UnaryOp::Not, w: Width::W64, dst: Rm::Reg { reg: RAX } }),
+        ("Inc W64", Op::Unary { op: x64::UnaryOp::Inc, w: Width::W64, dst: Rm::Reg { reg: RAX } }),
+        ("Dec W64", Op::Unary { op: x64::UnaryOp::Dec, w: Width::W64, dst: Rm::Reg { reg: RAX } }),
+        ("movzx N8", Op::Movzx { from: x64::Narrow::N8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("movsx N8", Op::Movsx { from: x64::Narrow::N8, to: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("movzx N16", Op::Movzx { from: x64::Narrow::N16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("movsx N16", Op::Movsx { from: x64::Narrow::N16, to: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("mov32 r,same", Op::Mov { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX } }),
+        ("mov64 r,m", Op::Mov { s: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 100000) } }),
+        ("const", Op::Const { dst: RAX, value: 0x12345678 }),
+        ("storeimm 0", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I64 { value: 0 } }),
+        ("storeimm 1", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I32 { bits: 1 } }),
+        ("testimm I32", Op::TestImm { a: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 100000 } }),
+        ("Add W8 r,r", Op::Alu { op: x64::AluOp::Add, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sub W8 r,r", Op::Alu { op: x64::AluOp::Sub, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("And W8 r,r", Op::Alu { op: x64::AluOp::And, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or W8 r,r", Op::Alu { op: x64::AluOp::Or, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W8 r,r", Op::Alu { op: x64::AluOp::Xor, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Cmp W8 r,r", Op::Alu { op: x64::AluOp::Cmp, w: Width::W8, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Add W16 r,r", Op::Alu { op: x64::AluOp::Add, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Sub W16 r,r", Op::Alu { op: x64::AluOp::Sub, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("And W16 r,r", Op::Alu { op: x64::AluOp::And, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or W16 r,r", Op::Alu { op: x64::AluOp::Or, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W16 r,r", Op::Alu { op: x64::AluOp::Xor, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Cmp W16 r,r", Op::Alu { op: x64::AluOp::Cmp, w: Width::W16, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Add I8 r,n", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("Sub I8 r,n", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("And I8 r,n", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("Or I8 r,n", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("Xor I8 r,n", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("Cmp I8 r,n", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I8 { bits: 200 } }),
+        ("Add I16 r,n", Op::AluImm { op: x64::AluOp::Add, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("Sub I16 r,n", Op::AluImm { op: x64::AluOp::Sub, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("And I16 r,n", Op::AluImm { op: x64::AluOp::And, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("Or I16 r,n", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("Xor I16 r,n", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("Cmp I16 r,n", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I16 { bits: 40000 } }),
+        ("cmp I8 bits: 5 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I8 { bits: 5 } }),
+        ("test I8 bits: 5 m", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I8 { bits: 5 } }),
+        ("cmp I8 bits: 5 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I8 { bits: 5 } }),
+        ("test I8 bits: 5 m far", Op::TestImm { a: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I8 { bits: 5 } }),
+        ("cmp I8 bits: 5 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I8 { bits: 5 } }),
+        ("test I8 bits: 5 r", Op::TestImm { a: Rm::Reg { reg: RAX }, imm: Imm::I8 { bits: 5 } }),
+        ("cmp I8 bits: 0x80 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I8 { bits: 0x80 } }),
+        ("test I8 bits: 0x80 m", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I8 { bits: 0x80 } }),
+        ("cmp I8 bits: 0x80 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I8 { bits: 0x80 } }),
+        ("test I8 bits: 0x80 m far", Op::TestImm { a: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I8 { bits: 0x80 } }),
+        ("cmp I8 bits: 0x80 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I8 { bits: 0x80 } }),
+        ("test I8 bits: 0x80 r", Op::TestImm { a: Rm::Reg { reg: RAX }, imm: Imm::I8 { bits: 0x80 } }),
+        ("cmp I16 bits: 0x1234 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("test I16 bits: 0x1234 m", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("cmp I16 bits: 0x1234 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("test I16 bits: 0x1234 m far", Op::TestImm { a: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("cmp I16 bits: 0x1234 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("test I16 bits: 0x1234 r", Op::TestImm { a: Rm::Reg { reg: RAX }, imm: Imm::I16 { bits: 0x1234 } }),
+        ("cmp I16 bits: 0xFFFF m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("test I16 bits: 0xFFFF m", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("cmp I16 bits: 0xFFFF m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("test I16 bits: 0xFFFF m far", Op::TestImm { a: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("cmp I16 bits: 0xFFFF r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("test I16 bits: 0xFFFF r", Op::TestImm { a: Rm::Reg { reg: RAX }, imm: Imm::I16 { bits: 0xFFFF } }),
+        ("cmp I32 bits: 5 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I32 { bits: 5 } }),
+        ("cmp I32 bits: 5 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I32 { bits: 5 } }),
+        ("cmp I32 bits: 5 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I32 { bits: 5 } }),
+        ("cmp I32 bits: 0xFFFF_F001 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I32 { bits: 0xFFFF_F001 } }),
+        ("cmp I32 bits: 0xFFFF_F001 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I32 { bits: 0xFFFF_F001 } }),
+        ("cmp I32 bits: 0xFFFF_F001 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I32 { bits: 0xFFFF_F001 } }),
+        ("cmp I64 value: 4095 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I64 { value: 4095 } }),
+        ("cmp I64 value: 4095 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I64 { value: 4095 } }),
+        ("cmp I64 value: 4095 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I64 { value: 4095 } }),
+        ("cmp I64 value: -4095 m", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm: Imm::I64 { value: -4095 } }),
+        ("cmp I64 value: -4095 m far", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Mem { mem: base(RCX, 100000) }, imm: Imm::I64 { value: -4095 } }),
+        ("cmp I64 value: -4095 r", Op::AluImm { op: x64::AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm: Imm::I64 { value: -4095 } }),
+        ("cmp W8 m,r", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W8, dst: Rm::Mem { mem: base(RCX, 16) }, src: RAX }),
+        ("test W8 m,r", Op::Test { w: Width::W8, a: Rm::Mem { mem: base(RCX, 16) }, b: RAX }),
+        ("cmp W16 m,r", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W16, dst: Rm::Mem { mem: base(RCX, 16) }, src: RAX }),
+        ("test W16 m,r", Op::Test { w: Width::W16, a: Rm::Mem { mem: base(RCX, 16) }, b: RAX }),
+        ("cmp W32 m,r", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W32, dst: Rm::Mem { mem: base(RCX, 16) }, src: RAX }),
+        ("test W32 m,r", Op::Test { w: Width::W32, a: Rm::Mem { mem: base(RCX, 16) }, b: RAX }),
+        ("cmp W64 m,r", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W64, dst: Rm::Mem { mem: base(RCX, 16) }, src: RAX }),
+        ("test W64 m,r", Op::Test { w: Width::W64, a: Rm::Mem { mem: base(RCX, 16) }, b: RAX }),
+        ("test I8 m,n", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: x64::Imm::I8 { bits: 1 } }),
+        ("test I32 m,n", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("test I64 m,n", Op::TestImm { a: Rm::Mem { mem: base(RCX, 16) }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("imul S32 r,m", Op::Imul { s: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("imul S32 const 10", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, imm: 10 }),
+        ("imul S32 const -1", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, imm: -1 }),
+        ("imul S32 const 100000", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, imm: 100000 }),
+        ("imul S32 const 10", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX }, imm: 10 }),
+        ("imul S32 const -1", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX }, imm: -1 }),
+        ("imul S32 const 100000", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX }, imm: 100000 }),
+        ("imul S32 const 10", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: 10 }),
+        ("imul S32 const -1", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: -1 }),
+        ("imul S32 const 100000", Op::ImulImm { s: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: 100000 }),
+        ("Mul S32 wide", Op::Wide { op: x64::WideOp::Mul, s: Size::S32, src: Rm::Reg { reg: RCX } }),
+        ("Imul S32 wide", Op::Wide { op: x64::WideOp::Imul, s: Size::S32, src: Rm::Reg { reg: RCX } }),
+        ("cmov S32 either", Op::Cmov { cond: Cond::E, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("imul S64 r,m", Op::Imul { s: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("imul S64 const 10", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, imm: 10 }),
+        ("imul S64 const -1", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, imm: -1 }),
+        ("imul S64 const 100000", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, imm: 100000 }),
+        ("imul S64 const 10", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX }, imm: 10 }),
+        ("imul S64 const -1", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX }, imm: -1 }),
+        ("imul S64 const 100000", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX }, imm: 100000 }),
+        ("imul S64 const 10", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: 10 }),
+        ("imul S64 const -1", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: -1 }),
+        ("imul S64 const 100000", Op::ImulImm { s: Size::S64, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) }, imm: 100000 }),
+        ("Mul S64 wide", Op::Wide { op: x64::WideOp::Mul, s: Size::S64, src: Rm::Reg { reg: RCX } }),
+        ("Imul S64 wide", Op::Wide { op: x64::WideOp::Imul, s: Size::S64, src: Rm::Reg { reg: RCX } }),
+        ("cmov S64 either", Op::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or W32 r,-1 unread", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 4294967295 } }),
+        ("alu_to Add W32", Op::AluTo { op: x64::AluOp::Add, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Sub W32", Op::AluTo { op: x64::AluOp::Sub, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to And W32", Op::AluTo { op: x64::AluOp::And, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Or W32", Op::AluTo { op: x64::AluOp::Or, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Xor W32", Op::AluTo { op: x64::AluOp::Xor, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Cmp W32", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("Or W32 unread", Op::Alu { op: x64::AluOp::Or, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W32 unread", Op::Alu { op: x64::AluOp::Xor, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("alu_to Add W64", Op::AluTo { op: x64::AluOp::Add, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Sub W64", Op::AluTo { op: x64::AluOp::Sub, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to And W64", Op::AluTo { op: x64::AluOp::And, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Or W64", Op::AluTo { op: x64::AluOp::Or, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Xor W64", Op::AluTo { op: x64::AluOp::Xor, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("alu_to Cmp W64", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }),
+        ("Or W64 unread", Op::Alu { op: x64::AluOp::Or, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Xor W64 unread", Op::Alu { op: x64::AluOp::Xor, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Or imm unread", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Or imm32 unread", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Xor imm unread", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }),
+        ("Xor imm32 unread", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }),
+        ("Shl S32 read", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Shl S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX } }),
+        ("Shr S32 read", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Shr S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX } }),
+        ("Sar S32 read", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Sar S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX } }),
+        ("shl S32 by 0", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 0 }),
+        ("Popcnt S32", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Lzcnt S32", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Tzcnt S32", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("imul S32", Op::Imul { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("cdq S32", Op::Cdq { s: Size::S32 }),
+        ("rorx S32", Op::Rorx { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX }, count: 7 }),
+        ("Shlx S32", Op::Three { op: x64::ThreeOp::Shlx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("Shrx S32", Op::Three { op: x64::ThreeOp::Shrx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("Sarx S32", Op::Three { op: x64::ThreeOp::Sarx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("Shl S64 read", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Shl S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX } }),
+        ("Shr S64 read", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Shr S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX } }),
+        ("Sar S64 read", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }),
+        ("Sar S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX } }),
+        ("shl S64 by 0", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 0 }),
+        ("Popcnt S64", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Lzcnt S64", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("Tzcnt S64", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("imul S64", Op::Imul { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }),
+        ("cdq S64", Op::Cdq { s: Size::S64 }),
+        ("rorx S64", Op::Rorx { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX }, count: 7 }),
+        ("Shlx S64", Op::Three { op: x64::ThreeOp::Shlx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("Shrx S64", Op::Three { op: x64::ThreeOp::Shrx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("Sarx S64", Op::Three { op: x64::ThreeOp::Sarx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }),
+        ("imul one operand", Op::Wide { op: x64::WideOp::Imul, s: Size::S64, src: Rm::Reg { reg: RCX } }),
+        ("movsx N8 to 32", Op::Movsx { from: x64::Narrow::N8, to: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("movsx N16 to 32", Op::Movsx { from: x64::Narrow::N16, to: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }),
+        ("store 0 I8", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I8 { bits: 0 } }),
+        ("store 0 I16", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I16 { bits: 0 } }),
+        ("store 0 I32", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I32 { bits: 0 } }),
+        ("store 0 I64", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I64 { value: 0 } }),
+        ("lea32 0", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 0) }),
+        ("lea32 itself 0", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 0) }),
+        ("lea32 16", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 16) }),
+        ("lea32 itself 16", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 16) }),
+        ("lea32 100000", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 100000) }),
+        ("lea32 itself 100000", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 100000) }),
+        ("cmov 32", Op::Cmov { cond: Cond::E, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }),
+    ];
+    let before = [
+        Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } },
+        Op::Alu { op: x64::AluOp::Add, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } },
+        Op::Ucomis { f: Float::F64, a: machine::Vreg { n: 1 }, b: x64::Xm::Xmm { xmm: machine::Vreg { n: 2 } } },
+        Op::Test { w: Width::W64, a: Rm::Reg { reg: RAX }, b: RCX },
+    ];
+    let (mut longer, mut covered) = (0, 0);
+    for (name, it) in forms {
+        for wanted in [false, true] {
+            for first in before {
+                let mut ours = a64_assembler::Assembler::new();
+                let mut lower = x64_lower::Lower::new();
+                let _ = lower.op(&mut ours, &first, true);
+                let start = ours.offset();
+                if !crate::virt::write(&mut ours, &lower, &it, wanted) {
+                    continue;
+                }
+                let mut theirs = a64_assembler::Assembler::new();
+                let mut lower = x64_lower::Lower::new();
+                let _ = lower.op(&mut theirs, &first, true);
+                let other = theirs.offset();
+                if lower.op(&mut theirs, &it, wanted).is_err() {
+                    continue;
+                }
+                covered += 1;
+                let (v, x) = ((ours.offset() - start) / 4, (theirs.offset() - other) / 4);
+                // A 64-bit shift by 0 is a move of the register to itself for the theorem's sake: `x64_lower`
+                // writes no word.
+                if v > x && !(name == "shl S64 by 0" && v == 1) {
+                    longer += 1;
+                    eprintln!("longer: {name} wanted={wanted} virtual={v} x64_lower={x}");
+                }
+            }
+        }
+    }
+    eprintln!("longer: {longer} of {covered}");
+    assert!(covered > 400);
+    assert!(longer == 0);
+}
+
+/// The lines whose words are `x64_lower`'s own.
+#[test]
+fn these_lines_of_the_virtual_chip_are_x64_lowers() {
+    let forms = vec![
+        ("alu_to Add W32", Op::AluTo { op: x64::AluOp::Add, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Add W32", Op::AluTo { op: x64::AluOp::Add, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Sub W32", Op::AluTo { op: x64::AluOp::Sub, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Sub W32", Op::AluTo { op: x64::AluOp::Sub, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to And W32", Op::AluTo { op: x64::AluOp::And, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to And W32", Op::AluTo { op: x64::AluOp::And, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Or W32", Op::AluTo { op: x64::AluOp::Or, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Or W32", Op::AluTo { op: x64::AluOp::Or, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Xor W32", Op::AluTo { op: x64::AluOp::Xor, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Xor W32", Op::AluTo { op: x64::AluOp::Xor, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Cmp W32", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Cmp W32", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W32, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("Or W32 unread", Op::Alu { op: x64::AluOp::Or, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Xor W32 unread", Op::Alu { op: x64::AluOp::Xor, w: Width::W32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("alu_to Add W64", Op::AluTo { op: x64::AluOp::Add, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Add W64", Op::AluTo { op: x64::AluOp::Add, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Sub W64", Op::AluTo { op: x64::AluOp::Sub, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Sub W64", Op::AluTo { op: x64::AluOp::Sub, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to And W64", Op::AluTo { op: x64::AluOp::And, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to And W64", Op::AluTo { op: x64::AluOp::And, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Or W64", Op::AluTo { op: x64::AluOp::Or, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Or W64", Op::AluTo { op: x64::AluOp::Or, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Xor W64", Op::AluTo { op: x64::AluOp::Xor, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Xor W64", Op::AluTo { op: x64::AluOp::Xor, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("alu_to Cmp W64", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, false),
+        ("alu_to Cmp W64", Op::AluTo { op: x64::AluOp::Cmp, w: Width::W64, dst: Rm::Reg { reg: RAX }, src: RCX }, true),
+        ("Or W64 unread", Op::Alu { op: x64::AluOp::Or, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Xor W64 unread", Op::Alu { op: x64::AluOp::Xor, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Or imm unread", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }, false),
+        ("Or imm32 unread", Op::AluImm { op: x64::AluOp::Or, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }, false),
+        ("Xor imm unread", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I64 { value: 100000 } }, false),
+        ("Xor imm32 unread", Op::AluImm { op: x64::AluOp::Xor, dst: Rm::Reg { reg: RAX }, imm: x64::Imm::I32 { bits: 1 } }, false),
+        ("Shl S32 read", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Shl S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX } }, false),
+        ("Shr S32 read", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Shr S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Shr, s: Size::S32, dst: Rm::Reg { reg: RAX } }, false),
+        ("Sar S32 read", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Sar S32 by cl", Op::ShiftCl { op: x64::ShiftOp::Sar, s: Size::S32, dst: Rm::Reg { reg: RAX } }, false),
+        ("shl S32 by 0", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 0 }, false),
+        ("Popcnt S32", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Lzcnt S32", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Tzcnt S32", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("shl S32 by 0", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S32, dst: Rm::Reg { reg: RAX }, count: 0 }, true),
+        ("Popcnt S32", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("Lzcnt S32", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("Tzcnt S32", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("imul S32", Op::Imul { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("cdq S32", Op::Cdq { s: Size::S32 }, false),
+        ("rorx S32", Op::Rorx { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RAX }, count: 7 }, false),
+        ("Shlx S32", Op::Three { op: x64::ThreeOp::Shlx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("Shrx S32", Op::Three { op: x64::ThreeOp::Shrx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("Sarx S32", Op::Three { op: x64::ThreeOp::Sarx, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("Shl S64 read", Op::Shift { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Shl S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: RAX } }, false),
+        ("Shr S64 read", Op::Shift { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Shr S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX } }, false),
+        ("Sar S64 read", Op::Shift { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 5 }, true),
+        ("Sar S64 by cl", Op::ShiftCl { op: x64::ShiftOp::Sar, s: Size::S64, dst: Rm::Reg { reg: RAX } }, false),
+        ("Popcnt S64", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Lzcnt S64", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Tzcnt S64", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("Popcnt S64", Op::Bits { op: x64::BitsOp::Popcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("Lzcnt S64", Op::Bits { op: x64::BitsOp::Lzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("Tzcnt S64", Op::Bits { op: x64::BitsOp::Tzcnt, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, true),
+        ("imul S64", Op::Imul { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("cdq S64", Op::Cdq { s: Size::S64 }, false),
+        ("rorx S64", Op::Rorx { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX }, count: 7 }, false),
+        ("Shlx S64", Op::Three { op: x64::ThreeOp::Shlx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("Shrx S64", Op::Three { op: x64::ThreeOp::Shrx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("Sarx S64", Op::Three { op: x64::ThreeOp::Sarx, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX }, by: Reg { n: 2 } }, false),
+        ("imul one operand", Op::Wide { op: x64::WideOp::Imul, s: Size::S64, src: Rm::Reg { reg: RCX } }, false),
+        ("movsx N8 to 32", Op::Movsx { from: x64::Narrow::N8, to: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("movsx N8 to 32", Op::Movsx { from: x64::Narrow::N8, to: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }, false),
+        ("movsx N16 to 32", Op::Movsx { from: x64::Narrow::N16, to: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+        ("movsx N16 to 32", Op::Movsx { from: x64::Narrow::N16, to: Size::S32, dst: RAX, src: Rm::Mem { mem: base(RCX, 16) } }, false),
+        ("store 0 I8", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I8 { bits: 0 } }, false),
+        ("store 0 I16", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I16 { bits: 0 } }, false),
+        ("store 0 I32", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I32 { bits: 0 } }, false),
+        ("store 0 I64", Op::StoreImm { dst: base(RCX, 16), imm: x64::Imm::I64 { value: 0 } }, false),
+        ("lea32 0", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 0) }, false),
+        ("lea32 itself 0", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 0) }, false),
+        ("lea32 16", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 16) }, false),
+        ("lea32 itself 16", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 16) }, false),
+        ("lea32 100000", Op::Lea { s: Size::S32, dst: RAX, src: base(RCX, 100000) }, false),
+        ("lea32 itself 100000", Op::Lea { s: Size::S32, dst: RAX, src: base(RAX, 100000) }, false),
+        ("cmov 32", Op::Cmov { cond: Cond::E, s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } }, false),
+    ];
+    let cmp = Op::Alu { op: x64::AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } };
+    let mut differ = 0;
+    for (name, it, wanted) in forms {
+        let mut ours = a64_assembler::Assembler::new();
+        let mut lower = x64_lower::Lower::new();
+        let _ = lower.op(&mut ours, &cmp, true);
+        let written = crate::virt::write(&mut ours, &lower, &it, wanted);
+        let mut theirs = a64_assembler::Assembler::new();
+        let mut lower = x64_lower::Lower::new();
+        let _ = lower.op(&mut theirs, &cmp, true);
+        let lowered = lower.op(&mut theirs, &it, wanted).is_ok();
+        let same = match (ours.finish(), theirs.finish()) {
+            (Ok(a), Ok(b)) => a.bytes() == b.bytes(),
+            _ => false,
+        };
+        if !written || !lowered || !same {
+            differ += 1;
+            eprintln!("differs: {name} wanted={wanted} written={written}");
+        }
+    }
+    assert!(differ == 0);
+}
+
+#[test]
+fn a_64_bit_move_of_a_register_to_itself_is_one_word() {
+    let mut asm = a64_assembler::Assembler::new();
+    let lower = x64_lower::Lower::new();
+    let it = Op::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX } };
+    assert!(crate::virt::write(&mut asm, &lower, &it, false));
+    assert!(asm.offset() == 4);
+}
+
+/// For each form that the bytes proof has a row for, the walk writes the words of the row's list.
+fn walked(op: &Op, wanted: bool) -> (Vec<u8>, bool) {
+    // `sbb` reads the carry a subtraction left, as its row requires; the others start after an addition.
+    let is_sbb = matches!(*op, Op::Alu { op: XAlu::Sbb, .. } | Op::AluImm { op: XAlu::Sbb, .. });
+    let before = if is_sbb { XAlu::Sub } else { XAlu::Add };
+    let first = Op::Alu { op: before, w: Width::W64, dst: RAX, src: Rm::Reg { reg: R15 } };
+    let mut asm = a64_assembler::Assembler::new();
+    let mut lower = x64_lower::Lower::new();
+    let _ = lower.op(&mut asm, &first, true);
+    let start = asm.offset();
+    let is_virtual = crate::virt::write(&mut asm, &lower, op, wanted);
+    if !is_virtual {
+        if lower.op(&mut asm, op, wanted).is_err() {
+            eprintln!("row: refused by x64_lower");
+        }
+    }
+    (tail(&asm, start), is_virtual)
+}
+
+fn tail(asm: &a64_assembler::Assembler, start: usize) -> Vec<u8> {
+    let Ok(code) = asm.finish() else { panic!() };
+    let mut out = Vec::new();
+    let mut k = start;
+    while k < asm.offset() {
+        out.push(code.bytes()[k]);
+        k += 1;
+    }
+    out
+}
+
+fn said(name: &str, op: &Op, wanted: bool, row: &a64_assembler::Assembler) -> u32 {
+    let (got, is_virtual) = walked(op, wanted);
+    let want = tail(row, 0);
+    let by = if is_virtual { "virtual" } else { "x64_lower" };
+    let verdict = if got == want { "same" } else { "DIFFERENT" };
+    eprintln!("row: {name}: by {by}, {verdict}, walk {} row {}", got.len() / 4, want.len() / 4);
+    if got == want { 0 } else { 1 }
+}
+
+#[test]
+fn the_walk_writes_the_words_of_each_row() {
+    use assembler::{Address, AluOp as A2, BitsOp as VBits, Condition as VC, Instruction as V, LaneWidth, Register as G, ShiftOp as VS, Source, Xmm, lower_instruction};
+    use a64_assembler::{Precision, Width as B};
+    use machine::Vreg;
+    use x64::{BitsOp, Narrow, ShiftOp, WideOp};
+    let mut differ = 0;
+    macro_rules! row {
+        ($name:expr, $op:expr, $wanted:expr, $($v:expr),*) => {{
+            let mut asm = a64_assembler::Assembler::new();
+            $( let _ = lower_instruction(&mut asm, $v); )*
+            differ += said($name, &$op, $wanted, &asm);
+        }};
+    }
+    let rcx = Rm::Reg { reg: RCX };
+    let reg = || Source::Reg(G::Rcx);
+    let at = || Address { base: G::Rcx, offset: 16 };
+    let mem = Mem::Base { base: RCX, disp: 16 };
+    let m = Rm::Mem { mem };
+    let rax = Rm::Reg { reg: RAX };
+    let s64 = Size::S64;
+    let s32 = Size::S32;
+    row!("mov64", Op::Mov { s: s64, dst: RAX, src: rcx }, true, V::Mov(G::Rax, reg()));
+    row!("mov64 same", Op::Mov { s: s64, dst: RAX, src: rax }, true, V::Mov(G::Rax, Source::Reg(G::Rax)));
+    row!("mov32", Op::Mov { s: s32, dst: RAX, src: rcx }, true, V::Mov32(G::Rax, reg()));
+    row!("movzx8", Op::Movzx { from: Narrow::N8, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits8, reg(), false));
+    row!("movzx16", Op::Movzx { from: Narrow::N16, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits16, reg(), false));
+    row!("movsx8", Op::Movsx { from: Narrow::N8, to: s64, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits8, reg(), true));
+    row!("movsx16", Op::Movsx { from: Narrow::N16, to: s64, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits16, reg(), true));
+    row!("movsxd", Op::Movsxd { dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits32, reg(), true));
+    row!("movsx8_32", Op::Movsx { from: Narrow::N8, to: s32, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits8, reg(), true), V::ZeroExtend(G::Rax, B::Bits32));
+    row!("movsx16_32", Op::Movsx { from: Narrow::N16, to: s32, dst: RAX, src: rcx }, true, V::Extend(G::Rax, B::Bits16, reg(), true), V::ZeroExtend(G::Rax, B::Bits32));
+    row!("const", Op::Const { dst: RAX, value: 0x12345 }, true, V::MovAbs(G::Rax, 0x12345));
+    row!("const big", Op::Const { dst: RAX, value: 0x1234_5678_9ABC_DEF0 }, true, V::MovAbs(G::Rax, 0x1234_5678_9ABC_DEF0));
+    row!("lea", Op::Lea { s: s64, dst: RAX, src: mem }, true, V::Lea(G::Rax, at()));
+    row!("cmov64", Op::Cmov { cond: Cond::E, s: s64, dst: RAX, src: rcx }, true, V::Cmov(VC::Equal, G::Rax, G::Rcx));
+    row!("cmov32", Op::Cmov { cond: Cond::E, s: s32, dst: RAX, src: rcx }, true, V::Cmov(VC::Equal, G::Rax, G::Rcx), V::ZeroExtend(G::Rax, B::Bits32));
+    row!("set", Op::Set { cond: Cond::E, dst: rax }, true, V::Set(VC::Equal, G::Rax));
+    for (name, op, v) in [("shl", ShiftOp::Shl, VS::Shl), ("shr", ShiftOp::Shr, VS::Shr), ("sar", ShiftOp::Sar, VS::Sar)] {
+        row!(name, Op::Shift { op, s: s64, dst: rax, count: 3 }, false, V::ShiftImm(v, G::Rax, 3));
+        row!(name, Op::ShiftCl { op, s: s64, dst: rax }, false, V::Shift(v, G::Rax));
+    }
+    row!("imul", Op::Imul { s: s64, dst: RAX, src: rcx }, false, V::Imul(G::Rax, reg()));
+    row!("popcnt", Op::Bits { op: BitsOp::Popcnt, s: s64, dst: RAX, src: rcx }, false, V::Bits(VBits::Popcnt, G::Rax, G::Rcx));
+    row!("lzcnt", Op::Bits { op: BitsOp::Lzcnt, s: s64, dst: RAX, src: rcx }, false, V::Bits(VBits::Lzcnt, G::Rax, G::Rcx));
+    row!("tzcnt", Op::Bits { op: BitsOp::Tzcnt, s: s64, dst: RAX, src: rcx }, false, V::Bits(VBits::Tzcnt, G::Rax, G::Rcx));
+    row!("mul", Op::Wide { op: WideOp::Mul, s: s64, src: rcx }, false, V::Mul(G::Rcx));
+    row!("cqo", Op::Cdq { s: s64 }, true, V::Cqo);
+    for (name, op, v) in [("add", XAlu::Add, A2::Add), ("sub", XAlu::Sub, A2::Sub), ("and", XAlu::And, A2::And), ("or", XAlu::Or, A2::Or), ("xor", XAlu::Xor, A2::Xor), ("cmp", XAlu::Cmp, A2::Cmp), ("adc", XAlu::Adc, A2::Adc), ("sbb", XAlu::Sbb, A2::Sbb)] {
+        for wanted in [true, false] {
+            eprintln!("row: -- {name} wanted={wanted}");
+            if !wanted && matches!(op, XAlu::Or | XAlu::Xor) {
+                row!("reg", Op::Alu { op, w: Width::W64, dst: RAX, src: rcx }, wanted, V::Combine(v, B::Bits64, G::Rax, reg()));
+                row!("imm", Op::AluImm { op, dst: rax, imm: Imm::I64 { value: 5 } }, wanted, V::Combine(v, B::Bits64, G::Rax, Source::Imm(5)));
+                row!("big imm", Op::AluImm { op, dst: rax, imm: Imm::I64 { value: 100000 } }, wanted, V::Combine(v, B::Bits64, G::Rax, Source::Imm(100000)));
+                continue;
+            }
+            row!("reg", Op::Alu { op, w: Width::W64, dst: RAX, src: rcx }, wanted, V::Alu(v, G::Rax, reg()));
+            row!("imm", Op::AluImm { op, dst: rax, imm: Imm::I64 { value: 5 } }, wanted, V::Alu(v, G::Rax, Source::Imm(5)));
+            row!("big imm", Op::AluImm { op, dst: rax, imm: Imm::I64 { value: 100000 } }, wanted, V::Alu(v, G::Rax, Source::Imm(100000)));
+        }
+    }
+    row!("load64", Op::Mov { s: s64, dst: RAX, src: m }, true, V::Load(G::Rax, B::Bits64, at()));
+    row!("load32", Op::Mov { s: s32, dst: RAX, src: m }, true, V::Load(G::Rax, B::Bits32, at()));
+    row!("load16", Op::Movzx { from: Narrow::N16, dst: RAX, src: m }, true, V::Load(G::Rax, B::Bits16, at()));
+    row!("load8", Op::Movzx { from: Narrow::N8, dst: RAX, src: m }, true, V::Load(G::Rax, B::Bits8, at()));
+    for (w, b) in [(Width::W64, B::Bits64), (Width::W32, B::Bits32), (Width::W16, B::Bits16), (Width::W8, B::Bits8)] {
+        row!("store", Op::Store { w, dst: mem, src: RCX }, true, V::Store(b, at(), G::Rcx));
+    }
+    row!("signed8", Op::Movsx { from: Narrow::N8, to: s64, dst: RAX, src: m }, true, V::Extend(G::Rax, B::Bits8, Source::Mem(at()), true));
+    row!("signed16", Op::Movsx { from: Narrow::N16, to: s64, dst: RAX, src: m }, true, V::Extend(G::Rax, B::Bits16, Source::Mem(at()), true));
+    row!("signed32", Op::Movsxd { dst: RAX, src: m }, true, V::Extend(G::Rax, B::Bits32, Source::Mem(at()), true));
+    row!("add mem", Op::Alu { op: XAlu::Add, w: Width::W64, dst: RAX, src: m }, true, V::Alu(A2::Add, G::Rax, Source::Mem(at())));
+    row!("cmp mem", Op::Alu { op: XAlu::Cmp, w: Width::W64, dst: RAX, src: m }, true, V::Alu(A2::Cmp, G::Rax, Source::Mem(at())));
+    let (x1, x2) = (Vreg { n: 1 }, Vreg { n: 2 });
+    row!("movaps", Op::Movaps { dst: x1, src: x2 }, true, V::MoveVector(Xmm::Xmm1, Xmm::Xmm2));
+    row!("vecload", Op::VecLoad { dst: x1, src: mem }, true, V::LoadVector(Xmm::Xmm1, at()));
+    row!("vecstore", Op::VecStore { dst: mem, src: x1 }, true, V::StoreVector(at(), Xmm::Xmm1));
+    row!("fromxmm32", Op::FromXmm { s: s32, dst: RAX, src: x1 }, true, V::FromXmm(Precision::Single, G::Rax, Xmm::Xmm1));
+    row!("fromxmm64", Op::FromXmm { s: s64, dst: RAX, src: x1 }, true, V::FromXmm(Precision::Double, G::Rax, Xmm::Xmm1));
+    for (w, lanes) in [(Width::W8, LaneWidth::Lanes8), (Width::W16, LaneWidth::Lanes16), (Width::W32, LaneWidth::Lanes32), (Width::W64, LaneWidth::Lanes64)] {
+        let spread = Op::Vector { by: x64::Whole::Spread { w }, dst: x1, first: x1, src: x64::Xm::Xmm { xmm: x2 } };
+        row!("spread", spread, true, V::VectorRepeat(lanes, Xmm::Xmm1, Xmm::Xmm2));
+    }
+    for (w, lanes) in [(Width::W8, assembler::LaneWidth::Lanes8), (Width::W32, assembler::LaneWidth::Lanes32), (Width::W64, assembler::LaneWidth::Lanes64)] {
+        row!("signs", Op::Signs { w, dst: RAX, src: x1 }, true, V::VectorSigns(lanes, G::Rax, Xmm::Xmm1));
+    }
+    row!("order", Op::Pshufd { dst: x1, src: x2, order: 27 }, true, V::VectorOrder(27, Xmm::Xmm1, Xmm::Xmm2));
+    for skip in [0, 1, 8, 15] {
+        let join = Op::Vector { by: x64::Whole::Align { skip }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("join", join, true, V::VectorJoin(skip, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    }
+    let distance = Op::Vector { by: x64::Whole::Packed { op: x64::PackedOp::Psadbw }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+    row!("distance", distance, true, V::VectorDistance(Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    let pairs = Op::Vector { by: x64::Whole::Packed { op: x64::PackedOp::Pmaddwd }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+    row!("pairs", pairs, true, V::VectorMulPairs(Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    let even = Op::Vector { by: x64::Whole::Packed { op: x64::PackedOp::Pmuludq }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+    row!("even", even, true, V::VectorMulEven(Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    let from_ints = Op::Vector { by: x64::Whole::Packed { op: x64::PackedOp::Cvtdq2ps }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+    row!("from_ints", from_ints, true, V::VectorFromInts(Xmm::Xmm1, Xmm::Xmm3));
+    for (w, lanes) in [
+        (Width::W8, LaneWidth::Lanes8),
+        (Width::W16, LaneWidth::Lanes16),
+        (Width::W32, LaneWidth::Lanes32),
+    ] {
+        let by = x64::Whole::Lanes { op: x64::LaneOp::Magnitude, w };
+        let magnitude = Op::Vector { by, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("magnitude", magnitude, true, V::VectorMagnitude(lanes, Xmm::Xmm1, Xmm::Xmm3));
+        let by = x64::Whole::Lanes { op: x64::LaneOp::Extend, w };
+        let extend = Op::Vector { by, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("extend", extend, true, V::VectorExtend(lanes, Xmm::Xmm1, Xmm::Xmm3));
+    }
+    let packs = [
+        (x64::PackedOp::Packsswb, true, false),
+        (x64::PackedOp::Packssdw, true, true),
+        (x64::PackedOp::Packuswb, false, false),
+        (x64::PackedOp::Packusdw, false, true),
+    ];
+    for (op, signed, words) in packs {
+        let pack = Op::Vector { by: x64::Whole::Packed { op }, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("pack", pack, true, V::VectorPack(signed, words, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    }
+    for (f, p) in [(Mix::Singles, assembler::Precision::Single), (Mix::Doubles, assembler::Precision::Double)] {
+        let fused = Op::MixLanes { f, dst: x1, first: x2, src: x64::Xm::Xmm { xmm: Vreg { n: 3 } } };
+        row!("fused", fused, true, V::VectorMulAdd(p, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3));
+    }
+    row!("toxmm", Op::ToXmm { s: s64, dst: x1, src: RCX }, true, V::ToXmm(Xmm::Xmm1, G::Rcx));
+    row!("ucomis32", Op::Ucomis { f: Float::F32, a: x1, b: x64::Xm::Xmm { xmm: x2 } }, true, V::Ucomis(Precision::Single, Xmm::Xmm1, Xmm::Xmm2));
+    row!("ucomis64", Op::Ucomis { f: Float::F64, a: x1, b: x64::Xm::Xmm { xmm: x2 } }, true, V::Ucomis(Precision::Double, Xmm::Xmm1, Xmm::Xmm2));
+    // A vector at an index: each scale, and a displacement of none, of a word below and of a far one.
+    for (scale, n) in [(Scale::X1, 0), (Scale::X2, 1), (Scale::X4, 2), (Scale::X8, 3)] {
+        for disp in [0, -16, 0x12340] {
+            let src = Mem::Indexed { base: RDI, index: RCX, scale, disp };
+            let at = assembler::Indexed { base: G::Rdi, index: G::Rcx, scale: n, offset: disp };
+            row!("vecload at index", Op::VecLoad { dst: x1, src }, true, V::LoadVectorIndexed(Xmm::Xmm1, at));
+            row!("vecstore at index", Op::VecStore { dst: src, src: x1 }, true, V::StoreVectorIndexed(at, Xmm::Xmm1));
+        }
+    }
+    // `test` of a word at an index, with a register and with a number.
+    let at_index = || Source::Indexed(assembler::Indexed { base: G::Rdi, index: G::Rcx, scale: 3, offset: 0 });
+    let indexed = Rm::Mem { mem: Mem::Indexed { base: RDI, index: RCX, scale: Scale::X8, disp: 0 } };
+    row!("test at index", Op::Test { w: Width::W64, a: indexed, b: RCX }, true, V::TestAt(B::Bits64, at_index(), reg()));
+    row!("test number at index", Op::TestImm { a: indexed, imm: Imm::I32 { bits: 0x100 } }, true, V::TestAt(B::Bits32, at_index(), Source::Imm(0x100)));
+    assert!(differ == 0, "{differ} rows differ");
+}
+
+// ---- lanes
+
+#[test]
+fn a_vector_instruction_with_no_virtual_line_is_refused() {
+    let f = Float::F64;
+    let no_base = Mem::Scaled { index: RCX, scale: Scale::X8, disp: 8 };
+    let lanes = |lane| Whole::Lanes { op: lane, w: Width::W64 };
+    let second = Xm::Xmm { xmm: X1 };
+    let forms = [
+        Op::VecLoad { dst: X0, src: no_base },
+        Op::FloatLoad { f, dst: X0, src: no_base },
+        Op::FloatStore { f, dst: no_base, src: X0 },
+        Op::Prefetch { at: no_base },
+        Op::Vector { by: lanes(LaneOp::Mul), dst: X0, first: X8, src: second },
+        Op::Vector { by: lanes(LaneOp::MinSigned), dst: X0, first: X8, src: second },
+        Op::Vector { by: lanes(LaneOp::MaxUnsigned), dst: X0, first: X8, src: second },
+        Op::FromXmm { s: Size::S64, dst: RSP, src: X0 },
+    ];
+    for k in 0..forms.len() {
+        assert!(is_refused(&[op(forms[k]), ret()], 0), "form {k}");
+    }
+}
+
+#[test]
+fn a_vector_instruction_with_no_proof_row_is_refused() {
+    let src = Xm::Xmm { xmm: X1 };
+    let blend = |f| [op(Op::MixLanes { f, dst: X0, first: X8, src }), ret()];
+    assert!(!is_refused(&blend(Mix::Tops), 0));
+    assert!(!is_refused(&blend(Mix::Singles), 0));
+    assert!(!is_refused(&blend(Mix::Doubles), 0));
+    // The multiply-add with its last operand in memory has no row.
+    let fetched = Xm::Mem { mem: Mem::Base { base: RCX, disp: 16 } };
+    for f in [Mix::Singles, Mix::Doubles] {
+        assert!(is_refused(&[op(Op::MixLanes { f, dst: X0, first: X8, src: fetched }), ret()], 0));
+    }
+    assert!(is_refused(&[op(Op::Signs { w: Width::W16, dst: RAX, src: X1 }), ret()], 0));
+    let join = |skip| [op(Op::Vector { by: Whole::Align { skip }, dst: X0, first: X8, src }), ret()];
+    assert!(!is_refused(&join(15), 0));
+    assert!(is_refused(&join(16), 0));
+}
+
+#[test]
+fn arithmetic_on_lanes_is_one_word() {
+    let rows = [
+        (LaneOp::Add, Width::W8, LanesOp::LanesAdd, NW::Bits8),
+        (LaneOp::Add, Width::W16, LanesOp::LanesAdd, NW::Bits16),
+        (LaneOp::Add, Width::W32, LanesOp::LanesAdd, NW::Bits32),
+        (LaneOp::Add, Width::W64, LanesOp::LanesAdd, NW::Bits64),
+        (LaneOp::Sub, Width::W8, LanesOp::LanesSub, NW::Bits8),
+        (LaneOp::Sub, Width::W16, LanesOp::LanesSub, NW::Bits16),
+        (LaneOp::Sub, Width::W32, LanesOp::LanesSub, NW::Bits32),
+        (LaneOp::Sub, Width::W64, LanesOp::LanesSub, NW::Bits64),
+        (LaneOp::Mul, Width::W16, LanesOp::LanesMul, NW::Bits16),
+        (LaneOp::Mul, Width::W32, LanesOp::LanesMul, NW::Bits32),
+        (LaneOp::Eq, Width::W8, LanesOp::LanesEqual, NW::Bits8),
+        (LaneOp::Eq, Width::W16, LanesOp::LanesEqual, NW::Bits16),
+        (LaneOp::Eq, Width::W32, LanesOp::LanesEqual, NW::Bits32),
+        (LaneOp::Eq, Width::W64, LanesOp::LanesEqual, NW::Bits64),
+        (LaneOp::Gt, Width::W8, LanesOp::LanesGreater, NW::Bits8),
+        (LaneOp::Gt, Width::W16, LanesOp::LanesGreater, NW::Bits16),
+        (LaneOp::Gt, Width::W32, LanesOp::LanesGreater, NW::Bits32),
+        (LaneOp::Gt, Width::W64, LanesOp::LanesGreater, NW::Bits64),
+        (LaneOp::MinSigned, Width::W8, LanesOp::LanesSignedMin, NW::Bits8),
+        (LaneOp::MinSigned, Width::W16, LanesOp::LanesSignedMin, NW::Bits16),
+        (LaneOp::MinSigned, Width::W32, LanesOp::LanesSignedMin, NW::Bits32),
+        (LaneOp::MaxSigned, Width::W8, LanesOp::LanesSignedMax, NW::Bits8),
+        (LaneOp::MaxSigned, Width::W16, LanesOp::LanesSignedMax, NW::Bits16),
+        (LaneOp::MaxSigned, Width::W32, LanesOp::LanesSignedMax, NW::Bits32),
+        (LaneOp::MinUnsigned, Width::W8, LanesOp::LanesUnsignedMin, NW::Bits8),
+        (LaneOp::MinUnsigned, Width::W16, LanesOp::LanesUnsignedMin, NW::Bits16),
+        (LaneOp::MinUnsigned, Width::W32, LanesOp::LanesUnsignedMin, NW::Bits32),
+        (LaneOp::MaxUnsigned, Width::W8, LanesOp::LanesUnsignedMax, NW::Bits8),
+        (LaneOp::MaxUnsigned, Width::W16, LanesOp::LanesUnsignedMax, NW::Bits16),
+        (LaneOp::MaxUnsigned, Width::W32, LanesOp::LanesUnsignedMax, NW::Bits32),
+        (LaneOp::AddClamped, Width::W8, LanesOp::LanesUnsignedAdd, NW::Bits8),
+        (LaneOp::AddClamped, Width::W16, LanesOp::LanesUnsignedAdd, NW::Bits16),
+        (LaneOp::SubClamped, Width::W8, LanesOp::LanesUnsignedSub, NW::Bits8),
+        (LaneOp::SubClamped, Width::W16, LanesOp::LanesUnsignedSub, NW::Bits16),
+        (LaneOp::AddClampedSigned, Width::W8, LanesOp::LanesSignedAdd, NW::Bits8),
+        (LaneOp::AddClampedSigned, Width::W16, LanesOp::LanesSignedAdd, NW::Bits16),
+        (LaneOp::SubClampedSigned, Width::W8, LanesOp::LanesSignedSub, NW::Bits8),
+        (LaneOp::SubClampedSigned, Width::W16, LanesOp::LanesSignedSub, NW::Bits16),
+    ];
+    for (kind, w, to, size) in rows {
+        let by = Whole::Lanes { op: kind, w };
+        let item = op(Op::Vector { by, dst: X0, first: X1, src: Xm::Xmm { xmm: Vreg { n: 2 } } });
+        let got = assembled(&[item], 0).expect("assembled");
+        assert!(got.list == vec![word(A::VectorLanes(to, size, Fp::V0, Fp::V1, Fp::V2))]);
+    }
+}
+
+// A rotation at the end of the code, where its flags count as read.
+#[test]
+fn a_rotation_left_is_one_to_the_right_by_the_rest() {
+    let (s32, s64) = (Size::S32, Size::S64);
+    let dst = Rm::Reg { reg: RAX };
+    let got = assembled(&[op(Op::Shift { op: x64::ShiftOp::Rol, s: s32, dst, count: 5 })], 0).expect("assembled");
+    assert!(got.list == vec![word(A::ShiftImm32(ShiftOp::Rotate, R::X9, R::X9, 27))]);
+    let got = assembled(&[op(Op::Shift { op: x64::ShiftOp::Rol, s: s64, dst, count: 5 })], 0).expect("assembled");
+    assert!(got.list == vec![word(A::ShiftImm(ShiftOp::Rotate, R::X9, R::X9, 59))]);
+    let got = assembled(&[op(Op::ShiftCl { op: x64::ShiftOp::Rol, s: s32, dst })], 0).expect("assembled");
+    assert!(got.list == vec![
+        word(A::Alu32(AluOp::Sub, R::X16, R::Zr, R::X3)),
+        word(A::Shift32(ShiftOp::Rotate, R::X9, R::X9, R::X16)),
+    ]);
+}
+
+// A count of the lane's width or more leaves zeros, or the sign, as x86-64 does.
+#[test]
+fn a_shift_of_lanes_takes_any_count() {
+    let rows: [(x64::ShiftOp, u8, LaneShift, u8); 5] = [
+        (x64::ShiftOp::Shl, 3, LaneShift::LaneLeft, 3),
+        (x64::ShiftOp::Shl, 16, LaneShift::LaneRight, 16),
+        (x64::ShiftOp::Shr, 0, LaneShift::LaneLeft, 0),
+        (x64::ShiftOp::Shr, 200, LaneShift::LaneRight, 16),
+        (x64::ShiftOp::Sar, 200, LaneShift::LaneRightSigned, 16),
+    ];
+    for (kind, count, to, by) in rows {
+        let item = op(Op::ShiftLanes { op: kind, w: Width::W16, dst: X0, src: X1, count });
+        let got = assembled(&[item], 0).expect("assembled");
+        assert!(got.list == vec![word(A::VectorShift(to, NW::Bits16, by, Fp::V0, Fp::V1))]);
+    }
+}
+
+#[test]
+fn pext_and_pdep_of_registers_are_the_words_of_the_lowering() {
+    let (rax, rcx, rdx) = (RAX, RCX, Reg { n: 2 });
+    for op in [x64::ThreeOp::Pext, x64::ThreeOp::Pdep] {
+        for s in [Size::S32, Size::S64] {
+            // The result's register may be the mask's or the value's.
+            for (dst, src, by) in [(rax, rcx, rdx), (rcx, rcx, rdx), (rdx, rcx, rdx), (rax, rcx, rcx)] {
+                let it = Op::Three { op, s, dst, src: Rm::Reg { reg: src }, by };
+                let lower = x64_lower::Lower::new();
+                let mut ours = a64_assembler::Assembler::new();
+                assert!(crate::virt_memory::write(&mut ours, &lower, &it, false));
+                let mut theirs = a64_assembler::Assembler::new();
+                let mut lower = x64_lower::Lower::new();
+                assert!(lower.op(&mut theirs, &it, false).is_ok());
+                match (ours.finish(), theirs.finish()) {
+                    (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+                    _ => panic!("finished"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefetch_is_the_word_of_the_lowering() {
+    let items = [
+        Op::Prefetch { at: base(RDI, 24) },
+        Op::Prefetch { at: base(RDI, -8) },
+    ];
+    for it in items {
+        let lower = x64_lower::Lower::new();
+        let mut ours = a64_assembler::Assembler::new();
+        assert!(crate::virt_memory::write(&mut ours, &lower, &it, false));
+        let mut theirs = a64_assembler::Assembler::new();
+        let mut lower = x64_lower::Lower::new();
+        assert!(lower.op(&mut theirs, &it, false).is_ok());
+        match (ours.finish(), theirs.finish()) {
+            (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+            _ => panic!("finished"),
+        }
+    }
+}
+
+/// After an addition AArch64's `C` is x86-64's carry. virtual's condition for that is `Carry`: `AboveOrEqual` is
+/// the same test of AArch64's, but says that there is no borrow, which an addition leaves unknown.
+#[test]
+fn the_carry_after_an_addition_is_carry() {
+    for flags in [Flags::Added, Flags::Carried] {
+        assert!(matches!(
+            crate::virt_memory::carry_from(flags),
+            Some(assembler::CarryFrom::CarryOn(assembler::Condition::Carry))
+        ));
+    }
+    let words = |on: assembler::Condition| {
+        let mut asm = a64_assembler::Assembler::new();
+        let rax = assembler::Source::Reg(assembler::Register::Rax);
+        let from = assembler::CarryFrom::CarryOn(on);
+        let it = assembler::Instruction::Carried(assembler::AluOp::Adc, NW::Bits64, rax, rax, from);
+        assert!(assembler::lower_instruction(&mut asm, it).is_ok());
+        tail(&asm, 0)
+    };
+    let (carry, no_borrow) = (words(assembler::Condition::Carry), words(assembler::Condition::AboveOrEqual));
+    assert!(!carry.is_empty() && carry == no_borrow);
+}
+
+// The compares swap their operands for `<`, as x86-64's operand order asks.
+#[test]
+fn an_operation_on_float_lanes_keeps_x86s_operand_order() {
+    let lanes = |kind| {
+        let by = x64::Whole::Floats { op: kind, f: Float::F32 };
+        let item = op(Op::Vector { by, dst: X0, first: X1, src: x64::Xm::Xmm { xmm: X8 } });
+        assembled(&[item], 0).expect("assembled")
+    };
+    let (d, n, m) = (Fp::V0, Fp::V1, Fp::V20);
+    let single = Precision::Single;
+    let below = A::VectorFloats(FloatLanesOp::FloatsAbove, single, d, m, n);
+    assert!(lanes(x64::FloatLaneOp::Lt).list == vec![word(below)]);
+    let v16 = Fp::V16;
+    for (kind, above, under) in [(x64::FloatLaneOp::Min, m, n), (x64::FloatLaneOp::Max, n, m)] {
+        let code = [
+            A::VectorFloats(FloatLanesOp::FloatsAbove, single, v16, above, under),
+            A::VectorSelect(v16, n, m),
+            A::MoveVector(d, v16),
+        ];
+        assert!(lanes(kind).list == code.into_iter().map(word).collect::<Vec<_>>());
+    }
+    let v17 = Fp::V17;
+    let unequal = [
+        A::VectorFloats(FloatLanesOp::FloatsEqual, single, v16, n, m),
+        A::VectorLanes(a64_assembler::LanesOp::LanesEqual, a64_assembler::Width::Bits8, v17, v17, v17),
+        A::VectorBits(a64_assembler::VectorOp::VectorXor, d, v16, v17),
+    ];
+    assert!(lanes(x64::FloatLaneOp::Ne).list == unequal.into_iter().map(word).collect::<Vec<_>>());
+}
+
+// Numbers that an instruction holds shifted by 12: the walk has a line for them too.
+#[test]
+fn a_compare_of_memory_with_a_shifted_number_has_a_line() {
+    use assembler::{Address, Instruction as V, Register as G, Source, lower_instruction};
+    use a64_assembler::Width as B;
+    for n in [4096, -4096, 0x10000, 0xFF_F000] {
+        for (imm, bits) in [(Imm::I64 { value: n }, B::Bits64), (Imm::I32 { bits: n.cast_unsigned() }, B::Bits32)] {
+            let it = Op::AluImm { op: XAlu::Cmp, dst: Rm::Mem { mem: base(RCX, 16) }, imm };
+            let lower = x64_lower::Lower::new();
+            let mut ours = a64_assembler::Assembler::new();
+            assert!(!crate::virt::write(&mut ours, &lower, &it, true));
+            assert!(crate::virt_memory::write(&mut ours, &lower, &it, true));
+            let mut line = a64_assembler::Assembler::new();
+            let at = Source::Mem(Address { base: G::Rcx, offset: 16 });
+            assert!(lower_instruction(&mut line, V::CompareAt(bits, at, Source::Imm(n))).is_ok());
+            match (ours.finish(), line.finish()) {
+                (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+                _ => panic!("finished"),
+            }
+        }
+    }
+}
+
+// Where nothing says that `rdx` is zero, an unsigned division is the long one, and a signed one is refused.
+#[test]
+fn a_division_of_both_halves_is_the_long_one() {
+    use assembler::{Instruction as V, Register as G, Source, lower_instruction};
+    use a64_assembler::Width as B;
+    for (s, bits) in [(Size::S64, B::Bits64), (Size::S32, B::Bits32)] {
+        let lower = x64_lower::Lower::new();
+        let it = Op::Wide { op: x64::WideOp::Div, s, src: Rm::Reg { reg: RCX } };
+        let mut ours = a64_assembler::Assembler::new();
+        assert!(crate::virt_memory::write(&mut ours, &lower, &it, false));
+        let mut line = a64_assembler::Assembler::new();
+        assert!(lower_instruction(&mut line, V::DivideLong(bits, Source::Reg(G::Rcx))).is_ok());
+        match (ours.finish(), line.finish()) {
+            (Ok(a), Ok(b)) => assert!(a.bytes() == b.bytes()),
+            _ => panic!("finished"),
+        }
+        let signed = Op::Wide { op: x64::WideOp::Idiv, s, src: Rm::Reg { reg: RCX } };
+        assert!(!crate::virt_memory::write(&mut ours, &lower, &signed, false));
+    }
 }

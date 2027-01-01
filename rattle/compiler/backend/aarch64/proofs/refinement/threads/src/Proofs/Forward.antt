@@ -1,1 +1,168 @@
-../../../../../../refinement/threads/src/Proofs/Forward.antt
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A simulation of the process by MIR, one step at a time.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    HangingCalls, MayAsk, Shows, Snapshot, at_most, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Source, StartsIn
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use Step
+from RattleLanguage.Options use any, is_some
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State, halted, running, trace_of
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, assigned, seen_by
+from RattleThreads.Machine use
+    Host, Label, Process, ProcessStep, Task, answered, code_bytes, copying, in_kernel, is_new
+from RattleThreads.Needs use IsNeeded
+from RattleThreads.Proofs.Foresight use Foresees, Foresight, Tag, Tags
+from RattleThreads.Proofs.Past use HasPast
+from RattleThreads.Runs use
+    AsksOnly, IsSound, LooksLike, is_advance_of, is_being_filled, is_pinned, may_stay
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub data IsAccessible {A : Type 0} (Less : A → A → Type 0) : A → Type 0 where
+  accessible : {a : A} → ((b : A) → Less b a → IsAccessible Less b) → IsAccessible Less a
+
+abbrev pub history_length : State → ℕ
+history_length (running _ world) = length world.history.accesses
+history_length (halted _ _) = 0
+
+mod _ (source : Source) (MayMiss : Message → Type 0) where
+  -- Some steps of MIR, with the threads that move.
+  pub data Stretch : State → Usage → (movers : List ThreadId) → State → Usage → Type 0 where
+    no_stretch : {state : State} {used : Usage} → Stretch state used [] state used
+    starts_with :
+        {first next last : State} {used at_end : Usage} {movers : List ThreadId}
+        (step : Step source.program first next)
+        → ((i : ℕ) (write : Message)
+            → get_elem? (missed_writes step) i ≡ some write
+            → MayMiss write)
+        → Stretch next (usage_after source.config (mover step) used) movers last at_end
+        → Stretch first used
+            (elim (mover step) [ some it ↦ it.0 ∷ movers | none ↦ movers ])
+            last at_end
+
+-- It is no older than some store that is still buffered.
+abbrev pub IsRecent : Tags → Message → Type 0
+IsRecent tags write =
+    (id : ThreadId) × (i : ℕ) × (tag : Tag) × (get_elem? (tags id) i ≡ some tag)
+    × tag.stamp ≤ write.access
+
+-- A step that MIR matches with several of its own may also pass over what these have written.
+abbrev pub IsRecentFrom : Tags → (from : ℕ) → Message → Type 0
+IsRecentFrom tags from write = IsRecent tags write ⊎ from ≤ write.access
+
+pub loosened :
+    {source : Source} {Old New : Message → Type 0} {first last : State} {used at_end : Usage}
+    {movers : List ThreadId}
+    → ((write : Message) → Old write → New write)
+    → Stretch source Old first used movers last at_end
+    → Stretch source New first used movers last at_end
+loosened _ no_stretch = no_stretch
+loosened looser (starts_with step misses rest) =
+    starts_with step (λ i write found. looser write (misses i write found)) (loosened looser rest)
+
+-- What `Explains` asks of one state of MIR.
+abbrev pub IsAlike : RuntimeConfig → State → (used : Usage) → Snapshot → Type 0
+IsAlike config state used seen =
+    Shows state seen.status seen.trace
+    × MayAsk config state used seen.ledger.asked
+    × ((has_size : ℕ → Bool)
+        → refusals_in has_size (λ _. false) (trace_of state) ≤ seen.ledger.refused_maps has_size)
+    × ((most : ℕ)
+        → refusals_in (at_most most) (takes_at_most config most) (trace_of state)
+          ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+-- The kernel has replied, and the thread has yet to go on.
+abbrev pub is_replied : {processor : Processor} → Task processor → Bool
+is_replied (in_kernel _ _ (copying _ _)) = true
+is_replied (in_kernel _ _ (answered _)) = true
+is_replied _ = false
+
+-- No call writes the code, and what a call has in memory once it is answered are bytes.
+pub record IsIntact {processor : Processor} (host : Host processor) (now : Process processor)
+    : Type 0 where
+  pub sees_code : (id : ThreadId) → Holds (seen_by now.memory id) (code_bytes host.image)
+  pub code_is_unwritten : (id : ThreadId) (address : ℕ)
+      → is_some (code_bytes host.image address) ≡ true
+      → is_being_filled (now.tasks id) address ≡ false
+  pub code_is_delivered : (id : ThreadId) (address : ℕ)
+      → is_some (code_bytes host.image address) ≡ true
+      → is_new (now.tasks id) address ≡ false
+  pub sees_bytes : (id : ThreadId) (address : ℕ)
+      → is_replied (now.tasks id) ≡ true
+      → is_pinned (now.tasks id) address ≡ true
+      → seen_by now.memory id address < 256
+
+pub record Forward {processor : Processor} (host : Host processor) (source : Source)
+    (first : Process processor) : Type 1 where
+  -- It falls whenever a thread advances and its MIR doesn't.
+  pub Measure : Type 0
+  pub Less : Measure → Measure → Type 0
+  pub is_well_founded : (it : Measure) → IsAccessible Less it
+  pub Related : Process processor → Foresight → State → Usage → (ThreadId → Measure) → Type 0
+  pub starts_drained : (id : ThreadId) → first.memory.buffers id ≡ []
+  pub at_start : (will_retry : ThreadId → Bool)
+      → (state : State) × (measures : ThreadId → Measure) × StartsIn source state
+        × Related first (record { tags = λ _. []; will_retry = will_retry }) state (λ _. 0) measures
+  pub follows :
+      (now after : Process processor) (old new : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure) (id : ThreadId) (label : Label)
+      → Related now old state used measures
+      → now.ended ≡ none
+      → ProcessStep host now id label after
+      → Foresees id (history_length state) now after old new
+      → (last : State) × (at_end : Usage) × (movers : List ThreadId) × (measure : Measure) × Stretch
+          source
+          (IsRecentFrom old.tags (history_length state))
+          state used movers last at_end
+        × Related after new last at_end (assigned measures id measure)
+        × ((any (eqb id) movers ≡ true)
+            ⊎ ((is_replied (after.tasks id) ≡ false)
+                × ((may_hang : HangingCalls) → is_runnable (in_calls may_hang) last id ≡ false))
+            ⊎ Less measure (measures id)
+            ⊎ ((measure ≡ measures id) × (is_advance_of id label ≡ false)))
+  pub is_sound :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure)
+      → Related now foresight state used measures
+      → now.ended ≡ none
+      → (id : ThreadId) → IsSound host now id
+  pub is_intact :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure)
+      → Related now foresight state used measures
+      → now.ended ≡ none
+      → IsIntact host now
+  pub is_needed :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure)
+      → Related now foresight state used measures
+      → HasPast source state used
+      → now.ended ≡ none
+      → (id : ThreadId) → AsksOnly (IsNeeded source) (now.tasks id)
+  pub looks_alike :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure)
+      → Related now foresight state used measures
+      → (seen : Snapshot) → LooksLike now seen
+      → IsAlike source.config state used seen
+  pub rests_alike :
+      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
+      (measures : ThreadId → Measure)
+      → Related now foresight state used measures
+      → (may_hang : HangingCalls) (id : ThreadId)
+      → is_some now.ended || may_stay may_hang (now.tasks id) ≡ true
+      → is_runnable (in_calls may_hang) state id ≡ false

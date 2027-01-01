@@ -1,10 +1,11 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 //! Adds probes to an executable. A function's first bytes become a jump to its probe.
 
 #![dialect(Rust)]
 
+mod arm64;
 mod code;
 mod elf;
 mod moving;
@@ -12,8 +13,8 @@ mod probes;
 mod recorder;
 
 use code::{Code, JUMP_BYTES};
-use elf::{Executable, Function};
-use probes::Probes;
+use elf::{Executable, Function, Machine};
+use probes::{Action, Probes};
 use recorder::{Recorder, STATE_BYTES};
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,21 @@ pub fn instrument(file: &mut Vec<u8>, path: &str, lists: &[String]) -> Result<Ve
     }
     probes.note_unused(&mut notes);
 
+    match executable.machine {
+        Machine::X86_64 => add_x86_64(file, &executable, &actions, path, &probes, &mut notes)?,
+        Machine::Aarch64 => add_aarch64(file, &executable, &actions, path, &probes, &mut notes)?,
+    }
+    Ok(notes)
+}
+
+fn add_x86_64(
+    file: &mut Vec<u8>,
+    executable: &Executable,
+    actions: &[Vec<Action>],
+    path: &str,
+    probes: &Probes,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
     let mut code = Code::new(executable.code_address(STATE_BYTES));
     let recorder = Recorder::new(
         &mut code,
@@ -76,7 +92,92 @@ pub fn instrument(file: &mut Vec<u8>, path: &str, lists: &[String]) -> Result<Ve
         return Err(String::from("the program's statics are too large to jump over"));
     }
     executable.extend(file, STATE_BYTES, code.bytes(), recorder.start);
-    Ok(notes)
+    Ok(())
+}
+
+fn add_aarch64(
+    file: &mut Vec<u8>,
+    executable: &Executable,
+    actions: &[Vec<Action>],
+    path: &str,
+    probes: &Probes,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut code = arm64::Code::new(executable.code_address(STATE_BYTES));
+    let recorder = arm64::Recorder::new(
+        &mut code,
+        executable.end,
+        executable.entry,
+        path,
+        &probes.header(),
+    );
+    let routines = routine_ranges(executable);
+    let mut near = Vec::new();
+    for room in &executable.rooms {
+        near.push((room.offset, room.address + room.size, arm64::Code::new(room.address)));
+    }
+    let (mut probed, mut current) = (HashSet::new(), 0);
+    for index in 0..actions.len() {
+        let function = &executable.functions[index];
+        if actions[index].is_empty() || !probed.insert(function.address) {
+            continue;
+        }
+
+        while current < near.len() && near[current].1 - near[current].2.here() < arm64::NEAR_BYTES {
+            current += 1;
+        }
+        if current == near.len() {
+            notes.push(format!("{} has no probe, since the padding is full", function.name));
+            continue;
+        }
+        let original = near[current].2.here();
+        if let Err(reason) = arm64::move_start(
+            &mut near[current].2,
+            &file[function.start..function.end],
+            function.address,
+        ) {
+            notes.push(format!("{} has no probe, since {reason}", function.name));
+            continue;
+        }
+        // Only a routine's probe has to pass the calls of routines.
+        let passes: &[(usize, usize)] = if function.is_routine() { &routines } else { &[] };
+        let probe = recorder.probe(&mut code, &actions[index], original, passes);
+        let mut jump = arm64::Code::new(function.address);
+        jump.jump(near[current].2.here());
+        arm64::veneer(&mut near[current].2, probe);
+        overwrite(file, function.start, jump.bytes());
+    }
+    for (offset, _, code) in &near {
+        overwrite(file, *offset, code.bytes());
+    }
+    if executable
+        .functions
+        .iter()
+        .any(|it| code.here() - it.address >= arm64::REACH)
+    {
+        return Err(String::from("the program's code and statics are too large to jump over"));
+    }
+    executable.extend(file, STATE_BYTES, code.bytes(), recorder.start);
+    Ok(())
+}
+
+/// The addresses of the runtime's routines, joined where they touch.
+fn routine_ranges(executable: &Executable) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    for function in &executable.functions {
+        if function.is_routine() {
+            all.push((function.address, function.address + (function.end - function.start)));
+        }
+    }
+    all.sort();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for range in all {
+        match joined.last_mut() {
+            Some(last) if range.0 <= last.1 + 16 => last.1 = usize::max(last.1, range.1),
+            _ => joined.push(range),
+        }
+    }
+    joined
 }
 
 /// The runtime's routines call each other while a thread has no stack limit, which a probe needs.

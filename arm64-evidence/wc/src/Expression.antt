@@ -1,0 +1,238 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A small compiler for expressions on `u64`: constants, up to eight
+-- arguments, wrapping sums, differences and products, AND, OR and XOR,
+-- and a choice between two expressions by a comparison of two others,
+-- nested in any way. Its functions take their arguments in X0 to X7 and
+-- return in X0.
+--
+-- A result on the way goes to one of seven temporaries, X9 to X15. An
+-- expression that needs more of them pushes to the stack, 16 bytes each.
+from A64.Base use word_of
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use encode
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Add, Alu, And, Below, BelowOrEqual, Branch, BranchIf, Condition, Equal,
+    Instruction, LoadPair, MovKeep, MovZero, MulAdd, NotEqual, Or, PostIndex, PreIndex, Register,
+    Relative, Ret, Sp, StorePair, Sub, SubFlags, X0, X1, X10, X11, X12, X13, X14, X15, X16, X2, X3,
+    X4, X5, X6, X7, X9, Xor, Zr
+from RattleIntegers.Integer use negsuc, pos
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## Expressions
+
+pub data Operator : Type 0 where
+  plus minus times and_bits or_bits xor_bits : Operator
+
+pub data Comparison : Type 0 where
+  equal unequal less at_most greater at_least : Comparison
+
+-- `choose less a b c d` is `if a < b { c } else { d }`.
+pub data Expression : Type 0 where
+  constant : ℕ → Expression
+  argument : ℕ → Expression
+  binary : Operator → Expression → Expression → Expression
+  choose : Comparison → (left right if_true if_false : Expression) → Expression
+
+-- What an operator gives for two numbers below 2^64. The first three wrap.
+abbrev pub apply : Operator → (a b : ℕ) → ℕ
+apply plus a b = (a + b) % 2 ^ 64
+apply minus a b = (a + (2 ^ 64 - b)) % 2 ^ 64
+apply times a b = a * b % 2 ^ 64
+apply and_bits a b = bit_and a b
+apply or_bits a b = bit_or a b
+apply xor_bits a b = bit_xor a b
+
+pub apply_small : (op : Operator) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → apply op a b < 2 ^ 64
+apply_small plus a b _ _ = omega
+apply_small minus a b _ _ = omega
+apply_small times a b _ _ = mod-lt (a * b) omega
+apply_small and_bits a b a_fits _ = omega only (bit_and-le_left a b, a_fits)
+apply_small or_bits a b a_fits b_fits = bit_or-lt-two-pow 64 a b a_fits b_fits
+apply_small xor_bits a b a_fits b_fits = bit_xor-lt-two-pow 64 a b a_fits b_fits
+
+abbrev pub compare : Comparison → (a b : ℕ) → Bool
+compare equal a b = eqb a b
+compare unequal a b = not (eqb a b)
+compare less a b = ltb a b
+compare at_most a b = leb a b
+compare greater a b = ltb b a
+compare at_least a b = leb b a
+
+abbrev pub value : (arguments : ℕ → ℕ) → Expression → ℕ
+value arguments (constant n) = n % 2 ^ 64
+value arguments (argument i) = arguments i
+value arguments (binary op l r) = apply op (value arguments l) (value arguments r)
+value arguments (choose how l r if_true if_false) =
+    cond (compare how (value arguments l) (value arguments r)) (value arguments if_true)
+      (value arguments if_false)
+
+-- Each argument that it names is one of the first `count`.
+abbrev pub Uses : (count : ℕ) → Expression → Type 0
+Uses count (constant _) = Unit
+Uses count (argument i) = i < count
+Uses count (binary _ l r) = Uses count l × Uses count r
+Uses count (choose _ l r if_true if_false) =
+    (Uses count l × Uses count r) × (Uses count if_true × Uses count if_false)
+
+abbrev pub has_choice : Expression → Bool
+has_choice (constant _) = false
+has_choice (argument _) = false
+has_choice (binary _ l r) = has_choice l || has_choice r
+has_choice (choose _ _ _ _ _) = true
+
+-- ## Registers
+
+abbrev pub argument_register : ℕ → Register
+argument_register i = get_or [ X0, X1, X2, X3, X4, X5, X6, X7 ] i X7
+
+-- The temporary to use while this many others are still free.
+abbrev pub temporary : (free : ℕ) → Register
+temporary free = get_or [ X15, X14, X13, X12, X11, X10, X9 ] free X9
+
+-- An argument is used from its own register, and any other value from a
+-- temporary.
+abbrev pub is_computed : Expression → Bool
+is_computed (argument _) = false
+is_computed _ = true
+
+abbrev pub place : Expression → Register → Register
+place (argument i) _ = argument_register i
+place _ into = into
+
+-- How many temporaries are free for the right operand, by the left one.
+abbrev pub free_after : Expression → (free : ℕ) → ℕ
+free_after _ zero = zero
+free_after (argument _) (suc free) = suc free
+free_after _ (suc free) = free
+
+-- Whether the left operand has to wait on the stack: both need the last
+-- temporary.
+abbrev pub waits : (left right : Expression) (free : ℕ) → Bool
+waits l r zero = is_computed l && is_computed r
+waits _ _ (suc _) = false
+
+-- Where the operands are once both are ready.
+abbrev pub left_place : (left right : Expression) (free : ℕ) → Register
+left_place l r free = cond (waits l r free) X16 (place l (temporary free))
+
+abbrev pub right_place : (left right : Expression) (free : ℕ) → Register
+right_place l r free = place r (temporary (free_after l free))
+
+-- ## Code
+
+-- The digit of a number in base 2^16.
+abbrev pub digit : (index n : ℕ) → ℕ
+digit index n = n / 2 ^ (16 * index) % 65536
+
+abbrev pub keep : Register → (index n : ℕ) → List Instruction
+keep into index n = cond (eqb (digit index n) 0) [] [ MovKeep into (digit index n) index ]
+
+abbrev pub load_constant : Register → ℕ → List Instruction
+load_constant into n =
+    MovZero into (digit 0 n) 0 ∷ (keep into 1 n ++ (keep into 2 n ++ keep into 3 n))
+
+abbrev pub operate : Operator → (into left right : Register) → Instruction
+operate plus into left right = Alu Add into left right
+operate minus into left right = Alu Sub into left right
+operate times into left right = MulAdd into left right Zr
+operate and_bits into left right = Alu And into left right
+operate or_bits into left right = Alu Or into left right
+operate xor_bits into left right = Alu Xor into left right
+
+-- stp x15, xzr, [sp, #-16]!
+abbrev pub push : Instruction
+push = StorePair PreIndex X15 Zr (record { base = Sp; offset = negsuc 15 })
+
+-- ldp x16, xzr, [sp], #16
+abbrev pub pop : Instruction
+pop = LoadPair PostIndex X16 Zr (record { base = Sp; offset = pos 16 })
+
+-- An operand that is an argument needs no code.
+abbrev pub unless_argument : Expression → List Instruction → List Instruction
+unless_argument (argument _) _ = []
+unless_argument _ code = code
+
+-- Code that makes both operands ready, from the code for each.
+abbrev pub both : (left right : Expression) (free : ℕ) (left_code right_code : List Instruction)
+    → List Instruction
+both l r free left_code right_code =
+    cond (waits l r free) (left_code ++ (push ∷ (right_code ++ [ pop ])))
+      (unless_argument l left_code ++ unless_argument r right_code)
+
+-- cmp left, right
+abbrev pub test : (left right : Register) → Instruction
+test left right = Alu SubFlags Zr left right
+
+-- The condition for `b.cond` to skip the first arm.
+abbrev pub fails : Comparison → Condition
+fails equal = NotEqual
+fails unequal = Equal
+fails less = AboveOrEqual
+fails at_most = Above
+fails greater = BelowOrEqual
+fails at_least = Below
+
+-- The two arms after a comparison: a branch over the first and the jump
+-- at its end, which goes over the second.
+abbrev pub arms : Comparison → (if_true if_false : List Instruction) → List Instruction
+arms how if_true if_false =
+    Relative (BranchIf (fails how)) (8 + 4 * length if_true)
+    ∷ (if_true ++ (Relative Branch (4 + 4 * length if_false) ∷ if_false))
+
+-- Code that leaves the value in a register, with this many temporaries
+-- free besides `temporary free`. It writes `into` only once it has read
+-- all that it needs.
+abbrev pub code_into : Expression → (into : Register) (free : ℕ) → List Instruction
+code_into (constant n) into _ = load_constant into n
+code_into (argument i) into _ = [ Alu Or into Zr (argument_register i) ]
+code_into (binary op l r) into free =
+    both l r free (code_into l (temporary free) free)
+      (code_into r (temporary (free_after l free)) (free_after l free))
+    ++ [ operate op into (left_place l r free) (right_place l r free) ]
+code_into (choose how l r if_true if_false) into free =
+    both l r free (code_into l (temporary free) free)
+      (code_into r (temporary (free_after l free)) (free_after l free))
+    ++ (test (left_place l r free) (right_place l r free)
+        ∷ arms how (code_into if_true into free) (code_into if_false into free))
+
+-- The most values that this code has on the stack at a time.
+abbrev pub pushes_both : (left right : Expression) (free left_pushes right_pushes : ℕ) → ℕ
+pushes_both l r free left_pushes right_pushes =
+    max left_pushes (cond (waits l r free) (suc right_pushes) right_pushes)
+
+abbrev pub pushes : Expression → (free : ℕ) → ℕ
+pushes (constant _) _ = 0
+pushes (argument _) _ = 0
+pushes (binary _ l r) free = pushes_both l r free (pushes l free) (pushes r (free_after l free))
+pushes (choose _ l r if_true if_false) free =
+    max (pushes_both l r free (pushes l free) (pushes r (free_after l free)))
+      (max (pushes if_true free) (pushes if_false free))
+
+-- `b.cond` reaches 1 MiB. So the code of an expression with a choice may
+-- have this many instructions, and any other as many as it likes.
+abbrev pub most_words : ℕ
+most_words = 2 ^ 18
+
+abbrev pub InReach : Expression → (size : ℕ) → Type 0
+InReach e size = has_choice e ≡ true → size ≤ most_words
+
+-- A whole function.
+abbrev pub compile : Expression → List Instruction
+compile e = code_into e X0 6 ++ [ Ret ]
+
+abbrev pub stack_slots : Expression → ℕ
+stack_slots e = pushes e 6
+
+-- The word that Rattle's assembler gives for an instruction.
+abbrev pub word_for : Instruction → ℕ
+word_for i = word_of (encode i)
+
+abbrev pub words : Expression → List ℕ
+words e = map word_for (compile e)

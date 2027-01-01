@@ -23,7 +23,7 @@ mkdir -p "$work/object/src/specs/Lemmas"
 add_module() { grep -qx "pub mod $2" "$1" || echo "pub mod $2" >> "$1"; }
 # The modules that this crate has and the mount may not.
 cp "$object/specs/Veneers.antt" "$work/object/src/specs/Veneers.antt"
-cp "$object/lemmas/Aarch64.antt" "$object/lemmas/Veneers.antt" "$work/object/src/specs/Lemmas/"
+cp "$object/specs/Lemmas/Aarch64.antt" "$object/lemmas/Veneers.antt" "$work/object/src/specs/Lemmas/"
 cp "$object/lemmas/Relocate.antt" "$work/object/src/specs/Lemmas/Relocate.antt"
 add_module "$work/object/src/specs.antt" Veneers
 add_module "$work/object/src/specs/Lemmas.antt" Aarch64

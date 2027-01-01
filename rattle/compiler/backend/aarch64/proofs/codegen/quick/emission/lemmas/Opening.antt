@@ -1,0 +1,823 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The prologue saves registers in pairs with `x30`, then makes the frame, or finds the stack full.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use R15, Rsp
+from Rattle.assembler.specs.Machine use flip_sign
+from Rattle.flat_emission.specs.Internal use
+    Call, Holds, IsOpen, Stage, body_rsp, entry_link, frame, function, line_of, scene, slot_address
+from Rattle.flat_emission.specs.Lemmas.Keys use
+    among_stack_keys, incoming_is_keyed, keyed, keyed_alike, keyed_is_word, parameter_travels,
+    parameters_are_keyed, saved_is_kept, word_for_found
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, leads_by_line, leads_by_moving, leads_from_same,
+    leads_weakened, processor, prologue_is_at, symbol_is_low, tail_is_at
+from Rattle.flat_emission.specs.Lemmas.Moves use unset_is_at_home
+from Rattle.flat_emission.specs.Lemmas.Processor use
+    Bumped, Leads, ShownAt, compares_to, leads_by, leads_by_with, lowered_by, may_write,
+    granted, shown_bytes, shown_return_address, shown_words
+from Rattle.flat_emission.specs.Lemmas.Seeing use start_register, top_is
+from Rattle.flat_ir.specs.Meaning use State, word_for
+from Rattle.flat_ir.specs.Program use is_among, parameter_keys
+from Rattle.flat_ir.specs.Words use unknown
+from Rattle.flat_machine.specs.Internal.Selected use
+    aiming_below, checking, making_frame, moving_rsp, paired, prologue, register, saved_slots,
+    saving, taking_frame
+from Rattle.flat_machine.specs.Internal.Shows use IsAtHome, Shows, depth, settled
+from Rattle.flat_machine.specs.Lines use
+    Line, Line as TheLine, Slot, branch_to, effect, plain, pushes_pair, slot_word
+from Rattle.flat_machine.specs.Live use value, variable
+from Rattle.machine.types use Width
+from Rattle.o3_emission.specs.Lemmas.Single.Instructions use compared, less_is_signed, takes_address
+from Rattle.o3_interface.specs.Boundary use HasOpened, IsAtEntry, Overflows, entry_words
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use GrantsFrame, IsPlaced, IsSane
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Junk
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use Flags, holds
+from Rattle.x64.types use AluOp, Coding, Cond, Inst, Op-Type as Op, Rm
+from Rattle.x64_theory.specs.Lemmas.Alu use sub_is
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use neg_ℤ, pos
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Processor use IsWellFormed, at, set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes-lt,
+    store_bytes_outside, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+from native.Bool use leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+is_not_first : (slots key : ℕ) → is_among (parameter_keys slots) key ≡ true → ¬ (key ≡ 0)
+is_not_first slots key among = grind_qf only (among, among_stack_keys slots key)
+
+past_negative : (word amount : ℕ)
+    → amount < 2 ^ 64
+    → displace word (neg_ℤ (pos amount)) ≡ lowered_by word amount
+past_negative _ zero _ = omega
+past_negative _ (suc _) small = omega
+
+-- The stack may end at `2 ^ 48`, and no `bl` has pushed a word below the caller's `sp`.
+compares_near : (word amount limit : ℕ)
+    → word ≤ 2 ^ 48
+    → amount < 2 ^ 48
+    → limit ≤ 2 ^ 48
+    → ltb (flip_sign (lowered_by word amount)) (flip_sign limit) ≡ ltb word (limit + amount)
+compares_near _ _ _ low small near = grind_qf
+
+-- ## The registers in the order they are saved
+
+kept_at : (saved : List ℕ) (links : Bool) (index r : ℕ)
+    → get_elem? (saved_slots links saved) index ≡ some (Slot.kept r)
+    → get_elem? saved index ≡ some r
+kept_at [] false _ _ never = cc
+kept_at [] true zero _ never = cc
+kept_at [] true (suc _) _ never = cc
+kept_at (_ ∷ _) _ zero _ found = grind_qf only found
+kept_at (_ ∷ rest) links (suc index) r found = kept_at rest links index r found
+
+slot_of : (saved : List ℕ) (links : Bool) (index r : ℕ)
+    → get_elem? saved index ≡ some r
+    → get_elem? (saved_slots links saved) index ≡ some (Slot.kept r)
+slot_of [] _ _ _ never = cc
+slot_of (_ ∷ _) _ zero _ found = grind_qf only found
+slot_of (_ ∷ rest) links (suc index) r found = slot_of rest links index r found
+
+link_slot : (saved : List ℕ) → get_elem? (saved_slots true saved) (length saved) ≡ some Slot.x30
+link_slot [] = refl
+link_slot (_ ∷ rest) = link_slot rest
+
+pairs_count : (list : List Slot) → length (paired list) ≡ (length list + 1) / 2
+pairs_count [] = refl
+pairs_count (_ ∷ []) = refl
+pairs_count (_ ∷ _ ∷ rest) = omega only (pairs_count rest)
+
+slots_count : (saved : List ℕ) (links : Bool)
+    → length (saved_slots links saved) ≡ length saved + cond links 1 0
+slots_count [] false = refl
+slots_count [] true = refl
+slots_count (_ ∷ rest) links = omega only (slots_count rest links)
+
+saving_count : (pairs : List (Slot × Slot)) → length {A = TheLine} (saving pairs) ≡ length pairs
+saving_count [] = refl
+saving_count (_ ∷ rest) = omega only (saving_count rest)
+
+link_bit : (links : Bool) → cond links 1 0 ≤ 1
+link_bit true = omega
+link_bit false = omega
+
+below_link : (links : Bool) (count room : ℕ)
+    → count + cond links 1 0 ≤ room
+    → links ≡ true
+    → count < room
+below_link true _ _ fits _ = omega only fits
+below_link false _ _ _ never = absurd (cc only never)
+
+mod _ (it : Call) where
+  abbrev entry_rsp : ℕ
+  entry_rsp = it.entry_core.gpr 4
+
+  abbrev saved : ℕ
+  saved = length it.setup.layout.saved
+
+  abbrev all : List Slot
+  all = saved_slots it.setup.links it.setup.layout.saved
+
+  -- The number of `stp` lines.
+  abbrev count_of_pairs : ℕ
+  count_of_pairs = length (paired all)
+
+  abbrev limit : ℕ
+  limit = it.entry_core.gpr 15
+
+  -- The pairs from the first `done` are saved. The test of a large frame overwrites register 0.
+  record Saving (done pointer : ℕ) (core : Core) : Type 0 where
+    fits : IsWellFormed core
+    has_rsp : core.gpr 4 ≡ pointer
+    gprs : (number : ℕ)
+        → ¬ (number ≡ 4) × ¬ (number ≡ 0)
+        → core.gpr number ≡ it.entry_core.gpr number
+    xmms : core.vec ≡ it.entry_core.vec
+    keeps_bytes : (address : ℕ)
+        → (address < it.x86.setting.stack.start) ⊎ (entry_rsp ≤ address)
+        → core.mem address ≡ it.start.bytes address
+    has_slot : (index : ℕ) (slot : Slot)
+        → index < 2 * done
+        → get_elem? all index ≡ some slot
+        → load_bytes core.mem 8 (slot_address it index)
+          ≡ slot_word slot (entry_link it) it.entry_core
+
+  mod _ {done pointer : ℕ} {core : Core} (kept : Saving done pointer core) where
+    after_bump : {new : ℕ} {after : Core} → Bumped new core after → Saving done new after
+    after_bump bumped = record {
+      fits = bumped.fits;
+      has_rsp = bumped.has_rsp;
+      gprs = λ number other. bumped.gprs number other.0 ∙ kept.gprs number other;
+      xmms = bumped.xmms ∙ kept.xmms;
+      keeps_bytes = rw bumped.bytes kept.keeps_bytes;
+      has_slot = rw bumped.bytes kept.has_slot;
+    }
+
+    after_compare : (flags : Flags) → Saving done pointer (set_flags core flags)
+    after_compare _ = record {
+      fits = kept.fits;
+      has_rsp = kept.has_rsp;
+      gprs = kept.gprs;
+      xmms = kept.xmms;
+      keeps_bytes = kept.keeps_bytes;
+      has_slot = kept.has_slot;
+    }
+
+    after_aiming : (word : ℕ) → word < 2 ^ 64 → Saving done pointer (set_gpr core 0 word)
+    after_aiming word small = record {
+      fits = IsWellFormed-set_gpr core 0 word kept.fits small;
+      has_rsp = update_other core.gpr 0 word 4 omega ∙ kept.has_rsp;
+      gprs = λ number other. update_other core.gpr 0 word number other.1 ∙ kept.gprs number other;
+      xmms = kept.xmms;
+      keeps_bytes = kept.keeps_bytes;
+      has_slot = kept.has_slot;
+    }
+
+  abbrev abort_if_less : Line
+  abort_if_less = branch_to Cond.L (Symbol.Runtime Runtime.Overflow)
+
+  abbrev compare : (own : ℕ) → Line
+  compare own =
+      plain
+        (Inst.Op Coding.Plain (Op.AluTo AluOp.Cmp Width.W64 (Rm.Reg (register own)) (register 15)))
+
+  abbrev IsChecked : Type 0
+  IsChecked =
+      it.setup.layout.is_framed ≡ true → it.setup.layout.checks_late ≡ false → limit ≤ body_rsp it
+
+  abbrev first_state : State
+  first_state =
+      (function it).enter (frame it).base (entry_words (frame it)) λ _. it.entry_core.gpr 14
+
+  pairs_are :
+      count_of_pairs ≡ (saved + cond it.setup.links 1 0 + 1) / 2
+  pairs_are = omega only (pairs_count all, slots_count it.setup.layout.saved it.setup.links)
+
+  depth_is : depth it.setup ≡ it.setup.layout.size + 16 * count_of_pairs
+  depth_is =
+      let same : depth it.setup
+          ≡ it.setup.layout.size + 16 * ((saved + cond it.setup.links 1 0 + 1) / 2) = refl in
+      omega only (same, pairs_are)
+
+  few_pairs : count_of_pairs ≤ 3
+  few_pairs =
+      omega only (pairs_are, link_bit it.setup.links, it.setup.is_allocated.is_laid_out.saves_once)
+
+  mod _ (entered : IsAtEntry (frame it)) (sane : IsSane it.x86.setting it.start.bytes) where
+    has_limit : limit ≡ it.x86.setting.stack.start + 4112
+    has_limit =
+        let called = entered.is_called.has_limit in
+        omega only (called, start_register it R15)
+
+    is_above_limit : limit ≤ entry_rsp
+    is_above_limit =
+        omega only
+          (entered.is_called.is_above_limit, start_register it R15, start_register it Rsp)
+
+    entry_is_aligned : entry_rsp % 16 ≡ 0
+    entry_is_aligned = omega only (entered.is_called.is_aligned, start_register it Rsp)
+
+    entry_is_low : entry_rsp ≤ 2 ^ 48
+    entry_is_low =
+        let inside : in_range it.x86.setting.stack (entry_rsp - 1) ≡ true =
+          grind_qf only (has_limit, is_above_limit, entered.is_on_stack, top_is it) in
+        omega only ((sane.stack_is_mapped (entry_rsp - 1) inside).1, has_limit, is_above_limit)
+
+    is_deep : it.x86.setting.stack.start + 16 + 16 * count_of_pairs ≤ entry_rsp
+    is_deep = omega only (has_limit, is_above_limit, few_pairs)
+
+    link_is_low : entry_link it < 2 ^ 48
+    link_is_low =
+        let code = entered.is_called.can_return in
+        (rw (shown_return_address (processor it) it.entry_shown) at code).0
+
+    -- What a slot's register holds at the entry is a word, and `stp` of it later finds it unchanged.
+    slot_is_word : (index : ℕ) (slot : Slot)
+        → get_elem? all index ≡ some slot
+        → slot_word slot (entry_link it) it.entry_core < 2 ^ 64
+    slot_is_word _ (Slot.kept r) _ = it.entry_fits.0 r
+    slot_is_word _ Slot.x30 _ = omega only link_is_low
+    slot_is_word _ Slot.xzr _ = omega
+
+    slot_stays : (index done pointer : ℕ) (core : Core) (slot : Slot)
+        → Saving done pointer core
+        → get_elem? all index ≡ some slot
+        → slot_word slot (entry_link it) core ≡ slot_word slot (entry_link it) it.entry_core
+    slot_stays index _ _ _ (Slot.kept r) kept found =
+        let listed = kept_at it.setup.layout.saved it.setup.links index r found in
+        kept.gprs r
+          (grind_qf only (saved_is_kept it.setup index r listed),
+            grind_qf only (saved_is_kept it.setup index r listed))
+    slot_stays _ _ _ _ Slot.x30 _ _ = refl
+    slot_stays _ _ _ _ Slot.xzr _ _ = refl
+
+    -- The registers of a pair, once `stp` has written them.
+    abbrev stored : (first second : Slot) (core : Core) → Core
+    stored first second core =
+        set_gpr
+          (set_mem
+            (set_mem core
+              (store_bytes core.mem 8 (core.gpr 4 - 16) (slot_word first (entry_link it) core)))
+            (store_bytes
+              (store_bytes core.mem 8 (core.gpr 4 - 16) (slot_word first (entry_link it) core))
+              8 (core.gpr 4 - 8) (slot_word second (entry_link it) core)))
+          4 (core.gpr 4 - 16)
+
+    after_pair : (first second : Slot) (done : ℕ) (core : Core)
+        → Saving done (entry_rsp - 16 * done) core
+        → done + 1 ≤ count_of_pairs
+        → get_elem? all (2 * done) ≡ some first
+        → (get_elem? all (2 * done + 1) ≡ some second) ⊎ (get_elem? all (2 * done + 1) ≡ none)
+        → slot_word second (entry_link it) core < 2 ^ 64
+        → Saving (suc done) (entry_rsp - 16 * suc done) (stored first second core)
+    after_pair first second done core kept inside found found_second second_small =
+        let deep = is_deep in
+        let sp = entry_rsp - 16 * done in
+        let low = core.gpr 4 - 16 in
+        let high = core.gpr 4 - 8 in
+        let one = slot_word first (entry_link it) core in
+        let two = slot_word second (entry_link it) core in
+        let first_stays = slot_stays (2 * done) done sp core first kept found in
+        let one_small : one < 2 ^ 64 =
+          rw first_stays (slot_is_word (2 * done) first found) in
+        let memory = store_bytes core.mem 8 low one in
+        let small : low < 2 ^ 64 = omega only (kept.has_rsp, kept.fits.0 4) in
+        record {
+          fits =
+              IsWellFormed-set_gpr (set_mem (set_mem core memory) (store_bytes memory 8 high two)) 4
+                low
+                (kept.fits.0, kept.fits.1,
+                  store_bytes-lt memory 8 high two (store_bytes-lt core.mem 8 low one kept.fits.2))
+                small;
+          has_rsp =
+              update_same core.gpr 4 low
+              ∙ omega only (kept.has_rsp, inside, deep);
+          gprs = λ number other. update_other core.gpr 4 low number other.0 ∙ kept.gprs number other;
+          xmms = kept.xmms;
+          keeps_bytes = λ address outside.
+              store_bytes_outside memory 8 high two address
+                (omega only (outside, kept.has_rsp, inside, deep))
+              ∙ store_bytes_outside core.mem 8 low one address
+                (omega only (outside, kept.has_rsp, inside, deep))
+              ∙ kept.keeps_bytes address outside;
+          has_slot = λ index slot below listed.
+              let shape : slot_address it index
+                  ≡ entry_rsp - 16 * (index / 2 + 1) + 8 * (index % 2) = refl in
+              elim (ℕ_discrete index (2 * done)) [
+                | yes same ↦
+                    let place : slot_address it index ≡ low =
+                      omega only (shape, same, kept.has_rsp, inside, deep) in
+                    let is_first : slot ≡ first = cc only (same, listed, found) in
+                    rw (place, is_first) (
+                      load_bytes-store_bytes_apart memory 8 high two 8 low
+                        (inl (omega only (kept.has_rsp, inside, deep)))
+                      ∙ load_bytes-store_bytes core.mem 8 low one one_small
+                      ∙ first_stays)
+                | no other ↦ elim (ℕ_discrete index (2 * done + 1)) [
+                  | yes same ↦
+                      let place : slot_address it index ≡ high =
+                        omega only (shape, same, kept.has_rsp, inside, deep) in
+                      let at_second : get_elem? all (2 * done + 1) ≡ some slot =
+                        rw (← same) listed in
+                      elim found_second [
+                        | inl present ↦
+                            let is_second : slot ≡ second = cc only (at_second, present) in
+                            rw (place, is_second) (
+                              load_bytes-store_bytes memory 8 high two second_small
+                              ∙ slot_stays (2 * done + 1) done sp core second kept present)
+                        | inr absent ↦ absurd (cc only (at_second, absent))
+                      ]
+                  | no further ↦
+                      let earlier : index < 2 * done = omega only (below, other, further) in
+                      load_bytes-store_bytes_apart memory 8 high two 8 _
+                        (inr (omega only (shape, earlier, kept.has_rsp, inside, deep)))
+                      ∙ load_bytes-store_bytes_apart core.mem 8 low one 8 _
+                        (inr (omega only (shape, earlier, kept.has_rsp, inside, deep)))
+                      ∙ kept.has_slot index slot earlier listed
+                ]
+              ];
+        }
+
+    -- Is the frame placed well.
+    is_placed : body_rsp it + depth it.setup ≡ entry_rsp → IsChecked → IsPlaced (frame it)
+    is_placed has_depth is_above =
+        let laid = it.setup.is_allocated.is_laid_out in
+        let deep = is_deep in
+        let pairs = depth_is in
+        let room : it.x86.setting.stack.start + 16 ≤ body_rsp it =
+          by_test it.setup.layout.checks_late
+            (λ late. omega only ((laid.waits late).0, few_pairs, has_limit, is_above_limit, pairs,
+              has_depth))
+            λ early. grind_qf only (is_above, early, laid.is_aligned, has_limit, is_above_limit,
+              pairs, few_pairs, has_depth) in
+        let above : entry_rsp ≤ entry_rsp + 8 * it.setup.program.stack_parameters = omega only in
+        record {
+          is_aligned = λ has_area.
+              grind_qf only
+                (has_area, laid.holds_area, laid.is_aligned, entry_is_aligned, has_depth, pairs);
+          is_inside =
+              (omega only room,
+                omega only (laid.holds_area.1, has_depth, pairs, top_is it));
+          is_above_start = omega only room;
+          is_below_top = λ has_area. elim (ℕ_discrete saved 0) [
+            | yes bare ↦
+                omega only (laid.area_is_below has_area bare, has_depth, pairs, top_is it)
+            | no some_saved ↦
+                let any : 1 ≤ count_of_pairs = omega only (pairs_are, some_saved) in
+                omega only (laid.holds_area.1, any, has_depth, pairs, top_is it)
+          ];
+        }
+
+    -- ## The frame that is made
+
+    mod _ (core : Core) (kept : Saving count_of_pairs (body_rsp it) core)
+        (has_depth : body_rsp it + depth it.setup ≡ entry_rsp) (is_above : IsChecked) where
+      is_open : IsOpen it core
+      is_open =
+          let bound : saved + cond it.setup.links 1 0 ≤ 2 * count_of_pairs =
+            omega only pairs_are in
+          record {
+            entered = entered;
+            sane = sane;
+            has_rsp = (kept.has_rsp, has_depth);
+            is_above_limit = λ framed early. omega only (is_above framed early, has_limit);
+            reserved = (kept.gprs 14 (omega, omega), kept.gprs 15 (omega, omega));
+            has_return_address = λ links.
+                kept.has_slot saved Slot.x30 (below_link _ saved _ bound links)
+                  (rw links (link_slot it.setup.layout.saved));
+            has_saved = λ index register listed.
+                kept.has_slot index (Slot.kept register)
+                  (omega only (bound, index_in_bounds _ index register listed))
+                  (slot_of it.setup.layout.saved it.setup.links index register listed);
+            keeps_others =
+                λ register among. inr (kept.gprs register (omega only among, omega only among));
+          }
+
+      abbrev arrived : (key : ℕ) → ℕ
+      arrived = keyed it.entry_core entry_rsp
+
+      has_arrived : (key n : ℕ)
+          → first_state.incoming key ≡ some n
+          → (is_among (parameter_keys it.setup.program.stack_parameters) key ≡ true)
+            × (n ≡ arrived key % 2 ^ 64)
+      has_arrived key n found =
+          let count = it.setup.program.stack_parameters in
+          let words : entry_words (frame it) ≡ map arrived (parameter_keys count) =
+            shown_words (processor it) it.entry_shown it.entry_fits.2 (scene it).names.parameters
+            ∙ parameters_are_keyed it.entry_core count in
+          word_for_found arrived (parameter_keys count) key n
+            (subst (λ list. word_for (parameter_keys count) list key ≡ some n) words found)
+
+      shows : Shows it.setup settled core first_state
+      shows = record {
+        fits = kept.fits;
+        goes_on = refl;
+        has_base = ap (◌+ it.setup.layout.first) (sym kept.has_rsp);
+        has_thread_pointer = kept.gprs 14 (omega, omega);
+        are_later = λ _ _. inl refl;
+        are_unset = λ _ _. refl;
+        are_at_home = elim [
+          | value _ ↦ λ _ _ never. cc
+          | variable index ↦ λ word _ found.
+              subst (IsAtHome it.setup settled core (variable index))
+                (some-injective unknown word found)
+                (unset_is_at_home it.setup core index refl kept.fits)
+        ];
+        are_values = λ _ _ never. cc;
+        has_keys = inl λ key n found. (has_arrived key n found).0;
+        has_slots = omega;
+        has_incoming = λ key n found.
+            let count = it.setup.program.stack_parameters in
+            let (among, is_word) = has_arrived key n found in
+            incoming_is_keyed it.setup core key
+            ∙ keyed_alike core it.entry_core _ entry_rsp count key
+                (λ passed. kept.gprs key (grind_qf only passed, is_not_first count key among))
+                kept.xmms
+                (λ offset _.
+                  ap core.mem (omega only (kept.has_rsp, has_depth))
+                  ∙ kept.keeps_bytes (entry_rsp + offset) (inr omega)
+                  ∙ ap (λ (held : ℕ → ℕ). held (entry_rsp + offset))
+                    (shown_bytes (processor it) it.entry_shown))
+                (parameter_travels count key among)
+            ∙ omega only
+              (is_word, keyed_is_word it.entry_core entry_rsp key it.entry_fits);
+        has_arrivals = λ _ _ never. absurd never;
+        has_outgoing = λ _. inl refl;
+        has_product = λ _ _ _ _ never. absurd (cc only never);
+      }
+
+    -- ## The lines
+
+    mod _ (Midway : State → Cpu it.x86.chip.Registers → Type 0) (readable writable : ℕ → Bool)
+        (grants : GrantsFrame (frame it) readable writable) where
+      abbrev Opened : (count : ℕ) → Cpu it.x86.chip.Registers → Type 0
+      Opened _ cpu =
+          Overflows (frame it) cpu
+          ⊎ (HasOpened (frame it) cpu
+              × (rank : ℕ) × (junk : Junk) × Holds it Midway rank
+                  ((function it).enter (frame it).base (entry_words (frame it)) junk) cpu.bytes cpu)
+
+      abbrev LeadsOn : (count line : ℕ) → Core → Type 0
+      LeadsOn count line core =
+          Leads (processor it) readable writable Opened count (it.behaves.address line)
+            (it.behaves.known line) (entry_link it) core
+
+      has_opened : (count : ℕ) (core : Core)
+          → Saving count_of_pairs (body_rsp it) core
+          → body_rsp it + depth it.setup ≡ entry_rsp
+          → IsChecked
+          → LeadsOn count (length (prologue it.setup)) core
+      has_opened _ core kept has_depth is_above = record {
+        out = λ _ cpu _ (shown, linked). Runs.arrives (
+            inr
+              (record {
+                is_placed = is_placed has_depth is_above;
+                keeps_bytes = λ address outside.
+                    ap (λ (held : ℕ → ℕ). held address) (shown_bytes (processor it) shown)
+                    ∙ kept.keeps_bytes address
+                      (grind_qf only (outside, entered.is_on_stack, top_is it, has_limit, is_above_limit));
+              },
+                2 * length it.setup.program.ops + 40, λ _. it.entry_core.gpr 14, (λ _ _. refl,
+                inl (omega,
+                  Stage.starting (it.selected.starts.0, refl)
+                    record {
+                      core = core;
+                      is_shown =
+                          let same : line_of it 0 ≡ length (prologue it.setup) = omega in
+                          rw same shown;
+                      keeps_link = λ _. linked;
+                      is_open = is_open core kept has_depth is_above;
+                      shows = rw it.selected.starts.1 (shows core kept has_depth is_above);
+                    }))));
+      }
+
+      -- The register has what the stack pointer is below the frame.
+      checking_leads : (own line count pointer : ℕ) (core : Core)
+          → AreAt it line (checking own)
+          → Saving count_of_pairs pointer core
+          → core.gpr own ≡ lowered_by entry_rsp (depth it.setup)
+          → (limit + depth it.setup ≤ entry_rsp
+              → (flags : Flags)
+              → LeadsOn (suc (suc count)) (suc (suc line)) (set_flags core flags))
+          → LeadsOn count line core
+      checking_leads own line count _ core listed kept has_difference rest =
+          let laid = it.setup.is_allocated.is_laid_out in
+          let flags = compared (core.gpr own) (core.gpr 15) in
+          let tested : Core = set_flags core flags in
+          let abort = it.linked.address (Symbol.Runtime Runtime.Overflow) in
+          let next = it.behaves.address (suc (suc line)) in
+          let found =
+            head_is_at it (suc line) abort_if_less []
+              (tail_is_at it line (compare own) [ abort_if_less ] listed) in
+          let branches =
+            it.behaves.each (suc line) abort_if_less found tt
+              (symbol_is_low it (Symbol.Runtime Runtime.Overflow)) in
+          let by_answer : (is_less : Bool)
+              → ltb entry_rsp (limit + depth it.setup) ≡ is_less
+              → Leads (processor it) readable writable Opened (suc (suc count))
+                  (cond is_less abort next) (it.behaves.after (suc line)) (entry_link it) tested =
+            elim [
+              | true ↦ λ _. record {
+                out = λ _ _ _ (shown, _).
+                    Runs.arrives (inl (record { is_at = shown.shows.is_shown.is_at }));
+              }
+              | false ↦ λ not_less.
+                  leads_weakened it (it.behaves.falls (suc line) abort_if_less found tt)
+                    (rest (grind_qf only not_less) flags)
+            ] in
+          let answer : holds Cond.L flags ≡ some (ltb entry_rsp (limit + depth it.setup)) =
+            less_is_signed _ _ (kept.fits.0 own) (kept.fits.0 15)
+            ∙ rw (has_difference, kept.gprs 15 (omega, omega),
+                compares_near entry_rsp (depth it.setup) limit entry_is_low
+                  (omega only (laid.is_small, laid.saves_once, depth_is, few_pairs))
+                  (omega only (entry_is_low, is_above_limit, has_limit))) in
+          leads_by_line it (compare own) _ tested refl
+            (head_is_at it line (compare own) [ abort_if_less ] listed) kept.fits
+            (compares_to _ _ (register own) (register 15))
+            (leads_by
+              (effect it.behaves.label it.linked.address 0 abort_if_less
+                (it.behaves.address (suc (suc line))))
+              (cond (ltb entry_rsp (limit + depth it.setup)) abort next)
+              tested branches kept.fits (rw answer refl)
+              (by_answer _ refl))
+
+      lowering_leads : (line count : ℕ) (core : Core)
+          → AreAt it line (moving_rsp AluOp.Sub it.setup.layout.size)
+          → Saving count_of_pairs (entry_rsp - 16 * count_of_pairs) core
+          → ((lower : Core)
+              → Saving count_of_pairs (lowered_by entry_rsp (depth it.setup)) lower
+              → LeadsOn count (line + length (moving_rsp AluOp.Sub it.setup.layout.size)) lower)
+          → LeadsOn count line core
+      lowering_leads _ _ _ listed kept rest =
+          let small = it.setup.is_allocated.is_laid_out.is_small in
+          leads_by_moving it AluOp.Sub it.setup.layout.size (lowered_by entry_rsp (depth it.setup))
+            (λ _. refl, λ _. refl) listed kept.fits
+            (sub_is w64 _ _ (omega only small)
+              ∙ omega only (kept.has_rsp, small, is_deep, entry_is_low, depth_is))
+            (λ none. omega only (none, kept.has_rsp, is_deep, entry_is_low, depth_is))
+            λ lower bumped. rest lower (after_bump kept bumped)
+
+      opened_above : (count : ℕ) (core : Core)
+          → limit + depth it.setup ≤ entry_rsp
+          → Saving count_of_pairs (lowered_by entry_rsp (depth it.setup)) core
+          → LeadsOn count (length (prologue it.setup)) core
+      opened_above count core fits kept =
+          let is_body : lowered_by entry_rsp (depth it.setup) ≡ body_rsp it =
+            omega only (fits, entry_is_low) in
+          has_opened count core (rw is_body at kept) (omega only fits) λ _ _. omega only fits
+
+      taking_leads : (is_late : Bool) (count : ℕ) (core : Core)
+          → leb it.setup.layout.size 3072 ≡ is_late
+          → AreAt it count_of_pairs (taking_frame it.setup.layout.size)
+          → (total : ℕ) × (count_of_pairs + length (taking_frame it.setup.layout.size) ≡ total)
+            × (total ≡ length (prologue it.setup))
+          → Saving count_of_pairs (entry_rsp - 16 * count_of_pairs) core
+          → LeadsOn count count_of_pairs core
+      taking_leads true count core late listed (_, ends, whole) kept =
+          let moving = moving_rsp AluOp.Sub it.setup.layout.size in
+          let both : AreAt it count_of_pairs (moving ++ checking 4) = rw late at listed in
+          let last : suc (suc (count_of_pairs + length moving)) ≡ length (prologue it.setup) =
+            omega only (rw late at ends, whole, length-append moving (checking 4)) in
+          lowering_leads count_of_pairs count core
+            (front_is_at it count_of_pairs moving (checking 4) both) kept
+            λ lower lowered.
+              checking_leads 4 (count_of_pairs + length moving) count _ lower
+                (back_is_at it count_of_pairs moving (checking 4) both) lowered lowered.has_rsp
+                λ fits flags.
+                  leads_from_same it last (opened_above _ _ fits (after_compare lowered flags))
+      taking_leads false count core early listed (_, ends, whole) kept =
+          let size = it.setup.layout.size in
+          let moving = moving_rsp AluOp.Sub size in
+          let start = count_of_pairs in
+          let whole_list : AreAt it start (aiming_below size ∷ checking 0 ++ moving) =
+            rw early at listed in
+          let rest = tail_is_at it start (aiming_below size) (checking 0 ++ moving) whole_list in
+          let small = it.setup.is_allocated.is_laid_out.is_small in
+          let difference = lowered_by entry_rsp (depth it.setup) in
+          let is_difference : displace (core.gpr 4) (neg_ℤ (pos size)) ≡ difference =
+            past_negative (core.gpr 4) size (omega only small)
+            ∙ omega only (kept.has_rsp, small, is_deep, entry_is_low, depth_is) in
+          let aimed = after_aiming kept difference (omega only) in
+          let next : suc start + 2 ≡ suc (suc (suc start)) = omega only in
+          let last : suc (suc (suc start)) + length moving ≡ length (prologue it.setup) =
+            omega only (rw early at ends, whole) in
+          leads_by_line it (aiming_below size) _ (set_gpr core 0 difference) refl
+            (head_is_at it start (aiming_below size) (checking 0 ++ moving) whole_list) kept.fits
+            (takes_address _ _ (register 0) _ ∙ rw is_difference)
+            (checking_leads 0 (suc start) (suc count) _ _
+              (front_is_at it (suc start) (checking 0) moving rest) aimed
+              (update_same core.gpr 0 difference)
+              λ fits flags.
+                lowering_leads (suc (suc (suc start))) _ _
+                  (rw next at (back_is_at it (suc start) (checking 0) moving rest))
+                  (after_compare aimed flags)
+                  λ lower lowered. leads_from_same it last (opened_above _ lower fits lowered))
+
+      waiting_leads : (checks_late : Bool) (count : ℕ) (core : Core)
+          → it.setup.layout.checks_late ≡ checks_late
+          → AreAt it count_of_pairs (making_frame checks_late it.setup.layout.size)
+          → count_of_pairs + length (making_frame checks_late it.setup.layout.size)
+            ≡ length (prologue it.setup)
+          → Saving count_of_pairs (entry_rsp - 16 * count_of_pairs) core
+          → LeadsOn count count_of_pairs core
+      waiting_leads false count core _ listed ends kept =
+          taking_leads _ count core refl listed (_, refl, ends) kept
+      waiting_leads true count core late listed ends kept =
+          let laid = it.setup.is_allocated.is_laid_out in
+          let fits : depth it.setup ≤ entry_rsp =
+            omega only
+              ((laid.waits late).0, few_pairs, depth_is, has_limit, is_above_limit) in
+          let is_body : lowered_by entry_rsp (depth it.setup) ≡ body_rsp it =
+            omega only (fits, entry_is_low) in
+          lowering_leads count_of_pairs count core listed kept λ lower lowered.
+            leads_from_same it ends (
+              has_opened count lower (rw is_body at lowered) (omega only fits)
+                λ _ early. absurd (cc only (late, early)))
+
+      making_leads : (is_framed : Bool) (count : ℕ) (core : Core)
+          → it.setup.layout.is_framed ≡ is_framed
+          → Saving count_of_pairs (entry_rsp - 16 * count_of_pairs) core
+          → LeadsOn count count_of_pairs core
+      making_leads false count core bare kept =
+          let is_empty : it.setup.layout.size ≡ 0 =
+            grind_qf only (bare, it.setup.is_allocated.is_laid_out.is_aligned) in
+          let pushing = saving (paired all) in
+          let ends : length (prologue it.setup) ≡ count_of_pairs =
+            rw bare
+              (omega only (length-append pushing [], saving_count (paired all))) in
+          let is_body : entry_rsp - 16 * count_of_pairs ≡ body_rsp it =
+            omega only (is_empty, depth_is) in
+          leads_from_same it (sym ends) (
+            has_opened count core (rw is_body at kept)
+              (omega only (is_empty, depth_is, is_deep))
+              λ framed _. absurd (cc only (bare, framed)))
+      making_leads true count core framed kept =
+          let taking = making_frame it.setup.layout.checks_late it.setup.layout.size in
+          let pushing = saving (paired all) in
+          let lines : prologue it.setup ≡ pushing ++ taking = rw framed refl in
+          waiting_leads _ count core refl
+            (subst (λ line. AreAt it line taking)
+              (let same : 0 + length pushing ≡ count_of_pairs =
+                omega only (saving_count (paired all)) in same)
+              (back_is_at it 0 pushing taking (subst (AreAt it 0) lines (prologue_is_at it))))
+            (rw lines (omega only (length-append pushing taking, saving_count (paired all)))) kept
+
+      word_under : (slot : Slot) (core : Core)
+          → slot_word slot (entry_link it) (granted (processor it) readable writable core)
+            ≡ slot_word slot (entry_link it) core
+      word_under (Slot.kept _) _ = refl
+      word_under Slot.x30 _ = refl
+      word_under Slot.xzr _ = refl
+
+      -- One `stp`.
+      pair_leads : (first second : Slot) (done count : ℕ) (core : Core)
+          → get_elem? it.lines done ≡ some (pushes_pair first second)
+          → Saving done (entry_rsp - 16 * done) core
+          → done + 1 ≤ count_of_pairs
+          → get_elem? all (2 * done) ≡ some first
+          → (get_elem? all (2 * done + 1) ≡ some second)
+            ⊎ ((get_elem? all (2 * done + 1) ≡ none) × (second ≡ Slot.xzr))
+          → ((after : Core)
+              → Saving (suc done) (entry_rsp - 16 * suc done) after
+              → LeadsOn (suc count) (suc done) after)
+          → LeadsOn count done core
+      pair_leads first second done count core line kept inside found found_second rest =
+          let deep = is_deep in
+          let low = core.gpr 4 - 16 in
+          let high = core.gpr 4 - 8 in
+          let room : 16 ≤ core.gpr 4 = omega only (kept.has_rsp, inside, deep) in
+          let second_small : slot_word second (entry_link it) core < 2 ^ 64 = elim found_second [
+            | inl present ↦
+                rw (slot_stays (2 * done + 1) done _ core second kept present)
+                  (slot_is_word (2 * done + 1) second present)
+            | inr (_, zero_slot) ↦ rw zero_slot (let small : 0 < 2 ^ 64 = omega in small)
+          ] in
+          let either : (get_elem? all (2 * done + 1) ≡ some second)
+              ⊎ (get_elem? all (2 * done + 1) ≡ none) =
+            elim found_second [ inl present ↦ inl present | inr (absent, _) ↦ inr absent ] in
+          let new = after_pair first second done core kept inside found either second_small in
+          let down : (core.gpr 4 + (2 ^ 64 - 16)) % 2 ^ 64 ≡ low =
+            omega only (room, kept.fits.0 4) in
+          let down_high : (core.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ high =
+            omega only (room, kept.fits.0 4) in
+          let may : (address : ℕ)
+              → core.gpr 4 - 16 ≤ address
+              → address < core.gpr 4
+              → (readable address ≡ true) × (writable address ≡ true) =
+            λ address above below.
+              let both =
+                grants address
+                  (grind_qf only (above, below, kept.has_rsp, inside, deep, entered.is_on_stack, top_is it,
+                    has_limit, is_above_limit)) in
+              grind_qf only both in
+          let may_low =
+            may_write (processor it) readable writable core 8 low λ k small.
+              may (low + k) omega (omega only (small, room)) in
+          let may_high =
+            may_write (processor it) readable writable core 8 high λ k small.
+              may (high + k) (omega only room) (omega only (small, room)) in
+          let next = it.behaves.address (suc done) in
+          leads_by_with
+            (effect it.behaves.label it.linked.address (entry_link it) (pushes_pair first second)
+              next)
+            next (stored first second core) (entry_link it)
+            (it.behaves.each done _ line tt (entry_link it))
+            (λ _ same. same)
+            (λ _ same. same)
+            kept.fits
+            (rw (down, down_high, may_low, may_high, word_under first core, word_under second core) refl)
+            (leads_weakened it (it.behaves.falls done _ line tt) (rest _ new))
+
+      -- The pairs from the `done`th on are saved.
+      saving_leads : (slots : List Slot) (done count : ℕ) (core : Core)
+          → done + length (paired slots) ≡ count_of_pairs
+          → ((i : ℕ) → get_elem? slots i ≡ get_elem? all (2 * done + i))
+          → AreAt it done (saving (paired slots))
+          → Saving done (entry_rsp - 16 * done) core
+          → LeadsOn count done core
+      saving_leads [] done count core total _ _ kept =
+          let same : done ≡ count_of_pairs = omega only total in
+          leads_from_same it same (making_leads _ count core refl (rw same at kept))
+      saving_leads (first ∷ []) done count core total suffix listed kept =
+          let found : get_elem? all (2 * done) ≡ some first =
+            ap (get_elem? all) omega ∙ sym (suffix 0) in
+          let absent : get_elem? all (2 * done + 1) ≡ none = sym (suffix 1) in
+          let inside : done + 1 ≤ count_of_pairs = omega only total in
+          pair_leads first Slot.xzr done count core
+            (head_is_at it done (pushes_pair first Slot.xzr) [] listed) kept inside found
+            (inr (absent, refl))
+            λ after new.
+              let same : suc done ≡ count_of_pairs = omega only total in
+              leads_from_same it same (making_leads _ (suc count) after refl (rw same at new))
+      saving_leads (first ∷ second ∷ more) done count core total suffix listed kept =
+          let found : get_elem? all (2 * done) ≡ some first =
+            ap (get_elem? all) omega ∙ sym (suffix 0) in
+          let present : get_elem? all (2 * done + 1) ≡ some second = sym (suffix 1) in
+          let inside : done + 1 ≤ count_of_pairs = omega only total in
+          pair_leads first second done count core
+            (head_is_at it done (pushes_pair first second) (saving (paired more)) listed) kept inside
+            found (inl present)
+            λ after new.
+              saving_leads more (suc done) (suc count) after (omega only total)
+                (λ i. suffix (suc (suc i)) ∙ ap (get_elem? all) omega)
+                (tail_is_at it done (pushes_pair first second) (saving (paired more)) listed) new
+
+      at_entry : Saving 0 (entry_rsp - 16 * 0) it.entry_core
+      at_entry = record {
+        fits = it.entry_fits;
+        has_rsp = omega;
+        gprs = λ _ _. refl;
+        xmms = refl;
+        keeps_bytes = λ address _.
+            ap (λ (held : ℕ → ℕ). held address)
+              (sym (shown_bytes (processor it) it.entry_shown));
+        has_slot = λ _ _ never. absurd (omega only never);
+      }
+
+      prologue_runs : Runs (scene it) readable writable Opened 0 it.start
+      prologue_runs =
+          let lines =
+            front_is_at it 0 (saving (paired all))
+              (cond it.setup.layout.is_framed
+                (making_frame it.setup.layout.checks_late it.setup.layout.size) [])
+              (prologue_is_at it) in
+          let shown : ShownAt (processor it) (it.behaves.known 0) (it.behaves.address 0)
+              it.entry_core it.start =
+            rw (it.behaves.starts, it.behaves.knows_nothing) it.entry_shown in
+          (saving_leads all 0 0 it.entry_core omega (λ i. ap (get_elem? all) omega) lines
+            at_entry).out 0 it.start omega (shown, refl)
+
+pub opens : (it : Call) (Midway : State → Cpu it.x86.chip.Registers → Type 0) (readable writable : ℕ → Bool)
+    → IsAtEntry (frame it)
+    → GrantsFrame (frame it) readable writable
+    → Runs
+        (scene it)
+        readable writable
+        (λ _ cpu.
+          Overflows (frame it) cpu
+          ⊎ (HasOpened (frame it) cpu
+              × (rank : ℕ) × (junk : Junk) × Holds it Midway rank
+                  ((function it).enter (frame it).base (entry_words (frame it)) junk)
+                  cpu.bytes cpu))
+        0 it.start
+opens it Midway readable writable entered grants =
+    Runs.assumes λ sane _. prologue_runs it entered sane Midway readable writable grants

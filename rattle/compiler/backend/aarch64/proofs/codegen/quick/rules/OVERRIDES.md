@@ -1,0 +1,29 @@
+# What differs from x86-64's text
+
+The files of this package that are real files beside the x86-64 crate's, with the same relative paths. Each is a whole-file copy with only the named lines edited.
+
+<!-- addresses.py: begin -->
+- `lemmas/Accesses.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits, B.4), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Accesses.antt`. <!-- sha256 2cf7d151b0480226f02862dc8aae82a17cef4f25a601c37b94bb6e25ac6480fe -->
+- `lemmas/Reading/Accessing.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits, B.4), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Accessing.antt`. <!-- sha256 8607fcc7bad6d357082eedd12d7d3b2748b09b8ba2c593673f860e8630f03a23 -->
+- `lemmas/Reading/Building.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Building.antt`. <!-- sha256 b767455c61fbed3d4fcc835f43079c0f611dbf582d82f126fe84661acfb6b5a6 -->
+- `lemmas/Reading/Calls/Staged.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Calls/Staged.antt`. <!-- sha256 9a9ea7f92fa7f7a891ad1b78c215f3463788012f509eb2a846778af42681adc2 -->
+- `lemmas/Reading/Giving.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Giving.antt`. <!-- sha256 a2b3f71b166101d33f18ec176b02e789f8ee062d909597f88db6a607df371ab4 -->
+- `lemmas/Reading/Keeping.antt`: generated: `2 ^ 47` is `2 ^ 48` on 3 lines (an address bound: user space is 48 bits, B.4), 3 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Keeping.antt`. <!-- sha256 68a84360c15dabe20a61af7cce0f80ac6baf99257c7fc2e6275d0e0e054a580f -->
+- `lemmas/Reading/Lasting.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Lasting.antt`. <!-- sha256 c66e8f18ddd6423d12f3f2f34a1f489122efaecb63088be0626445bdd1a9501a -->
+- `lemmas/Reading/Objects.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Objects.antt`. <!-- sha256 fe5e1791490544589014e125c08ce3f5144f3c18d6f1963f90bbab6fbf18fcd7 -->
+- `lemmas/Reading/Places/Loading.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), 2 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Places/Loading.antt`. <!-- sha256 de81d79852e189071ab071b5eb82e0e617dda974e4174f56f92ef3a53c603ccc -->
+- `lemmas/Reading/Places/Storing.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits, B.4), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Places/Storing.antt`. <!-- sha256 2f0a44df53c07cb67da0547b707226d4a7fc9b986f365c1f8961348e94d59d60 -->
+- `lemmas/Reading/Setting.antt`: generated: `2 ^ 47` is `2 ^ 48` on 4 lines (an address bound: user space is 48 bits, B.4), 3 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Setting.antt`. <!-- sha256 868debc035b15d0bb46aad12d158e6045305a0c636b13313eab751ac85ef39f7 -->
+- `lemmas/Reading/Showing.antt`: generated: `2 ^ 47` is `2 ^ 48` on 6 lines (an address bound: user space is 48 bits, B.4), 1 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Showing.antt`. <!-- sha256 466b5b21b0ae62f800511e0acab7a9aec2efc022c83d0a2e4dcc3caaa04d6fae -->
+- `lemmas/Reading/Storage.antt`: generated: `2 ^ 47` is `2 ^ 48` on 2 lines (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/lemmas/Reading/Storage.antt`. <!-- sha256 922bf8b133a38821b37f01ffd48ebaef106fa8ede95539a55b1ffaf98254abe6 -->
+- `specs/Reading/Avoiding.antt`: generated: `2 ^ 47` is `2 ^ 48` on 1 line (an address bound: user space is 48 bits, B.4), and no other line differs from x86-64's `codegen/quick/rules/specs/Reading/Avoiding.antt`. <!-- sha256 615c61c978ca0f3cd06b63b6cd87e988d03e2b2dfb4f1bdc18a1cc0c50d71d93 -->
+- `specs/Reading/Data.antt`: generated: `2 ^ 47` is `2 ^ 48` on 4 lines (an address bound: user space is 48 bits, B.4), 4 of them with more than the number (the fourth column of `addresses.tsv`), and no other line differs from x86-64's `codegen/quick/rules/specs/Reading/Data.antt`. <!-- sha256 c5cab33956ce2c30166eafe690b54debfca5af7634ca25d74a21fd36ede7cb97 -->
+<!-- addresses.py: end -->
+
+## Changed by hand
+
+- `lemmas/Shadow.antt`: the hidden slots of a frame are on its stack and end below its top (`slot_is_on_stack`,
+  `window_fits`). A frame may end at the top of its stack on AArch64, so a function that makes no call and has no area
+  uses the slot below its base.
+- `lemmas/Rebuilding/Accessing.antt`: the hidden slot is that of `Program.antt`, and `is_at` reads that the object ends
+  below `2 ^ 64` (`fits`) where x86-64's reads the address itself.

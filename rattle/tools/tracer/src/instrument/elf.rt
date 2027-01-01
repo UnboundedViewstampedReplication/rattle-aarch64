@@ -1,6 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-
+// Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 //! Reads an executable's functions, and adds segments to it.
 
 #![dialect(Rust)]
@@ -10,6 +10,10 @@ use crate::format::{PAGE_BYTES, push, read, read_text, round_up, write};
 const MAGIC: [u8; 6] = [0x7f, b'E', b'L', b'F', 2, 1];
 
 const X86_64: usize = 62;
+const AARCH64: usize = 183;
+
+/// The largest page of an AArch64 kernel, which its segments are aligned to.
+const AARCH64_PAGE_BYTES: usize = 65536;
 
 // Offsets into the file's header.
 const MACHINE: usize = 18;
@@ -48,6 +52,28 @@ const PADDING: u8 = 0xcc;
 
 const SYSCALL_RET: [u8; 3] = [0x0f, 0x05, 0xc3];
 
+/// `svc` has a number in these bits.
+const SVC_MASK: usize = 0xffe0_001f;
+const SVC: usize = 0xd400_0001;
+const RET: usize = 0xd65f_03c0;
+/// `mov x9, x0`, which puts a system call's result where compiled code looks for it.
+const RESULT_OF_SYSTEM_CALL: usize = 0xaa00_03e9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Machine {
+    X86_64,
+    Aarch64,
+}
+
+impl Machine {
+    fn page_bytes(self) -> usize {
+        match self {
+            Machine::X86_64 => PAGE_BYTES,
+            Machine::Aarch64 => AARCH64_PAGE_BYTES,
+        }
+    }
+}
+
 pub struct Function {
     /// Without the hash that tells a generic function's copies apart.
     pub name: String,
@@ -85,7 +111,17 @@ struct Section {
     link: usize,
 }
 
+/// Bytes that nothing uses, between a segment's last section and its end.
+pub struct Room {
+    pub address: usize,
+    pub offset: usize,
+    pub size: usize,
+}
+
 pub struct Executable {
+    /// For AArch64, whose segments with room are made executable.
+    pub rooms: Vec<Room>,
+    pub machine: Machine,
     pub entry: usize,
     /// Only Rattle's own, if the program has foreign code too.
     pub functions: Vec<Function>,
@@ -96,18 +132,33 @@ pub struct Executable {
 
 impl Executable {
     pub fn parse(file: &[u8]) -> Result<Executable, &'static str> {
-        if !file.starts_with(&MAGIC) || number(file, MACHINE, 2) != Some(X86_64) {
-            return Err("isn't an executable for x86-64");
+        if !file.starts_with(&MAGIC) {
+            return Err("isn't an executable for x86-64 or AArch64");
         }
+        let machine = match number(file, MACHINE, 2) {
+            Some(X86_64) => Machine::X86_64,
+            Some(AARCH64) => Machine::Aarch64,
+            _ => return Err("isn't an executable for x86-64 or AArch64"),
+        };
         if section_named(file, ".symtab").is_none() {
             return Err("has no symbols");
         }
-        Executable::read_tables(file).ok_or("is damaged")
+        Executable::read_tables(file, machine).ok_or("is damaged")
     }
 
-    fn read_tables(file: &[u8]) -> Option<Executable> {
+    fn read_tables(file: &[u8], machine: Machine) -> Option<Executable> {
         let (start, count) = (number(file, SEGMENTS, 8)?, number(file, SEGMENT_COUNT, 2)?);
-        let segments = file.get(start..start + count * SEGMENT_BYTES)?.to_vec();
+        let mut segments = file.get(start..start + count * SEGMENT_BYTES)?.to_vec();
+        let mut rooms = Vec::new();
+        if machine == Machine::Aarch64 {
+            for index in 0..count {
+                let at = index * SEGMENT_BYTES;
+                if let Some(room) = room_of(file, &segments, at)? {
+                    write(&mut segments, at + 4, 4, READ_RUN as u64);
+                    rooms.push(room);
+                }
+            }
+        }
         let mut end = 0;
         for index in 0..count {
             let at = index * SEGMENT_BYTES;
@@ -118,16 +169,18 @@ impl Executable {
             );
         }
         Some(Executable {
+            rooms,
+            machine,
             entry: number(file, ENTRY, 8)?,
-            functions: functions(file)?,
-            end: round_up(end, PAGE_BYTES),
+            functions: functions(file, machine)?,
+            end: round_up(end, machine.page_bytes()),
             segments,
         })
     }
 
     /// Where added code starts, if this many zeros are added below it.
     pub fn code_address(&self, zeros: usize) -> usize {
-        self.end + zeros + self.new_table_bytes()
+        self.end + round_up(zeros, self.machine.page_bytes()) + self.new_table_bytes()
     }
 
     fn new_table_bytes(&self) -> usize {
@@ -136,19 +189,20 @@ impl Executable {
 
     /// The table of segments has no room to grow, so it moves to the start of the code's.
     pub fn extend(&self, file: &mut Vec<u8>, zeros: usize, code: &[u8], entry: usize) {
-        let (offset, address) = (round_up(file.len(), PAGE_BYTES), self.end + zeros);
+        let page = self.machine.page_bytes();
+        let (offset, address) = (round_up(file.len(), page), self.end + round_up(zeros, page));
         let table = self.new_table_bytes();
         file.resize(offset, 0);
 
         for index in 0..self.segments.len() / SEGMENT_BYTES {
             let at = index * SEGMENT_BYTES;
             if number(&self.segments, at, 4) == Some(PT_PHDR) {
-                push_segment(file, PT_PHDR, READ, offset, address, table, table);
+                push_segment(file, PT_PHDR, READ, offset, address, table, table, page);
             } else {
                 file.extend_from_slice(&self.segments[at..at + SEGMENT_BYTES]);
             }
         }
-        push_segment(file, PT_LOAD, READ_WRITE, offset, self.end, 0, zeros);
+        push_segment(file, PT_LOAD, READ_WRITE, offset, self.end, 0, zeros, page);
         push_segment(
             file,
             PT_LOAD,
@@ -157,6 +211,7 @@ impl Executable {
             address,
             table + code.len(),
             table + code.len(),
+            page,
         );
         file.extend_from_slice(code);
 
@@ -164,6 +219,34 @@ impl Executable {
         write(file, SEGMENTS, 8, offset as u64);
         write(file, SEGMENT_COUNT, 2, (table / SEGMENT_BYTES) as u64);
     }
+}
+
+/// The room at the end of the segment whose header is at `at`, if it is one that only holds what its
+/// file does and that the program doesn't write.
+fn room_of(file: &[u8], segments: &[u8], at: usize) -> Option<Option<Room>> {
+    let access = number(segments, at + 4, 4)?;
+    let offset = number(segments, at + 8, 8)?;
+    let address = number(segments, at + SEGMENT_ADDRESS, 8)?;
+    let stored = number(segments, at + 32, 8)?;
+    if number(segments, at, 4)? != PT_LOAD || access == READ_WRITE || stored != number(segments, at + SEGMENT_SIZE, 8)? {
+        return Some(None);
+    }
+    let mut used = address;
+    for index in 0..number(file, SECTION_COUNT, 2)? {
+        let found = section(file, index)?;
+        if found.address >= address && found.address < address + stored {
+            used = usize::max(used, found.address + found.size);
+        }
+    }
+    let start = round_up(used, 16);
+    if start >= address + stored {
+        return Some(None);
+    }
+    Some(Some(Room {
+        address: start,
+        offset: offset + (start - address),
+        size: address + stored - start,
+    }))
 }
 
 fn push_segment(
@@ -174,16 +257,17 @@ fn push_segment(
     address: usize,
     stored: usize,
     size: usize,
+    page: usize,
 ) {
     push(file, 4, kind as u64);
     push(file, 4, access as u64);
-    for word in [offset, address, address, stored, size, PAGE_BYTES] {
+    for word in [offset, address, address, stored, size, page] {
         push(file, 8, word as u64);
     }
 }
 
 /// A symbol with a dot names a function's thunk or recipe.
-fn functions(file: &[u8]) -> Option<Vec<Function>> {
+fn functions(file: &[u8], machine: Machine) -> Option<Vec<Function>> {
     let text = section_named(file, ".rattle.text").or(section_named(file, ".text"))?;
     let symbols = section_named(file, ".symtab")?;
     let names = section(file, symbols.link)?;
@@ -206,10 +290,18 @@ fn functions(file: &[u8]) -> Option<Vec<Function>> {
         name.truncate(name.find('#').unwrap_or(name.len()));
         let start = address - text.address + text.offset;
         let mut end = start + size;
-        while end % 16 != 0 && *file.get(end)? == PADDING {
+        while machine == Machine::X86_64 && end % 16 != 0 && *file.get(end)? == PADDING {
             end += 1;
         }
-        let ends_with_system_call = file[start..start + size].ends_with(&SYSCALL_RET);
+        let ends_with_system_call = match machine {
+            Machine::X86_64 => file[start..start + size].ends_with(&SYSCALL_RET),
+            Machine::Aarch64 => {
+                size >= 12
+                    && number(file, start + size - 12, 4)? & SVC_MASK == SVC
+                    && number(file, start + size - 8, 4)? == RESULT_OF_SYSTEM_CALL
+                    && number(file, start + size - 4, 4)? == RET
+            }
+        };
         functions.push(Function {
             name,
             address,

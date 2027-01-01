@@ -1,0 +1,785 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 relocation fields, `Branch26`, `Page21` and `Low12`: what each one fills in an
+-- instruction's word and what it keeps, which immediate it computes, where the instruction then goes,
+-- and how far it reaches. `src/relocation.rt` has the fields and `specs/Code.antt` says what `fill` does
+-- with them. `compiler/backend/aarch64/assembler/tests/relocations` checks them against the assembler's
+-- encodings.
+
+from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use
+    field_value, fill, kept_bits, little_endian, little_number, long_distance, merged, overwrite,
+    width, word_at
+from Rattle.object.types use
+    Branch26, FarPage48, Low12, Page21, relocation-Field as Field, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol
+from RattleLemmas.Quantifiers use All
+from native.Bits use
+    bit_and-bit_not-add, bit_and-bit_or_distrib_right, bit_and-div-two-pow, bit_and-le_right,
+    bit_and-mod-two-pow, bit_and-mul-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc,
+    bit_and_comm, bit_and_left_comm, bit_and_self, bit_not, bit_not_of_lt, bit_or-eq-add,
+    bit_or-zero, mul-two-pow-bit_and, zero-bit_or
+from native.Decide use dec_le
+from native.List use
+    drop, drop-append, drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le,
+    get_elem?, get_or, length, length-append, length-drop, length-take, length-take_of_le, take,
+    take-append_of_le, take-take, take_left
+from native.Nat use mod-mod, suc-add, zero-add
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The word at an offset
+
+length-little_endian : (n : ℕ) → length (little_endian 4 n) ≡ 4
+unfolding little_endian
+length-little_endian n = refl
+
+pub little_number-little_endian : (n : ℕ) → little_number (little_endian 4 n) ≡ n % 2 ^ 32
+unfolding little_endian
+little_number-little_endian n = omega
+
+mod _ (offset word : ℕ) (bytes : List ℕ) where
+  unfolding overwrite
+
+  -- Overwriting a word leaves the bytes before it ...
+  pub take-overwrite :
+      offset ≤ length bytes → take offset (overwrite offset word bytes) ≡ take offset bytes
+  take-overwrite fits =
+      let front = take offset bytes in
+      let size : length front ≡ offset = length-take_of_le offset bytes fits in
+      rw (append_assoc front (little_endian 4 word) (drop (offset + 4) bytes)) (
+        ap (λ k. take k (front ++ (little_endian 4 word ++ drop (offset + 4) bytes))) (sym size)
+        ∙ take_left front (little_endian 4 word ++ drop (offset + 4) bytes))
+
+  -- ... and those after it.
+  pub drop-overwrite :
+      offset + 4 ≤ length bytes
+      → drop (offset + 4) (overwrite offset word bytes) ≡ drop (offset + 4) bytes
+  drop-overwrite fits =
+      let front = take offset bytes ++ little_endian 4 word in
+      let size : length front ≡ offset + 4 =
+        omega only (length-append (take offset bytes) (little_endian 4 word),
+          length-take_of_le offset bytes (omega only fits), length-little_endian word) in
+      ap (λ k. drop k (front ++ drop (offset + 4) bytes)) (sym size)
+      ∙ drop_left front (drop (offset + 4) bytes)
+
+  -- The word that it writes is read back, in 32 bits.
+  pub word_at-overwrite :
+      offset + 4 ≤ length bytes → word_at offset (overwrite offset word bytes) ≡ word % 2 ^ 32
+  word_at-overwrite fits =
+      let front = take offset bytes in
+      let rest = little_endian 4 word ++ drop (offset + 4) bytes in
+      let size : length front ≡ offset = length-take_of_le offset bytes (omega only fits) in
+      let skipped : drop offset (front ++ rest) ≡ rest =
+        ap (λ k. drop k (front ++ rest)) (sym size) ∙ drop_left front rest in
+      let taken : take 4 rest ≡ little_endian 4 word =
+        ap (λ k. take k rest) (sym (length-little_endian word))
+        ∙ take_left (little_endian 4 word) (drop (offset + 4) bytes) in
+      rw (append_assoc front (little_endian 4 word) (drop (offset + 4) bytes), skipped, taken)
+        (little_number-little_endian word)
+
+-- ## Keeping the bits of the old word
+
+-- An old word, the bits that a new part keeps of it, and the bits that it fills, which are the others.
+mod _ (old kept value free : ℕ) (apart : bit_and kept free ≡ 0)
+    (inside : bit_and value free ≡ value) where
+  disjoint : bit_and kept value ≡ 0
+  disjoint =
+      ap (bit_and kept) (sym inside)
+      ∙ bit_and_left_comm kept value free
+      ∙ ap (bit_and value) apart
+      ∙ bit_and-zero value
+
+  old_kept_value : bit_and (bit_and old kept) value ≡ 0
+  old_kept_value = bit_and_assoc old kept value ∙ ap (bit_and old) disjoint ∙ bit_and-zero old
+
+  old_kept_free : bit_and (bit_and old kept) free ≡ 0
+  old_kept_free = bit_and_assoc old kept free ∙ ap (bit_and old) apart ∙ bit_and-zero old
+
+  sum_is_or : bit_and old kept + value ≡ bit_or (bit_and old kept) value
+  sum_is_or = sym (bit_or-eq-add (bit_and old kept) value old_kept_value)
+
+  pub merge-keeps : bit_and (bit_and old kept + value) kept ≡ bit_and old kept
+  merge-keeps =
+      ap (λ w. bit_and w kept) sum_is_or
+      ∙ bit_and-bit_or_distrib_right (bit_and old kept) value kept
+      ∙ ap (λ x. bit_or x (bit_and value kept))
+          (bit_and_assoc old kept kept ∙ ap (bit_and old) (bit_and_self kept))
+      ∙ ap (bit_or (bit_and old kept)) (bit_and_comm value kept ∙ disjoint)
+      ∙ bit_or-zero (bit_and old kept)
+
+  pub merge-fills : bit_and (bit_and old kept + value) free ≡ value
+  merge-fills =
+      ap (λ w. bit_and w free) sum_is_or
+      ∙ bit_and-bit_or_distrib_right (bit_and old kept) value free
+      ∙ ap (λ x. bit_or x (bit_and value free)) old_kept_free
+      ∙ ap (bit_or 0) inside
+      ∙ zero-bit_or value
+
+-- The bits that a field fills are the 32 that it doesn't keep.
+abbrev pub filled_bits : Field → ℕ
+filled_bits field = bit_not 32 (kept_bits field)
+
+-- The facts that a field needs of its value for the merge to be exact.
+pub record Fills (field : Field) (value : ℕ) : Type 0 where
+  pub fits : kept_bits field < 2 ^ 32
+  pub inside : bit_and value (filled_bits field) ≡ value
+
+-- Kept and filled bits are apart.
+pub kept_apart : (kept : ℕ) → kept < 2 ^ 32 → bit_and kept (bit_not 32 kept) ≡ 0
+kept_apart kept fits = omega only (bit_and-bit_not-add 32 kept kept, bit_and_self kept)
+
+-- ## What a field fills
+
+-- The three fields that fill the bits of an instruction's word, and leave the rest.
+pub data IsFilled : Field → Type 0 where
+  fills_branch : IsFilled Branch26
+  fills_page : IsFilled Page21
+  fills_low : IsFilled Low12
+
+-- The bits of a `b` or `bl`: its opcode stays, and the 26 bits below it are the field.
+branch_inside : (place target : ℕ)
+    → bit_and (field_value Branch26 place target) (filled_bits Branch26)
+      ≡ field_value Branch26 place target
+branch_inside place target =
+    let free : filled_bits Branch26 ≡ 2 ^ 26 - 1 = refl in
+    rw free (bit_and-two-pow-sub-one 26 (field_value Branch26 place target) ∙ omega)
+
+-- The bits of an `add` with an immediate: its 12 bits above the register numbers.
+low_inside : (place target : ℕ)
+    → bit_and (field_value Low12 place target) (filled_bits Low12) ≡ field_value Low12 place target
+low_inside place target =
+    let free : filled_bits Low12 ≡ (2 ^ 12 - 1) * 2 ^ 10 = refl in
+    rw free (
+      sym (bit_and-mul-two-pow 10 (target % 4096) (2 ^ 12 - 1))
+      ∙ ap (λ x. x * 2 ^ 10) (bit_and-two-pow-sub-one 12 (target % 4096))
+      ∙ omega)
+
+-- The bits of an `adrp`: two low bits of the page distance next to the opcode, and 19 high ones.
+page_bits : (low high : ℕ)
+    → low < 4
+    → high < 2 ^ 19
+    → bit_and (low * 2 ^ 29 + high * 32) 0x60FF_FFE0 ≡ low * 2 ^ 29 + high * 32
+page_bits low high is_low is_high =
+    let value = low * 2 ^ 29 + high * 32 in
+    let value_low : value % 2 ^ 29 ≡ high * 32 = omega in
+    let value_high : value / 2 ^ 29 ≡ low = omega in
+    let free_low : 0x60FF_FFE0 % 2 ^ 29 ≡ (2 ^ 19 - 1) * 2 ^ 5 = refl in
+    let free_high : 0x60FF_FFE0 / 2 ^ 29 ≡ 2 ^ 2 - 1 = refl in
+    let in_low : bit_and value 0x60FF_FFE0 % 2 ^ 29 ≡ high * 32 =
+      bit_and-mod-two-pow 29 value 0x60FF_FFE0
+      ∙ ap (λ x. bit_and x (0x60FF_FFE0 % 2 ^ 29)) value_low
+      ∙ ap (bit_and (high * 32)) free_low
+      ∙ sym (bit_and-mul-two-pow 5 high (2 ^ 19 - 1))
+      ∙ ap (λ x. x * 2 ^ 5) (bit_and-two-pow-sub-one 19 high)
+      ∙ omega in
+    let in_high : bit_and value 0x60FF_FFE0 / 2 ^ 29 ≡ low =
+      bit_and-div-two-pow 29 value 0x60FF_FFE0
+      ∙ ap (λ x. bit_and x (0x60FF_FFE0 / 2 ^ 29)) value_high
+      ∙ ap (bit_and low) free_high
+      ∙ bit_and-two-pow-sub-one 2 low
+      ∙ omega in
+    omega only (in_low, in_high)
+
+page_inside : (place target : ℕ)
+    → bit_and (field_value Page21 place target) (filled_bits Page21)
+      ≡ field_value Page21 place target
+page_inside place target =
+    let free : filled_bits Page21 ≡ 0x60FF_FFE0 = refl in
+    let pages = long_distance (place / 4096) (target / 4096) in
+    rw free (page_bits (pages % 4) (pages / 4 % 2 ^ 19) omega omega)
+
+-- They are words.
+pub width_filled : {field : Field} → IsFilled field → width field ≡ 4
+width_filled fills_branch = refl
+width_filled fills_page = refl
+width_filled fills_low = refl
+
+-- Each of the three takes the bits that it fills, and no others.
+pub fills : {field : Field}
+    → IsFilled field
+    → (place target : ℕ) → Fills field (field_value field place target)
+fills fills_branch place target = record { fits = omega; inside = branch_inside place target }
+fills fills_page place target = record { fits = omega; inside = page_inside place target }
+fills fills_low place target = record { fits = omega; inside = low_inside place target }
+
+-- ## What a fill leaves
+
+pub length-overwrite : (offset word : ℕ) (bytes : List ℕ)
+    → offset + 4 ≤ length bytes
+    → length (overwrite offset word bytes) ≡ length bytes
+unfolding overwrite
+length-overwrite offset word bytes fits =
+    simp (length-append, length-take, length-drop, length-little_endian) omega
+
+mod _ (field : Field) (offset place target : ℕ) (bytes : List ℕ)
+    (own : Fills field (field_value field place target)) (fits : offset + 4 ≤ length bytes) where
+  abbrev old : ℕ
+  old = word_at offset bytes
+
+  abbrev value : ℕ
+  value = field_value field place target
+
+  -- The new word does not pass 32 bits.
+  total_fits : bit_and old (kept_bits field) + value < 2 ^ 32
+  total_fits = omega only (bit_and-le_right old (kept_bits field),
+      bit_and-le_right value (filled_bits field), own.fits, own.inside,
+      bit_not_of_lt 32 (kept_bits field) own.fits)
+
+  -- The word at the offset is the old word's kept bits, and the value.
+  pub word_at-merged :
+      word_at offset (merged field offset place target bytes)
+      ≡ bit_and old (kept_bits field) + value
+  unfolding overwrite
+  word_at-merged = word_at-overwrite offset _ bytes fits ∙ omega only total_fits
+
+  -- The bits that it keeps are the old word's.
+  pub merged-keeps :
+      bit_and (word_at offset (merged field offset place target bytes)) (kept_bits field)
+      ≡ bit_and old (kept_bits field)
+  merged-keeps =
+      ap (λ w. bit_and w (kept_bits field)) word_at-merged
+      ∙ merge-keeps old (kept_bits field) value (filled_bits field)
+          (kept_apart (kept_bits field) own.fits) own.inside
+
+  -- The bits that it fills are the value.
+  pub merged-sets :
+      bit_and (word_at offset (merged field offset place target bytes)) (filled_bits field) ≡ value
+  merged-sets =
+      ap (λ w. bit_and w (filled_bits field)) word_at-merged
+      ∙ merge-fills old (kept_bits field) value (filled_bits field)
+          (kept_apart (kept_bits field) own.fits) own.inside
+
+  -- The bytes before the word and after it stay, and so does the length.
+  pub take-merged : take offset (merged field offset place target bytes) ≡ take offset bytes
+  unfolding overwrite
+  take-merged = take-overwrite offset _ bytes (omega only fits)
+
+  pub drop-merged :
+      drop (offset + 4) (merged field offset place target bytes) ≡ drop (offset + 4) bytes
+  unfolding overwrite
+  drop-merged = drop-overwrite offset _ bytes fits
+
+  pub length-merged : length (merged field offset place target bytes) ≡ length bytes
+  unfolding overwrite
+  length-merged = length-overwrite offset _ bytes fits
+
+-- ## The fields as the linker uses them
+
+-- `fill` of these three is `merged`.
+pub fill-is-merged : {field : Field}
+    → IsFilled field
+    → (offset place target : ℕ) (bytes : List ℕ)
+    → fill field offset place target bytes ≡ merged field offset place target bytes
+fill-is-merged fills_branch _ _ _ _ = refl
+fill-is-merged fills_page _ _ _ _ = refl
+fill-is-merged fills_low _ _ _ _ = refl
+
+mod _ {field : Field} (is_field : IsFilled field) (offset place target : ℕ) (bytes : List ℕ)
+    (fits : offset + 4 ≤ length bytes) where
+  abbrev was : ℕ
+  was = word_at offset bytes
+
+  abbrev now : ℕ
+  now = word_at offset (fill field offset place target bytes)
+
+  -- The new word has the old word's bits that the field keeps.
+  pub fill-keeps : bit_and now (kept_bits field) ≡ bit_and was (kept_bits field)
+  fill-keeps =
+      ap (λ b. bit_and (word_at offset b) (kept_bits field))
+        (fill-is-merged is_field offset place target bytes)
+      ∙ merged-keeps field offset place target bytes (fills is_field place target) fits
+
+  -- Its other bits are the field's value.
+  pub fill-sets : bit_and now (filled_bits field) ≡ field_value field place target
+  fill-sets =
+      ap (λ b. bit_and (word_at offset b) (filled_bits field))
+        (fill-is-merged is_field offset place target bytes)
+      ∙ merged-sets field offset place target bytes (fills is_field place target) fits
+
+  -- The bytes around the word are as they were.
+  pub take-fill : take offset (fill field offset place target bytes) ≡ take offset bytes
+  take-fill =
+      ap (take offset) (fill-is-merged is_field offset place target bytes)
+      ∙ take-merged field offset place target bytes (fills is_field place target) fits
+
+  pub drop-fill : drop (offset + 4) (fill field offset place target bytes) ≡ drop (offset + 4) bytes
+  drop-fill =
+      ap (drop (offset + 4)) (fill-is-merged is_field offset place target bytes)
+      ∙ drop-merged field offset place target bytes (fills is_field place target) fits
+
+  pub length-fill-in : length (fill field offset place target bytes) ≡ length bytes
+  length-fill-in =
+      ap length (fill-is-merged is_field offset place target bytes)
+      ∙ length-merged field offset place target bytes (fills is_field place target) fits
+
+-- ## The immediates
+
+-- The 26 bits of a `b` or `bl` that count words from it.
+abbrev pub branch_immediate : ℕ → ℕ
+branch_immediate word = word % 2 ^ 26
+
+-- The 21 bits of an `adrp`: `immhi` above `immlo`, which count pages from its own.
+abbrev pub page_immediate : ℕ → ℕ
+page_immediate word = word / 2 ^ 29 % 4 + word / 32 % 2 ^ 19 * 4
+
+-- The 12 bits of an `add` with an immediate.
+abbrev pub add_immediate : ℕ → ℕ
+add_immediate word = word / 2 ^ 10 % 2 ^ 12
+
+-- A window of `x` that `mask` has all ones in is the same window of `bit_and x mask`.
+pub window : (k j x mask : ℕ)
+    → mask / 2 ^ k % 2 ^ j ≡ 2 ^ j - 1
+    → bit_and x mask / 2 ^ k % 2 ^ j ≡ x / 2 ^ k % 2 ^ j
+window k j x mask full =
+    ap (λ y. y % 2 ^ j) (bit_and-div-two-pow k x mask)
+    ∙ bit_and-mod-two-pow j (x / 2 ^ k) (mask / 2 ^ k)
+    ∙ ap (bit_and (x / 2 ^ k % 2 ^ j)) full
+    ∙ bit_and-two-pow-sub-one j (x / 2 ^ k % 2 ^ j)
+    ∙ mod-mod (x / 2 ^ k) (2 ^ j)
+
+mod _ (offset place target : ℕ) (bytes : List ℕ) (fits : offset + 4 ≤ length bytes) where
+  abbrev branch_word : ℕ
+  branch_word = word_at offset (fill Branch26 offset place target bytes)
+
+  -- A `b` or `bl` has the distance in words, and its opcode is as it was.
+  pub fill-branch-immediate : branch_immediate branch_word ≡ field_value Branch26 place target
+  fill-branch-immediate =
+      sym (bit_and-two-pow-sub-one 26 branch_word)
+      ∙ fill-sets fills_branch offset place target bytes fits
+
+  abbrev page_word : ℕ
+  page_word = word_at offset (fill Page21 offset place target bytes)
+
+  abbrev add_word : ℕ
+  add_word = word_at offset (fill Low12 offset place target bytes)
+
+  -- An `adrp` has the page distance, to 21 bits.
+  pub fill-page-immediate :
+      page_immediate page_word ≡ long_distance (place / 4096) (target / 4096) % 2 ^ 21
+  fill-page-immediate =
+      let sets : bit_and page_word (filled_bits Page21) ≡ field_value Page21 place target =
+        fill-sets fills_page offset place target bytes fits in
+      let low : field_value Page21 place target / 2 ^ 29 % 2 ^ 2 ≡ page_word / 2 ^ 29 % 2 ^ 2 =
+        sym (ap (λ y. y / 2 ^ 29 % 2 ^ 2) sets) ∙ window 29 2 page_word (filled_bits Page21) refl in
+      let high : field_value Page21 place target / 2 ^ 5 % 2 ^ 19 ≡ page_word / 2 ^ 5 % 2 ^ 19 =
+        sym (ap (λ y. y / 2 ^ 5 % 2 ^ 19) sets) ∙ window 5 19 page_word (filled_bits Page21) refl in
+      omega only (low, high)
+
+  -- An `add` has the target's low 12 bits.
+  pub fill-add-immediate : add_immediate add_word ≡ target % 4096
+  fill-add-immediate =
+      let sets : bit_and add_word (filled_bits Low12) ≡ field_value Low12 place target =
+        fill-sets fills_low offset place target bytes fits in
+      let window12 : field_value Low12 place target / 2 ^ 10 % 2 ^ 12 ≡ add_word / 2 ^ 10 % 2 ^ 12 =
+        sym (ap (λ y. y / 2 ^ 10 % 2 ^ 12) sets) ∙ window 10 12 add_word (filled_bits Low12) refl in
+      omega only window12
+
+  -- What stays, read off in the places that it stays in.
+  --
+  -- A `b` or `bl` keeps its opcode, bits 26 to 31.
+  pub fill-branch-opcode : branch_word / 2 ^ 26 % 2 ^ 6 ≡ word_at offset bytes / 2 ^ 26 % 2 ^ 6
+  fill-branch-opcode =
+      let keeps = fill-keeps fills_branch offset place target bytes fits in
+      sym (window 26 6 branch_word (kept_bits Branch26) refl)
+      ∙ ap (λ y. y / 2 ^ 26 % 2 ^ 6) keeps
+      ∙ window 26 6 (word_at offset bytes) (kept_bits Branch26) refl
+
+  -- An `adrp` keeps its register (bits 0 to 4), its opcode (bits 24 to 28) and the bit that tells
+  -- it from `adr` (bit 31).
+  pub fill-page-register : page_word % 2 ^ 5 ≡ word_at offset bytes % 2 ^ 5
+  fill-page-register =
+      let keeps = fill-keeps fills_page offset place target bytes fits in
+      let same : page_word / 2 ^ 0 % 2 ^ 5 ≡ word_at offset bytes / 2 ^ 0 % 2 ^ 5 =
+        sym (window 0 5 page_word (kept_bits Page21) refl)
+        ∙ ap (λ y. y / 2 ^ 0 % 2 ^ 5) keeps
+        ∙ window 0 5 (word_at offset bytes) (kept_bits Page21) refl in
+      omega only same
+
+  pub fill-page-opcode : page_word / 2 ^ 24 % 2 ^ 5 ≡ word_at offset bytes / 2 ^ 24 % 2 ^ 5
+  fill-page-opcode =
+      let keeps = fill-keeps fills_page offset place target bytes fits in
+      sym (window 24 5 page_word (kept_bits Page21) refl)
+      ∙ ap (λ y. y / 2 ^ 24 % 2 ^ 5) keeps
+      ∙ window 24 5 (word_at offset bytes) (kept_bits Page21) refl
+
+  pub fill-page-top : page_word / 2 ^ 31 % 2 ≡ word_at offset bytes / 2 ^ 31 % 2
+  fill-page-top =
+      let keeps = fill-keeps fills_page offset place target bytes fits in
+      sym (window 31 1 page_word (kept_bits Page21) refl)
+      ∙ ap (λ y. y / 2 ^ 31 % 2 ^ 1) keeps
+      ∙ window 31 1 (word_at offset bytes) (kept_bits Page21) refl
+
+  -- An `add` keeps its registers (bits 0 to 9), and its opcode, shift and size (bits 22 to 31).
+  pub fill-add-registers : add_word % 2 ^ 10 ≡ word_at offset bytes % 2 ^ 10
+  fill-add-registers =
+      let keeps = fill-keeps fills_low offset place target bytes fits in
+      let same : add_word / 2 ^ 0 % 2 ^ 10 ≡ word_at offset bytes / 2 ^ 0 % 2 ^ 10 =
+        sym (window 0 10 add_word (kept_bits Low12) refl)
+        ∙ ap (λ y. y / 2 ^ 0 % 2 ^ 10) keeps
+        ∙ window 0 10 (word_at offset bytes) (kept_bits Low12) refl in
+      omega only same
+
+  pub fill-add-opcode : add_word / 2 ^ 22 % 2 ^ 10 ≡ word_at offset bytes / 2 ^ 22 % 2 ^ 10
+  fill-add-opcode =
+      let keeps = fill-keeps fills_low offset place target bytes fits in
+      sym (window 22 10 add_word (kept_bits Low12) refl)
+      ∙ ap (λ y. y / 2 ^ 22 % 2 ^ 10) keeps
+      ∙ window 22 10 (word_at offset bytes) (kept_bits Low12) refl
+
+-- ## Where they go
+
+-- What a `b` or `bl` at `place` with this word does to the pc: it adds four times the immediate, as a
+-- 28-bit signed number, to the pc.
+abbrev pub signed_28 : ℕ → ℕ
+signed_28 x = x + x / 2 ^ 27 * (2 ^ 64 - 2 ^ 28)
+
+abbrev pub branch_goes_to : (place word : ℕ) → ℕ
+branch_goes_to place word = (place + signed_28 (branch_immediate word * 4)) % 2 ^ 64
+
+-- What an `adrp` at `place` gives: the page of `place`, and 4096 times the immediate, as a 33-bit
+-- signed number.
+abbrev pub signed_33 : ℕ → ℕ
+signed_33 x = x + x / 2 ^ 32 * (2 ^ 64 - 2 ^ 33)
+
+abbrev pub page_goes_to : (place word : ℕ) → ℕ
+page_goes_to place word = (place / 4096 * 4096 + signed_33 (page_immediate word * 4096)) % 2 ^ 64
+
+-- What an `add` with an immediate that isn't shifted gives: the register plus the immediate. (The shift is
+-- bit 22, which the field keeps.)
+abbrev pub add_gives : (base word : ℕ) → ℕ
+add_gives base word = (base + add_immediate word) % 2 ^ 64
+
+-- A `b` or `bl` reaches a target a multiple of four away, 128 MiB back or 128 MiB less four forward.
+abbrev pub IsInBranchRange : (place target : ℕ) → Type 0
+IsInBranchRange place target =
+    (long_distance place target % 4 ≡ 0)
+    × ((long_distance place target < 2 ^ 27) ⊎ (2 ^ 64 - 2 ^ 27 ≤ long_distance place target))
+
+-- An `adrp` reaches a target whose page is 2^20 pages back, or 2^20 less one forward: 4 GiB each way.
+abbrev pub IsInPageRange : (place target : ℕ) → Type 0
+IsInPageRange place target =
+    (long_distance (place / 4096) (target / 4096) < 2 ^ 20)
+    ⊎ (2 ^ 64 - 2 ^ 20 ≤ long_distance (place / 4096) (target / 4096))
+
+-- With the immediate that the relocation gives, a `b` or `bl` goes to its target.
+pub branch-goes-to : (place target word : ℕ)
+    → branch_immediate word ≡ field_value Branch26 place target
+    → IsInBranchRange place target
+    → branch_goes_to place word ≡ target % 2 ^ 64
+branch-goes-to place target word is_value (aligned, inl forward) =
+    omega only (is_value, aligned, forward)
+branch-goes-to place target word is_value (aligned, inr backward) =
+    omega only (is_value, aligned, backward)
+
+-- With the immediate that the relocation gives, an `adrp` gives the page of the target.
+pub page-goes-to : (place target word : ℕ)
+    → page_immediate word ≡ long_distance (place / 4096) (target / 4096) % 2 ^ 21
+    → IsInPageRange place target
+    → page_goes_to place word ≡ target / 4096 * 4096 % 2 ^ 64
+page-goes-to place target word is_value (inl forward) = omega only (is_value, forward)
+page-goes-to place target word is_value (inr backward) = omega only (is_value, backward)
+
+-- The `add` after it gives the target.
+pub pair-goes-to : (place target page add : ℕ)
+    → page_immediate page ≡ long_distance (place / 4096) (target / 4096) % 2 ^ 21
+    → add_immediate add ≡ target % 4096
+    → IsInPageRange place target
+    → add_gives (page_goes_to place page) add ≡ target % 2 ^ 64
+pair-goes-to place target page add is_page is_add in_range =
+    omega only (page-goes-to place target page is_page in_range, is_add)
+
+-- ## Ranges
+
+-- In a text of at most `DIRECT_REACH` (128 MiB) bytes, a `b` or `bl` reaches every word that is a
+-- multiple of four bytes from it.
+pub in_text_branch_range : (base size place target : ℕ)
+    → size ≤ 2 ^ 27
+    → base + size ≤ 2 ^ 64
+    → (base ≤ place) × (place < base + size)
+    → (base ≤ target) × (target < base + size)
+    → place % 4 ≡ target % 4
+    → IsInBranchRange place target
+in_text_branch_range base size place target small fits is_place is_target same =
+    elim (dec_le place target) [
+      | yes forward ↦ (omega only (small, fits, is_place, is_target, forward, same),
+          inl (omega only (small, fits, is_place, is_target, forward, same)))
+      | no backward ↦ (omega only (small, fits, is_place, is_target, backward, same),
+          inr (omega only (small, fits, is_place, is_target, backward, same)))
+    ]
+
+-- In an image of at most 4 GiB (`ADDRESS_REACH` is half that) from a page, an `adrp` reaches every page.
+pub in_image_page_range : (base size place target : ℕ)
+    → size ≤ 2 ^ 32
+    → base % 4096 ≡ 0
+    → base + size ≤ 2 ^ 64
+    → (base ≤ place) × (place < base + size)
+    → (base ≤ target) × (target < base + size)
+    → IsInPageRange place target
+in_image_page_range base size place target small aligned fits is_place is_target =
+    elim (dec_le (place / 4096) (target / 4096)) [
+      | yes forward ↦ inl (omega only (small, aligned, fits, is_place, is_target, forward))
+      | no backward ↦ inr (omega only (small, aligned, fits, is_place, is_target, backward))
+    ]
+
+-- ## Beside the lemmas of `Relocate`
+--
+-- `Relocate` says how `fill`, and so `relocate`, behave as bytes are added and as the code moves. These are
+-- its clauses for the fields that fill the bits of a word and keep the rest.
+
+-- Bytes added after the word, or before it, make no difference to what it reads.
+pub word_at-append : (offset : ℕ) (bytes more : List ℕ)
+    → offset + 4 ≤ length bytes
+    → word_at offset (bytes ++ more) ≡ word_at offset bytes
+word_at-append offset bytes more fits =
+    ap (λ xs. little_number (take 4 xs)) (drop-append_of_le offset bytes more omega)
+    ∙ ap little_number
+        (take-append_of_le 4 (drop offset bytes) more (omega only (length-drop offset bytes, fits)))
+
+pub word_at-after : (front bytes : List ℕ) (offset : ℕ)
+    → word_at (length front + offset) (front ++ bytes) ≡ word_at offset bytes
+word_at-after front bytes offset =
+    let skipped : drop (length front + offset) front ≡ [] = drop_of_length-le front omega in
+    let rest : length front + offset - length front ≡ offset = omega in
+    ap (λ xs. little_number (take 4 xs)) (drop-append (length front + offset) front bytes)
+    ∙ rw (skipped, rest) refl
+
+-- A word overwritten after some bytes is the same overwritten in the rest of them.
+overwrite_after : (front back : List ℕ) (offset word : ℕ)
+    → overwrite (length front + offset) word (front ++ back) ≡ front ++ overwrite offset word back
+unfolding overwrite
+overwrite_after [] back offset word = ap (λ at. overwrite at word back) (zero-add offset)
+overwrite_after (x ∷ front) back offset word =
+    rw (suc-add (length front) offset, suc-add (length front + offset) 4)
+      (ap (x ∷◌) (overwrite_after front back offset word))
+
+mod _ (offset word : ℕ) (bytes more : List ℕ) where
+  unfolding overwrite
+
+  overwrite-append :
+      offset + 4 ≤ length bytes
+      → overwrite offset word (bytes ++ more) ≡ overwrite offset word bytes ++ more
+  overwrite-append fits =
+      rw (take-append_of_le offset bytes more omega, drop-append_of_le (offset + 4) bytes more fits)
+        (simp append_assoc)
+
+-- A place counts in 64 bits.
+pub field_value-wrap-own : {field : Field}
+    → IsFilled field
+    → (place target : ℕ)
+    → field_value field (place % 2 ^ 64) target ≡ field_value field place target
+field_value-wrap-own fills_branch place target = omega
+field_value-wrap-own fills_page place target = omega
+field_value-wrap-own fills_low place target = refl
+
+mod _ {field : Field} (is_field : IsFilled field) (offset place target : ℕ) where
+  -- Bytes after the field make no difference to it, and are as they were.
+  pub fill-append-own : (bytes more : List ℕ)
+      → offset + 4 ≤ length bytes
+      → fill field offset place target (bytes ++ more)
+        ≡ fill field offset place target bytes ++ more
+  fill-append-own bytes more fits =
+      rw (fill-is-merged is_field offset place target (bytes ++ more),
+          fill-is-merged is_field offset place target bytes, word_at-append offset bytes more fits)
+        (overwrite-append offset _ bytes more fits)
+
+  -- Bytes before it only move it.
+  pub fill-after-own : (bytes front : List ℕ)
+      → fill field (length front + offset) place target (front ++ bytes)
+        ≡ front ++ fill field offset place target bytes
+  fill-after-own bytes front =
+      rw (fill-is-merged is_field (length front + offset) place target (front ++ bytes),
+          fill-is-merged is_field offset place target bytes, word_at-after front bytes offset)
+        (overwrite_after front bytes offset _)
+
+  -- Its place counts in 64 bits.
+  pub fill-wrap-own : (bytes : List ℕ)
+      → fill field offset (place % 2 ^ 64) target bytes ≡ fill field offset place target bytes
+  fill-wrap-own bytes =
+      rw (fill-is-merged is_field offset (place % 2 ^ 64) target bytes,
+          fill-is-merged is_field offset place target bytes)
+        (ap
+          (λ value.
+            overwrite offset (bit_and (word_at offset bytes) (kept_bits field) + value) bytes)
+          (field_value-wrap-own is_field place target))
+
+-- Loaded at a base, the same code has the same distances. A field that holds part of an address, a page
+-- or the low bits, has the same value only at a base that is a multiple of the page. No field of
+-- x86-64 asks for anything, so `ShiftsWith` is `Unit` for each of them and for `Branch26`.
+abbrev pub ShiftsWith : Field → (base : ℕ) → Type 0
+ShiftsWith Page21 base = base % 4096 ≡ 0
+ShiftsWith Low12 base = base % 4096 ≡ 0
+ShiftsWith (FarPage48 _) base = base % 4096 ≡ 0
+ShiftsWith _ _ = Unit {0}
+
+-- A base that is a multiple of the page suits every field.
+pub shifts_of_aligned : (field : Field) (base : ℕ) → base % 4096 ≡ 0 → ShiftsWith field base
+shifts_of_aligned Page21 base aligned = aligned
+shifts_of_aligned Low12 base aligned = aligned
+shifts_of_aligned (FarPage48 _) base aligned = aligned
+shifts_of_aligned _ base aligned = tt
+
+-- All the relocations of some code suit a base.
+abbrev pub ShiftsAll : List (Relocation Symbol) → (base : ℕ) → Type 0
+ShiftsAll relocations base = All (λ r. ShiftsWith r.field base) relocations
+
+pub shifts_all_of_aligned : (relocations : List (Relocation Symbol)) (base : ℕ)
+    → base % 4096 ≡ 0
+    → ShiftsAll relocations base
+shifts_all_of_aligned relocations base aligned k default is_index =
+    shifts_of_aligned (get_or relocations k default).field base aligned
+
+pub shifts_rest : (r : Relocation Symbol) (rest : List (Relocation Symbol)) (base : ℕ)
+    → ShiftsAll (r ∷ rest) base
+    → ShiftsAll rest base
+shifts_rest r rest base all k default is_index = all (suc k) default omega
+
+pub field_value-shift-own : {field : Field}
+    → IsFilled field
+    → (base at offset target : ℕ) → ShiftsWith field base
+    → field_value field (base + at + offset) (base + target)
+      ≡ field_value field (at + offset) target
+field_value-shift-own fills_branch base at offset target shifts = omega
+field_value-shift-own fills_page base at offset target shifts = omega only shifts
+field_value-shift-own fills_low base at offset target shifts = omega only shifts
+
+pub fill-shift-own : {field : Field}
+    → IsFilled field
+    → (base at offset target : ℕ) (bytes : List ℕ) → ShiftsWith field base
+    → fill field offset (base + at + offset) (base + target) bytes
+      ≡ fill field offset (at + offset) target bytes
+fill-shift-own is_field base at offset target bytes shifts =
+    rw (fill-is-merged is_field offset (base + at + offset) (base + target) bytes,
+      fill-is-merged is_field offset (at + offset) target bytes,
+      field_value-shift-own is_field base at offset target shifts)
+
+-- ## Reading a word byte by byte, as `fill` does
+
+-- A word is its four bytes, the first lowest.
+pub word_at-of_bytes : (offset : ℕ) (bytes : List ℕ) (a b c d : ℕ)
+    → get_elem? bytes offset ≡ some a
+    → get_elem? bytes (offset + 1) ≡ some b
+    → get_elem? bytes (offset + 2) ≡ some c
+    → get_elem? bytes (offset + 3) ≡ some d
+    → word_at offset bytes ≡ a + 256 * (b + 256 * (c + 256 * d))
+word_at-of_bytes zero [] a b c d first _ _ _ = absurd (cc only first)
+word_at-of_bytes zero (x ∷ []) a b c d first second _ _ = absurd (cc only second)
+word_at-of_bytes zero (x ∷ y ∷ []) a b c d first second third _ = absurd (cc only third)
+word_at-of_bytes zero (x ∷ y ∷ z ∷ []) a b c d first second third fourth = absurd (cc only fourth)
+word_at-of_bytes zero (x ∷ y ∷ z ∷ w ∷ rest) a b c d first second third fourth =
+    let ea : x ≡ a = cc only first in
+    let eb : y ≡ b = cc only second in
+    let ec : z ≡ c = cc only third in let ed : w ≡ d = cc only fourth in rw (ea, eb, ec, ed) omega
+word_at-of_bytes (suc offset) [] a b c d first _ _ _ = absurd (cc only first)
+word_at-of_bytes (suc offset) (x ∷ rest) a b c d first second third fourth =
+    let one : suc offset + 1 ≡ suc (offset + 1) = omega in
+    let two : suc offset + 2 ≡ suc (offset + 2) = omega in
+    let three : suc offset + 3 ≡ suc (offset + 3) = omega in
+    word_at-of_bytes offset rest a b c d first (sym (ap (λ k. get_elem? (x ∷ rest) k) one) ∙ second)
+      (sym (ap (λ k. get_elem? (x ∷ rest) k) two) ∙ third)
+      (sym (ap (λ k. get_elem? (x ∷ rest) k) three) ∙ fourth)
+
+-- Four bytes put side by side with `or` are the same sum.
+pub bit_or-of_bytes : (a b c d : ℕ)
+    → a < 256
+    → b < 256
+    → c < 256
+    → d < 256
+    → bit_or (bit_or (bit_or a (b * 2 ^ 8 % 2 ^ 32)) (c * 2 ^ 16 % 2 ^ 32)) (d * 2 ^ 24 % 2 ^ 32)
+      ≡ a + 256 * (b + 256 * (c + 256 * d))
+bit_or-of_bytes a b c d is_a is_b is_c is_d =
+    let b8 : b * 2 ^ 8 % 2 ^ 32 ≡ b * 256 = omega in
+    let c16 : c * 2 ^ 16 % 2 ^ 32 ≡ c * 65536 = omega in
+    let d24 : d * 2 ^ 24 % 2 ^ 32 ≡ d * 16777216 = omega in
+    let one : bit_or a (b * 256) ≡ a + b * 256 =
+      bit_or-eq-add a (b * 256) (bit_and_comm a (b * 256) ∙ mul-two-pow-bit_and 8 b a is_a) in
+    let two : bit_or (a + b * 256) (c * 65536) ≡ a + b * 256 + c * 65536 =
+      bit_or-eq-add (a + b * 256) (c * 65536)
+        (bit_and_comm (a + b * 256) (c * 65536) ∙ mul-two-pow-bit_and 16 c (a + b * 256) omega) in
+    let three : bit_or (a + b * 256 + c * 65536) (d * 16777216)
+        ≡ a + b * 256 + c * 65536 + d * 16777216 =
+      bit_or-eq-add (a + b * 256 + c * 65536) (d * 16777216) (
+        bit_and_comm (a + b * 256 + c * 65536) (d * 16777216)
+        ∙ mul-two-pow-bit_and 24 d (a + b * 256 + c * 65536) omega) in
+    rw (b8, c16, d24, one, two, three) omega
+
+-- A word whose kept bits are joined with the value by `or`, as `fill` in Rust has it, is the sum that
+-- `fill` in the spec has.
+pub fills_or : {field : Field} {value : ℕ}
+    → Fills field value
+    → (old : ℕ)
+    → bit_or (bit_and old (kept_bits field)) value ≡ bit_and old (kept_bits field) + value
+fills_or {field} {value} own old = sym (
+    sum_is_or old (kept_bits field) value (filled_bits field)
+      (kept_apart (kept_bits field) own.fits) own.inside)
+
+-- What `merge` in `src/relocation.rt` writes is what `fill` has: the word that it reads, as four bytes,
+-- with the kept bits and the value joined by `or`.
+pub merge_writes : {field : Field} {value : ℕ}
+    → Fills field value
+    → (offset : ℕ) (bytes : List ℕ) (a b c d old kept : ℕ) → get_elem? bytes offset ≡ some a
+    → get_elem? bytes (offset + 1) ≡ some b
+    → get_elem? bytes (offset + 2) ≡ some c
+    → get_elem? bytes (offset + 3) ≡ some d
+    → a < 256
+    → b < 256
+    → c < 256
+    → d < 256
+    → old ≡ bit_or
+        (bit_or (bit_or a (b * 2 ^ 8 % 2 ^ 32)) (c * 2 ^ 16 % 2 ^ 32))
+        (d * 2 ^ 24 % 2 ^ 32)
+    → kept ≡ kept_bits field
+    → overwrite offset (bit_or (bit_and old kept) value) bytes
+      ≡ overwrite offset (bit_and (word_at offset bytes) (kept_bits field) + value) bytes
+merge_writes {field} {value} own offset bytes a b c d old kept ga gb gc gd is_a is_b is_c is_d
+      is_old is_kept =
+    let word = word_at-of_bytes offset bytes a b c d ga gb gc gd in
+    let same : old ≡ word_at offset bytes =
+      is_old ∙ bit_or-of_bytes a b c d is_a is_b is_c is_d ∙ sym word in
+    rw (same, is_kept, fills_or own (word_at offset bytes)) refl
+
+-- ## What a fill doesn't touch
+
+-- A word is read from the bytes up to its end ...
+pub word_at-take : (offset limit : ℕ) (one other : List ℕ)
+    → offset + 4 ≤ limit
+    → take limit one ≡ take limit other
+    → word_at offset one ≡ word_at offset other
+word_at-take offset limit one other fits same =
+    let four : 4 ≡ offset + 4 - offset = omega in
+    let least : min (offset + 4) limit ≡ offset + 4 = omega in
+    let window : (xs : List ℕ) → take 4 (drop offset xs) ≡ drop offset (take (offset + 4) xs) =
+      λ xs. ap (λ n. take n (drop offset xs)) four ∙ sym (drop-take offset (offset + 4) xs) in
+    let inside : (xs : List ℕ) → take (offset + 4) (take limit xs) ≡ take (offset + 4) xs =
+      λ xs. take-take (offset + 4) limit xs ∙ ap (λ n. take n xs) least in
+    ap little_number (
+      window one
+      ∙ ap (drop offset) (sym (inside one) ∙ ap (take (offset + 4)) same ∙ inside other)
+      ∙ sym (window other))
+
+-- ... or from the bytes after its start.
+pub word_at-drop : (offset limit : ℕ) (one other : List ℕ)
+    → limit ≤ offset
+    → drop limit one ≡ drop limit other
+    → word_at offset one ≡ word_at offset other
+word_at-drop offset limit one other fits same =
+    let whole : offset ≡ limit + (offset - limit) = omega in
+    let skip : (xs : List ℕ) → drop offset xs ≡ drop (offset - limit) (drop limit xs) =
+      λ xs. ap (λ n. drop n xs) whole ∙ sym (drop-drop (offset - limit) limit xs) in
+    ap (λ xs. little_number (take 4 xs))
+      (skip one ∙ ap (drop (offset - limit)) same ∙ sym (skip other))
+
+-- Filling a field leaves the word beside it as it was.
+pub word_at-fill-apart : {field : Field}
+    → IsFilled field
+    → (offset place target : ℕ) (bytes : List ℕ) (other : ℕ) → offset + 4 ≤ length bytes
+    → (other + 4 ≤ offset) ⊎ (offset + 4 ≤ other)
+    → word_at other (fill field offset place target bytes) ≡ word_at other bytes
+word_at-fill-apart is_field offset place target bytes other fits (inl before) =
+    word_at-take other offset _ bytes before (take-fill is_field offset place target bytes fits)
+word_at-fill-apart is_field offset place target bytes other fits (inr after) =
+    word_at-drop other (offset + 4) _ bytes after
+      (drop-fill is_field offset place target bytes fits)

@@ -8,7 +8,23 @@
 
 use crate::flags::{Flags, meet};
 use machine::{Reg, Size, Width};
-use x64::{AluOp, BitOp, Long, Mem, Op, Rm, ShiftOp, ThreeOp, UnaryOp, WideOp};
+use x64::{BitsOp, AluOp, BitOp, Long, Mem, Op, Rm, ShiftOp, ThreeOp, UnaryOp, WideOp};
+
+ghost {
+    from Rattle.x64_lower.specs.Stepped use
+        Stepped, bit_mask, gain_mask, holds_zero, joined_spread, met_flags, rm_mask, spread_by, wide,
+        written_mask, read_from, size_of, use_spec
+};
+ghost { from Prim.Native.Nat use ℕ, suc, ◌<◌, bit_and, bit_or };
+ghost { from native.Bool use eqb };
+ghost { from Rattle.x64_lower.specs.Stepped use flags_now, alu_now };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Bool use cond, false, true };
+ghost { from native.List use drop, get_or };
+ghost { from Rattle.x64_lower.types use state-FlagUse as Use };
+ghost { from Rattle.x64_lower.types use flags-Flags as F, state-Spread as Sp };
+ghost { from Rattle.machine.types use Reg };
+ghost { from Rattle.x64.types use Op-Type as OpKind };
 
 /// Whether `rdx` is `rax` spread by `cdq` or `cqo`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,12 +47,23 @@ const RDX_BIT: u16 = 4;
 
 impl State {
     /// The start of a function, and any place that code reaches from elsewhere.
-    pub fn unknown() -> State {
+    pub fn unknown() -> State
+        ensures flags { result.flags ≡ F.Unknown }
+        ensures zero { result.zero ≡ 0 }
+        ensures spread { result.spread ≡ Sp.No }
+    {
         State { flags: Flags::Unknown, zero: 0, spread: Spread::No }
     }
 
     /// What holds at a label that two places reach, one with this state and one with that.
-    pub fn join(self, other: State) -> State {
+    pub fn join(self, other: State) -> State
+        ensures flags { result.flags ≡ met_flags self.flags other.flags }
+        ensures zero {
+            (k : ℕ) → k < 16 → holds_zero result.zero k ≡ true
+                → (holds_zero self.zero k ≡ true) × (holds_zero other.zero k ≡ true)
+        }
+        ensures spread { result.spread ≡ joined_spread self.spread other.spread }
+    {
         State {
             flags: meet(self.flags, other.flags),
             zero: self.zero & other.zero,
@@ -44,34 +71,26 @@ impl State {
         }
     }
 
-    pub fn is_zero(self, r: Reg) -> bool {
+    pub fn is_zero(self, r: Reg) -> bool
+        ensures held { result ≡ true → (r.n < 16) × (holds_zero self.zero r.n ≡ true) }
+    {
         r.n < 16 && (self.zero >> r.n) & 1 == 1
     }
 
     /// What holds after the instruction. `wanted` is false where nothing reads the flags that it
     /// sets, before the next instruction that sets them: then the lowering needn't make them.
-    pub fn after(self, op: &Op, wanted: bool) -> State {
+    pub fn after(self, op: &Op, wanted: bool) -> State
+        ensures stepped { Stepped op.now self result }
+        ensures flags {
+            (result.flags ≡ flags_now self.flags op.now wanted)
+            ⊎ ((wanted ≡ false) × (result.flags ≡ F.Unknown)) }
+        ensures constant { (d : Reg) → (v : ℕ) → op.now ≡ OpKind.Const d v → result.flags ≡ self.flags }
+    {
         let op = *op;
         let written = written_by(op);
-        let mut zero = self.zero & !written;
-        let mut spread = if written & (RAX_BIT | RDX_BIT) == 0 { self.spread } else { Spread::No };
+        let zero = (self.zero & !written) | gains(op);
+        let spread = spread_after(self.spread, op, written);
         let mut flags = flags_after(self.flags, op, wanted);
-        match op {
-            Op::Const { dst, value } => {
-                if value == 0 && dst.n < 16 {
-                    zero |= 1u16 << dst.n;
-                }
-            }
-            Op::Alu { op: AluOp::Xor, w, dst, src: Rm::Reg { reg } } => {
-                if reg.n == dst.n && dst.n < 16 && (w == Width::W32 || w == Width::W64) {
-                    zero |= 1u16 << dst.n;
-                }
-            }
-            Op::Cdq { s } => {
-                spread = if s == Size::S64 { Spread::S64 } else { Spread::S32 };
-            }
-            _ => {}
-        }
         // Nothing is known of the flags after a stack adjustment that doesn't set them.
         if !wanted && to_sp(op) {
             flags = Flags::Unknown;
@@ -98,7 +117,9 @@ pub enum FlagUse {
 
 /// For each instruction, in order, whether the flags that it leaves are read before the next that
 /// sets them. The end of the code is taken as reading them, so the last instruction is wanted.
-pub fn flags_wanted(uses: &[FlagUse]) -> Vec<bool> {
+pub fn flags_wanted(uses: &[FlagUse]) -> Vec<bool>
+    ensures wanted { (i : ℕ) → get_or result i true ≡ read_from (drop (suc i) uses.now) }
+{
     let mut out: Vec<bool> = Vec::with_capacity(uses.len());
     for _ in 0..uses.len() {
         out.push(true);
@@ -107,17 +128,23 @@ pub fn flags_wanted(uses: &[FlagUse]) -> Vec<bool> {
     let mut k = uses.len();
     while k > 0 {
         k -= 1;
-        out[k] = live;
-        match uses[k] {
-            FlagUse::Reads => live = true,
-            FlagUse::Kills => live = false,
-            FlagUse::Passes => {}
+        if let Some(slot) = out.get_mut(k) {
+            *slot = live;
+        }
+        if let Some(&next) = uses.get(k) {
+            match next {
+                FlagUse::Reads => live = true,
+                FlagUse::Kills => live = false,
+                FlagUse::Passes => {}
+            }
         }
     }
     out
 }
 
-pub fn flag_use(op: &Op) -> FlagUse {
+pub fn flag_use(op: &Op) -> FlagUse
+    ensures value { result ≡ use_spec op.now }
+{
     match *op {
         Op::Set { .. } | Op::Cmov { .. } => FlagUse::Reads,
         Op::Alu { op: o, .. } | Op::AluTo { op: o, .. } | Op::AluImm { op: o, .. } => {
@@ -143,7 +170,9 @@ pub fn flag_use(op: &Op) -> FlagUse {
 
 /// Whether the instruction is an add or a subtract into `rsp`, which the lowering does without flags
 /// where they aren't wanted.
-pub fn to_sp(op: Op) -> bool {
+pub fn to_sp(op: Op) -> bool
+    ensures constant { (d : Reg) → (v : ℕ) → op ≡ OpKind.Const d v → result ≡ false }
+{
     match op {
         Op::Alu { op: o, dst, .. } => dst.n == 4 && (o == AluOp::Add || o == AluOp::Sub),
         Op::AluTo { op: o, dst: Rm::Reg { reg }, .. } => reg.n == 4 && (o == AluOp::Add || o == AluOp::Sub),
@@ -152,11 +181,17 @@ pub fn to_sp(op: Op) -> bool {
     }
 }
 
-fn bits_of(s: Size) -> u32 {
+fn bits_of(s: Size) -> u32
+    ensures bounds { (32 ≤ result) × (result ≤ 64) }
+    ensures value { result ≡ size_of s }
+{
     if s == Size::S32 { 32 } else { 64 }
 }
 
-fn flags_after(before: Flags, op: Op, wanted: bool) -> Flags {
+fn flags_after(before: Flags, op: Op, wanted: bool) -> Flags
+    ensures constant { (d : Reg) → (v : ℕ) → op ≡ OpKind.Const d v → result ≡ before }
+    ensures value { result ≡ flags_now before op wanted }
+{
     match op {
         Op::Alu { op: o, .. } | Op::AluTo { op: o, .. } | Op::AluImm { op: o, .. } => alu_flags(o, wanted),
         Op::Test { .. } | Op::TestImm { .. } => Flags::Logical,
@@ -184,9 +219,13 @@ fn flags_after(before: Flags, op: Op, wanted: bool) -> Flags {
             }
             _ => Flags::Unknown,
         },
-        Op::Bits { .. } => {
-            if wanted { Flags::Result } else { Flags::Unknown }
-        }
+        Op::Bits { op: o, .. } => match o {
+            // x86-64 leaves `SF` undefined after these two.
+            BitsOp::Lzcnt | BitsOp::Tzcnt => Flags::Unknown,
+            BitsOp::Popcnt | BitsOp::Blsi | BitsOp::Blsr => {
+                if wanted { Flags::Result } else { Flags::Unknown }
+            }
+        },
         Op::Three { op: o, .. } => {
             if o == ThreeOp::Andn { Flags::Logical } else { before }
         }
@@ -199,7 +238,9 @@ fn flags_after(before: Flags, op: Op, wanted: bool) -> Flags {
     }
 }
 
-fn alu_flags(op: AluOp, wanted: bool) -> Flags {
+fn alu_flags(op: AluOp, wanted: bool) -> Flags
+    ensures value { result ≡ alu_now op wanted }
+{
     match op {
         AluOp::Add | AluOp::Adc => Flags::Added,
         AluOp::Sub | AluOp::Cmp | AluOp::Sbb => Flags::Subtracted,
@@ -211,11 +252,15 @@ fn alu_flags(op: AluOp, wanted: bool) -> Flags {
     }
 }
 
-fn bit(n: u32) -> u16 {
+fn bit(n: u32) -> u16
+    ensures mask { result ≡ bit_mask n }
+{
     if n < 16 { 1u16 << n } else { 0 }
 }
 
-fn rm_written(p: Rm) -> u16 {
+fn rm_written(p: Rm) -> u16
+    ensures mask { result ≡ rm_mask p }
+{
     match p {
         Rm::Reg { reg } => bit(reg.n),
         Rm::Mem { .. } => 0,
@@ -223,7 +268,9 @@ fn rm_written(p: Rm) -> u16 {
 }
 
 /// The registers that the instruction may write, one bit for each of x86-64's numbers.
-pub fn written_by(op: Op) -> u16 {
+pub fn written_by(op: Op) -> u16
+    ensures mask { result ≡ written_mask op }
+{
     match op {
         Op::Mov { dst, .. }
         | Op::Const { dst, .. }
@@ -260,6 +307,45 @@ pub fn written_by(op: Op) -> u16 {
         Op::Mulx { high, low, .. } => bit(high.n) | bit(low.n),
         Op::Long { op: Long::Signs { dst, .. } } => bit(dst.n),
         _ => 0,
+    }
+}
+
+fn is_wide(w: Width) -> bool
+    ensures wide { result ≡ wide w }
+{
+    match w {
+        Width::W32 | Width::W64 => true,
+        _ => false,
+    }
+}
+
+/// The registers that the instruction leaves 0 in.
+fn gains(op: Op) -> u16
+    ensures mask { result ≡ gain_mask op }
+{
+    match op {
+        Op::Const { dst, value } => {
+            if value == 0 { bit(dst.n) } else { 0 }
+        }
+        Op::Alu { op: AluOp::Xor, w, dst, src: Rm::Reg { reg } } => {
+            if reg.n == dst.n && is_wide(w) { bit(dst.n) } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// The spread after the instruction, which writes `written`.
+fn spread_after(before: Spread, op: Op, written: u16) -> Spread
+    ensures spread {
+        result ≡ spread_by op (cond (eqb (bit_and written (bit_or 1 4)) 0) false true) before
+    }
+{
+    match op {
+        Op::Cdq { s } => match s {
+            Size::S64 => Spread::S64,
+            Size::S32 => Spread::S32,
+        },
+        _ => if written & (RAX_BIT | RDX_BIT) == 0 { before } else { Spread::No },
     }
 }
 

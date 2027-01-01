@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Unit A6. The vector instructions that count and add bytes, and those that move a whole register or
+-- The vector instructions that count and add bytes, and those that move a whole register or
 -- combine two bit by bit (`and`, `bic`, `orr` and `eor` of `.16b`, and `mov`, which is the `orr` of a
 -- register with itself). These work on all 128 bits.
 --
@@ -13,16 +13,21 @@
 -- the rest of the destination is zero. `cnt` writes the 64 bits, and `addv` the low byte. Neither
 -- reads or writes the flags, `FPCR` or `FPSR`.
 
+use A64.Insn.Permute as Permute
 from A64.Base use field
+from A64.Insn.Float use raise
 from A64.Registers use fp_of, read_scalar, read_vec, write_scalar
+from A64.Insn.Float use guarded
+from A64.Insn.FloatLib use Done, compare, done, fused, invalid, operate, width_of
 from A64.State use Access, Outcome, State, advance, set_vec, stepped
+from Prim use Unit, tt
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.a64_assembler.specs.Encoding use fp_number
+from Rattle.a64_assembler.specs.Encoding use fp_number, has_lanes
 from Rattle.a64_assembler.specs.Instructions use
-    AddBytes, CountBytes, Fp, Instruction, MoveVector, VectorAnd, VectorAndNot, VectorBits, VectorOp,
+    AddBytes, CountBytes, Fp, Instruction, MoveVector, VectorAnd, VectorAndNot, LanesOp, LaneShift, VectorShift, LaneLeft, LaneRight, LaneRightSigned, VectorLanes, FloatLanesOp, VectorFloats, VectorFused, VectorRoot, VectorRound, VectorSelect, FloatsAdd, FloatsSub, FloatsMul, FloatsDiv, FloatsEqual, FloatsAtLeast, FloatsAbove, Double, FSqrt, Precision, Single, TiesEven, TowardNegative, TowardPositive, TowardZero, TiesAway, Rounding, FRound, FAdd, FSub, FMul, FDiv, LanesAdd, LanesSub, LanesMul, LanesEqual, LanesGreater, LanesSignedMin, LanesSignedMax, LanesUnsignedMin, LanesUnsignedMax, LanesUnsignedAdd, LanesUnsignedSub, LanesSignedAdd, LanesSignedSub, Bits16, Bits32, Bits64, Bits8, Width, PermuteOp, VectorPermute, ZipLow, ZipHigh, UnzipEven, UnzipOdd, TransposeEven, TransposeOdd, VectorBits, VectorOp, LanesUnsignedGreater, LanesShift, LanesSignedShift, VectorNarrow, NarrowOp, NarrowLow, NarrowHigh, NarrowSigned, NarrowSignedHigh, NarrowUnsigned, NarrowUnsignedHigh,
     VectorOr, VectorXor
-from native.Bool use eqb
-from std.Bool use Bool, cond, ◌&&◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌, true
 from std.Option use Option, none, some
 
 -- ## Counting
@@ -51,6 +56,234 @@ combined VectorAndNot l r = bit_and l (2 ^ 128 - 1 - r)
 combined VectorOr l r = bit_or l r
 combined VectorXor l r = bit_xor l r
 
+-- ## Lanes
+
+-- `f` of each pair of lanes of `k` bits, for `count` lanes from the low end, cut to `k` bits.
+unfoldable pub lanes : (f : ℕ → ℕ → ℕ) (k count a b : ℕ) → ℕ
+lanes f k zero a b = 0
+lanes f k (suc count) a b =
+    f (a % 2 ^ k) (b % 2 ^ k) % 2 ^ k + 2 ^ k * lanes f k count (a / 2 ^ k) (b / 2 ^ k)
+
+-- Half a lane's range added to it. It orders signed lanes as unsigned ones, and it is its own inverse.
+abbrev pub biased : (k x : ℕ) → ℕ
+biased k x = (x + 2 ^ (k - 1)) % 2 ^ k
+
+-- The greatest a lane holds where the number doesn't fit.
+abbrev pub clamped : (k v : ℕ) → ℕ
+clamped k v = cond (ltb v (2 ^ k)) v (2 ^ k - 1)
+
+abbrev pub lane : LanesOp → (k x y : ℕ) → ℕ
+lane LanesAdd k x y = x + y
+lane LanesSub k x y = x + 2 ^ k - y
+lane LanesMul k x y = x * y
+lane LanesEqual k x y = cond (eqb x y) (2 ^ k - 1) 0
+lane LanesGreater k x y = cond (ltb (biased k y) (biased k x)) (2 ^ k - 1) 0
+lane LanesSignedMin k x y = cond (ltb (biased k y) (biased k x)) y x
+lane LanesSignedMax k x y = cond (ltb (biased k x) (biased k y)) y x
+lane LanesUnsignedMin k x y = cond (ltb y x) y x
+lane LanesUnsignedMax k x y = cond (ltb x y) y x
+lane LanesUnsignedAdd k x y = clamped k (x + y)
+lane LanesUnsignedSub k x y = x - y
+lane LanesSignedAdd k x y = biased k (clamped k (biased k x + biased k y - 2 ^ (k - 1)))
+lane LanesSignedSub k x y = biased k (clamped k (biased k x + 2 ^ (k - 1) - biased k y))
+lane LanesUnsignedGreater k x y = cond (ltb y x) (2 ^ k - 1) 0
+lane LanesShift k x y = cond (ltb (y % 256) 128) (x * 2 ^ (y % 256)) (x / 2 ^ (256 - y % 256))
+lane LanesSignedShift k x y =
+    cond (ltb (y % 256) 128) (x * 2 ^ (y % 256))
+      (cond (ltb x (2 ^ (k - 1))) (x / 2 ^ (256 - y % 256))
+        (2 ^ k - 1 - (2 ^ k - 1 - x) / 2 ^ (256 - y % 256)))
+
+abbrev pub lane_bits : Width → ℕ
+lane_bits Bits8 = 8
+lane_bits Bits16 = 16
+lane_bits Bits32 = 32
+lane_bits Bits64 = 64
+
+-- The lanes in one half of the register. No lane reads another, so the halves are apart.
+abbrev pub lane_count : Width → ℕ
+lane_count Bits8 = 8
+lane_count Bits16 = 4
+lane_count Bits32 = 2
+lane_count Bits64 = 1
+
+abbrev pub lanewise : LanesOp → Width → (a b : ℕ) → ℕ
+lanewise op w a b =
+    lanes (lane op (lane_bits w)) (lane_bits w) (lane_count w) (a % 2 ^ 64) (b % 2 ^ 64)
+      + 2 ^ 64 * lanes (lane op (lane_bits w)) (lane_bits w) (lane_count w) (a / 2 ^ 64) (b / 2 ^ 64)
+
+-- One lane shifted. A signed shift of a lane with the sign bit is that of its complement.
+abbrev pub shifted : LaneShift → (k a x : ℕ) → ℕ
+shifted LaneLeft k a x = x * 2 ^ a
+shifted LaneRight k a x = x / 2 ^ a
+shifted LaneRightSigned k a x =
+    cond (ltb x (2 ^ (k - 1))) (x / 2 ^ a) (2 ^ k - 1 - (2 ^ k - 1 - x) / 2 ^ a)
+
+abbrev pub shift_half : LaneShift → Width → (a x : ℕ) → ℕ
+shift_half op w a x = lanes (λ l _. shifted op (lane_bits w) a l) (lane_bits w) (lane_count w) x x
+
+abbrev pub shiftwise : LaneShift → Width → (a x : ℕ) → ℕ
+shiftwise op w a x = shift_half op w a (x % 2 ^ 64) + 2 ^ 64 * shift_half op w a (x / 2 ^ 64)
+
+-- Whether the lane of a saturating sum or difference doesn't fit.
+abbrev pub saturates : LanesOp → (k x y : ℕ) → Bool
+saturates LanesUnsignedAdd k x y = leb (2 ^ k) (x + y)
+saturates LanesUnsignedSub k x y = ltb x y
+saturates LanesSignedAdd k x y =
+    ltb (biased k x + biased k y) (2 ^ (k - 1)) || leb (2 ^ k + 2 ^ (k - 1)) (biased k x + biased k y)
+saturates LanesSignedSub k x y =
+    ltb (biased k x + 2 ^ (k - 1)) (biased k y) || leb (2 ^ k + biased k y) (biased k x + 2 ^ (k - 1))
+saturates _ k x y = false
+
+-- `FPSR.QC`, which is bit 27 and stays set, where some lane of either half doesn't fit.
+abbrev pub saturated : LanesOp → Width → (a b : ℕ) → ℕ
+saturated op w a b =
+    cond
+      (eqb
+        (lanes (λ x y. cond (saturates op (lane_bits w) x y) 1 0) (lane_bits w) (lane_count w)
+              (a % 2 ^ 64) (b % 2 ^ 64)
+          + lanes (λ x y. cond (saturates op (lane_bits w) x y) 1 0) (lane_bits w) (lane_count w)
+              (a / 2 ^ 64) (b / 2 ^ 64))
+        0)
+      0 0x08000000
+
+-- ## Permutes
+
+-- Lane `i` of `k` bits.
+abbrev pub lane_at : (k a i : ℕ) → ℕ
+lane_at k a i = a / 2 ^ (k * i) % 2 ^ k
+
+-- The number whose lanes of `k` bits are `f 0` and up, `count` of them.
+unfoldable pub built : (k count : ℕ) → (ℕ → ℕ) → ℕ
+built k zero f = 0
+built k (suc count) f = f 0 % 2 ^ k + 2 ^ k * built k count (λ i. f (suc i))
+
+-- Lane `i` of the result, of `count` lanes.
+abbrev pub picked : PermuteOp → (k count a b i : ℕ) → ℕ
+picked ZipLow k count a b i = cond (eqb (i % 2) 0) (lane_at k a (i / 2)) (lane_at k b (i / 2))
+picked ZipHigh k count a b i =
+    cond (eqb (i % 2) 0) (lane_at k a (count / 2 + i / 2)) (lane_at k b (count / 2 + i / 2))
+picked UnzipEven k count a b i =
+    cond (ltb i (count / 2)) (lane_at k a (2 * i)) (lane_at k b (2 * i - count))
+picked UnzipOdd k count a b i =
+    cond (ltb i (count / 2)) (lane_at k a (2 * i + 1)) (lane_at k b (2 * i + 1 - count))
+picked TransposeEven k count a b i = cond (eqb (i % 2) 0) (lane_at k a i) (lane_at k b (i - 1))
+picked TransposeOdd k count a b i = cond (eqb (i % 2) 0) (lane_at k a (i + 1)) (lane_at k b i)
+
+abbrev pub permuted : PermuteOp → Width → (a b : ℕ) → ℕ
+permuted op w a b =
+    built (lane_bits w) (128 / lane_bits w) (picked op (lane_bits w) (128 / lane_bits w) a b)
+
+-- ## Float lanes
+
+-- All ones in a lane of the precision if `b`, and zero if not.
+abbrev pub mask_of : Precision → Bool → ℕ
+mask_of p b = cond b (2 ^ width_of p - 1) 0
+
+-- What one lane gives, from the bits of the two lanes. `fcmge` and `fcmgt` are signaling compares:
+-- any NaN is invalid for them, and only a signaling one for `fcmeq`. The result of `compare` is 6 for
+-- equal, 2 for greater and 3 for unordered.
+abbrev pub float_lane : FloatLanesOp → Precision → (a b : ℕ) → Done
+float_lane FloatsAdd p a b = operate FAdd p a b
+float_lane FloatsSub p a b = operate FSub p a b
+float_lane FloatsMul p a b = operate FMul p a b
+float_lane FloatsDiv p a b = operate FDiv p a b
+float_lane FloatsEqual p a b =
+    done (mask_of p (eqb (compare p a b).bits 6)) (compare p a b).flags
+float_lane FloatsAtLeast p a b =
+    done (mask_of p (eqb (compare p a b).bits 6 || eqb (compare p a b).bits 2))
+      (cond (eqb (compare p a b).bits 3) invalid 0)
+float_lane FloatsAbove p a b =
+    done (mask_of p (eqb (compare p a b).bits 2)) (cond (eqb (compare p a b).bits 3) invalid 0)
+
+-- The flags of `count` lanes together.
+unfoldable pub gathered : (count : ℕ) → (ℕ → ℕ) → ℕ
+gathered zero f = 0
+gathered (suc count) f = bit_or (f 0) (gathered count (λ i. f (suc i)))
+
+-- The result and the flags of a whole register, from what lane `i` gives.
+abbrev pub each_lane : Precision → (ℕ → Done) → Done
+each_lane p f =
+    done (built (width_of p) (128 / width_of p) (λ i. (f i).bits))
+      (gathered (128 / width_of p) (λ i. (f i).flags))
+
+abbrev pub float_lanes : FloatLanesOp → Precision → (a b : ℕ) → Done
+float_lanes op p a b =
+    each_lane p (λ i. float_lane op p (lane_at (width_of p) a i) (lane_at (width_of p) b i))
+
+abbrev pub float_roots : Precision → (a : ℕ) → Done
+float_roots p a =
+    each_lane p (λ i. operate FSqrt p (lane_at (width_of p) a i) (lane_at (width_of p) a i))
+
+-- `fmla` of each lane, where `sum` is what the destination has.
+abbrev pub floats_fused : Precision → (sum a b : ℕ) → Done
+floats_fused p sum a b =
+    each_lane p
+      (λ i. fused p (lane_at (width_of p) sum i) (lane_at (width_of p) a i) (lane_at (width_of p) b i))
+
+abbrev pub float_rounded : Rounding → Precision → (a : ℕ) → Done
+float_rounded way p a =
+    each_lane p
+      (λ i. operate (FRound way) p (lane_at (width_of p) a i) (lane_at (width_of p) a i))
+
+-- The bits of `n` where `d` has a one, and of `m` where it has a zero.
+abbrev pub selected : (d n m : ℕ) → ℕ
+selected d n m = bit_xor m (bit_and (bit_xor n m) d)
+
+abbrev pub write_lanes : Fp → Done → State → State
+write_lanes d r s = advance (set_vec (fp_number d) r.bits (raise r.flags s))
+
+-- ## Narrowing
+
+-- The result lane of `k` bits from the source lane `x` of `2 * k`, and whether it fits there.
+abbrev pub narrowed_lane : NarrowOp → (k x : ℕ) → ℕ
+narrowed_lane NarrowSigned k x =
+    cond (ltb x (2 ^ (2 * k - 1))) (cond (ltb x (2 ^ (k - 1))) x (2 ^ (k - 1) - 1))
+      (cond (leb (2 ^ (2 * k) - 2 ^ (k - 1)) x) (x % 2 ^ k) (2 ^ (k - 1)))
+narrowed_lane NarrowSignedHigh k x =
+    cond (ltb x (2 ^ (2 * k - 1))) (cond (ltb x (2 ^ (k - 1))) x (2 ^ (k - 1) - 1))
+      (cond (leb (2 ^ (2 * k) - 2 ^ (k - 1)) x) (x % 2 ^ k) (2 ^ (k - 1)))
+narrowed_lane NarrowUnsigned k x =
+    cond (ltb x (2 ^ (2 * k - 1))) (cond (ltb x (2 ^ k)) x (2 ^ k - 1)) 0
+narrowed_lane NarrowUnsignedHigh k x =
+    cond (ltb x (2 ^ (2 * k - 1))) (cond (ltb x (2 ^ k)) x (2 ^ k - 1)) 0
+narrowed_lane NarrowLow k x = x % 2 ^ k
+narrowed_lane NarrowHigh k x = x % 2 ^ k
+
+abbrev pub narrow_fits : NarrowOp → (k x : ℕ) → Bool
+narrow_fits NarrowSigned k x = ltb x (2 ^ (k - 1)) || leb (2 ^ (2 * k) - 2 ^ (k - 1)) x
+narrow_fits NarrowSignedHigh k x = ltb x (2 ^ (k - 1)) || leb (2 ^ (2 * k) - 2 ^ (k - 1)) x
+narrow_fits NarrowUnsigned k x = ltb x (2 ^ k)
+narrow_fits NarrowUnsignedHigh k x = ltb x (2 ^ k)
+narrow_fits NarrowLow k x = true
+narrow_fits NarrowHigh k x = true
+
+-- The 64 bits that the lanes of `a` give.
+abbrev pub narrow_half : NarrowOp → Width → (a : ℕ) → ℕ
+narrow_half op w a =
+    built (lane_bits w) (64 / lane_bits w)
+      (λ i. narrowed_lane op (lane_bits w) (lane_at (2 * lane_bits w) a i))
+
+abbrev pub is_high : NarrowOp → Bool
+is_high NarrowHigh = true
+is_high NarrowSignedHigh = true
+is_high NarrowUnsignedHigh = true
+is_high _ = false
+
+-- The destination after it, from what it held, `d`, and the source.
+abbrev pub narrowed : NarrowOp → Width → (d a : ℕ) → ℕ
+narrowed op w d a =
+    cond (is_high op) (d % 2 ^ 64 + 2 ^ 64 * narrow_half op w a) (narrow_half op w a)
+
+-- `FPSR.QC` where some lane doesn't fit.
+abbrev pub narrow_saturated : NarrowOp → Width → (a : ℕ) → ℕ
+narrow_saturated op w a =
+    cond
+      (eqb
+        (gathered (64 / lane_bits w)
+          (λ i. cond (narrow_fits op (lane_bits w) (lane_at (2 * lane_bits w) a i)) 0 1))
+        0)
+      0 0x08000000
+
 -- ## What one instruction does
 
 -- The state after the instruction, or `none` if this group doesn't describe it. `cnt` gives bytes that
@@ -64,7 +297,32 @@ exec (AddBytes d n) s =
 exec (MoveVector d n) s = some (stepped (advance (set_vec (fp_number d) (read_vec n s) s)))
 exec (VectorBits op d n m) s =
     some (stepped (advance (set_vec (fp_number d) (combined op (read_vec n s) (read_vec m s)) s)))
-exec _ _ = none
+exec (VectorLanes op w d n m) s =
+    some
+      (stepped (advance
+          (set_vec (fp_number d) (lanewise op w (read_vec n s) (read_vec m s))
+            (raise (saturated op w (read_vec n s) (read_vec m s)) s))))
+exec (VectorNarrow op w d n) s =
+    some
+      (stepped (advance
+          (set_vec (fp_number d) (narrowed op w (read_vec d s) (read_vec n s))
+            (raise (narrow_saturated op w (read_vec n s)) s))))
+exec (VectorShift op w a d n) s =
+    some (stepped (advance (set_vec (fp_number d) (shiftwise op w a (read_vec n s)) s)))
+exec (VectorPermute op w d n m) s =
+    some (stepped (advance (set_vec (fp_number d) (permuted op w (read_vec n s) (read_vec m s)) s)))
+exec (VectorFloats op p d n m) s =
+    some (guarded s (write_lanes d (float_lanes op p (read_vec n s) (read_vec m s)) s))
+exec (VectorFused p d n m) s =
+    some (guarded s (write_lanes d (floats_fused p (read_vec d s) (read_vec n s) (read_vec m s)) s))
+exec (VectorRoot p d n) s = some (guarded s (write_lanes d (float_roots p (read_vec n s)) s))
+exec (VectorRound way p d n) s =
+    some (guarded s (write_lanes d (float_rounded way p (read_vec n s)) s))
+exec (VectorSelect d n m) s =
+    some
+      (stepped (advance
+          (set_vec (fp_number d) (selected (read_vec d s) (read_vec n s) (read_vec m s)) s)))
+exec i s = Permute.exec i s
 
 -- What it does to memory. These instructions do nothing to it.
 abbrev pub access_of : Instruction → State → Option Access
@@ -101,6 +359,159 @@ with_three op w = elim (fp_of (field w 16 5)) [
   | none ↦ none
 ]
 
+abbrev pub width_of_lanes : ℕ → Width
+width_of_lanes size = cond (eqb size 0) Bits8 (cond (eqb size 1) Bits16 (cond (eqb size 2) Bits32 Bits64))
+
+-- The instruction on lanes that `op` has with the size of a word, if the size is one that it has.
+abbrev pub with_lanes : LanesOp → ℕ → Option Instruction
+with_lanes op w =
+    cond (has_lanes op (width_of_lanes (field w 22 2)))
+      (elim (fp_of (field w 16 5)) [
+          | some m ↦ with_registers (λ d n. VectorLanes op (width_of_lanes (field w 22 2)) d n m) w
+          | none ↦ none
+        ])
+      none
+
+-- The width of the lanes that the seven bits from 16 of a shift name, which are at least 8.
+abbrev pub width_of_shift : ℕ → Width
+width_of_shift v = cond (ltb v 16) Bits8 (cond (ltb v 32) Bits16 (cond (ltb v 64) Bits32 Bits64))
+
+abbrev pub amount_of : LaneShift → Width → ℕ → ℕ
+amount_of LaneLeft w v = v - lane_bits w
+amount_of LaneRight w v = 2 * lane_bits w - v
+amount_of LaneRightSigned w v = 2 * lane_bits w - v
+
+unfoldable pub with_shift : LaneShift → ℕ → Option Instruction
+with_shift op w =
+    cond (ltb (field w 16 7) 8) none
+      (with_registers
+          (λ d n. VectorShift op (width_of_shift (field w 16 7))
+              (amount_of op (width_of_shift (field w 16 7)) (field w 16 7)) d n)
+          w)
+
+-- The shift of lanes that has this word. `else_` is for a word that is no shift.
+unfoldable pub decode_shift : (w : ℕ) → Option Instruction → Option Instruction
+decode_shift w else_ =
+    cond (eqb (field w 23 9) 158 && eqb (field w 10 6) 21) (with_shift LaneLeft w)
+      (cond (eqb (field w 23 9) 222 && eqb (field w 10 6) 1) (with_shift LaneRight w)
+        (cond (eqb (field w 23 9) 158 && eqb (field w 10 6) 1) (with_shift LaneRightSigned w) else_))
+
+abbrev pub with_permute : PermuteOp → ℕ → Option Instruction
+with_permute op w =
+    elim (fp_of (field w 16 5)) [
+      | some m ↦ with_registers (λ d n. VectorPermute op (width_of_lanes (field w 22 2)) d n m) w
+      | none ↦ none
+    ]
+
+abbrev pub precision_of_lanes : ℕ → Precision
+precision_of_lanes size = cond (eqb size 0) Single Double
+
+abbrev pub with_floats : FloatLanesOp → ℕ → Option Instruction
+with_floats op w =
+    elim (fp_of (field w 16 5)) [
+      | some m ↦
+          with_registers (λ d n. VectorFloats op (precision_of_lanes (field w 22 1)) d n m) w
+      | none ↦ none
+    ]
+
+abbrev pub with_fused : ℕ → Option Instruction
+with_fused w =
+    elim (fp_of (field w 16 5)) [
+      | some m ↦ with_registers (λ d n. VectorFused (precision_of_lanes (field w 22 1)) d n m) w
+      | none ↦ none
+    ]
+
+abbrev pub with_select : ℕ → Option Instruction
+with_select w =
+    elim (fp_of (field w 16 5)) [
+      | some m ↦ with_registers (λ d n. VectorSelect d n m) w
+      | none ↦ none
+    ]
+
+abbrev pub with_narrow : NarrowOp → ℕ → Option Instruction
+with_narrow op w =
+    cond (ltb (field w 22 2) 3)
+      (with_registers (λ d n. VectorNarrow op (width_of_lanes (field w 22 2)) d n) w)
+      none
+
+-- The narrowing that has this word. `base` is the word without its size.
+unfoldable pub decode_narrow : (w : ℕ) → Option Instruction
+decode_narrow w =
+    let base = w - field w 22 2 * 2 ^ 22 in
+    (cond (has_opcode base 0x0E212800) (with_narrow NarrowLow w)
+    (cond (has_opcode base 0x4E212800) (with_narrow NarrowHigh w)
+    (cond (has_opcode base 0x0E214800) (with_narrow NarrowSigned w)
+    (cond (has_opcode base 0x4E214800) (with_narrow NarrowSignedHigh w)
+    (cond (has_opcode base 0x2E212800) (with_narrow NarrowUnsigned w)
+    (cond (has_opcode base 0x6E212800) (with_narrow NarrowUnsignedHigh w)
+    (Permute.decode w)))))))
+
+-- The instruction on float lanes that has this word, or the select. `single` is the word of the form
+-- on singles: bit 22 says that the lanes are doubles.
+unfoldable pub decode_floats : (w : ℕ) → Option Instruction
+decode_floats w =
+    let single = w - field w 22 1 * 2 ^ 22 in
+    (cond (has_opcode3 single 0x4E20D400) (with_floats FloatsAdd w)
+      (cond (has_opcode3 single 0x4EA0D400) (with_floats FloatsSub w)
+      (cond (has_opcode3 single 0x6E20DC00) (with_floats FloatsMul w)
+      (cond (has_opcode3 single 0x6E20FC00) (with_floats FloatsDiv w)
+      (cond (has_opcode3 single 0x4E20E400) (with_floats FloatsEqual w)
+      (cond (has_opcode3 single 0x6E20E400) (with_floats FloatsAtLeast w)
+      (cond (has_opcode3 single 0x6EA0E400) (with_floats FloatsAbove w)
+      (cond (has_opcode single 0x6EA1F800)
+        (with_registers (VectorRoot (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode single 0x4E218800)
+        (with_registers (VectorRound TiesEven (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode single 0x4E219800)
+        (with_registers (VectorRound TowardNegative (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode single 0x4EA18800)
+        (with_registers (VectorRound TowardPositive (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode single 0x4EA19800)
+        (with_registers (VectorRound TowardZero (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode single 0x6E218800)
+        (with_registers (VectorRound TiesAway (precision_of_lanes (field w 22 1))) w)
+      (cond (has_opcode3 single 0x4E20CC00) (with_fused w)
+      (cond (has_opcode3 w 0x6E601C00) (with_select w)
+      (decode_narrow w))))))))))))))))
+
+-- The permute that has this word, of which `base` has no size.
+unfoldable pub decode_permute : (base w : ℕ) → Option Instruction
+decode_permute base w =
+    cond (has_opcode3 base 0x4E003800) (with_permute ZipLow w)
+      (    cond (has_opcode3 base 0x4E007800) (with_permute ZipHigh w)
+      (    cond (has_opcode3 base 0x4E001800) (with_permute UnzipEven w)
+      (    cond (has_opcode3 base 0x4E005800) (with_permute UnzipOdd w)
+      (    cond (has_opcode3 base 0x4E002800) (with_permute TransposeEven w)
+      (    cond (has_opcode3 base 0x4E006800) (with_permute TransposeOdd w)
+      (decode_floats w))))))
+
+-- A proof that must see that no group decodes a word unfolds this, so that a new group needs a line
+-- here and none in the proof.
+unfoldable pub decoders : Unit {0}
+unfolding decode_shift decode_permute
+decoders = tt
+
+-- The same for the word with its size taken out, `base`.
+abbrev pub decode_lanes : (base w : ℕ) → Option Instruction
+decode_lanes base w =
+    cond (has_opcode3 base 0x4E208400) (with_lanes LanesAdd w)
+      (    cond (has_opcode3 base 0x6E208400) (with_lanes LanesSub w)
+      (    cond (has_opcode3 base 0x4E209C00) (with_lanes LanesMul w)
+      (    cond (has_opcode3 base 0x6E208C00) (with_lanes LanesEqual w)
+      (    cond (has_opcode3 base 0x4E203400) (with_lanes LanesGreater w)
+      (    cond (has_opcode3 base 0x4E206C00) (with_lanes LanesSignedMin w)
+      (    cond (has_opcode3 base 0x4E206400) (with_lanes LanesSignedMax w)
+      (    cond (has_opcode3 base 0x6E206C00) (with_lanes LanesUnsignedMin w)
+      (    cond (has_opcode3 base 0x6E206400) (with_lanes LanesUnsignedMax w)
+      (    cond (has_opcode3 base 0x6E200C00) (with_lanes LanesUnsignedAdd w)
+      (    cond (has_opcode3 base 0x6E202C00) (with_lanes LanesUnsignedSub w)
+      (    cond (has_opcode3 base 0x4E200C00) (with_lanes LanesSignedAdd w)
+      (    cond (has_opcode3 base 0x4E202C00) (with_lanes LanesSignedSub w)
+      (    cond (has_opcode3 base 0x6E203400) (with_lanes LanesUnsignedGreater w)
+      (    cond (has_opcode3 base 0x6E204400) (with_lanes LanesShift w)
+      (    cond (has_opcode3 base 0x4E204400) (with_lanes LanesSignedShift w)
+      (decode_shift w (decode_permute base w)))))))))))))))))
+
 -- The instruction that has this word, if it is of this group.
 abbrev pub decode : ℕ → Option Instruction
 decode w =
@@ -110,4 +521,5 @@ decode w =
           (cond (has_opcode3 w 0x4E601C00) (with_three VectorAndNot w)
             (cond (has_opcode3 w 0x4EA01C00)
               (cond (eqb (field w 5 5) (field w 16 5)) (with_registers MoveVector w) (with_three VectorOr w))
-              (cond (has_opcode3 w 0x6E201C00) (with_three VectorXor w) none)))))
+              (cond (has_opcode3 w 0x6E201C00) (with_three VectorXor w)
+                (decode_lanes (w - field w 22 2 * 2 ^ 22) w))))))

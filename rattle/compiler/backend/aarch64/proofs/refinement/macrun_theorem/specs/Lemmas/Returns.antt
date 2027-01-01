@@ -1,0 +1,425 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From `main`'s return to the end of the process, on a Mac. The runtime's words after `main`'s call
+-- are `mov x0, x9`, `movz x8, #94` and `svc #0`. For a thread that has come back to the first of
+-- them, with any registers and any image that has these words there, the turns that follow end the
+-- process with the low byte of `x9`. The status is not a premise. What is assumed is `AtReturn`.
+
+from A64.State use Nzcv
+use A64.State as M
+use A64.Step as Model
+from A64.Base use update, wrap
+from A64.Insn.Atomic use first
+from A64Native.Chip64 use Allows
+from A64Processor.Instruction use IsInSubset, MayRun, seen_access
+from A64Processor.Registers use Registers, state_of
+from A64Processor.Fetch use Fetches
+from Prim use absurd, omega, ⊥, tt
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use Instruction
+from Rattle.a64_assembler.types use Alu, MovZero, Or, X0, X8, X9, Zr
+from Rattle.linux.specs.Lemmas.Clock use Clock, is_at_clock
+from Rattle.linux.specs.Lemmas.Executable use first_process
+from Rattle.linux.specs.Lemmas.Follows.Scene use linux_host
+from Rattle.linux.specs.Lemmas.Follows.Space use Loading
+from Rattle.linux.specs.Lemmas.Services use
+    has_code, has_settings, register, service_at, service_of_call, services, svc_bytes
+from Rattle.macrun.specs.Lemmas.Exits use ends_the_process
+from Rattle.macrun.specs.Lemmas.Calls use joined
+from Rattle.macrun.specs.Lemmas.Steps use ends, starts, trap_is_taken
+from Rattle.macrun.specs.Trusted use MacIoStep, MacIoSteps
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use exited
+from RattleFunction.Processor use Access, Image, Rights, atomic, plain
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind, find, only_if
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use CanAct, Permits, assigned, loads, no_patch
+from RattleThreads.Kernel use Service, ends_process
+from RattleThreads.Machine use
+    Label, MayBeAlone, MayRetire, Process, advancing, entered, executing, in_kernel, other_step,
+    ready, with_action, with_task
+from X86.State.Regs use Gpr-number
+from native.Bool use eqb
+from native.Bits use zero-bit_or
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub returning : Instruction
+returning = Instruction.Alu Or X0 Zr X9
+
+abbrev pub numbering : Instruction
+numbering = Instruction.MovZero X8 94 0
+
+-- ## What is assumed at the return
+
+-- The thread is at the address that `main` returns to, and the image has the three words there. The
+-- first two are no call of the kernel's.
+pub record AtReturn (host : Host) (abi : Abi) (loading : Loading) (registers : Registers)
+    : Type 1 where
+  pub inside : registers.pc + 8 < 2 ^ 64
+  pub moves_result : Fetches loading.image registers.pc 0xAA0903E0
+  pub numbers_call : Fetches loading.image (registers.pc + 4) 0xD2800BC8
+  pub traps : has_code loading.image (registers.pc + 8) svc_bytes ≡ true
+  pub traps_outside_vdso : loading.clock.is_entry (registers.pc + 8) ≡ false
+  pub first_is_no_call : (at_word : Registers) → at_word.pc ≡ registers.pc
+      → (linux_host host abi loading).kernel.service_at at_word ≡ none
+  pub second_is_no_call : (at_word : Registers) → at_word.pc ≡ registers.pc + 4
+      → (linux_host host abi loading).kernel.service_at at_word ≡ none
+
+-- The registers one instruction on, with one of them written.
+abbrev pub written : (registers : Registers) (index value pc : ℕ)
+    → value < 2 ^ 64 → pc < 2 ^ 64 → Registers
+written registers index value pc small inside = record {
+  x = update registers.x index value;
+  sp = registers.sp;
+  pc = pc;
+  nzcv = registers.nzcv;
+  vec = registers.vec;
+  tpidr = registers.tpidr;
+  fpcr = registers.fpcr;
+  fpsr = registers.fpsr;
+  x_small = λ n. cond_small (eqb n index) value (registers.x n) small (registers.x_small n);
+  sp_small = registers.sp_small;
+  vec_small = registers.vec_small;
+  tpidr_small = registers.tpidr_small;
+  fpcr_small = registers.fpcr_small;
+  fpsr_small = registers.fpsr_small;
+  fpcr_default = registers.fpcr_default;
+}
+  where
+    cond_small : (is_it : Bool) (new old : ℕ) → new < 2 ^ 64 → old < 2 ^ 64
+        → cond is_it new old < 2 ^ 64
+    cond_small true _ _ new_small _ = new_small
+    cond_small false _ _ _ old_small = old_small
+
+abbrev byte_or : Option ℕ → (other : ℕ) → ℕ
+byte_or (some byte) _ = byte
+byte_or none other = other
+
+abbrev is_byte : Option ℕ → Bool
+is_byte (some _) = true
+is_byte none = false
+
+abbrev or_nop : Option Instruction → Instruction
+or_nop (some instruction) = instruction
+or_nop none = Instruction.Nop
+
+returning_decodes : Model.decode 0xAA0903E0 ≡ some returning
+unfolding first
+returning_decodes = refl
+
+numbering_decodes : Model.decode 0xD2800BC8 ≡ some numbering
+unfolding first
+numbering_decodes = refl
+
+-- Rights to one atomic access don't let an instruction that touches no memory run.
+not_atomic : (image : Image) (registers : Registers) (word : ℕ) (instruction : Instruction)
+    → Fetches image registers.pc word
+    → Model.decode word ≡ some instruction
+    → (access : Access) (bytes : ℕ → ℕ)
+    → Allows (atomic access) (seen_access (Model.access_of instruction
+        (state_of (record { registers = registers; bytes = bytes })))) ≡ ⊥
+    → MayRun image (atomic access) (record { registers = registers; bytes = bytes })
+    → ⊥
+not_atomic image registers word instruction here decodes access bytes refused may =
+    let same0 : may.fetches.byte0 ≡ here.byte0 =
+      ap (λ it. byte_or it 0) (sym may.fetches.has0 ∙ here.has0) in
+    let same1 : may.fetches.byte1 ≡ here.byte1 =
+      ap (λ it. byte_or it 0) (sym may.fetches.has1 ∙ here.has1) in
+    let same2 : may.fetches.byte2 ≡ here.byte2 =
+      ap (λ it. byte_or it 0) (sym may.fetches.has2 ∙ here.has2) in
+    let same3 : may.fetches.byte3 ≡ here.byte3 =
+      ap (λ it. byte_or it 0) (sym may.fetches.has3 ∙ here.has3) in
+    let is_word : may.word ≡ word =
+      grind only (may.fetches.is_word, here.is_word, same0, same1, same2, same3) in
+    let decoded : Model.decode word ≡ some may.instruction = sym (ap Model.decode is_word) ∙ may.decodes in
+    let one : instruction ≡ may.instruction = ap (λ it. or_nop it) (sym decodes ∙ decoded) in
+    subst (λ allowed. allowed) refused
+      (subst
+        (λ ran. Allows (atomic access) (seen_access (Model.access_of ran
+          (state_of (record { registers = registers; bytes = bytes })))))
+        (sym one) may.allowed)
+
+mod _ {chip : Host} {abi : Abi} {loading : Loading} where
+  -- One of the two instructions: the thread starts it, then it is done.
+  one_instruction : (now : Process (x86 chip abi)) (registers after : Registers) (word : ℕ)
+      (instruction : Instruction)
+      → now.tasks 0 ≡ ready registers
+      → now.ended ≡ none
+      → (linux_host chip abi loading).kernel.service_at registers ≡ none
+      → Fetches loading.image registers.pc word
+      → Model.decode word ≡ some instruction
+      → IsInSubset instruction
+      → ((bytes : ℕ → ℕ)
+          → Model.exec instruction (state_of (record { registers = registers; bytes = bytes }))
+            ≡ M.stepped (state_of (record { registers = after; bytes = bytes })))
+      → ((access : Access) (bytes : ℕ → ℕ)
+          → Allows (atomic access) (seen_access (Model.access_of instruction
+              (state_of (record { registers = registers; bytes = bytes })))) ≡ ⊥)
+      → (done : Process (x86 chip abi))
+        × MacIoSteps (linux_host chip abi loading) now [ other_step, advancing 0 ] done
+        × (done.tasks 0 ≡ ready after)
+        × (done.ended ≡ none)
+        × (done.trace ≡ now.trace)
+  one_instruction now registers after word instruction here running no_call fetches decodes
+      in_subset steps refused =
+      let begun : Process (x86 chip abi) =
+        record (with_task now 0 (executing registers [])) {
+          stable = assigned now.stable 0 now.mapped;
+        } in
+      let done = with_task (with_action begun 0 (loads no_patch)) 0 (ready after) in
+      let can : CanAct begun.memory 0 (loads no_patch) = record {
+        finds = λ _ _ had. absurd (false≢true (ap is_byte had));
+        writes_bytes = λ _ _ had. absurd (false≢true (ap is_byte had));
+        is_drained = λ locked. absurd locked;
+      } in
+      (
+        done,
+        MacIoSteps.then_steps 0 running (starts here no_call)
+          (MacIoSteps.then_steps 0 running (ends (loads no_patch) refl can (may (begun.stable 0))).0
+            MacIoSteps.stays),
+        refl,
+        running,
+        refl)
+    where
+      may : (stable : _)
+          → MayRetire (linux_host chip abi loading) stable registers [] (loads no_patch) after
+      may stable rights bytes alone = (permits rights alone, λ _. record {
+        word = word;
+        fetches = fetches;
+        instruction = instruction;
+        decodes = decodes;
+        in_subset = in_subset;
+        steps = steps bytes;
+      })
+        where
+          permits : (allowed_rights : Rights)
+              → MayBeAlone (linux_host chip abi loading) stable registers [] allowed_rights bytes
+              → Permits allowed_rights (loads no_patch)
+          permits (plain _ _) _ =
+              (λ _ had. absurd (false≢true had), λ _ had. absurd (false≢true had))
+          permits (atomic access) it =
+              absurd (not_atomic loading.image registers word instruction fetches decodes access
+                bytes (refused access bytes) it.may_run)
+
+  the_call : (registers at_svc : Registers)
+      → has_code loading.image (registers.pc + 8) svc_bytes ≡ true
+      → loading.clock.is_entry (registers.pc + 8) ≡ false
+      → (registers.pc + 8) % 4 ≡ 0
+      → at_svc.pc ≡ registers.pc + 8 → at_svc.x 8 ≡ 94
+      → at_svc.x 0 ≡ registers.x 9
+      → (linux_host chip abi loading).kernel.service_at at_svc
+        ≡ some (ends_process (exited (registers.x 9 % 256)))
+  unfolding service_at is_at_clock Gpr-number
+  the_call registers at_svc traps outside aligned at number result =
+      let searched : service_of_call at_svc
+          ≡ bind (find (λ (row : ℕ × Option Service). eqb row.0 94) (services (register at_svc)))
+              (λ row. row.1) =
+        ap (λ wanted. bind
+              (find (λ (row : ℕ × Option Service). eqb row.0 wanted) (services (register at_svc)))
+              (λ row. row.1))
+          number in
+      let found : bind
+            (find (λ (row : ℕ × Option Service). eqb row.0 94) (services (register at_svc)))
+            (λ row. row.1)
+          ≡ some (ends_process (exited (at_svc.x 0 % 256))) = refl in
+      let row : service_of_call at_svc ≡ some (ends_process (exited (registers.x 9 % 256))) =
+        searched ∙ found
+        ∙ ap (λ status. some (ends_process (exited (status % 256)))) result in
+      rw (at, aligned, outside, traps)
+      ∙ ap (λ call. bind call (λ service.
+            only_if (has_settings loading.image service) service)) row
+
+  moves : (registers : Registers) (inside : registers.pc + 4 < 2 ^ 64) (bytes : ℕ → ℕ)
+      → Model.exec returning (state_of (record { registers = registers; bytes = bytes }))
+        ≡ M.stepped (state_of (record {
+            registers = written registers 0 (registers.x 9) (registers.pc + 4)
+              (registers.x_small 9) inside;
+            bytes = bytes;
+          }))
+  moves registers inside _ =
+      let copied : wrap (registers.x 9) ≡ registers.x 9 = omega only (registers.x_small 9) in
+      let next : wrap (registers.pc + 4) ≡ registers.pc + 4 = omega only (inside) in
+      rw (zero-bit_or (registers.x 9), copied, next)
+
+  numbers : (registers : Registers) (inside : registers.pc + 4 < 2 ^ 64) (bytes : ℕ → ℕ)
+      → Model.exec numbering (state_of (record { registers = registers; bytes = bytes }))
+        ≡ M.stepped (state_of (record {
+            registers = written registers 8 94 (registers.pc + 4) omega inside;
+            bytes = bytes;
+          }))
+  numbers registers inside _ =
+      let next : wrap (registers.pc + 4) ≡ registers.pc + 4 = omega only (inside) in
+      rw (next)
+
+  pub ends_from_return : (now : Process (x86 chip abi)) (registers : Registers)
+      → AtReturn chip abi loading registers
+      → now.tasks 0 ≡ ready registers
+      → now.ended ≡ none
+      → (done : Process (x86 chip abi)) × (labels : List Label)
+        × MacIoSteps (linux_host chip abi loading) now labels done
+        × (done.ended ≡ some (exited (registers.x 9 % 256)))
+        × (done.trace ≡ now.trace)
+  ends_from_return now registers at_return here running =
+      let first_small : registers.pc + 4 < 2 ^ 64 = omega only (at_return.inside) in
+      let moved = written registers 0 (registers.x 9) (registers.pc + 4) (registers.x_small 9)
+        first_small in
+      let second_small : moved.pc + 4 < 2 ^ 64 = omega only (at_return.inside) in
+      let numbered = written moved 8 94 (moved.pc + 4) omega second_small in
+      let (second, run_move, at_second, still_second, kept_second) =
+        one_instruction now registers moved 0xAA0903E0 returning here running
+          (at_return.first_is_no_call registers refl) at_return.moves_result returning_decodes
+          tt (λ bytes. moves registers first_small bytes) (λ _ _. refl) in
+      let (third, run_number, at_third, still_third, kept_third) =
+        one_instruction second moved numbered 0xD2800BC8 numbering at_second still_second
+          (at_return.second_is_no_call moved refl) at_return.numbers_call numbering_decodes
+          tt (λ bytes. numbers moved second_small bytes) (λ _ _. refl) in
+      let status = exited (registers.x 9 % 256) in
+      let aligned : (registers.pc + 8) % 4 ≡ 0 =
+        omega only (at_return.numbers_call.is_aligned) in
+      let asked = with_task third 0 (in_kernel numbered (ends_process status) entered) in
+      let found : (linux_host chip abi loading).kernel.service_at numbered
+          ≡ some (ends_process status) =
+        the_call registers numbered at_return.traps at_return.traps_outside_vdso aligned (omega only) refl
+          refl in
+      let trap = trap_is_taken {host = linux_host chip abi loading} {now = third} {id = 0}
+        {registers = numbered} at_third found in
+      let ending = ends_the_process {host = linux_host chip abi loading} {now = asked} {id = 0}
+        {registers = numbered} {status = status} refl in
+      (
+        _,
+        _,
+        joined (linux_host chip abi loading) run_move (joined (linux_host chip abi loading) run_number
+          (MacIoSteps.then_steps 0 still_third trap
+            (MacIoSteps.then_steps 0 still_third ending MacIoSteps.stays))),
+        refl,
+        kept_third ∙ kept_second)
+
+-- ## The premises can be met
+
+-- The three words at 4096, written out.
+abbrev pub byte_at : (address : ℕ) → ℕ
+byte_at address =
+    cond (eqb address 4096) 0xE0
+      (cond (eqb address 4097) 0x03
+        (cond (eqb address 4098) 0x09
+          (cond (eqb address 4099) 0xAA
+            (cond (eqb address 4100) 0xC8
+              (cond (eqb address 4101) 0x0B
+                (cond (eqb address 4102) 0x80
+                  (cond (eqb address 4103) 0xD2
+                    (cond (eqb address 4104) 0x01 (cond (eqb address 4107) 0xD4 0)))))))))
+
+abbrev pub image : Image
+image = record {
+  bytes = λ address. some (byte_at address);
+  code = range 4096 12;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev pub written_out : Loading
+written_out = record {
+  image = image;
+  is_loaded = λ _. false;
+  is_writable = λ _. false;
+  stack_limit = 0;
+  stack_room = range 0 0;
+  clock = record { is_entry = λ _. false; };
+}
+
+-- `main` has returned 263 in `x9`.
+abbrev pub values : (name : ℕ) → ℕ
+values name = cond (eqb name 9) 263 0
+
+abbrev pub back : Registers
+back = record {
+  x = values;
+  sp = 0;
+  pc = 4096;
+  nzcv = record { negative = false; zero = false; carry = false; overflow = false };
+  vec = λ _. 0;
+  tpidr = 0;
+  fpcr = 0;
+  fpsr = 0;
+  x_small = λ n. grind;
+  sp_small = omega;
+  vec_small = λ _. omega;
+  tpidr_small = omega;
+  fpcr_small = omega;
+  fpsr_small = omega;
+  fpcr_default = refl;
+}
+
+abbrev pub moves_word : Fetches image 4096 0xAA0903E0
+moves_word = record {
+  is_aligned = refl;
+  first_is_code = refl;
+  last_is_code = refl;
+  byte0 = 0xE0;
+  byte1 = 0x03;
+  byte2 = 0x09;
+  byte3 = 0xAA;
+  has0 = refl;
+  has1 = refl;
+  has2 = refl;
+  has3 = refl;
+  is_word = refl;
+}
+
+abbrev pub numbers_word : Fetches image 4100 0xD2800BC8
+numbers_word = record {
+  is_aligned = refl;
+  first_is_code = refl;
+  last_is_code = refl;
+  byte0 = 0xC8;
+  byte1 = 0x0B;
+  byte2 = 0x80;
+  byte3 = 0xD2;
+  has0 = refl;
+  has1 = refl;
+  has2 = refl;
+  has3 = refl;
+  is_word = refl;
+}
+
+mod _ {chip : Host} {abi : Abi} where
+  pub no_call_at_first : (at_word : Registers) → at_word.pc ≡ 4096
+      → (linux_host chip abi written_out).kernel.service_at at_word ≡ none
+  unfolding service_at is_at_clock
+  no_call_at_first at_word at = rw (at)
+
+  pub no_call_at_second : (at_word : Registers) → at_word.pc ≡ 4100
+      → (linux_host chip abi written_out).kernel.service_at at_word ≡ none
+  unfolding service_at is_at_clock
+  no_call_at_second at_word at = rw (at)
+
+  abbrev pub at_return : AtReturn chip abi written_out back
+  at_return = record {
+    inside = omega;
+    moves_result = moves_word;
+    numbers_call = numbers_word;
+    traps = refl;
+    traps_outside_vdso = refl;
+    first_is_no_call = no_call_at_first;
+    second_is_no_call = no_call_at_second;
+  }
+
+  -- 263 returned by `main` ends the process with status 7.
+  pub ends_with_seven : (done : Process (x86 chip abi)) × (labels : List Label)
+      × MacIoSteps (linux_host chip abi written_out)
+          (first_process (x86 chip abi) back byte_at (λ _. false)) labels done
+      × (done.ended ≡ some (exited 7))
+      × (done.trace ≡ [])
+  ends_with_seven =
+      ends_from_return (first_process (x86 chip abi) back byte_at (λ _. false)) back
+        at_return refl refl

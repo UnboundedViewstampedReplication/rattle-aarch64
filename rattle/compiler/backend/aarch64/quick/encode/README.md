@@ -1,6 +1,6 @@
 # The encoder of the quick generator for AArch64
 
-The twin of `codegen/quick/src/encode`. It has the same functions and the same shapes, so the quick generator's `emit` calls it as it called the x86-64 one: `words`, `floats`, `control` and `vectors`, an `Encoder` with `jump`, `bind`, `jump_from_rare`, `is_used`, `is_empty`, `clear` and `finish`, and `Rm`, `direct` and `memory`. A register is x86-64's number for it (a float register is 16 plus its number), a condition is x86-64's number for it, and `finish` gives the code and its relocations. Nothing here is proved.
+The twin of `codegen/quick/src/encode`. It has the same functions and the same shapes, so the quick generator's `emit` calls it as it called the x86-64 one: `words`, `floats`, `control` and `vectors`, an `Encoder` with `jump`, `bind`, `jump_from_rare`, `is_used`, `is_empty`, `clear` and `finish`, and `Rm`, `direct` and `memory`. A register is x86-64's number for it (a float register is 16 plus its number), a condition is x86-64's number for it, and `finish` gives the code and its relocations. `specs`, `lemmas` and `proofs` prove what each of them promises (`a64_encode_test`).
 
 It is the shell, not a lowering: [`../../LOWERING.md`](../../LOWERING.md) says who lowers what. Each function of `words` and `floats` builds the `x64::Op` that its x86-64 instruction is, and gives it to `x64_lower` (`aarch64/lower`), which writes it as AArch64's and says what it left in the flags. What is quick's alone is here: the label and jump table, the sizes of jumps, the code that moves out of line, the routes, the jump table, the relocations, the saves of a frame, and the stack check.
 
@@ -26,7 +26,7 @@ To decline is to set a flag: `finish` gives `None`, and the generator leaves the
 
 ## Tests
 
-`tests/src/main.rt` writes the code of each case. `tests/run.sh` writes `src/semantics.rt` (it is not in git: 20,000 lines from `semantics.py`), builds the program with Bazel, and runs three checks, on AArch64 Linux, in the `rattle` container if this isn't one (the top of the file says how):
+`tests/src/main.rt` writes the code of each case. `tests/run.sh` writes `src/semantics.rt` (it is not in git: 20,000 lines from `semantics.py`), builds the program with Bazel, and runs three checks, on AArch64 Linux:
 
 - `check.py` assembles the expected text of each case in `cases.tsv` with the GNU assembler, and compares words and relocations: stacks, calls, branches below and above a megabyte in both directions, code that is moved out of line with its relocations, tables, a stack check.
 - `run.py` runs the code in `cases.tsv` that is runnable, on the core: far branches, loops, out-of-line code, a table, a far `b`, a stack check.

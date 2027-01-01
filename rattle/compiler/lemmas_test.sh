@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-
+# Modified for the independent Linux ARM64 port by parasxos, 2026-12-25.
 # Fails if a clause or a spec names a module of some crate's lemmas/, which a reader of specs may skip.
 # A path also names each module on the way, since those decide what it means.
 set -euo pipefail
@@ -10,9 +10,10 @@ export LC_ALL=C
 lemmas=$(find -L compiler tools -name BUILD.bazel | while read -r build; do
   folder=${build%/*}
   [ -d "$folder/src" ] && [ -d "$folder/lemmas" ] || continue
-  crate=$(sed -En 's/^    name = "(\w+)",/\1/p' "$build" | sed -n 1p)
+  # The crate's name, not that of a filegroup above it.
+  crate=$(sed -En '/^rattle_library\($/,/^\)$/s/^    name = "(\w+)",/\1/p' "$build" | sed -n 1p)
   find -L "$folder/lemmas" -name '*.antt' -printf "Rattle.$crate.specs.Lemmas.%P\n"
-done | sed 's/\.antt$//; s,[./]Lib$,,; s|/|.|g' | sort)
+done | sed 's/\.antt$//; s,[./]Lib$,,; s|/|.|g' | sort -u)
 [ -n "$lemmas" ]
 
 # Only one proof may say that antt accepted a project. A lemma here could pass that on to any other.

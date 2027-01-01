@@ -3,7 +3,7 @@
 
 //! One x86-64 instruction as AArch64's. The optimizing generator selects, allocates and lays out in
 //! x86-64's instructions (`x64::Op`), with the registers that have those roles (`Rax` is `x9`, and so
-//! on, as in PORT.md), and its last step writes each one with `Lower::op`. Nothing here is proved.
+//! on, as in PORT.md), and its last step writes each one with `Lower::op`. Nothing is proved of what it writes.
 //!
 //! The flags. x86-64's tests (`jl`, `jb`, `sete`, `cmovne`, `adc`) read flags that its last
 //! instruction set, and AArch64's read different ones: after a subtraction its carry is the opposite,
@@ -31,10 +31,12 @@
 //!   faults with `SIGFPE`.
 //! - A signed 128-bit divide (`rdx` not known to be the sign of `rax`) is refused. An unsigned one is a
 //!   loop of 64 turns.
-//! - `prefetch` writes nothing.
+//! - `prefetch` is `prfm pldl1keep`.
 //! - Memory ordering is AArch64's. The plain loads and stores are plain.
 
 #![targets("x86_64-linux", "aarch64-linux")]
+#![total(derives)]
+#![never_panics]
 
 mod alu;
 mod choices;
@@ -60,9 +62,20 @@ pub use regs::{ADDRESS, LEFT, SCRATCH, SPARE, fp, real};
 pub use state::{FlagUse, Spread, State, flag_use, flags_wanted, named_by, to_sp, written_by};
 pub use words::{add_offset, load_word, reach};
 
+ghost { from Rattle.a64_assembler.types use instruction-Condition as CC };
+ghost { from Rattle.x64.types use Cond as CO };
+ghost { from Rattle.x64_lower.types use flags-Flags as F, flags-Test as T };
+ghost { from Rattle.x64_lower.types use state-Spread as Sp };
+ghost { from RattleLemmas.Results use IfOk };
+
 use a64_assembler::{Assembler, Instruction as A, Label};
 use refusal::refuse;
 use x64::{Cond, Inst, Op};
+
+ghost { from Rattle.a64_assembler.specs.Labels use IsMade };
+ghost { from Rattle.x64_lower.specs.Written use Grew, Written };
+ghost { from Rattle.x64_lower.specs.Stepped use InstState };
+ghost { from Rattle.x64_lower.specs.Stepped use PlainFlags };
 
 /// The lowering of one function's code, in the order it is written.
 #[derive(Clone, Copy)]
@@ -71,27 +84,41 @@ pub struct Lower {
 }
 
 impl Lower {
-    pub fn new() -> Lower {
+    pub fn new() -> Lower
+        ensures flags { result.state.flags ≡ F.Unknown }
+        ensures fresh { result.state.zero ≡ 0 }
+        ensures spread { result.state.spread ≡ Sp.No }
+    {
         Lower { state: State::unknown() }
     }
 
-    pub fn state(&self) -> State {
+    pub fn state(&self) -> State
+        ensures value { result ≡ self.now.state }
+    {
         self.state
     }
 
     /// At a label: the state that holds there.
-    pub fn set_state(&mut self, state: State) {
+    pub fn set_state(&mut self, state: State)
+        ensures value { self.new.state ≡ state }
+    {
         self.state = state;
     }
 
     /// After a call, or anything else that leaves nothing known.
-    pub fn forget(&mut self) {
+    pub fn forget(&mut self)
+        ensures flags { self.new.state.flags ≡ F.Unknown }
+        ensures fresh { self.new.state.zero ≡ 0 }
+        ensures spread { self.new.state.spread ≡ Sp.No }
+    {
         self.state = State::unknown();
     }
 
     /// Writes the instructions that do what the operation does. A refusal leaves part of it written,
     /// so the code is dropped.
-    pub fn op(&mut self, asm: &mut Assembler, op: &Op, wanted: bool) -> Result<(), Refusal> {
+    pub fn op(&mut self, asm: &mut Assembler, op: &Op, wanted: bool) -> Result<(), Refusal>
+        ensures grew { Grew asm.old asm.new }
+    {
         let o = *op;
         // Bit 63 is a register that the processor doesn't have.
         if named_by(o) >> 16 != 0 {
@@ -104,7 +131,14 @@ impl Lower {
     }
 
     /// The same for an instruction of any kind that is written as it is: it has no label to name.
-    pub fn inst(&mut self, asm: &mut Assembler, inst: &Inst, wanted: bool) -> Result<(), Refusal> {
+    pub fn inst(&mut self, asm: &mut Assembler, inst: &Inst, wanted: bool) -> Result<(), Refusal>
+        ensures words { (done : _) → result ≡ Ok done → Written inst.now asm.old asm.new }
+        ensures state {
+            (done : _) → result ≡ Ok done → InstState inst.now self.old.state self.new.state }
+        ensures grew { Grew asm.old asm.new }
+        ensures flags {
+            (done : _) → result ≡ Ok done → PlainFlags inst.now self.old.state.flags self.new.state.flags }
+    {
         match *inst {
             Inst::Op { op, .. } => self.op(asm, &op, wanted),
             Inst::Ret => {
@@ -121,7 +155,8 @@ impl Lower {
                 asm.emit(A::Pause);
                 Ok(())
             }
-            Inst::Vzeroupper => Ok(()),
+            // There are no upper halves here: only x86-64's layout writes it.
+            Inst::Vzeroupper => refuse(Why::NoForm),
             Inst::JmpTo { target } => {
                 if named_by_reg(target.n) {
                     return refuse(Why::Register);
@@ -150,23 +185,129 @@ impl Lower {
     }
 
     /// The test of AArch64's that holds where `cond` holds of the flags as they are.
-    pub fn test(&self, cond: Cond) -> Result<Test, Refusal> {
+    pub fn test(&self, cond: Cond) -> Result<Test, Refusal>
+        ensures table {
+            IfOk result λ test. test ≡
+            elim self.now.state.flags [
+            | F.Subtracted ↦ elim cond [
+                | CO.O ↦ T.If CC.Unordered
+                | CO.No ↦ T.If CC.Ordered
+                | CO.E ↦ T.If CC.Equal
+                | CO.Ne ↦ T.If CC.NotEqual
+                | CO.S ↦ T.If CC.Negative
+                | CO.Ns ↦ T.If CC.NotNegative
+                | CO.L ↦ T.If CC.Less
+                | CO.Ge ↦ T.If CC.GreaterOrEqual
+                | CO.Le ↦ T.If CC.LessOrEqual
+                | CO.G ↦ T.If CC.Greater
+                | CO.B ↦ T.If CC.Below
+                | CO.Ae ↦ T.If CC.AboveOrEqual
+                | CO.Be ↦ T.If CC.BelowOrEqual
+                | CO.A ↦ T.If CC.Above
+                | _ ↦ T.Never ]
+            | F.Added ↦ elim cond [
+                | CO.O ↦ T.If CC.Unordered
+                | CO.No ↦ T.If CC.Ordered
+                | CO.E ↦ T.If CC.Equal
+                | CO.Ne ↦ T.If CC.NotEqual
+                | CO.S ↦ T.If CC.Negative
+                | CO.Ns ↦ T.If CC.NotNegative
+                | CO.L ↦ T.If CC.Less
+                | CO.Ge ↦ T.If CC.GreaterOrEqual
+                | CO.Le ↦ T.If CC.LessOrEqual
+                | CO.G ↦ T.If CC.Greater
+                | CO.B ↦ T.If CC.AboveOrEqual
+                | CO.Ae ↦ T.If CC.Below
+                | CO.Be ↦ T.Either CC.AboveOrEqual CC.Equal
+                | CO.A ↦ T.Both CC.Below CC.NotEqual
+                | _ ↦ T.Never ]
+            | F.Logical ↦ elim cond [
+                | CO.O ↦ T.Never
+                | CO.No ↦ T.Always
+                | CO.E ↦ T.If CC.Equal
+                | CO.Ne ↦ T.If CC.NotEqual
+                | CO.S ↦ T.If CC.Negative
+                | CO.Ns ↦ T.If CC.NotNegative
+                | CO.L ↦ T.If CC.Negative
+                | CO.Ge ↦ T.If CC.NotNegative
+                | CO.Le ↦ T.Either CC.Equal CC.Negative
+                | CO.G ↦ T.Both CC.NotEqual CC.NotNegative
+                | CO.B ↦ T.Never
+                | CO.Ae ↦ T.Always
+                | CO.Be ↦ T.If CC.Equal
+                | CO.A ↦ T.If CC.NotEqual
+                | _ ↦ T.Never ]
+            | F.NoCarry ↦ elim cond [
+                | CO.O ↦ T.If CC.Unordered
+                | CO.No ↦ T.If CC.Ordered
+                | CO.E ↦ T.If CC.Equal
+                | CO.Ne ↦ T.If CC.NotEqual
+                | CO.S ↦ T.If CC.Negative
+                | CO.Ns ↦ T.If CC.NotNegative
+                | CO.L ↦ T.If CC.Less
+                | CO.Ge ↦ T.If CC.GreaterOrEqual
+                | CO.Le ↦ T.If CC.LessOrEqual
+                | CO.G ↦ T.If CC.Greater
+                | _ ↦ T.Never ]
+            | F.Result ↦ elim cond [
+                | CO.E ↦ T.If CC.Equal
+                | CO.Ne ↦ T.If CC.NotEqual
+                | CO.S ↦ T.If CC.Negative
+                | CO.Ns ↦ T.If CC.NotNegative
+                | _ ↦ T.Never ]
+            | F.Floats ↦ elim cond [
+                | CO.B ↦ T.If CC.Less
+                | CO.Ae ↦ T.If CC.GreaterOrEqual
+                | CO.Be ↦ T.If CC.LessOrEqual
+                | CO.A ↦ T.If CC.Greater
+                | CO.E ↦ T.Either CC.Equal CC.Unordered
+                | CO.Ne ↦ T.Both CC.NotEqual CC.Ordered
+                | CO.P ↦ T.If CC.Unordered
+                | CO.Np ↦ T.If CC.Ordered
+                | CO.O ↦ T.Never
+                | CO.S ↦ T.Never
+                | CO.L ↦ T.Never
+                | CO.No ↦ T.Always
+                | CO.Ns ↦ T.Always
+                | CO.Ge ↦ T.Always
+                | CO.Le ↦ T.Either CC.Equal CC.Unordered
+                | CO.G ↦ T.Both CC.NotEqual CC.Ordered ]
+            | F.Product ↦ elim cond [
+                | CO.O ↦ T.If CC.NotEqual
+                | CO.B ↦ T.If CC.NotEqual
+                | CO.No ↦ T.If CC.Equal
+                | CO.Ae ↦ T.If CC.Equal
+                | _ ↦ T.Never ]
+            | F.Carried ↦ elim cond [
+                | CO.B ↦ T.If CC.AboveOrEqual
+                | CO.Ae ↦ T.If CC.Below
+                | _ ↦ T.Never ]
+            | _ ↦ T.Never ]
+        }
+    {
         test_of(self.state.flags, cond)
     }
 
     /// Jumps to the label where `cond` holds.
-    pub fn branch(&self, asm: &mut Assembler, cond: Cond, to: Label) -> Result<(), Refusal> {
+    pub fn branch(&self, asm: &mut Assembler, cond: Cond, to: Label) -> Result<(), Refusal>
+        requires made { IsMade asm.old to }
+        ensures grew { Grew asm.old asm.new }
+    {
         let test = test_of(self.state.flags, cond)?;
         flags::branch(asm, test, to);
         Ok(())
     }
 }
 
-fn named_by_reg(n: u32) -> bool {
+fn named_by_reg(n: u32) -> bool
+    ensures small { result ≡ false → n ≤ 15 }
+{
     n > 15
 }
 
-fn lower_op(asm: &mut Assembler, st: State, op: Op, wanted: bool) -> Result<(), Refusal> {
+fn lower_op(asm: &mut Assembler, st: State, op: Op, wanted: bool) -> Result<(), Refusal>
+    ensures grew { Grew asm.old asm.new }
+{
     match op {
         Op::Mov { s, dst, src } => {
             ints::mov(asm, s, dst, src);
@@ -200,8 +341,10 @@ fn lower_op(asm: &mut Assembler, st: State, op: Op, wanted: bool) -> Result<(), 
             ints::lea(asm, s, dst, src);
             Ok(())
         }
-        // A hint, which AArch64's `prfm` would only repeat.
-        Op::Prefetch { .. } => Ok(()),
+        Op::Prefetch { at } => {
+            memory::prefetch(asm, at);
+            Ok(())
+        }
         Op::Alu { op: o, w, dst, src } => alu::alu(asm, st, o, w, dst, src, wanted),
         Op::AluTo { op: o, w, dst, src } => alu::alu_to(asm, st, o, w, dst, src, wanted),
         Op::AluImm { op: o, dst, imm } => alu::alu_imm(asm, st, o, dst, imm, wanted),

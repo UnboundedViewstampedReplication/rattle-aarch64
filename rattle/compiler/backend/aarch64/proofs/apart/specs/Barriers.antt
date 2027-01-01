@@ -1,0 +1,620 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the barriers of the Mac runtime around its mapping and thread calls are for, over its own
+-- words (`RuntimeWords.antt`). A schedule is a thread's memory events in order: a step of its own,
+-- the words of one or two calls, another step. A `dmb ish` is a barrier, a `bl` is the call, whose
+-- effect on memory is one store that another thread can see, the other words make no event, and a
+-- step is one store. Another thread sees a later store with an acquire and then loads where an
+-- earlier one stored. With the barriers it reads the earlier store's value. With one of them taken
+-- out of the words, Arm allows that it reads what was there before.
+
+from Prim use absurd, omega, ⊥
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.apart.specs.Apart use guess, strong, weak
+from Rattle.apart.specs.Counter use blank
+from Rattle.apart.specs.RuntimeWords use mmap_1, munmap_1, pthread_create_1
+from Rattle.apart.specs.Suffices use
+    Before, Coherent, Coherent1, Directly, Effect, Execution, Exists, InOrder, IsAllowed, IsBefore,
+    Op, ReadsFrom, a_fence, a_read, a_write, acquired, at_once, barrier, both, by_memory, by_need,
+    by_own_store, fence, is_acquire, is_full, is_release, is_write_of_swap, At, halt, load, more, swap, number, of_fence, of_swap, older, one, own, read, reads,
+    released, seen_by, store, swapped, through, to_fence, write, written
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## With the order: the later store seen means the earlier one is
+
+pub joined : (start : ℕ → ℕ) (x : Execution) (a b c : Effect) → Before start x a b
+    → Before start x b c → Before start x a c
+joined _ _ _ _ _ (at_once first _ step) rest = through first step rest
+joined start x _ b c (through first step before) rest =
+    through first step (joined start x _ b c before rest)
+
+-- `a` is Arm-ordered before `b`, stores of one thread; another thread reads `b` at `r` with an
+-- acquire. Then its later load `q` of what `a` stored is not older than `a`.
+pub kept : (start : ℕ → ℕ) (x : Execution) → IsAllowed start x
+    → (a b r q at bat u v : ℕ) → a < x.count → b < x.count → r < x.count → q < x.count
+    → written x a ≡ some (at, u) → written x b ≡ some (bat, v)
+    → Before start x (write a) (write b)
+    → x.thread a ≡ x.thread b → ¬ (x.thread b ≡ x.thread r) → x.thread r ≡ x.thread q → r < q
+    → x.does r ≡ load bat strong → x.source r ≡ some b → reads (x.does q) ≡ some at
+    → ¬ IsBefore start x (read q) (write a)
+kept start x allowed a b r q at bat u v la lb lr lq wa wb ordered writer others reader later
+    acquires observed loads earlier =
+    let store_a : Exists start x (write a) = a_write a at u la wa in
+    let store_b : Exists start x (write b) = a_write b bat v lb wb in
+    let load_r : Exists start x (read r) = a_read r bat lr (ap reads acquires) in
+    let load_q : Exists start x (read q) = a_read q at lq loads in
+    let across : Directly start x (write b) (read r) = by_memory others (inl observed) in
+    let acquire : Directly start x (read r) (read q) =
+      acquired (reader, later)
+        (ap (λ (o : Op). elim o [
+            | load _ mark ↦ elim mark [ weak ↦ false | strong ↦ true | guess ↦ false ]
+            | swap _ _ _ ↦ true
+            | store _ _ _ _ ↦ false
+            | barrier ↦ false
+            | halt ↦ false
+          ]) acquires) in
+    let back : Directly start x (read q) (write a) =
+      by_memory (λ same. others (sym writer ∙ sym same ∙ sym reader)) (inr earlier) in
+    allowed.external (write a)
+      (joined start x (write a) (write b) (write a) ordered
+        (through store_b across (through load_r acquire (at_once load_q store_a back))))
+
+-- ## The executions
+
+-- Events 0 and 1 are the other thread's loads, event `i + 2` is event `i` of the schedule, a
+-- barrier where `fences i` and else a store of 1 to the byte `i`. The other thread loads byte `y`
+-- with an acquire and reads 1, then byte `x`: it reads 1 there too, or, when `stale`, 0.
+abbrev pub event : Bool → (i : ℕ) → Op
+event true _ = barrier
+event false i = store i 1 weak []
+
+abbrev pub stored_by : Op → (got : ℕ) → Option (ℕ × ℕ)
+stored_by o got = elim o [
+  | load _ _ ↦ none
+  | store at value _ _ ↦ some (at, value)
+  | swap at new _ ↦ elim (new got) [ none ↦ none | some w ↦ some (at, w) ]
+  | barrier ↦ none
+  | halt ↦ none
+]
+
+abbrev pub thread_of : ℕ → ℕ
+thread_of zero = 1
+thread_of (suc zero) = 1
+thread_of (suc (suc _)) = 0
+
+abbrev pub does_of : (fences : ℕ → Bool) (x y : ℕ) → ℕ → Op
+does_of _ _ y zero = load y strong
+does_of _ x _ (suc zero) = load x weak
+does_of fences _ _ (suc (suc i)) = event (fences i) i
+
+abbrev pub got_of : Bool → ℕ → ℕ
+got_of _ zero = 1
+got_of stale (suc zero) = cond stale 0 1
+got_of _ (suc (suc _)) = 0
+
+abbrev pub source_of : Bool → (x y : ℕ) → ℕ → Option ℕ
+source_of _ _ y zero = some (suc (suc y))
+source_of stale x _ (suc zero) = cond stale none (some (suc (suc x)))
+source_of _ _ _ (suc (suc _)) = none
+
+abbrev pub seen : (fences : ℕ → Bool) (len x y : ℕ) (stale : Bool) → Execution
+seen fences len x y stale = record {
+  count = suc (suc len);
+  thread = thread_of;
+  does = does_of fences x y;
+  got = got_of stale;
+  source = source_of stale x y;
+  place = λ _. 0;
+}
+
+mod _ (fences : ℕ → Bool) (len x y : ℕ) (stale : Bool) (apart_ : x < y) (inside : y < len)
+    (x_stores : fences x ≡ false) (y_stores : fences y ≡ false)
+    -- A stale read is built only where nothing is between the two stores.
+    (next : stale ≡ true → y ≡ suc x) where
+
+  data Seen : Effect → Type 0 where
+    s_first : Seen (read 0)
+    s_second : Seen (read 1)
+    s_store : (i : ℕ) → fences i ≡ false → Seen (write (suc (suc i)))
+    s_fence : (i : ℕ) → fences i ≡ true → Seen (fence (suc (suc i)))
+
+  -- Where an event stands in one order of all of them. A stale read moves the store to `x` after
+  -- the two loads.
+  abbrev pick : Bool → Bool → ℕ → ℕ
+  pick true true _ = 4 * x + 7
+  pick true false i = 4 * i
+  pick false _ i = 4 * i
+
+  abbrev of_store : ℕ → ℕ
+  of_store i = pick stale (eqb i x) i
+
+  abbrev rank : Effect → ℕ
+  rank (read zero) = 4 * y + 1
+  rank (read (suc _)) = 4 * y + 2
+  rank (write zero) = 0
+  rank (write (suc zero)) = 0
+  rank (write (suc (suc i))) = of_store i
+  rank (fence zero) = 0
+  rank (fence (suc zero)) = 0
+  rank (fence (suc (suc i))) = 4 * i
+
+  either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+  either true = inl refl
+  either false = inr refl
+
+  abbrev Moved : ℕ → Type 0
+  Moved i = (of_store i ≡ 4 * i) ⊎ ((stale ≡ true) × (i ≡ x) × (of_store i ≡ 4 * x + 7))
+
+  moved : (i : ℕ) → Moved i
+  moved i = by_two (either stale) (either (eqb i x))
+    where
+    by_two : (stale ≡ true) ⊎ (stale ≡ false) → (eqb i x ≡ true) ⊎ (eqb i x ≡ false) → Moved i
+    by_two (inl s) (inl e) =
+        inr (s, (eqb-eq-true_iff i x).0 e, ap (λ b. pick b (eqb i x) i) s ∙ ap (λ b. pick true b i) e)
+    by_two (inl s) (inr e) = inl (ap (λ b. pick b (eqb i x) i) s ∙ ap (λ b. pick true b i) e)
+    by_two (inr s) _ = inl (ap (λ b. pick b (eqb i x) i) s)
+
+  -- A store stands before every later barrier.
+  under : (i j : ℕ) → i < j → fences j ≡ true → of_store i < 4 * j
+  under i j lt full = by_move (moved i)
+    where
+    by_move : Moved i → of_store i < 4 * j
+    by_move (inl is) = omega only (is, lt)
+    by_move (inr it) = omega only (it.2, it.1, lt, next it.0, not_y)
+      where
+      not_y : ¬ (j ≡ y)
+      not_y same =
+          let h : true ≡ false = sym full ∙ ap fences same ∙ y_stores in
+          absurd (cc only (h))
+
+  over : (j : ℕ) → 4 * j ≤ of_store j
+  over j = by_move (moved j)
+    where
+    by_move : Moved j → 4 * j ≤ of_store j
+    by_move (inl is) = omega only (is)
+    by_move (inr it) = omega only (it.2, it.1)
+
+  -- The store to `y` does not move.
+  stays : of_store y ≡ 4 * y
+  stays = by_move (moved y)
+    where
+    by_move : Moved y → of_store y ≡ 4 * y
+    by_move (inl is) = is
+    by_move (inr it) = absurd (omega only (it.1, apart_))
+
+  read_event : (i at : ℕ) → (b : Bool) → ¬ (reads (event b i) ≡ some at)
+  read_event _ _ true h = absurd (cc only (h))
+  read_event _ _ false h = absurd (cc only (h))
+
+  wrote : (i at v : ℕ) (b : Bool) (g : ℕ) → stored_by (event b i) g ≡ some (at, v)
+      → (b ≡ false) × (at ≡ i) × (v ≡ 1)
+  wrote _ _ _ true _ h = absurd (cc only (h))
+  wrote i at v false _ h =
+      let pair : (i, 1) ≡ (at, v) = some-injective _ _ h in
+      (refl, sym (ap (λ (p : ℕ × ℕ). p.0) pair), sym (ap (λ (p : ℕ × ℕ). p.1) pair))
+
+  abbrev Run : Execution
+  Run = seen fences len x y stale
+
+  see : (a : Effect) → Exists blank Run a → Seen a
+  see _ (a_read zero _ _ _) = s_first
+  see _ (a_read (suc zero) _ _ _) = s_second
+  see _ (a_read (suc (suc i)) at _ h) = absurd (read_event i at (fences i) h)
+  see _ (a_write zero _ _ _ h) = absurd (cc only (h))
+  see _ (a_write (suc zero) _ _ _ h) = absurd (cc only (h))
+  see _ (a_write (suc (suc i)) at v _ h) = s_store i (wrote i at v (fences i) 0 h).0
+  see _ (a_fence zero _ h) = absurd (cc only (h))
+  see _ (a_fence (suc zero) _ h) = absurd (cc only (h))
+  see _ (a_fence (suc (suc i)) _ h) = s_fence i (fenced (fences i) h)
+    where
+    fenced : (b : Bool) → event b i ≡ barrier → b ≡ true
+    fenced true _ = refl
+    fenced false h = absurd (cc only (h))
+
+  moved_x : stale ≡ true → of_store x ≡ 4 * x + 7
+  moved_x s =
+      ap (λ b. pick b (eqb x x) x) s ∙ ap (λ b. pick true b x) ((eqb-eq-true_iff x x).1 refl)
+
+  -- `rf`, `co` and `fr` go up.
+  from_up : (a b : Effect) → ReadsFrom blank Run a b → rank a < rank b
+  from_up (write w) (read zero) h =
+      let is : w ≡ suc (suc y) = sym (some-injective _ _ h) in
+      subst (λ w. rank (write w) < 4 * y + 1) (sym is) (omega only (stays))
+  from_up (write w) (read (suc zero)) h = by_stale (either stale) h
+    where
+    by_stale : (stale ≡ true) ⊎ (stale ≡ false) → source_of stale x y 1 ≡ some w
+        → rank (write w) < 4 * y + 2
+    by_stale (inl s) h =
+        let bad : none ≡ some w = sym (ap (λ b. source_of b x y 1) s) ∙ h in
+        absurd (cc only (bad))
+    by_stale (inr s) h =
+        let is : w ≡ suc (suc x) = sym (some-injective _ _ (sym (ap (λ b. source_of b x y 1) s) ∙ h)) in
+        subst (λ w. rank (write w) < 4 * y + 2) (sym is) (below (moved x))
+      where
+      below : Moved x → of_store x < 4 * y + 2
+      below (inl at_) = omega only (at_, apart_)
+      below (inr it) =
+          let bad : true ≡ false = sym it.0 ∙ s in
+          absurd (cc only (bad))
+  from_up (write _) (read (suc (suc _))) h = absurd (cc only (h))
+  from_up (write _) (write _) h = absurd h
+  from_up (write _) (fence _) h = absurd h
+  from_up (read _) _ h = absurd h
+  from_up (fence _) _ h = absurd h
+
+  older_up : (a b : Effect) → Seen a → Seen b → IsBefore blank Run a b → rank a < rank b
+  older_up _ _ (s_store _ _) (s_store _ _) it = absurd (omega only (it.3))
+  older_up _ _ s_first (s_store j f) it =
+      let got = wrote j it.0 it.2.0 (fences j) 0 it.2.1 in
+      absurd (omega only (it.3))
+  older_up _ _ s_second (s_store j f) it = by_stale (either stale)
+    where
+    by_stale : (stale ≡ true) ⊎ (stale ≡ false) → 4 * y + 2 < of_store j
+    by_stale (inr s) =
+        absurd (omega only (subst (λ b. elim (source_of b x y 1) [ none ↦ Unit | some _ ↦ 0 < 0 ]) s
+          it.3))
+    by_stale (inl s) =
+        let at_ : it.0 ≡ x = sym (some-injective _ _ it.1) in
+        let is : j ≡ x = sym (wrote j it.0 it.2.0 (fences j) 0 it.2.1).1 ∙ at_ in
+        subst (λ k. 4 * y + 2 < of_store k) (sym is) (omega only (moved_x s, next s))
+  older_up _ _ (s_fence _ _) _ it = absurd it
+  older_up _ _ _ (s_fence _ _) it = absurd it
+  older_up _ _ _ s_first it = absurd it
+  older_up _ _ _ s_second it = absurd it
+
+  reader : (m : ℕ) → Seen (read m) → Run.thread m ≡ 1
+  reader _ s_first = refl
+  reader _ s_second = refl
+
+  across : (m n : ℕ) → Seen (read m) → Seen (write n) → ¬ (Run.thread m ≡ Run.thread n)
+  across _ _ s_first (s_store _ _) h = absurd (cc only (h))
+  across _ _ s_second (s_store _ _) h = absurd (cc only (h))
+
+  source_thread : (r n : ℕ) → Run.source r ≡ some n → Run.thread n ≡ 0
+  source_thread zero n h = ap thread_of (sym (some-injective _ _ h))
+  source_thread (suc zero) n h = by_stale (either stale)
+    where
+    by_stale : (stale ≡ true) ⊎ (stale ≡ false) → thread_of n ≡ 0
+    by_stale (inl t) =
+        let bad : none ≡ some n = sym (ap (λ b. source_of b x y 1) t) ∙ h in
+        absurd (cc only (bad))
+    by_stale (inr f) =
+        ap thread_of (sym (some-injective _ _ (sym (ap (λ b. source_of b x y 1) f) ∙ h)))
+  source_thread (suc (suc _)) _ h = absurd (cc only (h))
+
+  plain_release : (b : Bool) (i : ℕ) → elim (event b i) [
+        | load _ _ ↦ false
+        | store _ _ mark _ ↦ elim mark [ weak ↦ false | strong ↦ true | guess ↦ false ]
+        | swap _ _ _ ↦ true
+        | barrier ↦ false
+        | halt ↦ false
+      ] ≡ false
+  plain_release true _ = refl
+  plain_release false _ = refl
+
+  plain_swap : (b : Bool) (i : ℕ) → elim (event b i) [
+        | swap _ _ _ ↦ true
+        | load _ _ ↦ false
+        | store _ _ _ _ ↦ false
+        | barrier ↦ false
+        | halt ↦ false
+      ] ≡ false
+  plain_swap true _ = refl
+  plain_swap false _ = refl
+
+  no_release : (a : Effect) → Seen a → ¬ (is_release blank Run a ≡ true)
+  no_release _ s_first h = absurd (cc only (h))
+  no_release _ s_second h = absurd (cc only (h))
+  no_release _ (s_store i _) h =
+      let bad : false ≡ true = sym (plain_release (fences i) i) ∙ h in
+      absurd (cc only (bad))
+  no_release _ (s_fence _ _) h = absurd (cc only (h))
+
+  no_swap : (a : Effect) → Seen a → ¬ (is_write_of_swap blank Run a ≡ true)
+  no_swap _ s_first h = absurd (cc only (h))
+  no_swap _ s_second h = absurd (cc only (h))
+  no_swap _ (s_store i _) h =
+      let bad : false ≡ true = sym (plain_swap (fences i) i) ∙ h in
+      absurd (cc only (bad))
+  no_swap _ (s_fence _ _) h = absurd (cc only (h))
+
+  -- The one step of Arm's order. Stores in one thread are not ordered by themselves.
+  step_up : (a b : Effect) → Seen a → Seen b → Directly blank Run a b → rank a < rank b
+  step_up a b sa sb (of_fence po full) = after_fence a b sa sb po full
+    where
+    after_fence : (a b : Effect) → Seen a → Seen b → InOrder blank Run a b
+        → is_full blank Run a ≡ true → rank a < rank b
+    after_fence _ _ (s_fence i _) (s_fence j _) po _ = omega only (po.1)
+    after_fence _ _ (s_fence i _) (s_store j _) po _ = omega only (po.1, over j)
+    after_fence _ _ (s_fence _ _) s_first po _ = absurd (cc only (po.0))
+    after_fence _ _ (s_fence _ _) s_second po _ = absurd (cc only (po.0))
+    after_fence _ _ s_first _ _ full = absurd (cc only (full))
+    after_fence _ _ s_second _ _ full = absurd (cc only (full))
+    after_fence _ _ (s_store _ _) _ _ full = absurd (cc only (full))
+  step_up a b sa sb (to_fence po full) = before_fence a b sa sb po full
+    where
+    before_fence : (a b : Effect) → Seen a → Seen b → InOrder blank Run a b
+        → is_full blank Run b ≡ true → rank a < rank b
+    before_fence _ _ (s_fence i _) (s_fence j _) po _ = omega only (po.1)
+    before_fence _ _ (s_store i _) (s_fence j f) po _ = under i j (omega only (po.1)) f
+    before_fence _ _ s_first (s_fence _ _) po _ = absurd (cc only (po.0))
+    before_fence _ _ s_second (s_fence _ _) po _ = absurd (cc only (po.0))
+    before_fence _ _ _ s_first _ full = absurd (cc only (full))
+    before_fence _ _ _ s_second _ full = absurd (cc only (full))
+    before_fence _ _ _ (s_store _ _) _ full = absurd (cc only (full))
+  step_up a b sa sb (acquired po acq) = after_acquire a b sa sb po acq
+    where
+    after_acquire : (a b : Effect) → Seen a → Seen b → InOrder blank Run a b
+        → is_acquire blank Run a ≡ true → rank a < rank b
+    after_acquire _ _ s_first s_second _ _ = omega
+    after_acquire _ _ s_first s_first po _ = absurd (omega only (po.1))
+    after_acquire _ _ s_first (s_store _ _) po _ = absurd (cc only (po.0))
+    after_acquire _ _ s_first (s_fence _ _) po _ = absurd (cc only (po.0))
+    after_acquire _ _ s_second _ _ acq = absurd (cc only (acq))
+    after_acquire _ _ (s_store _ _) _ _ acq = absurd (cc only (acq))
+    after_acquire _ _ (s_fence _ _) _ _ acq = absurd (cc only (acq))
+  step_up a b _ sb (released _ release) = absurd (no_release b sb release)
+  step_up a b sa _ (both _ release _) = absurd (no_release a sa release)
+  step_up a b sa _ (swapped _ it) = absurd (no_swap a sa it)
+  step_up a b sa sb (by_need m n k is_read is_write po _ _) =
+      absurd (across m n (subst Seen is_read sa) (subst Seen is_write sb)
+        (ap (λ (e : Effect). Run.thread (number e)) (sym is_read) ∙ po.0
+          ∙ ap (λ (e : Effect). Run.thread (number e)) is_write))
+  step_up a b sa sb (by_own_store m n r is_read is_other from po _ _) =
+      absurd (not_one (reader m (subst Seen is_read sa))
+        (po.0 ∙ source_thread r n from))
+    where
+    not_one : Run.thread m ≡ 1 → Run.thread m ≡ 0 → ⊥
+    not_one one_ zero_ =
+        let h : 1 ≡ 0 = sym one_ ∙ zero_ in
+        absurd (cc only (h))
+  step_up a b sa sb (of_swap n is_read is_write) =
+      absurd (across n n (subst Seen is_read sa) (subst Seen is_write sb) refl)
+  step_up a b sa sb (by_memory _ (inl from)) = from_up a b from
+  step_up a b sa sb (by_memory _ (inr earlier)) = older_up a b sa sb earlier
+
+  coherent_up : (a b : Effect) → Seen a → Seen b → Coherent1 blank Run a b → rank a < rank b
+  coherent_up a b sa sb (own at po first second) = same_byte a b sa sb at po first second
+    where
+    same_byte : (a b : Effect) → Seen a → Seen b → (at : ℕ) → InOrder blank Run a b
+        → At blank Run a at → At blank Run b at → rank a < rank b
+    same_byte _ _ (s_store i _) (s_store j _) at po first second =
+        let one_ = wrote i at first.0 (fences i) 0 first.1 in
+        let two = wrote j at second.0 (fences j) 0 second.1 in
+        absurd (omega only (po.1, one_.1, two.1))
+    same_byte _ _ s_first s_second at _ first second =
+        let h : y ≡ x = some-injective _ _ first ∙ sym (some-injective _ _ second) in
+        absurd (omega only (h, apart_))
+    same_byte _ _ s_first s_first _ po _ _ = absurd (omega only (po.1))
+    same_byte _ _ s_second s_second _ po _ _ = absurd (omega only (po.1))
+    same_byte _ _ s_second s_first _ po _ _ = absurd (omega only (po.1))
+    same_byte _ _ s_first (s_store _ _) _ po _ _ = absurd (cc only (po.0))
+    same_byte _ _ s_second (s_store _ _) _ po _ _ = absurd (cc only (po.0))
+    same_byte _ _ (s_store _ _) s_first _ po _ _ = absurd (cc only (po.0))
+    same_byte _ _ (s_store _ _) s_second _ po _ _ = absurd (cc only (po.0))
+    same_byte _ _ (s_fence _ _) _ _ _ first _ = absurd first
+    same_byte _ _ _ (s_fence _ _) _ _ _ second = absurd second
+  coherent_up a b _ _ (seen_by from) = from_up a b from
+  coherent_up a b sa sb (older earlier) = older_up a b sa sb earlier
+
+  chain : (a b : Effect) → Before blank Run a b → Seen a × Seen b × (rank a < rank b)
+  chain a b (at_once first second step) =
+      (see a first, see b second, step_up a b (see a first) (see b second) step)
+  chain a c (through {b = b} first step rest) =
+      let tail_ = chain b c rest in
+      (see a first, tail_.1, omega only (step_up a b (see a first) tail_.0 step, tail_.2))
+
+  cycle : (a b : Effect) → Coherent blank Run a b → Seen a × Seen b × (rank a < rank b)
+  cycle a b (one first second step) =
+      (see a first, see b second, coherent_up a b (see a first) (see b second) step)
+  cycle a c (more {b = b} first step rest) =
+      let tail_ = cycle b c rest in
+      (see a first, tail_.1, omega only (coherent_up a b (see a first) tail_.0 step, tail_.2))
+
+  pub allowed : IsAllowed blank Run
+  allowed = record {
+    gives = λ n at _ h. gives_at n at h;
+    one_by_one = λ m n at u v _ _ first second _. alone m n at u v first second;
+    not_self = λ n h. own_source n h;
+    internal = λ e h. absurd (omega only ((cycle e e h).2));
+    external = λ e h. absurd (omega only ((chain e e h).2));
+    atomic = λ n w _ _ second. absurd (omega only (second.3));
+  }
+    where
+    gives_at : (n at : ℕ) → reads (does_of fences x y n) ≡ some at → elim (source_of stale x y n) [
+      | none ↦ got_of stale n ≡ blank at
+      | some w ↦ (w < suc (suc len))
+          × (written Run w ≡ some (at, got_of stale n))
+    ]
+    gives_at zero at h =
+        let is : y ≡ at = some-injective _ _ h in
+        (omega only (inside),
+         ap (λ b. stored_by (event b y) 0) y_stores ∙ ap (λ k. some (k, 1)) is)
+    gives_at (suc zero) at h = by_stale (either stale)
+      where
+      by_stale : (stale ≡ true) ⊎ (stale ≡ false) → elim (source_of stale x y 1) [
+          | none ↦ got_of stale 1 ≡ blank at
+          | some w ↦ (w < suc (suc len)) × (written Run w ≡ some (at, got_of stale 1))
+        ]
+      by_stale (inl t) =
+          subst (λ b. elim (source_of b x y 1) [
+            | none ↦ got_of b 1 ≡ blank at
+            | some w ↦ (w < suc (suc len)) × (written Run w ≡ some (at, got_of b 1))
+          ]) (sym t) refl
+      by_stale (inr f) =
+          let is : x ≡ at = some-injective _ _ h in
+          let value : got_of stale 1 ≡ 1 = ap (λ b. got_of b 1) f in
+          subst (λ b. elim (source_of b x y 1) [
+            | none ↦ got_of stale 1 ≡ blank at
+            | some w ↦ (w < suc (suc len)) × (written Run w ≡ some (at, got_of stale 1))
+          ]) (sym f)
+            (omega only (apart_, inside),
+             ap (λ b. stored_by (event b x) 0) x_stores ∙ ap₂ (λ k v. some (k, v)) is (sym value))
+    gives_at (suc (suc i)) at h = absurd (read_event i at (fences i) h)
+    alone : (m n at u v : ℕ) → written Run m ≡ some (at, u) → written Run n ≡ some (at, v) → m ≡ n
+    alone (suc (suc i)) (suc (suc j)) at u v first second =
+        let one_ = wrote i at u (fences i) 0 first in
+        let two = wrote j at v (fences j) 0 second in
+        ap (λ k. suc (suc k)) (sym one_.1 ∙ two.1)
+    alone zero _ _ _ _ h _ = absurd (cc only (h))
+    alone (suc zero) _ _ _ _ h _ = absurd (cc only (h))
+    alone _ zero _ _ _ _ h = absurd (cc only (h))
+    alone _ (suc zero) _ _ _ _ h = absurd (cc only (h))
+    own_source : (n : ℕ) → ¬ (source_of stale x y n ≡ some n)
+    own_source zero h =
+        let bad : suc (suc y) ≡ 0 = some-injective _ _ h in
+        absurd (omega only (bad))
+    own_source (suc zero) h =
+        let thread_ : thread_of 1 ≡ 0 = source_thread 1 1 h in
+        absurd (cc only (thread_))
+    own_source (suc (suc _)) h = absurd (cc only (h))
+
+-- With a barrier between two stores of a schedule, the first is before the second.
+pub ordered : (fences : ℕ → Bool) (len x y : ℕ) (stale : Bool) (i f j : ℕ) → i < f → f < j
+    → j < len → fences i ≡ false → fences f ≡ true → fences j ≡ false
+    → Before blank (seen fences len x y stale) (write (suc (suc i))) (write (suc (suc j)))
+ordered fences len x y stale i f j low high bound first full last =
+    through (stored i (omega only (low, high, bound)) first)
+      (to_fence (refl, omega only (low)) refl)
+      (at_once
+        (a_fence (suc (suc f)) (omega only (high, bound)) (ap (λ b. event b f) full))
+        (stored j bound last)
+        (of_fence (refl, omega only (high)) refl))
+  where
+  stored : (k : ℕ) → k < len → fences k ≡ false
+      → Exists blank (seen fences len x y stale) (write (suc (suc k)))
+  stored k lt is =
+      a_write (suc (suc k)) k 1 (omega only (lt)) (ap (λ b. stored_by (event b k) 0) is)
+
+-- So Arm forbids that the other thread sees the later store and then reads 0 at the earlier one.
+pub forbidden : (fences : ℕ → Bool) (len x f y : ℕ) → x < f → f < y → y < len
+    → fences x ≡ false → fences f ≡ true → fences y ≡ false
+    → ¬ IsAllowed blank (seen fences len x y true)
+forbidden fences len x f y low high bound first full last allowed =
+    kept blank (seen fences len x y true) allowed (suc (suc x)) (suc (suc y)) 0 1 x y 1 1
+      (omega only (low, high, bound)) (omega only (bound)) (omega) (omega)
+      (ap (λ b. stored_by (event b x) 0) first) (ap (λ b. stored_by (event b y) 0) last)
+      (ordered fences len x y true x f y low high bound first full last)
+      refl (λ h. absurd (cc only (h))) refl (omega) refl refl refl stale_read
+  where
+  stale_read : IsBefore blank (seen fences len x y true) (read 1) (write (suc (suc x)))
+  stale_read = (x, refl, (1, ap (λ b. stored_by (event b x) 0) first), tt)
+
+-- ## Over the runtime's words
+
+abbrev pub barrier_word : ℕ
+barrier_word = 0xd5033bbf
+
+-- `bl`, whatever it calls.
+abbrev pub is_call : ℕ → Bool
+is_call word = eqb (word / 67108864) 37
+
+abbrev pub events : List ℕ → List Bool
+events [] = []
+events (word ∷ rest) =
+    cond (eqb word barrier_word) (true ∷ events rest)
+      (cond (is_call word) (false ∷ events rest) (events rest))
+
+-- The thread's step, the words, its step again.
+abbrev pub schedule : List ℕ → List Bool
+schedule words = false ∷ events words ++ false ∷ []
+
+abbrev pub nth : List Bool → ℕ → Bool
+nth [] _ = false
+nth (b ∷ _) zero = b
+nth (_ ∷ rest) (suc i) = nth rest i
+
+abbrev pub size : List Bool → ℕ
+size [] = 0
+size (_ ∷ rest) = suc (size rest)
+
+abbrev pub without : (k : ℕ) → List ℕ → List ℕ
+without _ [] = []
+without zero (_ ∷ rest) = rest
+without (suc k) (word ∷ rest) = word ∷ without k rest
+
+-- Without its last word, which is the barrier after the call.
+abbrev pub without_last : List ℕ → List ℕ
+without_last [] = []
+without_last (_ ∷ []) = []
+without_last (word ∷ (next ∷ rest)) = word ∷ without_last (next ∷ rest)
+
+-- A thread is started and then memory is unmapped: step, barrier, start, barrier, unmap, barrier,
+-- step. And memory is mapped and another step follows: step, barrier, map, barrier, step.
+abbrev pub start_then_unmap : List ℕ
+start_then_unmap = pthread_create_1 ++ munmap_1
+
+pub shapes :
+    (schedule start_then_unmap
+      ≡ false ∷ true ∷ false ∷ true ∷ false ∷ true ∷ false ∷ [])
+    × (schedule mmap_1 ≡ false ∷ true ∷ false ∷ true ∷ false ∷ [])
+shapes = (refl, refl)
+
+abbrev pub run_of : List ℕ → (x y : ℕ) (stale : Bool) → Execution
+run_of words x y stale = seen (nth (schedule words)) (size (schedule words)) x y stale
+
+-- With its words as they are: an execution in which both loads see the stores is allowed, and one in
+-- which the second does not is not.
+pub Held : (words : List ℕ) (x y : ℕ) → Type 0
+Held words x y =
+    IsAllowed blank (run_of words x y false) × (¬ IsAllowed blank (run_of words x y true))
+
+held : (words : List ℕ) (x f y : ℕ) → x < f → f < y → y < size (schedule words)
+    → nth (schedule words) x ≡ false → nth (schedule words) f ≡ true
+    → nth (schedule words) y ≡ false → Held words x y
+unfolding Held
+held words x f y low high bound first full last =
+    (allowed (nth (schedule words)) (size (schedule words)) x y false (omega only (low, high)) bound
+       first last (λ h. absurd (cc only (h))),
+     forbidden (nth (schedule words)) (size (schedule words)) x f y low high bound first full last)
+
+-- With a barrier word taken out: the other thread sees the later store, `y`, and then reads 0 where
+-- the earlier one stored, and Arm allows it.
+pub Broken : (words : List ℕ) (x : ℕ) → Type 0
+Broken words x =
+    IsAllowed blank (run_of words x (suc x) true)
+    × ((run_of words x (suc x) true).got 0 ≡ 1)
+    × ((run_of words x (suc x) true).got 1 ≡ 0)
+
+broken : (words : List ℕ) (x : ℕ) → suc x < size (schedule words)
+    → nth (schedule words) x ≡ false → nth (schedule words) (suc x) ≡ false → Broken words x
+unfolding Broken
+broken words x bound first last =
+    (allowed (nth (schedule words)) (size (schedule words)) x (suc x) true (omega) bound first last
+       (λ _. refl),
+     refl, refl)
+
+-- Start a thread, then unmap: the start word, the thread's start, the unmapping and what follows.
+pub start_held : Held start_then_unmap 0 2 × Held start_then_unmap 2 4 × Held start_then_unmap 4 6
+start_held =
+    (held start_then_unmap 0 1 2 (omega) (omega) (omega) refl refl refl,
+     held start_then_unmap 2 3 4 (omega) (omega) (omega) refl refl refl,
+     held start_then_unmap 4 5 6 (omega) (omega) (omega) refl refl refl)
+
+-- Without the barrier before the start, before the unmapping, or after the unmapping.
+pub start_needs_first : Broken (without 0 pthread_create_1 ++ munmap_1) 0
+start_needs_first = broken (without 0 pthread_create_1 ++ munmap_1) 0 (omega) refl refl
+
+pub unmap_needs_before : Broken (pthread_create_1 ++ without 0 munmap_1) 2
+unmap_needs_before = broken (pthread_create_1 ++ without 0 munmap_1) 2 (omega) refl refl
+
+pub unmap_needs_after : Broken (pthread_create_1 ++ without_last munmap_1) 4
+unmap_needs_after = broken (pthread_create_1 ++ without_last munmap_1) 4 (omega) refl refl
+
+-- Map, then another step.
+pub map_held : Held mmap_1 0 2 × Held mmap_1 2 4
+map_held =
+    (held mmap_1 0 1 2 (omega) (omega) (omega) refl refl refl,
+     held mmap_1 2 3 4 (omega) (omega) (omega) refl refl refl)
+
+pub map_needs_before : Broken (without 0 mmap_1) 0
+map_needs_before = broken (without 0 mmap_1) 0 (omega) refl refl
+
+pub map_needs_after : Broken (without_last mmap_1) 2
+map_needs_after = broken (without_last mmap_1) 2 (omega) refl refl

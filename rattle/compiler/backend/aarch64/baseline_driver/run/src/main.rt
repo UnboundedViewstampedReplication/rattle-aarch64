@@ -1,0 +1,166 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `run < file-of-MIR > executable`, or `run N < file-of-MIR > file-of-MIR` to keep only the crate at position N,
+//! for a check of one crate.
+//!
+//! `baseline_driver::read::read` ensures what it reads from the file, and `steps::executable` that the bytes it gives are
+//! built from the list of crates that it takes. This program says what each crate's piece sees of the others, of which nothing is assumed.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+use base::{IdVec, ItemId};
+use cli::messages;
+use cli::mir_file::MirFile;
+use baseline_driver::{read, steps};
+use codegen::{Declarations, Header, Named, Neighbors, Unit, without_body};
+use object::Rope;
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::io;
+use std::process::ExitCode;
+use x64_backend::generic_callees;
+
+/// What one crate's piece sees of the program.
+#[derive(Drop)]
+struct Around {
+    declarations: Arc<Declarations>,
+    /// Those of every crate's generic functions.
+    headers: Arc<HashMap<u64, Header>>,
+    callees: Vec<ItemId>,
+}
+
+impl Neighbors for Around {
+    #[never_panics]
+    fn declarations(&self) -> &Declarations {
+        &self.declarations
+    }
+
+    #[never_panics]
+    fn callees(&self, _unit: &Unit) -> &[ItemId] {
+        &self.callees
+    }
+
+    #[never_panics]
+    fn header(&self, id: ItemId) -> Option<&Header> {
+        self.headers.get(&id.to_bits())
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            report(format!("error: {message}\n").as_bytes());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let input = read_input()?;
+    let Ok(file) = read::read(input.as_slice()) else {
+        return Err(String::from("the input isn't a file of MIR"));
+    };
+    let ((limits, main), (crates, _hints)) = file;
+    let proved = crates.as_slice();
+    if let Some(word) = std::env::args().nth(1) {
+        let Some(unit) = word.parse::<usize>().ok().and_then(|position| proved.get(position)) else {
+            return Err(format!("there is no crate {word}"));
+        };
+        let one = Unit::new(unit.functions().to_vec(), unit.declarations().to_vec());
+        let cut: MirFile = ((limits, main), (IdVec::from_vec(vec![one]), Rope::from_vec(Vec::new())));
+        return write_output(encoding::to_bytes(&cut).as_slice());
+    }
+
+    let pool = Pool::new(1);
+    let mut known = Vec::new();
+    for unit in proved {
+        for it in unit.declarations() {
+            known.push(it);
+        }
+    }
+    let declarations = Arc::new(Declarations::new(known.as_slice(), limits, &pool));
+
+    let mut headers = HashMap::new();
+    for unit in proved {
+        for named in unit.functions() {
+            if named.item().get().generics.parameter_count == 0 {
+                continue;
+            }
+            let bare = Named::new(named.id(), named.name().clone(), without_body(named.item()));
+            let mut items = declarations.as_ref();
+            if let Ok(header) = Header::new(bare, &mut items) {
+                headers.insert(named.id().to_bits(), header);
+            }
+        }
+    }
+    let headers = Arc::new(headers);
+
+    let mut around = Vec::new();
+    for unit in proved {
+        let (mut callees, mut seen) = (Vec::new(), HashSet::new());
+        for named in unit.functions() {
+            for id in generic_callees(&named.item().get()) {
+                if seen.insert(id.to_bits()) {
+                    callees.push(id);
+                }
+            }
+        }
+        around.push(Around {
+            declarations: declarations.clone(),
+            headers: headers.clone(),
+            callees,
+        });
+    }
+    // For the caller to compare with what its theorem names. The bodies aren't in it.
+    let functions: usize = proved.iter().map(|unit| unit.functions().len()).sum();
+    report(
+        format!(
+            "file: depth {}, main {}, {} crates, {functions} functions\n",
+            limits.max_type_depth(),
+            main.to_bits(),
+            proved.len(),
+        )
+        .as_bytes(),
+    );
+    let config = codegen::runtime_config().with_stack_size(limits::DEFAULT_STACK_BYTES);
+    match steps::executable(proved, around.as_slice(), main, limits, config, &pool) {
+        Ok(bytes) => write_output(bytes.as_slice()),
+        Err(error) => Err(messages::build_error(&error, "main")),
+    }
+}
+
+fn read_input() -> Result<Vec<u8>, String> {
+    let (mut input, mut buffer) = (Vec::new(), [0; 65536]);
+    loop {
+        let Ok(count) = io::read(0, &mut buffer) else {
+            return Err(String::from("can't read the input"));
+        };
+        if count == 0 {
+            return Ok(input);
+        }
+        input.extend_from_copies(buffer.split_at(count).0);
+    }
+}
+
+/// A write may take only some of the bytes.
+fn write_output(mut rest: &[u8]) -> Result<(), String> {
+    while rest.len() > 0 {
+        let Ok(count) = io::write(1, rest) else {
+            return Err(String::from("can't write the output"));
+        };
+        rest = rest.split_at(count).1;
+    }
+    Ok(())
+}
+
+fn report(mut text: &[u8]) {
+    while text.len() > 0 {
+        let Ok(count) = io::write(2, text) else {
+            return
+        };
+        text = text.split_at(count).1;
+    }
+}

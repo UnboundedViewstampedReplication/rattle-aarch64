@@ -16,25 +16,20 @@
 #
 #   check-all.sh [--vectors DIR] [--classes integer,...] [--forms F,...] [--limit N]
 #
-# The arguments go to the vector check. Without --vectors, that is the sample in git, tests/vectors/sample.
-# The line says which vectors it was. On the Mac it syncs the tree (`rattle-sync`) and works in the `rattle`
-# container. The work goes to $REMOTE (default /home/dev/agents/$AGENT, with AGENT default `check-all`).
+# The arguments go to the vector check. Without --vectors, that is the sample in git, tests/vectors/sample: one
+# vector of each form, a few hundred, where a full run of tests/vectors/run.sh records about 12,000.
+# The line says which vectors it was. It runs on AArch64 Linux. The work
+# goes to $REMOTE (default build/check/$AGENT in rattle/, with AGENT default `check-all`).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+export ANTT=${ANTT:-$here/../../../../../antt/target/release/antt}
 AGENT=${AGENT:-check-all}
-REMOTE=${REMOTE:-/home/dev/agents/$AGENT}
-rel=compiler/backend/aarch64/model
-tree=/home/dev/tree/rattle/$rel
+REMOTE=${REMOTE:-$here/../../../../build/check/$AGENT}
 
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; then
-  inside() { bash -c "$1"; }
-  tree=$here
-else
-  if command -v rattle-sync > /dev/null; then rattle-sync > /dev/null || exit 2; fi
-  docker start rattle > /dev/null
-  inside() { docker exec -e AGENT="$AGENT" rattle bash -c "$1"; }
-fi
+[ "$(uname -s)/$(uname -m)" = Linux/aarch64 ] || { echo "check-all.sh: needs AArch64 Linux" >&2; exit 2; }
+inside() { bash -c "$1"; }
+tree=$here
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -73,8 +68,12 @@ case $unexplained in *[!0-9]* | '') unexplained='?' ;; esac
 line="A64 model: ${modules} modules, ${admitted} declarations admitted, ${rejected} not, ${holes:-?} holes, ${axioms} axioms"
 line="$line | ${missing:-?} of ${total:-?} instructions without an exec clause (${left_out} more out of scope)"
 count=$(echo "$summary" | sed -E 's/^summary: ([0-9]+) vectors, .*/\1/')
+# The line has to say how much of the set it saw: nobody should take the sample for the whole.
 which='the given vectors'
-[ "$vectors_given" = yes ] || which='the sample in git'
+[ "$vectors_given" = yes ] || which='SAMPLE ONLY (git: the first vector of each form, not a full run)'
+for argument in "$@"; do
+  case $argument in --classes* | --forms* | --limit*) which="PART ONLY of $which" && break ;; esac
+done
 if [ -n "$summary" ]; then
   line="$line | vectors: ${which}, ${count} vectors, ${unexplained} unexplained; ${summary#*unexplained. }"
 else

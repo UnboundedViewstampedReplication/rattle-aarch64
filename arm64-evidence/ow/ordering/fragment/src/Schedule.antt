@@ -1,0 +1,142 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A finite interleaving over a fixed ownership epoch. Every access is
+-- checked against the *same* byte map, including suspended kernel users.
+use A64.Insn.Atomic as Rmw
+use A64.Insn.Mem as Mem
+from A64.Registers use effective
+from A64.State use State
+from OrderedAtoms use at
+from OrderedFragment.Lower use
+    Place, Transfer, guarded_cas, home, memory, service, visible
+from OrderedFragment.Regions use
+    Inside, Legal, Map, Own, frame, public_word, target
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌^◌
+from Rattle.a64_assembler.specs.Instructions use Instruction, Register, Width
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use refl, ◌≡◌
+
+pub data Operation : Type 0 where
+    access : Place → Transfer → Width → Register → Register → State → Operation
+    cas : Width → Register → Register → Register → State → Operation
+    wait : ℕ → Operation
+    buffer : ℕ → ℕ → Operation
+
+pub record Step : Type 0 where
+    pub thread : ℕ
+    pub operation : Operation
+
+abbrev pub start : Operation → ℕ
+start (access _ _ _ b _ s) = effective (at b) s
+start (cas _ b _ _ s) = effective (at b) s
+start (wait p) = p
+start (buffer p _) = p
+
+abbrev pub size : Operation → ℕ
+size (access _ _ w _ _ _) = Mem.bytes_of w
+size (cas w _ _ _ _) = Mem.bytes_of w
+size (wait _) = 4
+size (buffer _ n) = n
+
+abbrev pub site : Operation → Place
+site (access place _ _ _ _ _) = place
+site (cas _ _ _ _ _) = visible
+site (wait _) = visible
+site (buffer _ _) = home
+
+abbrev pub emit : Operation → List Instruction
+emit (access place op w b r _) = [ memory place op w b r ]
+emit (cas w b r t _) = guarded_cas w b r t
+emit (wait _) = service
+emit (buffer _ _) = service
+
+abbrev pub Allowed : Map → ℕ → Operation → Type 0
+Allowed owners i (access place _ w b _ s) = Legal owners i place w b s
+Allowed owners i (cas w b r t s) =
+    Legal owners i visible w b s × (Rmw.is_31 b ≡ false) × (Rmw.is_31 r ≡ false)
+Allowed owners i (wait p) =
+    Own owners public_word p 4 × (Mem.aligned p 4 ≡ true) × (p + 4 ≤ 2 ^ 64)
+Allowed owners i (buffer p n) = Own owners (frame i) p n × (p + n ≤ 2 ^ 64)
+
+abbrev pub Typed : Map → List Step → Type 0
+Typed owners [] = Unit
+Typed owners (a ∷ rest) = Allowed owners a.thread a.operation × Typed owners rest
+
+abbrev pub Member : Step → List Step → Type 0
+Member a [] = ⊥
+Member a (b ∷ rest) = (a ≡ b) ⊎ Member a rest
+
+pub element : (owners : Map) (xs : List Step) (a : Step)
+    → Typed owners xs → Member a xs → Allowed owners a.thread a.operation
+element owners [] a typed empty = absurd empty
+element owners (b ∷ rest) a typed (inl same) = rw same typed.0
+element owners (b ∷ rest) a typed (inr member) = element owners rest a typed.1 member
+
+pub owns : (owners : Map) (i : ℕ) (op : Operation) → Allowed owners i op
+    → Own owners (target i (site op)) (start op) (size op)
+owns owners i (access _ _ _ _ _ _) ok = ok.owned
+owns owners i (cas _ _ _ _ _) ok = ok.0.owned
+owns owners i (wait _) ok = ok.0
+owns owners i (buffer _ _) ok = ok.0
+
+pub incompatible : (i j : ℕ) (place : Place)
+    → i ≢ j → frame i ≡ target j place → ⊥
+incompatible i j home apart same = apart (cc only same)
+incompatible i j visible apart same = cc only same
+
+abbrev pub Touches : Step → ℕ → Type 0
+Touches a p = Inside (start a.operation) (size a.operation) p
+
+-- If two different threads touch the same byte then both operations
+-- belong to visible memory. This excludes every frame access and
+-- synchronous buffer from all cross-thread overlap, in either direction.
+pub exposed : (owners : Map) (xs : List Step) (a b : Step) (p : ℕ)
+    → Typed owners xs → Member a xs → Member b xs → a.thread ≢ b.thread
+    → Touches a p → Touches b p → site a.operation ≡ visible
+exposed owners xs a b p typed here there apart touched also =
+    let left = owns owners a.thread a.operation (element owners xs a typed here) p touched in
+    let right = owns owners b.thread b.operation (element owners xs b typed there) p also in
+    decide (site a.operation) refl left right
+  where
+    decide : (place : Place) → site a.operation ≡ place
+        → owners p ≡ target a.thread place
+        → owners p ≡ target b.thread (site b.operation) → site a.operation ≡ visible
+    decide visible same l r = same
+    decide home same l r = absurd (incompatible a.thread b.thread (site b.operation) apart (cc only (l, r)))
+
+abbrev pub NoConflict : List Step → Type 0
+NoConflict xs = (a b : Step) (p : ℕ) → Member a xs → Member b xs → a.thread ≢ b.thread
+    → Touches a p → Touches b p
+    → (site a.operation ≡ visible) × (site b.operation ≡ visible)
+
+pub safe : (owners : Map) (xs : List Step) → Typed owners xs → NoConflict xs
+safe owners xs typed a b p here there apart left right =
+    (exposed owners xs a b p typed here there apart left right,
+     exposed owners xs b a p typed there here (λ same. apart (cc only same)) right left)
+
+-- Concrete output grammar permitted at any colliding byte.
+pub data Ordered : List Instruction → Type 0 where
+    via_memory : (op : Transfer) (w : Width) (b r : Register)
+        → Ordered [ memory visible op w b r ]
+    via_cas : (w : Width) (b r t : Register) → Ordered (guarded_cas w b r t)
+    via_service : Ordered service
+
+abbrev pub Checked : Operation → Type 0
+Checked op = Ordered (emit op) × (Mem.aligned (start op) (size op) ≡ true)
+
+pub code : (owners : Map) (i : ℕ) (op : Operation) → Allowed owners i op
+    → site op ≡ visible → Checked op
+code owners i (access home _ _ _ _ _) ok wrong = absurd (cc only wrong)
+code owners i (access visible op w b r _) ok seen = (via_memory op w b r, ok.aligned)
+code owners i (cas w b r t _) ok seen = (via_cas w b r t, ok.0.aligned)
+code owners i (wait _) ok seen = (via_service, ok.1)
+code owners i (buffer _ _) ok wrong = absurd (cc only wrong)
+
+pub ordered : (owners : Map) (xs : List Step) → Typed owners xs
+    → (a b : Step) (p : ℕ) → Member a xs → Member b xs → a.thread ≢ b.thread
+    → Touches a p → Touches b p → Checked a.operation × Checked b.operation
+ordered owners xs typed a b p here there apart touched also =
+    let exposed_pair = safe owners xs typed a b p here there apart touched also in
+    (code owners a.thread a.operation (element owners xs a typed here) exposed_pair.0,
+     code owners b.thread b.operation (element owners xs b typed there) exposed_pair.1)

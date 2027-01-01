@@ -1,0 +1,243 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Puts the pool after the code, and fills in or lists each reference.
+//!
+//! Each line that waits was written as `line.rt` says, and this checks that the words are as it
+//! says before it lists or fills them. A reference to a symbol is a relocation: `Branch26` for a
+//! `b` or a `bl`, and `Page21` with `Low12` for an `adrp` and the `add` after it. A reference to the
+//! pool is an `adr`, which holds only a distance, so it is filled in here.
+
+ghost { from Rattle.object.specs.Code use AreInside, word_at };
+ghost { from Rattle.object.types use Branch26, Low12, Page21 };
+ghost { from Rattle.o3_relocate.types use line-Referent as Referent };
+ghost {
+  from Rattle.o3_relocate.specs.Relocated use
+      adr_to, adr_word, filled, listed, patched, pool_start_of, pooled, Reach, Reaches, refs,
+      waiting
+};
+
+use crate::Declined;
+use crate::line::{Line, Referent};
+use machine_constants::PADDING;
+use object::{Code, Field, Relocation, Symbol};
+
+/// The code takes the pool's address to be this far before its first constant.
+const POOL_HEADER: u32 = 16;
+
+/// The bits of `b` and `bl` that are not their distance, and the two words.
+const BRANCH_BITS: u32 = 0xFC00_0000;
+const B: u32 = 0x1400_0000;
+const BL: u32 = 0x9400_0000;
+
+/// A conditional branch over the next word, as `Assembler::refer` writes it before a `b`: the bits
+/// that are not its condition.
+const SKIP_BITS: u32 = 0xFFFF_FFF0;
+const SKIP: u32 = 0x5400_0040;
+
+/// `adrp` and `adr`: the bits that are not their register and their distance.
+const ADDRESS_BITS: u32 = 0x9F00_0000;
+const ADRP: u32 = 0x9000_0000;
+const ADR: u32 = 0x1000_0000;
+
+/// A 64-bit `add` of an immediate with no shift: the bits that are not its two registers and its
+/// immediate.
+const ADD_BITS: u32 = 0xFFC0_0000;
+const ADD: u32 = 0x9100_0000;
+
+/// What `adr` reaches, to each side.
+const ADR_REACH: i64 = 1 << 20;
+
+#[derive(Drop)]
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    /// Where each line ends.
+    pub ends: Vec<u32>,
+}
+
+pub fn relocate(lines: &[Line], encoded: Encoded, pool: &[u64]) -> Result<Code, Declined>
+    requires { (length lines.now ≡ length encoded.ends) × (length encoded.bytes + 8 * length pool.now + 16 < 2 ^ 30) }
+    ensures listed_is { (code : _) → result ≡ Ok code → code.relocations ≡ listed lines.now encoded.ends }
+    ensures bytes_are {
+        (code : _) → result ≡ Ok code
+        → code.bytes
+          ≡ patched lines.now encoded.ends (pool_start_of pool.now (length encoded.bytes))
+              (pooled pool.now encoded.bytes)
+    }
+    ensures reaches {
+        (code : _) → result ≡ Ok code
+        → Reaches lines.now encoded.ends (pool_start_of pool.now (length encoded.bytes))
+    }
+{
+    let Encoded { mut bytes, ends } = encoded;
+    let code_len = bytes.len();
+    let pool_start = append_pool(&mut bytes, pool);
+    let mut relocations = Vec::new();
+
+    for position in 0..lines.len() {
+        let line = lines[position];
+        let Some(referent) = waits_for(line) else {
+            continue;
+        };
+        let end = ends[position] as usize;
+        if end % 4 != 0 || end > code_len {
+            return Err(Declined::Assemble);
+        }
+        let is_listed = match referent {
+            Referent::Symbol(symbol) => list(line, symbol, end, &bytes, &mut relocations),
+            Referent::Pool => fill(line, end, pool_start, pool.is_empty(), &mut bytes),
+        };
+        if !is_listed {
+            return Err(Declined::Assemble);
+        }
+    }
+    Ok(Code::new(bytes, relocations))
+}
+
+fn waits_for(line: Line) -> Option<Referent>
+    ensures waits { result ≡ waiting line }
+{
+    match line {
+        Line::Item(_) => None,
+        Line::CallTo(it) | Line::JumpTo(it) | Line::BranchTo(_, it) | Line::AddressOf(_, it) =>
+            Some(it),
+    }
+}
+
+/// Lists the relocations of a line that goes to a symbol, if its words are as they should be.
+fn list(
+    line: Line,
+    symbol: Symbol,
+    end: usize,
+    bytes: &[u8],
+    out: &mut Vec<Relocation<Symbol>>,
+) -> bool
+    requires { (end ≤ length bytes.now) × (length bytes.now < 2 ^ 30) }
+    requires inside { AreInside out.old (length bytes.now) }
+    requires waits { waiting line ≡ Some (Referent.Symbol symbol) }
+    ensures { AreInside out.new (length bytes.now) }
+    ensures listed_is { result ≡ true → out.new ≡ out.old ++ refs line end }
+{
+    match line {
+        Line::CallTo(_) => branch(bytes, end, BL, symbol, out),
+        Line::JumpTo(_) => branch(bytes, end, B, symbol, out),
+        Line::BranchTo(..) => {
+            end >= 8
+                && is_word(bytes, end - 8, SKIP_BITS, SKIP)
+                && branch(bytes, end, B, symbol, out)
+        }
+        Line::AddressOf(..) => {
+            end >= 8
+                && is_word(bytes, end - 8, ADDRESS_BITS, ADRP)
+                && is_word(bytes, end - 4, ADD_BITS, ADD)
+                && page(bytes, end, symbol, out)
+        }
+        Line::Item(_) => false,
+    }
+}
+
+/// Lists the `Page21` and `Low12` of the `adrp` and `add` that are the last two words.
+fn page(bytes: &[u8], end: usize, symbol: Symbol, out: &mut Vec<Relocation<Symbol>>) -> bool
+    requires { (8 ≤ end) × (end ≤ length bytes.now) × (length bytes.now < 2 ^ 30) }
+    requires inside { AreInside out.old (length bytes.now) }
+    ensures { AreInside out.new (length bytes.now) }
+    ensures listed_is { result ≡ true → out.new ≡ out.old ++ ([ record { offset = end - 8; field = Page21; target = symbol }, record { offset = end - 4; field = Low12; target = symbol } ]) }
+{
+    out.push(Relocation::new(end as u32 - 8, Field::Page21, symbol));
+    out.push(Relocation::new(end as u32 - 4, Field::Low12, symbol));
+    true
+}
+
+/// Lists the `Branch26` of a branch that is the last word, whose opcode is `opcode`.
+fn branch(
+    bytes: &[u8],
+    end: usize,
+    opcode: u32,
+    symbol: Symbol,
+    out: &mut Vec<Relocation<Symbol>>,
+) -> bool
+    requires { (end ≤ length bytes.now) × (length bytes.now < 2 ^ 30) }
+    requires inside { AreInside out.old (length bytes.now) }
+    ensures { AreInside out.new (length bytes.now) }
+    ensures listed_is { result ≡ true → out.new ≡ out.old ++ ([ record { offset = end - 4; field = Branch26; target = symbol } ]) }
+{
+    if end < 4 || !is_word(bytes, end - 4, BRANCH_BITS, opcode) {
+        return false;
+    }
+    out.push(Relocation::new(end as u32 - 4, Field::Branch26, symbol));
+    true
+}
+
+/// Fills in the distance of an `adr` that is the last word of the line, to the pool's header.
+fn fill(line: Line, end: usize, pool_start: u32, is_empty: bool, bytes: &mut [u8]) -> bool
+    requires { (end ≤ length bytes.old) × (length bytes.old < 2 ^ 30) × (pool_start < 2 ^ 30) }
+    requires header { 4 ≤ end → is_empty ≡ false → 16 ≤ pool_start }
+    requires waits { waiting line ≡ Some Referent.Pool }
+    ensures { length bytes.new ≡ length bytes.old }
+    ensures filled_is { result ≡ true → bytes.new ≡ filled line end pool_start bytes.old }
+    ensures reaches { result ≡ true → Reach line end pool_start }
+{
+    let Line::AddressOf(..) = line else {
+        return false;
+    };
+    if is_empty || end < 4 || !is_word(bytes, end - 4, ADDRESS_BITS, ADR) {
+        return false;
+    }
+    let at = end - 4;
+    let distance = (pool_start - POOL_HEADER) as i64 - at as i64;
+    if distance < -ADR_REACH || distance >= ADR_REACH {
+        return false;
+    }
+    // Shifted to be positive first: a cast may not lose the sign.
+    let bits = (distance + (1 << 21)) as u32 % (1 << 21);
+    let word = adr_word(word_at(bytes, at), bits);
+    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    true
+}
+
+/// An `adr` with these 21 bits of distance, and the register and opcode of `word`.
+fn adr_word(word: u32, bits: u32) -> u32
+    requires { bits < 2 ^ 21 }
+    ensures { result ≡ adr_word word bits }
+{
+    (word & 0x9F00_001F) | ((bits % 4) << 29) | ((bits / 4) << 5)
+}
+
+/// Whether the word at `at` has `word` in the bits that `bits` names.
+fn is_word(bytes: &[u8], at: usize, bits: u32, word: u32) -> bool
+    requires { at < 2 ^ 30 }
+{
+    at + 4 <= bytes.len() && word_at(bytes, at) & bits == word
+}
+
+fn word_at(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ word_at at bytes.now }
+{
+    bytes[at] as u32
+        | (bytes[at + 1] as u32) << 8
+        | (bytes[at + 2] as u32) << 16
+        | (bytes[at + 3] as u32) << 24
+}
+
+/// Gives where it starts.
+fn append_pool(bytes: &mut Vec<u8>, pool: &[u64]) -> u32
+    requires { length bytes.old + 8 * length pool.now < 2 ^ 30 }
+    ensures grows { length bytes.old ≤ length bytes.new }
+    ensures bounded { length bytes.new ≤ length bytes.old + 15 + 8 * length pool.now }
+    ensures start_is { result ≤ length bytes.new }
+    ensures contents { bytes.new ≡ pooled pool.now bytes.old }
+    ensures placed { result ≡ pool_start_of pool.now (length bytes.old) }
+    ensures header { 0 < length pool.now → 0 < length bytes.old → 16 ≤ result }
+{
+    if pool.is_empty() {
+        return bytes.len() as u32;
+    }
+
+    let start = (bytes.len() + 15) / 16 * 16;
+    bytes.resize(start, PADDING);
+    for constant in pool {
+        bytes.extend_from_slice(&constant.to_le_bytes());
+    }
+    start as u32
+}

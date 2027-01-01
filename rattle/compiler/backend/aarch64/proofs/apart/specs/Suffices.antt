@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs, the machine with the store buffers of `refinement/threads`, and the executions that Arm
+-- allows. Cells are bytes. There is no thread start and no kernel.
+--
+-- What would take the place of "memory is x86-64's" for more than one thread is the general statement:
+-- if no two threads clash in any run of the machine, each execution that Arm allows has such a run.
+-- It is not stated here: three forms of it, each with what a store depends on claimed by the program,
+-- were false. `Counter.antt` disproves the first. `Derived.antt` states one that computes it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.apart.specs.Apart use Mark, StaysApart, guess, strong, weak
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Patch, Store, after_action, assigned, loads, locks, no_patch, patched,
+    stores
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Programs
+
+-- `needs` names, by their number among the thread's loads, those that the instruction depends on by
+-- address, value or a branch. The model of the instructions says which, as Arm reads them off the code.
+-- A load is strong if it is `ldar`: a real acquire, Arm's `A`, which `[L]; po; [A]` orders after an
+-- earlier `stlr`. `ldr` with `dmb ish` after it is no acquire there: write it as a weak load and then
+-- `barrier`.
+pub data Op : Type 0 where
+  load : (at : ℕ) → (mark : Mark) → Op
+  store : (at value : ℕ) → (mark : Mark) → (needs : List ℕ) → Op
+  -- `swpal`, `ldaddal`, `casal`. `new old` is none where a `casal` fails. All of them are strong.
+  -- The machine empties the thread's buffer at each, also at a failed one. Arm orders a failed `casal`
+  -- only as `ldar`.
+  swap : (at : ℕ) → (new : ℕ → Option ℕ) → (needs : List ℕ) → Op
+  barrier : Op
+  halt : Op
+
+-- A thread's next instruction, from how many it has done and what its loads gave.
+abbrev pub Program : Type 0
+Program = (t : ThreadId) → (done : ℕ) → (seen : List ℕ) → Op
+
+abbrev pub needs_of : Op → List ℕ
+needs_of (store _ _ _ needs) = needs
+needs_of (swap _ _ needs) = needs
+needs_of _ = []
+
+pub data Among (k : ℕ) : List ℕ → Type 0 where
+  here : {rest : List ℕ} → Among k (k ∷ rest)
+  there : {other : ℕ} {rest : List ℕ} → Among k rest → Among k (other ∷ rest)
+
+-- What an instruction needs is all that it rests on.
+abbrev pub IsEnough : Program → Type 0
+IsEnough p =
+    (t done : ℕ) (seen other : List ℕ)
+    → length seen ≡ length other
+    → ((k : ℕ) → Among k (needs_of (p t done seen)) → get_elem? seen k ≡ get_elem? other k)
+    → (needs_of (p t done seen) ≡ needs_of (p t done other))
+      × ((at value : ℕ) (mark : Mark) (needs : List ℕ)
+          → p t done seen ≡ store at value mark needs → p t done other ≡ store at value mark needs)
+
+-- The machine's cells are bytes: it can't store a larger value (`CanAct.writes_bytes`).
+abbrev pub Fits : Op → Type 0
+Fits (store _ value _ _) = value < 256
+Fits (swap _ new _) = (old value : ℕ) → new old ≡ some value → value < 256
+Fits _ = Unit
+
+pub record IsBytes (p : Program) (start : ℕ → ℕ) : Type 0 where
+  pub at_first : (at : ℕ) → start at < 256
+  pub stored : (t done : ℕ) (seen : List ℕ) → Fits (p t done seen)
+
+-- ## The machine
+
+abbrev pub one_byte : (address value : ℕ) → Patch
+one_byte address value = λ other. cond (eqb other address) (some value) none
+
+pub record Config : Type 0 where
+  pub done : ThreadId → ℕ
+  pub seen : ThreadId → List ℕ
+  pub memory : Buffered
+
+-- The next access, as `StaysApart` asks for it.
+pub data Next (p : Program) (c : Config) : ThreadId → Action → Mark → Type 0 where
+  loading : (t at value : ℕ) (mark : Mark)
+      → p t (c.done t) (c.seen t) ≡ load at mark → Next p c t (loads (one_byte at value)) mark
+  storing : (t at value : ℕ) (mark : Mark) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ store at value mark needs
+      → Next p c t (stores record { patch = one_byte at value; is_unordered = false }) mark
+  swapping : (t at old written : ℕ) (new : ℕ → Option ℕ) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ swap at new needs
+      → Next p c t (locks (one_byte at old) (one_byte at written)) strong
+
+abbrev pub written_over : (old : ℕ) → Option ℕ → ℕ
+written_over old none = old
+written_over _ (some v) = v
+
+abbrev pub advanced : Config → (t : ℕ) → (got : List ℕ) → Action → Config
+advanced c t got action = record {
+  done = λ u. cond (eqb u t) (suc (c.done t)) (c.done u);
+  seen = λ u. cond (eqb u t) (c.seen t ++ got) (c.seen u);
+  memory = after_action c.memory t action;
+}
+
+pub data Step (p : Program) : Config → Config → Type 0 where
+  loads_it : (c : Config) (t at value : ℕ) (mark : Mark)
+      → p t (c.done t) (c.seen t) ≡ load at mark
+      → CanAct c.memory t (loads (one_byte at value))
+      → Step p c (advanced c t (value ∷ []) (loads (one_byte at value)))
+  stores_it : (c : Config) (t at value : ℕ) (mark : Mark) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ store at value mark needs
+      → CanAct c.memory t (stores record { patch = one_byte at value; is_unordered = false })
+      → Step p c
+          (advanced c t [] (stores record { patch = one_byte at value; is_unordered = false }))
+  swaps_it : (c : Config) (t at old : ℕ) (new : ℕ → Option ℕ) (needs : List ℕ)
+      → p t (c.done t) (c.seen t) ≡ swap at new needs
+      → CanAct c.memory t
+          (locks (one_byte at old) (one_byte at (written_over old (new old))))
+      → Step p c (advanced c t (old ∷ [])
+          (locks (one_byte at old) (one_byte at (written_over old (new old)))))
+  fences : (c : Config) (t : ℕ)
+      → p t (c.done t) (c.seen t) ≡ barrier
+      → CanAct c.memory t (locks no_patch no_patch)
+      → Step p c (advanced c t [] (locks no_patch no_patch))
+  flushes : (c : Config) (t : ℕ) (oldest : Store) (rest : List Store)
+      → c.memory.buffers t ≡ oldest ∷ rest
+      → Step p c (record c {
+          memory = record {
+            ram = patched oldest.patch c.memory.ram;
+            buffers = assigned c.memory.buffers t rest;
+          };
+        })
+
+pub data Run (p : Program) (first : Config) : Config → Type 0 where
+  none_yet : Run p first first
+  and_then : {c d : Config} → Run p first c → Step p c d → Run p first d
+
+abbrev pub initial : (start : ℕ → ℕ) → Config
+initial start = record {
+  done = λ _. 0;
+  seen = λ _. [];
+  memory = record { ram = start; buffers = λ _. [] };
+}
+
+abbrev pub NeverClash : Program → (start : ℕ → ℕ) → Type 0
+NeverClash p start = (c : Config) → Run p (initial start) c → StaysApart (Next p) c
+
+-- ## Arm
+
+-- One event for each instruction that touches memory or orders it. They are numbered from 0, and those
+-- of one thread are in the order of its program.
+pub record Execution : Type 0 where
+  pub count : ℕ
+  pub thread : ℕ → ThreadId
+  pub does : ℕ → Op
+  pub got : ℕ → ℕ  -- what it read, if it reads
+  pub source : ℕ → Option ℕ  -- the event that stored it, or none for memory at first: rf
+  pub place : ℕ → ℕ  -- where its store comes among all stores to the byte: co
+
+abbrev pub reads : Op → Option ℕ
+reads (load at _) = some at
+reads (swap at _ _) = some at
+reads _ = none
+
+-- The byte and value that event `n` stores.
+abbrev pub written : Execution → (n : ℕ) → Option (ℕ × ℕ)
+written x n = elim (x.does n) [
+  | load _ _ ↦ none
+  | store at value _ _ ↦ some (at, value)
+  | swap at new _ ↦ elim (new (x.got n)) [ none ↦ none | some v ↦ some (at, v) ]
+  | barrier ↦ none
+  | halt ↦ none
+]
+
+abbrev pub loads_before : Execution → (t n : ℕ) → List ℕ
+loads_before x t zero = []
+loads_before x t (suc k) =
+    loads_before x t k
+    ++ cond (eqb (x.thread k) t)
+         (elim (reads (x.does k)) [ none ↦ [] | some _ ↦ x.got k ∷ [] ]) []
+
+abbrev pub done_before : Execution → (t n : ℕ) → ℕ
+done_before x t zero = 0
+done_before x t (suc k) = cond (eqb (x.thread k) t) (suc (done_before x t k)) (done_before x t k)
+
+abbrev pub Follows : Program → Execution → Type 0
+Follows p x =
+    (n : ℕ) → n < x.count
+    → (x.does n ≡ p (x.thread n) (done_before x (x.thread n) n) (loads_before x (x.thread n) n))
+      -- A thread that has halted has no event: the machine has no step for `halt`.
+      × ¬ (x.does n ≡ halt)
+
+-- An instruction that reads and writes has an effect for each.
+pub data Effect : Type 0 where
+  read write fence : (n : ℕ) → Effect
+
+abbrev pub number : Effect → ℕ
+number (read n) = n
+number (write n) = n
+number (fence n) = n
+
+mod _ (start : ℕ → ℕ) (x : Execution) where
+  pub data Exists : Effect → Type 0 where
+    a_read : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at → Exists (read n)
+    a_write : (n at value : ℕ) → n < x.count → written x n ≡ some (at, value) → Exists (write n)
+    a_fence : (n : ℕ) → n < x.count → x.does n ≡ barrier → Exists (fence n)
+
+  abbrev pub At : Effect → (at : ℕ) → Type 0
+  At (read n) at = reads (x.does n) ≡ some at
+  At (write n) at = (value : ℕ) × (written x n ≡ some (at, value))
+  At (fence _) _ = ⊥
+
+  abbrev pub InOrder : (a b : Effect) → Type 0  -- po
+  InOrder a b = (x.thread (number a) ≡ x.thread (number b)) × number a < number b
+
+  abbrev pub ReadsFrom : (a b : Effect) → Type 0  -- rf
+  ReadsFrom (write w) (read r) = x.source r ≡ some w
+  ReadsFrom _ _ = ⊥
+
+  -- co and fr
+  abbrev pub IsBefore : (a b : Effect) → Type 0
+  IsBefore (write v) (write w) =
+      (at : ℕ) × At (write v) at × At (write w) at × (x.place v < x.place w)
+  IsBefore (read r) (write w) =
+      (at : ℕ) × At (read r) at × At (write w) at
+      × elim (x.source r) [ none ↦ Unit | some v ↦ x.place v < x.place w ]
+  IsBefore _ _ = ⊥
+
+  abbrev pub is_acquire : Effect → Bool  -- A
+  is_acquire (read n) = elim (x.does n) [
+    | load _ mark ↦ elim mark [ weak ↦ false | strong ↦ true | guess ↦ false ]
+    | swap _ _ _ ↦ true
+    | store _ _ _ _ ↦ false
+    | barrier ↦ false
+    | halt ↦ false
+  ]
+  is_acquire _ = false
+
+  abbrev pub is_release : Effect → Bool  -- L
+  is_release (write n) = elim (x.does n) [
+    | store _ _ mark _ ↦ elim mark [ weak ↦ false | strong ↦ true | guess ↦ false ]
+    | swap _ _ _ ↦ true
+    | load _ _ ↦ false
+    | barrier ↦ false
+    | halt ↦ false
+  ]
+  is_release _ = false
+
+  abbrev pub is_write_of_swap : Effect → Bool  -- range([A]; amo; [L])
+  is_write_of_swap (write n) = elim (x.does n) [
+    | swap _ _ _ ↦ true
+    | load _ _ ↦ false
+    | store _ _ _ _ ↦ false
+    | barrier ↦ false
+    | halt ↦ false
+  ]
+  is_write_of_swap _ = false
+
+  abbrev pub is_full : Effect → Bool
+  is_full (fence _) = true
+  is_full _ = false
+
+  -- Arm's `ob`, one step. Arm's rules that are left out only add edges, so the claim is the stronger one.
+  pub data Directly (a b : Effect) : Type 0 where
+    of_fence : InOrder a b → is_full a ≡ true → Directly a b
+    to_fence : InOrder a b → is_full b ≡ true → Directly a b
+    acquired : InOrder a b → is_acquire a ≡ true → Directly a b  -- [A]; po
+    released : InOrder a b → is_release b ≡ true → Directly a b  -- po; [L]
+    both : InOrder a b → is_release a ≡ true → is_acquire b ≡ true → Directly a b  -- [L]; po; [A]
+    swapped : InOrder a b → is_write_of_swap a ≡ true → Directly a b
+    by_need : (m n k : ℕ) → a ≡ read m → b ≡ write n → InOrder a b
+        → length (loads_before x (x.thread m) m) ≡ k → Among k (needs_of (x.does n))
+        → Directly a b  -- (addr | data | ctrl); [W]
+    by_own_store : (m n r : ℕ) → a ≡ read m → b ≡ read r → x.source r ≡ some n
+        → InOrder (read m) (write n) → x.thread n ≡ x.thread r
+        → Among (length (loads_before x (x.thread m) m)) (needs_of (x.does n))
+        → Directly a b  -- (addr | data); rfi
+    of_swap : (n : ℕ) → a ≡ read n → b ≡ write n → Directly a b  -- aob
+    by_memory : ¬ (x.thread (number a) ≡ x.thread (number b))
+        → ReadsFrom a b ⊎ IsBefore a b → Directly a b  -- obs
+
+  pub data Before : (a b : Effect) → Type 0 where
+    at_once : {a b : Effect} → Exists a → Exists b → Directly a b → Before a b
+    through : {a b c : Effect} → Exists a → Directly a b → Before b c → Before a c
+
+  -- Coherence: program order at one byte, `rf`, `co` and `fr` have no cycle.
+  pub data Coherent1 (a b : Effect) : Type 0 where
+    own : (at : ℕ) → InOrder a b → At a at → At b at → Coherent1 a b
+    seen_by : ReadsFrom a b → Coherent1 a b
+    older : IsBefore a b → Coherent1 a b
+
+  pub data Coherent : (a b : Effect) → Type 0 where
+    one : {a b : Effect} → Exists a → Exists b → Coherent1 a b → Coherent a b
+    more : {a b c : Effect} → Exists a → Coherent1 a b → Coherent b c → Coherent a c
+
+  pub record IsAllowed : Type 0 where
+    pub gives : (n at : ℕ) → n < x.count → reads (x.does n) ≡ some at → elim (x.source n) [
+      | none ↦ x.got n ≡ start at
+      | some w ↦ (w < x.count) × (written x w ≡ some (at, x.got n))
+    ]
+    pub one_by_one : (m n at u v : ℕ) → m < x.count → n < x.count
+        → written x m ≡ some (at, u) → written x n ≡ some (at, v) → x.place m ≡ x.place n → m ≡ n
+    -- A swap's read is before its own write. No edge above says so, as each joins two events.
+    pub not_self : (n : ℕ) → ¬ (x.source n ≡ some n)
+    pub internal : (e : Effect) → ¬ Coherent e e
+    pub external : (e : Effect) → ¬ Before e e
+    pub atomic : (n w : ℕ) → IsBefore (read n) (write w)
+        → ¬ (x.thread w ≡ x.thread n) → ¬ IsBefore (write w) (write n)
+
+-- ## A run that does what an execution does
+
+pub record SameAs (p : Program) (start : ℕ → ℕ) (x : Execution) (c : Config) : Type 0 where
+  pub run : Run p (initial start) c
+  pub landed : (t : ℕ) → c.memory.buffers t ≡ []
+  pub same_way : (t : ℕ) → c.done t ≡ done_before x t x.count
+  pub same_loads : (t : ℕ) → c.seen t ≡ loads_before x t x.count
+  -- At each byte, the last store in `co` is what memory has, and else what it had at first.
+  pub last_store : (n at value : ℕ) → n < x.count → written x n ≡ some (at, value)
+      → ((m other : ℕ) → m < x.count → written x m ≡ some (at, other) → ¬ (x.place n < x.place m))
+      → c.memory.ram at ≡ value
+  pub untouched : (at : ℕ) → ((n value : ℕ) → n < x.count → ¬ (written x n ≡ some (at, value)))
+      → c.memory.ram at ≡ start at

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+// What epoll answers for one end of a local socket, printed so that two systems can be compared.
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::net::UnixStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ADD: u32 = 1;
+const DEL: u32 = 2;
+const MOD: u32 = 3;
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const RDHUP: u32 = 0x2000;
+const ONESHOT: u32 = 0x4000_0000;
+const EDGE: u32 = 0x8000_0000;
+
+#[unconfined]
+fn control(ep: u32, operation: u32, fd: u32, events: u32, data: u8) -> isize {
+    let mut event = [0u8; 12];
+    let bytes = events.to_le_bytes();
+    event[0] = bytes[0];
+    event[1] = bytes[1];
+    event[2] = bytes[2];
+    event[3] = bytes[3];
+    event[4] = data;
+    if operation == ADD {
+        linux::epoll_ctl_add(ep, ADD, fd, Some(&event))
+    } else if operation == MOD {
+        linux::epoll_ctl_mod(ep, MOD, fd, Some(&event))
+    } else {
+        linux::epoll_ctl_del(ep, DEL, fd)
+    }
+}
+
+/// Waits, and prints each event as "data:mask".
+#[unconfined]
+fn wait(name: &str, ep: u32, timeout: u32) {
+    let mut events = [0u8; 48];
+    let count = linux::epoll_wait(ep, &mut events, 4, timeout);
+    print!("{}: {}", name, count);
+    let mut i = 0isize;
+    while i < count {
+        let at = i as usize * 12;
+        let mask = u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]]);
+        print!(" {}:{:x}", events[at + 4], mask);
+        i += 1;
+    }
+    println!("");
+}
+
+#[unconfined]
+fn drain(socket: &mut UnixStream) {
+    let mut bytes = [0u8; 16];
+    socket.read(&mut bytes).unwrap();
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let ep = linux::epoll_create1(0) as u32;
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let fd = a.as_raw_fd() as u32;
+
+    wait("nothing registered", ep, 0);
+    let start = Instant::now();
+    wait("timeout", ep, 40);
+    println!("waited at least 40 ms: {}", start.elapsed() >= Duration::from_millis(40));
+
+    println!("modify missing: {}", control(ep, MOD, fd, IN, 1));
+    println!("delete missing: {}", control(ep, DEL, fd, 0, 0));
+    println!("add: {}", control(ep, ADD, fd, IN, 1));
+    println!("add again: {}", control(ep, ADD, fd, IN, 1));
+    println!("add a closed number: {}", control(ep, ADD, 900, IN, 1));
+    println!("add the set itself: {}", control(ep, ADD, ep, IN, 1));
+    println!("wait on a socket: {}", control(fd, ADD, fd, IN, 1));
+    let file = File::open("/etc/hosts").unwrap();
+    println!("add a regular file: {}", control(ep, ADD, file.as_raw_fd() as u32, IN, 1));
+
+    wait("level, idle", ep, 0);
+    b.write_all(b"x").unwrap();
+    wait("level, data", ep, 100);
+    wait("level, again", ep, 0);
+    drain(&mut a);
+    wait("level, read", ep, 0);
+
+    control(ep, MOD, fd, IN | EDGE, 2);
+    wait("edge, idle", ep, 0);
+    b.write_all(b"x").unwrap();
+    wait("edge, data", ep, 100);
+    wait("edge, again", ep, 0);
+    b.write_all(b"y").unwrap();
+    wait("edge, more data", ep, 100);
+    drain(&mut a);
+
+    control(ep, MOD, fd, IN | ONESHOT, 3);
+    b.write_all(b"x").unwrap();
+    wait("one shot, data", ep, 100);
+    wait("one shot, again", ep, 0);
+    b.write_all(b"y").unwrap();
+    wait("one shot, more data", ep, 0);
+    control(ep, MOD, fd, IN | ONESHOT, 4);
+    wait("one shot, armed again", ep, 100);
+    drain(&mut a);
+
+    control(ep, MOD, fd, IN | OUT, 5);
+    wait("both, idle", ep, 0);
+    b.write_all(b"x").unwrap();
+    wait("both, data", ep, 100);
+    drain(&mut a);
+
+    control(ep, MOD, fd, IN | OUT | EDGE, 6);
+    wait("both at edges, first", ep, 100);
+    wait("both at edges, again", ep, 0);
+    b.write_all(b"x").unwrap();
+    wait("both at edges, data", ep, 100);
+    drain(&mut a);
+
+    println!("delete: {}", control(ep, DEL, fd, 0, 0));
+    b.write_all(b"x").unwrap();
+    wait("deleted", ep, 0);
+    drain(&mut a);
+
+    control(ep, ADD, fd, IN, 7);
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        b.write_all(b"x").unwrap();
+        b
+    });
+    wait("no limit, data from a thread", ep, u32::MAX);
+    let b = writer.join();
+    drain(&mut a);
+
+    control(ep, MOD, fd, IN | RDHUP, 8);
+    drop(b);
+    wait("peer closed", ep, 100);
+    control(ep, MOD, fd, 0, 9);
+    wait("peer closed, nothing asked", ep, 100);
+    drop(a);
+    wait("registered socket closed", ep, 0);
+    unsafe { linux::close(ep) };
+    0
+}

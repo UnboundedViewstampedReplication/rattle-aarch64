@@ -1,6 +1,6 @@
 # The virtual crate: the AArch64 twin of `x86/assembler/specs`
 
-Unit E0 of the proof stream. The generator writes x86-64's instructions (`src/instruction.rt`), and `src/lower.rt` turns each into AArch64's. This crate says what that means, in the module names of `x86/assembler`, so that the x86 proof crates (`codegen/baseline`, `abi/tables`, `runtime`, `link`) can be checked against it through the overlay without a change to their text.
+The generator writes x86-64's instructions (`src/instruction.rt`), and `src/lower.rt` turns each into AArch64's. This crate says what that means, in the module names of `x86/assembler`, so that the x86 proof crates (`codegen/baseline`, `abi/tables`, `runtime`, `link`) can be checked against it through the overlay without a change to their text.
 
 An instruction here is that of `src/instruction.rt`, with the registers that have x86-64's roles. `Is i at from to` says that the image holds `encode i`, which is the bytes of `lower_spec i`, the AArch64 instructions that `lower_instruction` writes for it.
 
@@ -8,20 +8,22 @@ Nothing here has a `sorry`, a hole or an axiom. `check.sh` checks it.
 
 ## Checking
 
-```
-rattle-sync
-docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/virtual && AGENT=<name> ./check.sh [TARGET[:PATH]...]'
+From `rattle/`, after `cargo build --release -p antt` in `../antt`, `bootstrap/mounts/generate.sh` and `MOUNTS_OUT=build/mounts-proofs MOUNTS_EXTRA=modules-proofs bootstrap/mounts/generate.sh`:
+
+```sh
+AGENT=me CHECK_DIR=/tmp/a64-virtual ANTT_CACHE_DIR=/tmp/a64-cache ANTT=$PWD/../antt/target/release/antt \
+    compiler/backend/aarch64/virtual/check.sh
 ```
 
-`check.sh` is plain `antt check`, with no Bazel (the twins' Bazel mechanism is `aarch64/BAZEL.md`). It writes a scratch folder of links, `/home/dev/agents/<name>/check` (not committed), with the projects below, and runs antt on them under `nice -n 19`, `-j 4` and the shared cache `/home/dev/agents/proof-shared/cache`. `NO_CACHE=1` reads and writes no cache, which is the evidence of a finished unit. The folder `build/mounts-proofs` is used where there is one, else `build/mounts`.
+`check.sh` is plain `antt check`, with no Bazel (the twins' Bazel mechanism is `aarch64/BAZEL.md`). It writes a scratch folder of links, `$CHECK_DIR` (not committed), with the projects below, and runs antt on them under `nice -n 19`, `-j 4` and the cache `$ANTT_CACHE_DIR`. `NO_CACHE=1` reads and writes no cache, which is the evidence of a finished unit. The folder `build/mounts-proofs` is used where there is one, else `build/mounts`.
 
 | Target | What it checks |
 |---|---|
 | `types` | `specs/Instructions.antt` and `baseline/refinement/specs/Instructions.antt` are what `gen/generate_types.py` writes from `src/instruction.rt`. `gen/generate_types.py ROOT OUT --install` rewrites them |
 | `virtual` (default) | every declaration of this crate, as `Rattle.assembler`, with the generated `types.antt`, over the native `Rattle.a64_assembler` (all of `aarch64/assembler`) |
-| `refinement` | `Rattle.x64_refinement` as the overlay gives it, over this crate: the files of `codegen/baseline/refinement`, and in place of the ones of the same path those of `baseline/refinement` (its `lemmas/` map to `specs/Lemmas/`). The libraries of the proofs that name `build/mounts-proofs` (`A64`, `A64Small`, ...) get a copy of their project file that names the crates of the scratch folder, so there is one `Rattle.a64_assembler` |
+| `refinement` | `Rattle.x64_refinement` as the overlay gives it, over this crate: the files of `codegen/baseline/refinement`, and in place of the ones of the same path those of `baseline/refinement` (its `lemmas/` map to `specs/Lemmas/`). The libraries of the proofs that name `build/mounts-proofs` (`A64`, `A64Small`, ...) get a copy of their project file that names the crates of the scratch folder, so there is one `Rattle.a64_assembler` This script can't load all its modules (build/mounts holds only the bootstrap's part of the compiler's crates), so it says how many don't load and fails. The check is `bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/x64_refinement:x64_refinement_test` |
 | `lowering` | `tests/lowering/check.py`: `lower_spec` against `baseline/tests/lowering/lowering_model.py`, the line by line copy of `lower.rt` that was tested on a core. 6,973 instructions, 17,384 words, GNU assembler on one side and `antt nf` on the other |
-| `all` | the four |
+| `all` | `types`, `virtual` and `lowering`. Its last line says `not checked here: refinement; run bazel test --define=a64_logic=on //compiler/backend/aarch64/proofs/x64_refinement:x64_refinement_test` |
 
 `virtual:src/specs/Lowering.antt` or `refinement:src/specs/Internal/Prologue.antt` check one file and what it imports. The exit status is 0 if no declaration is refused or has a hole, and no list differs.
 
@@ -36,14 +38,11 @@ docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/vi
 
 ## Not done
 
-- `Machine.antt`, `Follows.antt` and `Running.antt` are x86-64's text, and belong to the V-link unit (F2: `link`, `Call`, `Ret`, `EnterFrame`, `LeaveFrame`, `Trap`, `LoadAcquire`). They still name `ClearHighHalves`, `EqualWide`, `LoadWide`, `SignsWide`, `SpreadWide`, `StoreWide` and `Syscall`, which the assembler has not got, and have no clause for the constructors that x86-64 has not (`Mov32` and the other 32-bit forms, `Indexed`, the float conditions and `Carry`, `LoadFloat`, `LoadVector`, ...). Until they do, `virtual` is refused in them and in what rests on them (`Follows`, `Running`, `Lemmas.Running`).
-- `lemmas/Stubs.antt`. Its statement is `IsLoaded image base (with_veneers reach code) → IsLoaded image base code`, over unit I2's `Rattle.object.specs.Veneers`, with `base % 4 ≡ 0` (now `IsLoaded.is_aligned`), `reach ≤ 2 ^ 27` and every field a `Branch26`, `Page21` or `Low12`. It is not written.
-- Nothing proves that `lower_instruction` (the Rust) is `lower_spec`: that is unit E7.
 - `lower_instruction` and its model differ for `Mov32 d (Reg Rsp)`, which `check.py` leaves out.
 
 ## The names of x86's, and what they mean here
 
-**The same text** (`Instructions`, `Machine`, `Labels`, `Running`, `Allows`, `Ieee`; `Lemmas.Bytes`, `Lemmas.Encoding`; `Lemmas.Labels` but for the type of a jump). `Machine.antt` is x86-64's text, so `Set` is as it is there (the low byte): `lower_spec (Set c r)` is `cset x16` and `bfi r, x16, #0, #8`, which keeps the upper bits (decision 5), and `lower.rt` writes the same. A call still pushes its return address (V-exact): the V-link edit is unit E6.
+**The same text** (`Instructions`, `Machine`, `Labels`, `Running`, `Allows`, `Ieee`; `Lemmas.Bytes`, `Lemmas.Encoding`; `Lemmas.Labels` but for the type of a jump). `Machine.antt` is x86-64's text, so `Set` is as it is there (the low byte): `lower_spec (Set c r)` is `cset x16` and `bfi r, x16, #0, #8`, which keeps the upper bits (decision 5), and `lower.rt` writes the same. A call puts its return address in the link register.
 
 **The same names, a different meaning**
 
@@ -60,7 +59,7 @@ docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/vi
 | `Follows.Follows` | two more fields, `loads_page` and `goes_far`, which say what the pair and the veneer do on the chip |
 | `Lemmas.Appends` | `grows` has the list of jumps that it adds, and its `text` equation holds for a draft whose jumps have words (`JumpsReach`). `length-resolved`, `inside_resolved`, `length-text`, `text-append`, `resolved-append` take that fact too. `appends_jump`, `finished_meets` and `has_jump` have the AArch64's two forms of a conditional jump |
 | `Lemmas.Detours.loaded_directly`, `has_plain_text` | `loaded_directly` has `base % 4 ≡ 0` as a hypothesis after the first, and its last is `All (Arrives …)`; `has_plain_text` has `has_branch ≡ false` |
-| `Lemmas.Lengths.has_bytes`, `takes_room`, `is_brief` | they ask that the lowering has an instruction, and `InRange`. `is_brief` says 60 bytes, fifteen words (`length-lower_spec`), where x86-64's is 15 bytes: an `Alu` on an `Indexed` source is the longest, a 12-bit number short of eleven words for the address and one more for each of the three |
+| `Lemmas.Lengths.has_bytes`, `takes_room`, `is_brief` | they ask that the lowering has an instruction, and `InRange`. `is_brief` says 96 bytes, 24 words (`length-lower_spec`), where x86-64's is 15 bytes: the longest are those that work on memory in place, or multiply from it, at an `Indexed` address with a far offset |
 | `Lemmas.Symbols` | `appends_reference` and `valid_with_reference`, by `Joins.appends_loaded` and `loaded_refers` |
 | `Lemmas.Running` (`specs/Lemmas/Running.antt`) | `run_load_address`, `run_jump_out`, `run_branch_out`, `run_call`, `starts_low` and `ends_low` run the veneer and the pair as one step each (`run_veneer`, `run_page`) |
 
@@ -74,10 +73,20 @@ docker exec rattle bash -c 'cd /home/dev/tree/rattle/compiler/backend/aarch64/vi
 
 **New**: `Lowering` (`lower_spec`, `real`, `condition`, `load_word`, `add_offset`, …), `Encoding.RattleRange`, `AllEncode`, `encode_all`, `Assembler.JumpWord`, `resolve`, `jump_bytes`, `JumpsInside`, `JumpsReach`, `LoadsPage`, `page_pair`, `GoesByVeneer`, `RefersNear`, `placeholder`, `prefix`, `jump_op`, `branch_word`, `Loaded.veneer`, `HasVeneer`, `ArePaged`, `aimed`, `aiming`, `Lemmas.Jumps`, `Lemmas.Joins.appends_loaded`, `Lemmas.Appends.whole-prefix`, `Lemmas.Symbols.whole-reference`, `reaches_page`, `Lowering.is_lowered`, and a clause of `lower_spec` for each constructor of `virtual/src/instruction.rt`.
 
+## Flags that a form doesn't say
+
+`Machine.antt` says which conditions may be tested after each instruction (`is_known`). A condition it doesn't say has no proof, so a generator has to write something else:
+
+| Case | Instead |
+|---|---|
+| A signed condition after `Test`, `Inc` or `Dec`: only `Equal` and `NotEqual` are said | `Alu(Cmp, r, Imm 0)` after it, and test the flags of that |
+| An unsigned condition after `Inc` or `Dec`, which keep x86-64's carry | `Alu(Add, r, Imm 1)` or `Alu(Sub, r, Imm 1)`, or a `Cmp` |
+| `Test` has no memory operand | `Load` into a register, then `Test` |
+
 ## Facts that other units need
 
-- The linker has to give, for a `Branch26` that has no veneer, a place and a target that are multiples of four and less than 128 MiB apart, and for a `Page21` that the target is within 2 ^ 20 pages. `Arrives` asks for it. Unit I1.
+- The linker has to give, for a `Branch26` that has no veneer, a place and a target that are multiples of four and less than 128 MiB apart, and for a `Page21` that the target is within 2 ^ 20 pages. `Arrives` asks for it.
 - The A64 chip (`Follows64`) proves `loads_page` and `goes_far`: the words of `page_pair` and of `veneer` are `adrp` and `add`, and `adrp`, `add` and `br x16`.
 - A lowering with an atomic access has to contain exactly that access (`Rights`). The three `Locked` forms do.
-- `lower_spec` follows `lower.rt` as it was on 21 December 2026. When `lower.rt` changes, change `Lowering.antt` and `lowering_model.py` with it, and run `check.sh all`.
+- `lower_spec` follows `lower.rt`. When `lower.rt` changes, change `Lowering.antt` and `lowering_model.py` with it, and run `check.sh all`.
 - `lower_spec` follows `lower.rt`'s `check`: `Mov32 d (Reg Rsp)` is accepted there and the model differs from the Rust (above).

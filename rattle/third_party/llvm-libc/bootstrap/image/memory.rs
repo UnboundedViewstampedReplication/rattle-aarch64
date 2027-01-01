@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // Modified by Anthropic, 2026-12-14
-// Modified by Paris Moschovakos, 2026-12-20: a portable path for targets other than x86-64
+// Modified by parasxos, 2026-12-20: a portable path for targets other than x86-64
 
 //! Copies, fills and comparisons of memory. They replace musl's, which go by bytes or start slowly.
 //! antt's kernel calls them, so they are trusted.

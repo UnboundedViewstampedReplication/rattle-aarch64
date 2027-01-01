@@ -1,0 +1,808 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! virtual's instructions for the operations that `virt.rt` has none for: what works on memory in place, and
+//! what has no form of two registers. The words are `x64_lower`'s, or fewer, but for a shift of
+//! lanes by 0 or by the width or more. Of vector lanes only the shifts are here.
+
+use assembler::{
+    Address, AluOp, BitChange, BitsOp, CarryFrom, Condition, Indexed, Factor, Instruction as V, LaneShiftOp, LaneWidth, Register,
+    ShiftKind, ShiftOp, Source, UnaryOp, in_range, lower_instruction,
+};
+use machine::{Reg, Scale, Size, Width};
+use x64::{
+    AluOp as X86, BitOp, BitsOp as X86Bits, Cond, FloatOp as X86Float, Imm, Mem, Op, Rm, ShiftOp as X86Shift, ThreeOp,
+    UnaryOp as X86Unary, WideOp, Xm,
+};
+use x64_lower::{Flags, Lower, Spread, State};
+
+use crate::virt::{Place, bits, general, place, register, virtual_condition};
+use crate::virt_float::{float_op, precision, vector};
+
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from Rattle.x64_assemble.specs.Virt use Ranged };
+ghost { from Rattle.x64_lower.specs.Stepped use holds_zero };
+ghost { from Rattle.x64_assemble.specs.Walk use upper_of };
+ghost { from Rattle.o3_bytes.specs.Rows.Alu use virtual_op };
+ghost { from Rattle.o3_bytes.specs.Rows.Comparing use Numbered };
+ghost { from Rattle.x64_assemble.specs.Virt use bits_of, size_width };
+ghost { from Rattle.x64_assemble.specs.VirtGives use SameNumber, Single };
+ghost { from Rattle.x64_assemble.specs.VirtMemory use AfterFloats, InMemory, MemorySource, NamedSource, OperandSource, carry_of, in_place, shift_kind };
+ghost { from Rattle.assembler.types use instruction-Instruction as Instruction };
+ghost { from std.Path use ◌≡◌ };
+ghost { from Rattle.a64_assembler.specs.Assembler use Writes };
+ghost { from Rattle.x64_assemble.specs.Virt use lowered };
+ghost { from Rattle.x64_assemble.specs.VirtGives use Gave };
+ghost { from Rattle.x64_assemble.specs.Walk use upper_of };
+ghost { from Rattle.x64.types use Mem-Type as XMem };
+ghost { from Rattle.x64.types use Rm as XRm };
+ghost { from Rattle.x64_assemble.specs.VirtMemory use LinesGive };
+ghost { from Rattle.o3_bytes.specs.Rows.Shifting use Plain };
+ghost { from Rattle.x64_assemble.specs.VirtMemory use AluRows };
+ghost { from Rattle.o3_bytes.specs.Behaves use Upper };
+ghost { from Rattle.x64_lower.types use flags-Flags as F };
+ghost { from Rattle.x64_assemble.specs.Virt use somes };
+ghost { from Rattle.x64_assemble.specs.VirtMemory use RolNumberLine, RolClLine, RorxMemoryLine, RorxRegisterLine, CountMemoryLine, LowestUnreadLine, LowestReadLine, BitLine, AndnRegisterLine, AndnMemoryLine, PackedLine, ShiftedMemoryLine, ProductMemoryLine, WideMemoryLine, WideRegisterLine, MulxMemoryLine, MovedLowLine, turned };
+ghost { from Rattle.x64_assemble.specs.VirtMemory use DivideLine, LoadedIndexedLine, LoadedLine, PrefetchLine, ShiftClMemoryLine, ShiftMemoryLine, StoredLine, TestLine, UnchangedLine, CmovLine, CombineLine, TopLine, ModifyLine, ScaledLine, SetLine, UnaryPlaceLine };
+
+fn memory(mem: Mem) -> Option<Source>
+    ensures same { IfSome result λ x. MemorySource mem x }
+    ensures kind { IfSome result λ x. InMemory x }
+{
+    Some(match place(mem)? {
+        Place::Based(a) => Source::Mem(a),
+        Place::Indexed(i) => Source::Indexed(i),
+    })
+}
+
+/// A register other than the stack pointer, or memory.
+fn operand(rm: Rm) -> Option<Source>
+    ensures same { IfSome result λ x. OperandSource rm x }
+    ensures kind { IfSome result λ x. (mem : XMem) → rm ≡ XRm.Mem mem → InMemory x }
+    ensures named { IfSome result λ x. NamedSource rm x }
+{
+    match rm {
+        Rm::Reg { reg } => Some(Source::Reg(general(reg)?)),
+        Rm::Mem { mem } => memory(mem),
+    }
+}
+
+fn number(imm: Imm) -> (Width, i32)
+    ensures numbered { Numbered imm (bits_of result.0) }
+    ensures value { SameNumber imm (bits_of result.0) result.1 }
+{
+    match imm {
+        Imm::I8 { bits } => (Width::W8, i32::from(bits.cast_signed())),
+        Imm::I16 { bits } => (Width::W16, i32::from(bits.cast_signed())),
+        Imm::I32 { bits } => (Width::W32, bits.cast_signed()),
+        Imm::I64 { value } => (Width::W64, value),
+    }
+}
+
+fn operation(op: X86) -> AluOp
+    ensures value { result ≡ virtual_op op }
+{
+    match op {
+        X86::Add => AluOp::Add,
+        X86::Or => AluOp::Or,
+        X86::And => AluOp::And,
+        X86::Sub => AluOp::Sub,
+        X86::Xor => AluOp::Xor,
+        X86::Cmp => AluOp::Cmp,
+        X86::Adc => AluOp::Adc,
+        X86::Sbb => AluOp::Sbb,
+    }
+}
+
+fn wide_of(s: Size) -> Width
+    ensures value { bits_of result ≡ size_width s }
+{
+    match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    }
+}
+
+fn shift_of(op: X86Shift) -> ShiftKind
+    ensures value { result ≡ shift_kind op }
+{
+    match op {
+        X86Shift::Shl => ShiftKind::ShiftedAs(ShiftOp::Shl),
+        X86Shift::Shr => ShiftKind::ShiftedAs(ShiftOp::Shr),
+        X86Shift::Sar => ShiftKind::ShiftedAs(ShiftOp::Sar),
+        X86Shift::Rol => ShiftKind::RotatedLeft,
+    }
+}
+
+/// Whether AArch64's `C` is what `adc` or `sbb` reads.
+/// `rol` has no row in memory.
+fn plain_shift(op: X86Shift) -> Option<ShiftOp>
+    ensures plain { IfSome result λ x. Plain op x }
+{
+    match op {
+        X86Shift::Shl => Some(ShiftOp::Shl),
+        X86Shift::Shr => Some(ShiftOp::Shr),
+        X86Shift::Sar => Some(ShiftOp::Sar),
+        X86Shift::Rol => None,
+    }
+}
+
+fn is_in_place(op: X86, flags: Flags) -> bool
+    ensures value { result ≡ in_place op flags }
+{
+    match flags {
+        Flags::Subtracted => matches!(op, X86::Sbb),
+        Flags::Added | Flags::Carried => matches!(op, X86::Adc),
+        _ => false,
+    }
+}
+
+/// Where x86-64's carry is, for an `adc` or `sbb` whose `C` it isn't in.
+pub(crate) fn carry_from(flags: Flags) -> Option<CarryFrom>
+    ensures value { result ≡ carry_of flags }
+{
+    Some(match flags {
+        Flags::Subtracted => CarryFrom::CarryOn(Condition::Below),
+        Flags::Added | Flags::Carried => CarryFrom::CarryOn(Condition::Carry),
+        Flags::Logical => CarryFrom::CarryClear,
+        _ => return None,
+    })
+}
+
+/// `cmp` of memory that `virt.rt` left: at an index, or with a number of more than 12 bits. One that an
+/// instruction holds shifted by 12 is a word longer here than in `x64_lower`.
+fn compare(w: Width, at: Source, src: Source) -> Option<V>
+    ensures value { IfSome result λ i. i ≡ Instruction.CompareAt (bits_of w) at src }
+{
+    if let Source::Imm(n) = src {
+        let size = n.unsigned_abs();
+        if matches!(w, Width::W32 | Width::W64) && size < 4096 {
+            return None;
+        }
+    }
+    Some(V::CompareAt(bits(w), at, src))
+}
+
+/// Arithmetic or logic whose destination is memory, or whose source `virt.rt` left.
+/// The five that change a word in memory without reading a flag, and `adc` and `sbb` where `C` is right.
+fn modify(op: X86, w: Width, mem: Mem, src: Source, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. ModifyLine op w mem src wanted i }
+{
+    Some(V::Modify(operation(op), bits(w), memory(mem)?, src, wanted))
+}
+
+/// Eight and sixteen bits: virtual works at the top of the register.
+fn at_top(op: X86, w: Width, reg: Reg, src: Source, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. TopLine op w reg src wanted i }
+{
+    Some(V::AluAtTop(operation(op), bits(w), general(reg)?, src, wanted))
+}
+
+/// `or` and `xor` whose flags nothing reads.
+fn combine(op: X86, w: Width, reg: Reg, src: Source) -> Option<V>
+    ensures rows { IfSome result λ i. CombineLine op w reg src i }
+{
+    Some(V::Combine(operation(op), bits(w), general(reg)?, src))
+}
+
+fn alu(flags: Flags, op: X86, w: Width, dst: Rm, src: Source, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. AluRows op w dst src flags wanted i }
+{
+    let by = operation(op);
+    let is_full = matches!(w, Width::W32 | Width::W64);
+    // virtual lowers no `adc` or `sbb` of 8 or 16 bits, so there is no line to give.
+    if matches!(op, X86::Adc | X86::Sbb) && !is_full {
+        return None;
+    }
+    if matches!(op, X86::Adc | X86::Sbb) && !is_in_place(op, flags) {
+        return Some(V::Carried(by, bits(w), operand(dst)?, src, carry_from(flags)?));
+    }
+    match dst {
+        Rm::Mem { mem } => {
+            if matches!(op, X86::Cmp) {
+                return compare(w, memory(mem)?, src);
+            }
+            modify(op, w, mem, src, wanted)
+        }
+        Rm::Reg { reg } => {
+            if !is_full {
+                // `virt` writes the other narrow ones with a number first, so there is no line to give.
+                if matches!(src, Source::Imm(_)) && !matches!(op, X86::Add | X86::Sub) {
+                    return None;
+                }
+                return at_top(op, w, reg, src, wanted);
+            }
+            // Where nothing reads the flags, `or` and `xor` are the one instruction.
+            if !wanted && matches!(op, X86::Or | X86::Xor) {
+                return combine(op, w, reg, src);
+            }
+            None
+        }
+    }
+}
+
+/// The two conditions that `e` and `ne` take after a comparison of floats.
+fn after_floats(lower: &Lower, cond: Cond) -> Option<(Condition, Option<Condition>)>
+    ensures floats { IfSome result λ p. AfterFloats cond p.0 p.1 }
+    ensures after { IfSome result λ _. lower.now.state.flags ≡ F.Floats }
+{
+    if lower.state().flags != Flags::Floats {
+        return None;
+    }
+    match cond {
+        Cond::E => Some((Condition::FloatEqual, Some(Condition::Parity))),
+        Cond::Ne => Some((Condition::FloatLess, Some(Condition::FloatGreater))),
+        _ => None,
+    }
+}
+
+ghost { from Rattle.x64_assemble.specs.Control use Grew };
+
+type Lines = [Option<V>; 3];
+
+fn one(a: V) -> Lines
+    ensures made { somes result ≡ [ a ] }
+{
+    [Some(a), None, None]
+}
+
+/// The second must be one that is never refused.
+fn two(a: V, b: V) -> Lines
+    ensures made { somes result ≡ [ a, b ] }
+{
+    [Some(a), Some(b), None]
+}
+
+/// `set` of what a comparison of floats left, which is of two conditions.
+fn set_floats(lower: &Lower, cond: Cond, dst: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. SetLine lower.now.state.flags cond dst [ i ] }
+{
+    let r = general(dst)?;
+    Some(match after_floats(lower, cond)? {
+        (first, Some(second)) => V::SetEither(first, second, r),
+        (first, None) => V::Set(first, r),
+    })
+}
+
+/// `cmov` of a register after a comparison of floats.
+fn cmov_floats(lower: &Lower, cond: Cond, s: Size, dst: Reg, src: Reg) -> Option<Lines>
+    ensures rows { IfSome result λ lines. CmovLine lower.now.state.flags cond s dst src (somes lines) }
+{
+    let (d, from) = (general(dst)?, general(src)?);
+    let (first, second) = after_floats(lower, cond)?;
+    let second = match second {
+        Some(c) => Some(V::Cmov(c, d, from)),
+        None => None,
+    };
+    let low = match s {
+        Size::S32 => Some(V::ZeroExtend(d, bits(Width::W32))),
+        Size::S64 => None,
+    };
+    Some([Some(V::Cmov(first, d, from)), second, low])
+}
+
+/// `lea` with no base.
+fn scaled(s: Size, dst: Reg, index: Reg, scale: Scale, disp: i32) -> Option<Lines>
+    ensures rows { IfSome result λ lines. ScaledLine s dst index scale disp (somes lines) }
+{
+    let by: u8 = match scale {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    };
+    let d = general(dst)?;
+    let low = match s {
+        Size::S32 => Some(V::ZeroExtend(d, bits(Width::W32))),
+        Size::S64 => None,
+    };
+    Some([Some(V::LeaScaled(d, general(index)?, by, disp)), low, None])
+}
+
+/// `not`, `neg`, `inc` and `dec` of a word in memory.
+fn unary_in_place(op: X86Unary, w: Width, mem: Mem) -> Option<V>
+    ensures rows { IfSome result λ i. UnaryPlaceLine op w mem i }
+{
+    let by = match op {
+        X86Unary::Not => UnaryOp::Not,
+        X86Unary::Neg => UnaryOp::Neg,
+        X86Unary::Inc => UnaryOp::Inc,
+        X86Unary::Dec => UnaryOp::Dec,
+        X86Unary::Swap => return None,
+    };
+    Some(V::ModifyUnary(by, bits(w), memory(mem)?))
+}
+
+/// A shift of memory by a number that isn't 0.
+fn shift_in_memory(s: Size, op: X86Shift, mem: Mem, by: u8, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. ShiftMemoryLine op s mem by wanted i }
+{
+    Some(V::ShiftMemory(shift_of(op), bits(wide_of(s)), memory(mem)?, by, wanted))
+}
+
+/// By 0 x86-64 leaves the memory and the flags. A line has at least one instruction, so this one is a move that
+/// changes nothing.
+fn unchanged_shift() -> V
+    ensures rows { UnchangedLine result }
+{
+    V::Mov(Register::Rax, Source::Reg(Register::Rax))
+}
+
+fn shift_cl_in_memory(s: Size, op: X86Shift, mem: Mem) -> Option<V>
+    ensures rows { IfSome result λ i. ShiftClMemoryLine op s mem i }
+{
+    Some(V::ShiftClMemory(shift_of(op), bits(wide_of(s)), memory(mem)?))
+}
+
+fn stored_number(w: Width, at: Indexed, n: i32) -> V
+    ensures rows { StoredLine w at n result }
+{
+    V::StoreImmIndexed(bits(w), at, n)
+}
+
+/// `test` of memory that `virt.rt` left: at an index.
+fn test_at(w: Width, mem: Mem, src: Source) -> Option<V>
+    ensures rows { IfSome result λ i. TestLine w mem src i }
+{
+    Some(V::TestAt(bits(w), memory(mem)?, src))
+}
+
+/// A hint about a place: it changes nothing and faults on no address.
+fn prefetch(mem: Mem) -> Option<V>
+    ensures rows { IfSome result λ i. PrefetchLine mem i }
+{
+    Some(V::Prefetch(memory(mem)?))
+}
+
+fn divide_by(is_signed: bool, s: Size, reg: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. DivideLine is_signed s reg i }
+{
+    Some(V::DivideBy(is_signed, bits(wide_of(s)), general(reg)?))
+}
+
+fn load_based(w: Width, at: Address) -> V
+    ensures rows { LoadedLine w at result }
+{
+    V::Load(Register::Rdx, bits(w), at)
+}
+
+fn load_indexed(w: Width, at: Indexed) -> V
+    ensures rows { LoadedIndexedLine w at result }
+{
+    V::LoadIndexed(Register::Rdx, bits(w), at)
+}
+
+/// What `ror` turns by for a `rol` by `count`.
+fn turn(s: Size, count: u8) -> u8
+    ensures value { result ≡ turned s count }
+{
+    let size: u8 = match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    };
+    (size - count % size) % size
+}
+
+/// `rol` of a register by a number.
+fn rol_by_number(s: Size, reg: Reg, count: u8) -> Option<V>
+    ensures rows { IfSome result λ i. RolNumberLine s reg count i }
+{
+    let r = general(reg)?;
+    Some(V::RorxTo(r, bits(wide_of(s)), Source::Reg(r), turn(s, count)))
+}
+
+/// `rol` of a register by `cl`.
+fn rol_by_cl(s: Size, reg: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. RolClLine s reg i }
+{
+    let r = general(reg)?;
+    Some(V::RolBy(bits(wide_of(s)), r, r, Register::Rcx))
+}
+
+/// `rorx` of memory.
+fn rotated_memory(s: Size, dst: Reg, mem: Mem, count: u8) -> Option<V>
+    ensures rows { IfSome result λ i. RorxMemoryLine s dst mem count i }
+{
+    let d = general(dst)?;
+    let x = memory(mem)?;
+    Some(V::RorxTo(d, bits(wide_of(s)), x, count))
+}
+
+/// `rorx` of a register.
+fn rotated_register(s: Size, dst: Reg, reg: Reg, count: u8) -> Option<V>
+    ensures rows { IfSome result λ i. RorxRegisterLine s dst reg count i }
+{
+    let d = general(dst)?;
+    let n = general(reg)?;
+    Some(V::RorxTo(d, bits(wide_of(s)), Source::Reg(n), count))
+}
+
+/// `popcnt`, `lzcnt` and `tzcnt` of memory.
+fn count_memory(op: BitsOp, s: Size, dst: Reg, mem: Mem, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. CountMemoryLine op s dst mem wanted i }
+{
+    let d = general(dst)?;
+    let x = memory(mem)?;
+    Some(V::BitsFrom(op, bits(wide_of(s)), d, x, wanted))
+}
+
+/// `blsi` and `blsr` whose flags nothing reads.
+fn lowest_unread(clear: bool, s: Size, dst: Reg, reg: Reg) -> Option<Lines>
+    ensures rows { IfSome result λ lines. LowestUnreadLine clear s dst reg (somes lines) }
+{
+    let d = general(dst)?;
+    let n = general(reg)?;
+    Some([Some(V::LowestBit(clear, bits(wide_of(s)), d, n)), None, None])
+}
+
+/// `blsi` and `blsr` with their flags.
+fn lowest_read(clear: bool, s: Size, dst: Reg, reg: Reg) -> Option<Lines>
+    ensures rows { IfSome result λ lines. LowestReadLine clear s dst reg (somes lines) }
+{
+    let d = general(dst)?;
+    let n = general(reg)?;
+    let width = bits(wide_of(s));
+    Some([Some(V::LowestBit(clear, width, d, n)), Some(V::Test(width, d, Source::Reg(d))), None])
+}
+
+/// `bt`, `bts` and `btc`.
+fn bit_change(change: BitChange, s: Size, dst: Reg, at: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. BitLine change s dst at i }
+{
+    let d = general(dst)?;
+    let n = general(at)?;
+    Some(V::Bit(change, bits(wide_of(s)), d, n))
+}
+
+/// `andn` of a register.
+fn andn_register(s: Size, dst: Reg, reg: Reg, by: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. AndnRegisterLine s dst reg by i }
+{
+    let d = general(dst)?;
+    let n = general(by)?;
+    let m = general(reg)?;
+    Some(V::Andn(bits(wide_of(s)), d, Source::Reg(m), n))
+}
+
+/// `andn` of memory.
+fn andn_memory(s: Size, dst: Reg, mem: Mem, by: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. AndnMemoryLine s dst mem by i }
+{
+    let d = general(dst)?;
+    let n = general(by)?;
+    let x = memory(mem)?;
+    Some(V::Andn(bits(wide_of(s)), d, x, n))
+}
+
+/// `pdep` and `pext` of registers.
+fn packed(is_deposit: bool, s: Size, dst: Reg, reg: Reg, by: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. PackedLine is_deposit s dst reg by i }
+{
+    let d = general(dst)?;
+    let n = general(by)?;
+    let m = general(reg)?;
+    Some(V::PackBits(is_deposit, bits(wide_of(s)), d, m, n))
+}
+
+/// `shlx`, `shrx` and `sarx` of memory.
+fn shifted_memory(shifted: ShiftOp, s: Size, dst: Reg, mem: Mem, by: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. ShiftedMemoryLine shifted s dst mem by i }
+{
+    let d = general(dst)?;
+    let n = general(by)?;
+    let x = memory(mem)?;
+    Some(V::ShiftByMemory(shifted, bits(wide_of(s)), d, x, n))
+}
+
+/// `imul` of memory.
+fn product_memory(s: Size, dst: Reg, mem: Mem, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. ProductMemoryLine s dst mem wanted i }
+{
+    let d = general(dst)?;
+    let x = memory(mem)?;
+    Some(V::ImulFrom(bits(wide_of(s)), d, x, Factor::ByRegister, wanted))
+}
+
+/// The one-operand products of memory.
+fn wide_memory(is_signed: bool, s: Size, mem: Mem, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. WideMemoryLine is_signed s mem wanted i }
+{
+    let x = memory(mem)?;
+    Some(V::MulWide(is_signed, bits(wide_of(s)), x, wanted))
+}
+
+/// The one-operand products of a register.
+fn wide_register(is_signed: bool, s: Size, reg: Reg, wanted: bool) -> Option<V>
+    ensures rows { IfSome result λ i. WideRegisterLine is_signed s reg wanted i }
+{
+    let n = general(reg)?;
+    Some(V::MulWide(is_signed, bits(wide_of(s)), Source::Reg(n), wanted))
+}
+
+/// `mulx` of memory.
+fn mulx_from_memory(s: Size, high: Reg, low: Reg, mem: Mem) -> Option<V>
+    ensures rows { IfSome result λ i. MulxMemoryLine s high low mem i }
+{
+    let d = general(high)?;
+    let n = general(low)?;
+    let x = memory(mem)?;
+    Some(V::MulxFrom(bits(wide_of(s)), d, n, x))
+}
+
+/// `movd` to a vector register.
+fn moved_low(dst: machine::Vreg, src: Reg) -> Option<V>
+    ensures rows { IfSome result λ i. MovedLowLine dst src i }
+{
+    let v = vector(dst)?;
+    let r = register(src)?;
+    Some(V::ToXmm32(v, r))
+}
+
+/// A float operation that reads its last operand from memory. The words load it to `v16` first.
+fn float_in_memory(op: &Op) -> Option<V>
+    ensures rows { IfSome result λ x. Single op.now x }
+{
+    Some(match *op {
+        Op::FloatArith { op, f, dst, first, src: Xm::Mem { mem } } => {
+            // The unary ones read no first operand.
+            let first = if matches!(op, X86Float::Of { .. }) { dst } else { first };
+            V::FloatFrom(float_op(op), precision(f), vector(dst)?, vector(first)?, memory(mem)?)
+        }
+        Op::Fma { f, dst, first, src: Xm::Mem { mem } } => {
+            V::MulAddFrom(precision(f), vector(dst)?, vector(first)?, memory(mem)?)
+        }
+        Op::Ucomis { f, a, b: Xm::Mem { mem } } => V::UcomisFrom(precision(f), vector(a)?, memory(mem)?),
+        Op::IntToFloat { f, s, dst, src: Rm::Mem { mem }, .. } => {
+            V::IntToFloatFrom(precision(f), bits(wide_of(s)), vector(dst)?, memory(mem)?)
+        }
+        Op::FloatToInt { f, s, dst, src: Xm::Mem { mem } } => {
+            V::FloatToIntFrom(precision(f), bits(wide_of(s)), register(dst)?, memory(mem)?)
+        }
+        Op::FloatToFloat { to, dst, src: Xm::Mem { mem }, .. } => {
+            V::FloatToFloatFrom(precision(to), vector(dst)?, memory(mem)?)
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `rdx` is known to hold 0. `State::is_zero` says so only one way, and a signed division
+/// also needs to know it when it doesn't.
+fn rdx_is_zero(state: State) -> bool
+    ensures exact { result ≡ holds_zero state.zero 2 }
+{
+    state.zero / 2 / 2 % 2 == 1
+}
+
+fn lines(lower: &Lower, op: &Op, wanted: bool) -> Option<Lines>
+    ensures gives { IfSome result λ all. LinesGive lower.now.state.flags wanted (upper_of lower.now.state) op.now (somes all) }
+{
+    let flags = lower.state().flags;
+    Some(match *op {
+        Op::Alu { op, w, dst, src } => {
+            return Some(one(alu(flags, op, w, Rm::Reg { reg: dst }, operand(src)?, wanted)?))
+        }
+        Op::AluTo { op, w, dst, src } => {
+            return Some(one(alu(flags, op, w, dst, Source::Reg(general(src)?), wanted)?))
+        }
+        Op::AluImm { op, dst, imm } => {
+            let (w, n) = number(imm);
+            return Some(one(alu(flags, op, w, dst, Source::Imm(n), wanted)?))
+        }
+        Op::StoreImm { dst, imm } => {
+            let (w, n) = number(imm);
+            match place(dst)? {
+                Place::Based(_) => return None,
+                Place::Indexed(i) => return Some(one(stored_number(w, i, n))),
+            }
+        }
+        Op::Unary { op, w, dst: Rm::Mem { mem } } => return Some(one(unary_in_place(op, w, mem)?)),
+        Op::Shift { op, s, dst: Rm::Mem { mem }, count } => {
+            let size: u8 = match s {
+                Size::S32 => 32,
+                Size::S64 => 64,
+            };
+            plain_shift(op)?;
+            if count % size == 0 {
+                return Some(one(unchanged_shift()));
+            }
+            return Some(one(shift_in_memory(s, op, mem, count % size, wanted)?))
+        }
+        // `rol` of a register is `ror` by the rest of the width.
+        // By 0 it has no row.
+        Op::Shift { op: X86Shift::Rol, s, dst: Rm::Reg { reg }, count } => {
+            let width: u8 = match s {
+                Size::S32 => 32,
+                Size::S64 => 64,
+            };
+            if count % width == 0 {
+                return None;
+            }
+            return Some(one(rol_by_number(s, reg, count)?))
+        }
+        Op::ShiftCl { op, s, dst: Rm::Mem { mem } } => {
+            plain_shift(op)?;
+            return Some(one(shift_cl_in_memory(s, op, mem)?))
+        }
+        Op::ShiftCl { op: X86Shift::Rol, s, dst: Rm::Reg { reg } } => return Some(one(rol_by_cl(s, reg)?)),
+        Op::Rorx { s, dst, src: Rm::Mem { mem }, count } => return Some(one(rotated_memory(s, dst, mem, count)?)),
+        Op::Rorx { s, dst, src: Rm::Reg { reg }, count } => return Some(one(rotated_register(s, dst, reg, count)?)),
+        Op::Set { cond, dst: Rm::Reg { reg } } => return Some(one(set_floats(lower, cond, reg)?)),
+        Op::Cmov { cond, s, dst, src } => {
+            let d = general(dst)?;
+            let width = bits(wide_of(s));
+            match src {
+                Rm::Mem { mem } => {
+                    let at = memory(mem)?;
+                    one(match after_floats(lower, cond) {
+                        Some((first, Some(second))) => V::CmovMemoryEither(first, second, width, d, at),
+                        Some((first, None)) => V::CmovMemory(first, width, d, at),
+                        None => V::CmovMemory(virtual_condition(lower, cond)?, width, d, at),
+                    })
+                }
+                Rm::Reg { reg } => cmov_floats(lower, cond, s, dst, reg)?,
+            }
+        }
+        Op::Bits { op, s, dst, src: Rm::Mem { mem } } => {
+            let op = match op {
+                X86Bits::Popcnt => BitsOp::Popcnt,
+                X86Bits::Lzcnt => BitsOp::Lzcnt,
+                X86Bits::Tzcnt => BitsOp::Tzcnt,
+                X86Bits::Blsi | X86Bits::Blsr => return None,
+            };
+            // Where the flags are read it has no row.
+            if wanted {
+                return None;
+            }
+            return Some(one(count_memory(op, s, dst, mem, wanted)?))
+        }
+        Op::Test { w, a: Rm::Mem { mem }, b } => {
+            return Some(one(test_at(w, mem, Source::Reg(general(b)?))?))
+        }
+        Op::TestImm { a: Rm::Mem { mem }, imm } => {
+            let (width, n) = number(imm);
+            return Some(one(test_at(width, mem, Source::Imm(n))?))
+        }
+        // `lea` with no base.
+        Op::Lea { s, dst, src: Mem::Scaled { index, scale, disp } } => return Some(scaled(s, dst, index, scale, disp)?),
+        Op::Bits { op: op @ (X86Bits::Blsi | X86Bits::Blsr), s, dst, src: Rm::Reg { reg } } => {
+            let clear = op == X86Bits::Blsr;
+            if wanted {
+                lowest_read(clear, s, dst, reg)?
+            } else {
+                lowest_unread(clear, s, dst, reg)?
+            }
+        }
+        // virtual divides where `x64_lower` knows that the high half of the dividend is what `rax` makes it.
+        Op::Wide { op: op @ (WideOp::Div | WideOp::Idiv), s, src } => {
+            let is_signed = op == WideOp::Idiv;
+            let is_known = if is_signed {
+                // A zero `rdx` is known as that, not as `rax`'s sign (`upper_of`).
+                !rdx_is_zero(lower.state())
+                    && lower.state().spread == if s == Size::S64 { Spread::S64 } else { Spread::S32 }
+            } else {
+                rdx_is_zero(lower.state())
+            };
+            if !is_known {
+                // As `x64_lower`, only an unsigned division takes the whole of `rdx:rax`.
+                if is_signed {
+                    return None;
+                }
+                return Some(one(V::DivideLong(bits(wide_of(s)), operand(src)?)));
+            }
+            let width = bits(wide_of(s));
+            match src {
+                Rm::Reg { reg } => return Some(one(divide_by(is_signed, s, reg)?)),
+                // A divisor in memory is read into `rdx`, which the division writes anyway.
+                Rm::Mem { mem } => {
+                    let load = match place(mem)? {
+                        Place::Based(a) => load_based(wide_of(s), a),
+                        Place::Indexed(i) => load_indexed(wide_of(s), i),
+                    };
+                    two(load, V::DivideBy(is_signed, width, Register::Rdx))
+                }
+            }
+        }
+        Op::Bit { op, s, dst, at } => {
+            let change = match op {
+                BitOp::Test => BitChange::BitRead,
+                BitOp::Set => BitChange::BitSet,
+                BitOp::Flip => BitChange::BitFlip,
+            };
+            return Some(one(bit_change(change, s, dst, at)?))
+        }
+        Op::Three { op, s, dst, src, by } => {
+            let shifted = match op {
+                ThreeOp::Andn => {
+                    return match src {
+                        Rm::Mem { mem } => Some(one(andn_memory(s, dst, mem, by)?)),
+                        Rm::Reg { reg } => Some(one(andn_register(s, dst, reg, by)?)),
+                    };
+                }
+                ThreeOp::Shlx => ShiftOp::Shl,
+                ThreeOp::Shrx => ShiftOp::Shr,
+                ThreeOp::Sarx => ShiftOp::Sar,
+                ThreeOp::Pdep | ThreeOp::Pext => {
+                    let Rm::Reg { reg } = src else {
+                        return None;
+                    };
+                    return Some(one(packed(op == ThreeOp::Pdep, s, dst, reg, by)?));
+                }
+            };
+            let Rm::Mem { mem } = src else {
+                return None;
+            };
+            return Some(one(shifted_memory(shifted, s, dst, mem, by)?))
+        }
+        Op::Imul { s, dst, src: Rm::Mem { mem } } => return Some(one(product_memory(s, dst, mem, wanted)?)),
+        Op::ImulImm { s, dst, src, imm } => {
+            let from = operand(src)?;
+            return Some(one(V::ImulFrom(bits(wide_of(s)), general(dst)?, from, Factor::ByNumber(imm), wanted)))
+        }
+        Op::Wide { op, s, src } => {
+            let is_signed = match op {
+                WideOp::Mul => false,
+                WideOp::Imul => true,
+                WideOp::Div | WideOp::Idiv => return None,
+            };
+            match src {
+                Rm::Mem { mem } => return Some(one(wide_memory(is_signed, s, mem, wanted)?)),
+                Rm::Reg { reg } => return Some(one(wide_register(is_signed, s, reg, wanted)?)),
+            }
+        }
+        Op::ToXmm { s: Size::S32, dst, src } => return Some(one(moved_low(dst, src)?)),
+        Op::ShiftLanes { op, w, dst, src, count } => {
+            let kind = match op {
+                X86Shift::Shl => LaneShiftOp::LaneShl,
+                X86Shift::Shr => LaneShiftOp::LaneShr,
+                X86Shift::Sar => LaneShiftOp::LaneSar,
+                X86Shift::Rol => return None,
+            };
+            let lane = match w {
+                Width::W8 => LaneWidth::Lanes8,
+                Width::W16 => LaneWidth::Lanes16,
+                Width::W32 => LaneWidth::Lanes32,
+                Width::W64 => LaneWidth::Lanes64,
+            };
+            return Some(one(V::VectorLaneShift(kind, lane, count, vector(dst)?, vector(src)?)))
+        }
+        Op::Prefetch { at } => return Some(one(prefetch(at)?)),
+        Op::Mulx { s, high, low, src: Rm::Mem { mem } } => return Some(one(mulx_from_memory(s, high, low, mem)?)),
+        Op::FloatArith { .. }
+        | Op::Fma { .. }
+        | Op::Ucomis { .. }
+        | Op::IntToFloat { .. }
+        | Op::FloatToInt { .. }
+        | Op::FloatToFloat { .. } => return Some(one(float_in_memory(op)?)),
+        _ => return None,
+    })
+}
+
+fn put(asm: &mut a64_assembler::Assembler, it: Option<V>) -> bool
+    ensures grew { Grew asm.old asm.new }
+    ensures writes { result ≡ true → Writes asm.old asm.new (lowered (somes [ it ])) }
+    ensures ranged { result ≡ true → Ranged (somes [ it ]) }
+{
+    let Some(it) = it else {
+        return true;
+    };
+    let written = lower_instruction(asm, it).is_ok();
+    if written {
+        in_range(it);
+    }
+    written
+}
+
+/// Writes the instruction as the virtual chip's, and says whether it did. If not, nothing is written.
+pub fn write(asm: &mut a64_assembler::Assembler, lower: &Lower, op: &Op, wanted: bool) -> bool
+    ensures grew { Grew asm.old asm.new }
+    ensures gave {
+        result ≡ true → Gave lower.now.state.flags wanted (upper_of lower.now.state) op.now asm.old asm.new
+    }
+{
+    let Some(all) = lines(lower, op, wanted) else {
+        return false;
+    };
+    // The first is the only one that can be refused, so nothing is left half written.
+    let [first, second, third] = all;
+    put(asm, first) && put(asm, second) && put(asm, third)
+}

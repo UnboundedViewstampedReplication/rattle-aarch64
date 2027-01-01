@@ -10,7 +10,7 @@
 # byte that the x86-64 reference in `refx.py` wrote. It needs python3, cc (or CC), the GNU assembler and, to
 # build, bazel.
 #
-# Sections: compares arith convert moves sync flow. The work goes in $WORK, by default a new directory.
+# Sections: fused compares arith convert moves sync flow. The work goes in $WORK, by default a new directory.
 set -euo pipefail
 [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] || { echo "error: this needs AArch64 Linux" >&2; exit 2; }
 

@@ -1,0 +1,523 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The variables of a program with one thread. The machine puts each at any address that is free. A heap leaves the addresses
+-- out: it has what each variable holds, in the order in which they were made. Each access that a heap allows succeeds on the
+-- machine, and gives the bytes that the heap has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleDenotation.Operations use plain
+from RattleLanguage.Bytes use Bytes, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, store
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, no_provenance, to_block, to_c_function, to_function, to_table, uninit
+from RattleMachine.History use Access, History, learn, record_access, sees_conflicts, collide
+from RattleMachine.World use World, access_at, perform
+from RattleMemory.Memory use
+    Block, Memory, access, block_id, is_clear_of, is_stack, load_bytes, new_block, pointer_into, store_bytes, stack, write_block
+from RattleMemory.Result use Result, assume, done, impossible, require, required, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-append, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Heaps
+
+-- A variable, which is always read and written as a whole.
+pub record Cell : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub contents : Bytes
+  pub live : Bool
+
+-- A variable's place in the heap is the id of its block.
+abbrev pub Heap : Type 0
+Heap = List Cell
+
+abbrev pub new_cell : (size align : ℕ) → Cell
+new_cell size align = record { size = size; align = align; contents = λ _. uninit; live = true }
+
+-- A block that the program was started with. This program doesn't use those.
+abbrev pub not_ours : Cell
+not_ours = record { size = 0; align = 1; contents = λ _. uninit; live = false }
+
+-- What a load of the variable gives.
+abbrev pub loaded : Cell → Bytes
+loaded cell i = elim (ltb i cell.size) [ true ↦ cell.contents i | false ↦ uninit ]
+
+pub record Holds (block : Block) (cell : Cell) : Type 0 where
+  is_live : block.live ≡ true
+  is_on_stack : block.kind ≡ stack
+  is_whole : block.holes ≡ []
+  is_writable : block.writable ≡ true
+  has_size : block.addresses.size ≡ cell.size
+  is_aligned : block.addresses.start % cell.align ≡ 0
+  has_contents : (i : ℕ) → i < cell.size → block.contents (block.addresses.start + i) ≡ cell.contents i
+
+-- `main` never frees this block when it returns.
+abbrev pub IsQuiet : Block → Type 0
+IsQuiet block = (id : BlockId) → none ≡ cleanup 0 id block
+
+abbrev pub Keeps : Block → Cell → Type 0
+Keeps block cell = IsQuiet block × (cell.live ≡ true → Holds block cell)
+
+abbrev pub Matches : Memory → Heap → Type 0
+Matches [] [] = Unit
+Matches (block ∷ blocks) (cell ∷ cells) = Keeps block cell × Matches blocks cells
+Matches _ _ = ⊥
+
+pub same_length : (memory : Memory) (heap : Heap) → Matches memory heap → length memory ≡ length heap
+same_length [] [] _ = refl
+same_length (_ ∷ blocks) (_ ∷ cells) each = ap suc (same_length blocks cells each.1)
+same_length [] (_ ∷ _) never = absurd never
+same_length (_ ∷ _) [] never = absurd never
+
+pub finds : (memory : Memory) (heap : Heap) (id : ℕ) (cell : Cell)
+    → Matches memory heap → get_elem? heap id ≡ some cell
+    → (block : Block) × (get_elem? memory id ≡ some block) × Keeps block cell
+finds (block ∷ _) (first ∷ _) zero cell each found =
+    (block, refl, subst (Keeps block) (some-injective first cell found) each.0)
+finds (_ ∷ blocks) (_ ∷ cells) (suc id) cell each found = finds blocks cells id cell each.1 found
+finds [] [] _ cell _ found = absurd (none-ne-some cell found)
+finds [] (_ ∷ _) _ _ never _ = absurd never
+finds (_ ∷ _) [] _ _ never _ = absurd never
+
+changes : (memory : Memory) (heap : Heap) (id : ℕ) (block : Block) (cell : Cell)
+    → Matches memory heap → Keeps block cell → Matches (set memory id block) (set heap id cell)
+changes (_ ∷ _) (_ ∷ _) zero _ _ each new = (new, each.1)
+changes (_ ∷ blocks) (_ ∷ cells) (suc id) block cell each new = (each.0, changes blocks cells id block cell each.1 new)
+changes [] [] _ _ _ each _ = each
+changes [] (_ ∷ _) _ _ _ never _ = absurd never
+changes (_ ∷ _) [] _ _ _ never _ = absurd never
+
+grows : (memory : Memory) (heap : Heap) (block : Block) (cell : Cell)
+    → Matches memory heap → Keeps block cell → Matches (memory ++ [ block ]) (heap ++ [ cell ])
+grows (_ ∷ blocks) (_ ∷ cells) block cell each new = (each.0, grows blocks cells block cell each.1 new)
+grows [] [] _ _ _ new = (new, tt)
+grows [] (_ ∷ _) _ _ never _ = absurd never
+grows (_ ∷ _) [] _ _ never _ = absurd never
+
+pub nothing_to_free : (memory : Memory) (heap : Heap) → Matches memory heap
+    → (id own : ℕ) → none ≡ bind (get_elem? memory id) (cleanup 0 own)
+nothing_to_free [] _ _ _ _ = refl
+nothing_to_free (_ ∷ _) (_ ∷ _) each zero own = each.0.0 own
+nothing_to_free (_ ∷ blocks) (_ ∷ cells) each (suc id) own = nothing_to_free blocks cells each.1 id own
+nothing_to_free (_ ∷ _) [] never _ _ = absurd never
+
+for_any_id : (block : Block) (one other : ℕ) → none ≡ cleanup 0 one block → none ≡ cleanup 0 other block
+for_any_id block one other quiet = grind_qf
+
+-- Before the first step, all blocks are the ones that the program was started with.
+pub starts_matching : (memory : Memory) (own : ℕ → ℕ)
+    → ((id : ℕ) → none ≡ bind (get_elem? memory id) (cleanup 0 (own id)))
+    → Matches memory (map (λ _. not_ours) memory)
+starts_matching [] _ _ = tt
+starts_matching (block ∷ blocks) own quiet =
+    ((λ id. for_any_id block (own 0) id (quiet 0), λ never. absurd (false≢true never)),
+      starts_matching blocks (λ id. own (suc id)) λ id. quiet (suc id))
+
+-- ## Addresses
+
+-- These are the addresses of the memory's blocks.
+abbrev pub Places : (place : ℕ → ℕ) → Memory → Type 0
+Places _ [] = Unit
+Places place (block ∷ blocks) = (place 0 ≡ block.addresses.start) × Places (λ id. place (suc id)) blocks
+
+abbrev pub places_of : Memory → ℕ → ℕ
+places_of [] _ = 0
+places_of (block ∷ _) zero = block.addresses.start
+places_of (_ ∷ blocks) (suc id) = places_of blocks id
+
+pub are_places : (memory : Memory) → Places (places_of memory) memory
+are_places [] = tt
+are_places (_ ∷ blocks) = (refl, are_places blocks)
+
+pub place_found : (place : ℕ → ℕ) (memory : Memory) (id : ℕ) (block : Block)
+    → Places place memory → get_elem? memory id ≡ some block → place id ≡ block.addresses.start
+place_found _ [] _ block _ found = absurd (none-ne-some block found)
+place_found _ (first ∷ _) zero block each found =
+    each.0 ∙ ap (λ (it : Block). it.addresses.start) (some-injective first block found)
+place_found place (_ ∷ blocks) (suc id) block each found =
+    place_found (λ id. place (suc id)) blocks id block each.1 found
+
+places_before_change : (place : ℕ → ℕ) (memory : Memory) (id : ℕ) (old new : Block)
+    → get_elem? memory id ≡ some old → new.addresses ≡ old.addresses
+    → Places place (set memory id new) → Places place memory
+places_before_change _ [] _ _ _ _ _ _ = tt
+places_before_change _ (first ∷ _) zero old new found same each =
+    (each.0 ∙ ap (λ it. it.start) (same ∙ ap (λ (it : Block). it.addresses) (sym (some-injective first old found))), each.1)
+places_before_change place (_ ∷ blocks) (suc id) old new found same each =
+    (each.0, places_before_change (λ id. place (suc id)) blocks id old new found same each.1)
+
+places_before_growth : (place : ℕ → ℕ) (memory : Memory) (new : Block)
+    → Places place (memory ++ [ new ])
+    → Places place memory × (place (length memory) ≡ new.addresses.start)
+places_before_growth _ [] _ each = (tt, each.0)
+places_before_growth place (_ ∷ blocks) new each =
+    let (before, last) = places_before_growth (λ id. place (suc id)) blocks new each.1 in ((each.0, before), last)
+
+-- ## The world of one thread
+
+-- It has seen each of its accesses, so none of them races. It has never slept, nor asked the system for anything.
+pub record IsCalm (world : World) : Type 0 where
+  pub none_asleep : [] ≡ world.sleepers
+  pub is_silent : [] ≡ world.trace
+  has_seen : (number : ℕ) → number < length world.history.accesses → world.history.views 0 number ≡ true
+
+pub starts_calm : (world : World) → [] ≡ world.sleepers → [] ≡ world.trace → [] ≡ world.history.accesses → IsCalm world
+starts_calm world awake silent first = record {
+  none_asleep = awake;
+  is_silent = silent;
+  has_seen = λ number is_earlier.
+      let never : number < 0 = subst⁻¹ (λ those. number < length those) first is_earlier in absurd (omega only never);
+}
+
+abbrev recorded : Access → History → History
+recorded new history = learn 0 (eqb (length history.accesses)) (record history {
+  accesses = history.accesses ++ [ new ];
+  messages = λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+})
+
+abbrev after : World → Memory → Access → World
+after world memory new = record world { memory = memory; history = recorded new world.history }
+
+no_conflict : (view : ℕ → Bool) (new : Access) (first : ℕ) (accesses : List Access)
+    → ((i : ℕ) → i < length accesses → view (first + i) ≡ true)
+    → sees_conflicts view new first accesses ≡ true
+no_conflict _ _ _ [] _ = refl
+no_conflict view new first (_ ∷ rest) seen =
+    let here : view first ≡ true = ap view (omega only) ∙ seen 0 (omega only) in
+    let later = no_conflict view new (first + 1) rest λ i is_less.
+      ap view (omega only) ∙ seen (suc i) (omega only is_less) in
+    grind_qf only (here, later)
+
+no_race : (world : World) (new : Access) → IsCalm world
+    → record_access 0 new world.history ≡ done (recorded new world.history)
+no_race world new calm = λ i.
+    require (no_conflict (world.history.views 0) new 0 world.history.accesses
+        (λ number is_earlier. ap (world.history.views 0) (omega only) ∙ calm.has_seen number is_earlier) i)
+    >> done (recorded new world.history)
+
+stays_calm : (world : World) (memory : Memory) (new : Access) → IsCalm world → IsCalm (after world memory new)
+stays_calm world memory new calm = record {
+  none_asleep = calm.none_asleep;
+  is_silent = calm.is_silent;
+  has_seen = λ number is_earlier.
+      let seen = calm.has_seen number in
+      let count = length-append world.history.accesses [ new ] in
+      grind only (seen, count, is_earlier);
+}
+
+-- What a step makes of the world and the heap.
+pub record Follows (before : World) (heap : Heap) (now : World) : Type 0 where
+  pub is_calm : IsCalm now
+  pub matches : Matches now.memory heap
+  pub same_places : (place : ℕ → ℕ) → Places place now.memory → Places place before.memory
+
+-- ## Loads, stores and frees
+
+names : (own : Provenance) (id : BlockId) → elim own [ to_block it ↦ some it | _ ↦ none ] ≡ some id → own ≡ to_block id
+names (to_block it) id same = ap to_block (some-injective it id same)
+names no_provenance id never = absurd (none-ne-some id never)
+names (to_function _ _) id never = absurd (none-ne-some id never)
+names (to_c_function _ _) id never = absurd (none-ne-some id never)
+names (to_table _ _) id never = absurd (none-ne-some id never)
+
+same_again : (memory : Memory) (id : ℕ) (block : Block) → get_elem? memory id ≡ some block → set memory id block ≡ memory
+same_again [] _ block found = absurd (none-ne-some block found)
+same_again (first ∷ rest) zero block found = λ i. sym (some-injective first block found) i ∷ rest
+same_again (first ∷ rest) (suc id) block found = λ i. first ∷ same_again rest id block found i
+
+abbrev pub at_start : BlockId → Block → Pointer
+at_start id block = pointer_into id block.addresses.start
+
+abbrev whole_access : BlockId → Block → (size : ℕ) (writes : Bool) → Access
+whole_access id block size writes = record {
+  location = record { block = id; addresses = range block.addresses.start size };
+  writes = writes;
+  is_atomic = false;
+}
+
+accessed : (memory : Memory) (id : BlockId) (block : Block) (cell : Cell)
+    → get_elem? memory id ≡ some block → Holds block cell
+    → access memory (at_start id block) cell.size ≡ done (id, block)
+accessed memory id block cell found holds =
+    let start = block.addresses.start in
+    let inside : block.live && is_inside (range start cell.size) block.addresses ≡ true =
+      grind_qf only (holds.is_live, holds.has_size) in
+    (λ i.
+      required (found i) >>= λ (own : Block).
+      require (own.live && is_inside (range start cell.size) own.addresses) >>= λ _.
+      require (not (any (overlap (range start cell.size)) own.holes)) >>= λ _.
+      done (id, own))
+    ∙ λ i.
+        require (inside i) >>= λ _.
+        require (not (any (overlap (range start cell.size)) (holds.is_whole i))) >>= λ _.
+        done (id, block)
+
+same_bytes : (block : Block) (cell : Cell) → Holds block cell
+    → overwrite (range 0 cell.size) (from_offset block.addresses.start block.contents) (λ _. uninit) ≡ loaded cell
+same_bytes block cell holds = fun_ext λ offset.
+    by_size offset (ltb offset cell.size) refl
+  where
+    by_size : (offset : ℕ) (is_in : Bool) → ltb offset cell.size ≡ is_in
+        → overwrite (range 0 cell.size) (from_offset block.addresses.start block.contents) (λ _. uninit) offset
+          ≡ loaded cell offset
+    by_size offset true is_in =
+        let less : offset < cell.size = grind_qf only is_in in
+        let within : leb 0 offset && ltb offset (0 + cell.size) ≡ true = grind_qf only less in
+        let same : block.addresses.start + (offset - 0) ≡ block.addresses.start + offset = omega only in
+        (λ i. elim (within i) [ true ↦ block.contents (same i) | false ↦ uninit ])
+        ∙ holds.has_contents offset less
+        ∙ λ i. elim (sym is_in i) [ true ↦ cell.contents offset | false ↦ uninit ]
+    by_size offset false is_in =
+        let without : leb 0 offset && ltb offset (0 + cell.size) ≡ false = grind_qf only is_in in
+        (λ i. elim (without i) [ true ↦ block.contents (block.addresses.start + (offset - 0)) | false ↦ uninit ])
+        ∙ λ i. elim (sym is_in i) [ true ↦ cell.contents offset | false ↦ uninit ]
+
+nothing_loaded : (cell : Cell) → cell.size ≡ 0 → (λ _. uninit) ≡ loaded cell
+nothing_loaded cell empty = fun_ext λ offset.
+    let without : false ≡ ltb offset cell.size = grind_qf only empty in
+    λ i. elim (without i) [ true ↦ cell.contents offset | false ↦ uninit ]
+
+unless_empty : {A : Type 0} (is_empty : Bool) (nothing something : Result A)
+    → (is_empty ≡ true → nothing ≡ something) → cond is_empty nothing something ≡ something
+unless_empty true _ _ same = same refl
+unless_empty false _ _ _ = refl
+
+-- The block that a variable's pointer names.
+pub named : (memory : Memory) (heap : Heap) (pointer : Pointer) (id : BlockId) (cell : Cell)
+    → Matches memory heap
+    → block_id pointer ≡ some id → get_elem? heap id ≡ some cell → cell.live ≡ true
+    → pointer.address ≡ places_of memory id
+    → (block : Block) × (get_elem? memory id ≡ some block) × IsQuiet block × Holds block cell
+      × (at_start id block ≡ pointer)
+named memory heap pointer id cell matches is_block in_heap is_live same_address =
+    let (block, in_memory, (quiet, holds)) = finds memory heap id cell matches in_heap in
+    let same_start = place_found (places_of memory) memory id block (are_places memory) in_memory in
+    (block, in_memory, quiet, holds is_live, λ i. record {
+        address = (sym same_start ∙ sym same_address) i;
+        provenance = sym (names pointer.provenance id is_block) i;
+      })
+
+mod _ (world : World) (heap : Heap) (id : BlockId) (block : Block) (cell : Cell)
+    (calm : IsCalm world) (matches : Matches world.memory heap)
+    (found : get_elem? world.memory id ≡ some block) (quiet : IsQuiet block) (holds : Holds block cell) where
+  abbrev start : ℕ
+  start = block.addresses.start
+
+  is_aligned : eqb (start % cell.align) 0 ≡ true
+  is_aligned = grind_qf only holds.is_aligned
+
+  loads_bytes : load_bytes world.memory (at_start id block) cell.size cell.align ≡ done (loaded cell)
+  loads_bytes =
+      (λ i. require (is_aligned i) >> cond (eqb cell.size 0) (done λ _. uninit) (
+        accessed world.memory id block cell found holds i >>= λ own.
+        done (overwrite (range 0 cell.size) (from_offset start own.1.contents) λ _. uninit)))
+      ∙ (λ i. cond (eqb cell.size 0) (done λ _. uninit) (done (same_bytes block cell holds i)))
+      ∙ unless_empty (eqb cell.size 0) _ _ λ empty. ap done (nothing_loaded cell (grind_qf only empty))
+
+  pub loads :
+      (now : World) × (perform x86_64 0 (plain (load (at_start id block) cell.size cell.align)) tt world
+        ≡ done (loaded cell, now))
+      × Follows world heap now
+  loads =
+      let new = whole_access id block cell.size false in
+      (after world world.memory new,
+        (λ i.
+          (loads_bytes i >>= λ bytes. done (bytes, world.memory)) >>= λ (result : Bytes × Memory).
+          record_access 0 new world.history >>= λ history.
+          done (result.0, record world { memory = result.1; history = history; trace = world.trace }))
+        ∙ (λ i. no_race world new calm i >>= λ history.
+          done (loaded cell, record world { history = history })),
+        record { is_calm = stays_calm world world.memory new calm; matches = matches; same_places = λ _ each. each })
+
+  -- The block and the cell after a change to both.
+  changed : (memory : Memory) (new_block : Block) (new_cell : Cell) (new : Access)
+      → memory ≡ set world.memory id new_block
+      → new_block.addresses ≡ block.addresses
+      → Keeps new_block new_cell
+      → Follows world (set heap id new_cell) (after world memory new)
+  changed memory new_block new_cell new same unmoved keeps = record {
+    is_calm = stays_calm world memory new calm;
+    matches = subst⁻¹ (λ it. Matches it (set heap id new_cell)) same
+        (changes world.memory heap id new_block new_cell matches keeps);
+    same_places = λ place each.
+        places_before_change place world.memory id block new_block found unmoved (subst (Places place) same each);
+  }
+
+  mod _ (bytes : Bytes) where
+    abbrev written : Block
+    written = record block { contents = overwrite (range start cell.size) bytes block.contents }
+
+    abbrev now_holds : Cell
+    now_holds = record cell { contents = bytes }
+
+    writes_bytes : (offset : ℕ) → offset < cell.size → written.contents (start + offset) ≡ bytes offset
+    writes_bytes offset less =
+        let within : leb start (start + offset) && ltb (start + offset) (start + cell.size) ≡ true = grind_qf only less in
+        let same : start + offset - start ≡ offset = omega only in
+        λ i. elim (within i) [ true ↦ bytes (same i) | false ↦ block.contents (start + offset) ]
+
+    keeps_written : Keeps written now_holds
+    keeps_written = (λ own. for_any_kind own, λ _. record {
+        is_live = holds.is_live;
+        is_on_stack = holds.is_on_stack;
+        is_whole = holds.is_whole;
+        is_writable = holds.is_writable;
+        has_size = holds.has_size;
+        is_aligned = holds.is_aligned;
+        has_contents = writes_bytes;
+      })
+      where
+        for_any_kind : (own : BlockId) → none ≡ cleanup 0 own written
+        for_any_kind own = quiet own
+
+    -- A store of no bytes leaves the memory as it is.
+    abbrev memory_written : (is_empty : Bool) → Memory
+    memory_written is_empty = cond is_empty world.memory (set world.memory id written)
+
+    stores_bytes : store_bytes world.memory (at_start id block) cell.size cell.align bytes
+        ≡ done (memory_written (eqb cell.size 0))
+    stores_bytes =
+        (λ i. require (is_aligned i) >> cond (eqb cell.size 0) (done world.memory) (
+          accessed world.memory id block cell found holds i
+          >>= write_block world.memory (at_start id block) cell.size bytes))
+        ∙ (λ i. cond (eqb cell.size 0) (done world.memory)
+          (require (holds.is_writable i) >> done (set world.memory id written)))
+        ∙ by_size (eqb cell.size 0)
+      where
+        by_size : (is_empty : Bool)
+            → cond is_empty (done world.memory) (done (set world.memory id written)) ≡ done (memory_written is_empty)
+        by_size true = refl
+        by_size false = refl
+
+    follows_store : (is_empty : Bool) → eqb cell.size 0 ≡ is_empty
+        → Follows world (set heap id now_holds)
+            (after world (memory_written is_empty) (whole_access id block cell.size true))
+    follows_store false _ =
+        changed (set world.memory id written) written now_holds _ refl refl keeps_written
+    follows_store true empty =
+        let is_zero : cell.size ≡ 0 = grind_qf only empty in
+        changed world.memory block now_holds _ (sym (same_again world.memory id block found)) refl
+          (quiet, λ _. record {
+            is_live = holds.is_live;
+            is_on_stack = holds.is_on_stack;
+            is_whole = holds.is_whole;
+            is_writable = holds.is_writable;
+            has_size = holds.has_size;
+            is_aligned = holds.is_aligned;
+            has_contents = λ offset less. absurd (omega only (less, is_zero));
+          })
+
+    pub stores :
+        (now : World) × (perform x86_64 0 (plain (store (at_start id block) cell.size cell.align bytes)) tt world
+          ≡ done (tt, now))
+        × Follows world (set heap id now_holds) now
+    stores =
+        let new = whole_access id block cell.size true in
+        let memory = memory_written (eqb cell.size 0) in
+        (after world memory new,
+          (λ i.
+            (stores_bytes i >>= λ changed. done (tt, changed)) >>= λ (result : Unit {0} × Memory).
+            record_access 0 new world.history >>= λ history.
+            done (result.0, record world { memory = result.1; history = history; trace = world.trace }))
+          ∙ (λ i. no_race world new calm i >>= λ history.
+            done (tt, record world { memory = memory; history = history })),
+          follows_store (eqb cell.size 0) refl)
+
+  pub frees :
+      (now : World) × (perform x86_64 0 (plain (free_stack (at_start id block) cell.size)) tt world ≡ done (tt, now))
+      × Follows world (set heap id (record cell { live = false })) now
+  frees =
+      let new = whole_access id block cell.size true in
+      let freed = record block { live = false } in
+      let whole : eqb cell.size block.addresses.size && is_stack block.kind ≡ true =
+        grind_qf only (holds.has_size, holds.is_on_stack) in
+      (after world (set world.memory id freed) new,
+        (λ i.
+          ((accessed world.memory id block cell found holds i >>= λ (own : BlockId × Block).
+              require (eqb cell.size own.1.addresses.size && is_stack own.1.kind) >>
+              done (set world.memory own.0 (record own.1 { live = false }))) >>= λ changed.
+            done (tt, changed)) >>= λ (result : Unit {0} × Memory).
+          record_access 0 new world.history >>= λ history.
+          done (result.0, record world { memory = result.1; history = history; trace = world.trace }))
+        ∙ (λ i.
+          ((require (whole i) >> done (set world.memory id freed)) >>= λ changed. done (tt, changed))
+          >>= λ (result : Unit {0} × Memory).
+          record_access 0 new world.history >>= λ history.
+          done (result.0, record world { memory = result.1; history = history; trace = world.trace }))
+        ∙ (λ i. no_race world new calm i >>= λ history.
+          done (tt, record world { memory = set world.memory id freed; history = history })),
+        changed (set world.memory id freed) freed (record cell { live = false }) new refl refl
+          (λ own. sym (freed_is_quiet own), λ never. absurd (false≢true never)))
+    where
+      freed_is_quiet : (own : BlockId) → cleanup 0 own (record block { live = false }) ≡ none
+      freed_is_quiet own = λ i. cleanup 0 own (record block { live = false; kind = holds.is_on_stack i })
+
+-- ## A new variable
+
+mod _ (world : World) (heap : Heap) (size align address : ℕ) where
+  -- The machine has no room at this address, or it has, and the variable is there.
+  pub data IsMade : Result (Pointer × World) → Type 0 where
+    no_room : IsMade impossible
+    made : (now : World)
+        → Follows world (heap ++ [ new_cell size align ]) now
+        → 0 < address → address + size < 256 ^ 8
+        → ((place : ℕ → ℕ) → Places place now.memory → place (length world.memory) ≡ address)
+        → IsMade (done (pointer_into (length world.memory) address, now))
+
+  pub allocates : IsCalm world → Matches world.memory heap
+      → IsMade (perform x86_64 0 (plain (allocate_stack size align)) address world)
+  allocates calm matches =
+      by_tests (ltb 0 address && eqb (address % align) 0) (ltb (address + size) (256 ^ 8))
+        (all (is_clear_of (range address size)) world.memory) refl refl
+    where
+      fresh : Block
+      fresh = new_block stack (range address size) λ _. uninit
+
+      memory : Memory
+      memory = world.memory ++ [ fresh ]
+
+      new : Access
+      new = whole_access (length world.memory) fresh size true
+
+      by_tests : (is_aligned is_below is_clear : Bool)
+          → ltb 0 address && eqb (address % align) 0 ≡ is_aligned
+          → ltb (address + size) (256 ^ 8) ≡ is_below
+          → IsMade (
+              (assume is_aligned >> (assume is_below >> (assume is_clear
+                  >> done (pointer_into (length world.memory) address, memory))))
+              >>= λ (result : Pointer × Memory).
+              elim (access_at result.0 size true false) [
+                | some new ↦ record_access 0 new world.history
+                | none ↦ done world.history
+              ] >>= λ history.
+              done (result.0, record world { memory = result.1; history = history; trace = world.trace }))
+      by_tests true true true aligned below =
+          subst⁻¹ IsMade
+            (λ i. no_race world new calm i >>= λ history.
+              done (pointer_into (length world.memory) address, record world { memory = memory; history = history }))
+            (made (after world memory new)
+              (record {
+                is_calm = stays_calm world memory new calm;
+                matches = grows world.memory heap fresh (new_cell size align) matches (λ _. refl, λ _. record {
+                    is_live = refl;
+                    is_on_stack = refl;
+                    is_whole = refl;
+                    is_writable = refl;
+                    has_size = refl;
+                    is_aligned = grind_qf only aligned;
+                    has_contents = λ _ _. refl;
+                  });
+                same_places = λ place each. (places_before_growth place world.memory fresh each).0;
+              })
+              (grind_qf only aligned) (grind_qf only below)
+              λ place each. (places_before_growth place world.memory fresh each).1)
+      by_tests false _ _ _ _ = no_room
+      by_tests true false _ _ _ = no_room
+      by_tests true true false _ _ = no_room

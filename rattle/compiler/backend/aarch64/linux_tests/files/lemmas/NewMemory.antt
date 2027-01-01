@@ -1,0 +1,347 @@
+-- A thread that guesses where another's `mmap` will go, and stores there before the call returns.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.linux.specs.Executable use IsExecutableOf, Process, outside
+from Rattle.linux.specs.NewMemory use Avoids, IsInKernel, IsNew, WaitsForReturn, opens, stays
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, advance, advance_steps, elf_with, host, in_world, little_endian, loaded,
+    main_thread, proceed, turns, turns_are_reached
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, compiled, runs_as, when_loaded
+from RattleBehaviorTests.OneCall use HarmlessCall, never_hangs
+from RattleLanguage.Options use is_some
+from X86.Base.Bits use toNat
+from X86.Base.Lts use Reachable
+from X86.Isa use a64Isa
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Interrupt use Exception
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+from X86User.Abi.Elf use File
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Label, ofMachine
+from X86User.Machine.Step use Activity, Step, UserStep
+from X86User.Machine.UserMachine use Thread, Threads-get, seenBy, setThread, space
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use all_below, eqb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- clone(the usual flags, sp). The parent maps a page at 0x500000, and the child stores there.
+abbrev guesses : File
+guesses = elf_with (
+    little_endian 4 0xD281E000  -- mov x0, #0x0f00
+    ++ little_endian 4 0xF2A000A0  -- movk x0, #5, lsl #16
+    ++ little_endian 4 0x910003E1  -- mov x1, sp
+    ++ little_endian 4 0xD2801B88  -- mov x8, #220 (clone)
+    ++ little_endian 4 0xD4000001  -- svc #0
+    ++ little_endian 4 0xB4000100  -- cbz x0, the child
+    ++ little_endian 4 0xD2A00A00  -- mov x0, #0x500000
+    ++ little_endian 4 0xD2820001  -- mov x1, #0x1000
+    ++ little_endian 4 0xD2800062  -- mov x2, #3
+    ++ little_endian 4 0xD2800643  -- mov x3, #0x32
+    ++ little_endian 4 0xD2801BC8  -- mov x8, #222 (mmap)
+    ++ little_endian 4 0xD4000001  -- svc #0
+    ++ little_endian 4 0x14000000  -- b .
+    ++ little_endian 4 0xD2A00A02  -- mov x2, #0x500000
+    ++ little_endian 4 0x39000040  -- strb w0, [x2]
+    ++ little_endian 4 0x14000000)  -- b .
+
+abbrev child : ℕ
+child = 1
+
+abbrev guessed_page : ℕ
+guessed_page = 0x500
+
+abbrev place_in : Process → Option ℕ
+place_in now =
+    lookup (space linux (seenBy linux now.machine main_thread)) AccessKind.write
+      (guessed_page * 4096)
+
+abbrev steps_to_grant : Process → (most : ℕ) → ℕ
+steps_to_grant _ zero = 0
+steps_to_grant now (suc most) =
+    cond (is_some (place_in now)) 0 (suc (steps_to_grant (proceed true main_thread now) most))
+
+abbrev before_grant : Machine → Process
+before_grant first =
+    turns true main_thread (in_world first) (steps_to_grant (in_world first) 200 - 1)
+
+abbrev stepped : (slot : ℕ) → Process → Process
+stepped slot now = record now { machine = (advance slot now.machine).1 }
+
+abbrev child_steps : Process → ℕ → Process
+child_steps now zero = now
+child_steps now (suc n) = stepped child (child_steps now n)
+
+abbrev is_in_kernel : Thread interface State → Bool
+is_in_kernel (Thread.inKernel _ _) = true
+is_in_kernel _ = false
+
+abbrev has_window : Process → Bool
+has_window now = is_in_kernel (Threads-get now.threads main_thread) && is_some (place_in now)
+
+abbrev translates_there : Thread interface State → Bool
+translates_there (Thread.running _ _ (Prog.ask (Req.translate address _) _)) =
+    eqb (toNat address / 4096) guessed_page
+translates_there _ = false
+
+abbrev steps_to_store : Process → (most : ℕ) → ℕ
+steps_to_store _ zero = 0
+steps_to_store now (suc most) =
+    cond (translates_there (Threads-get now.threads child)) 0
+      (suc (steps_to_store (stepped child now) most))
+
+abbrev granted : Machine → Process
+granted first = stepped main_thread (before_grant first)
+
+abbrev at_store : Machine → Process
+at_store first = child_steps (granted first) (steps_to_store (granted first) 60)
+
+abbrev after_fault : Thread interface State → Thread interface State
+after_fault (Thread.running saved _ (Prog.ask (Req.translate _ _) next)) =
+    Thread.running saved true (next (Translation.pageFault PageFaultCause.notPresent))
+after_fault thread = thread
+
+abbrev faulted : Process → Process
+faulted now = record now {
+  machine = setThread now.machine child (after_fault (Threads-get now.threads child));
+}
+
+abbrev faults_there : Thread interface State → Bool
+faults_there (Thread.running _ _ (Prog.exit (Exit.raise (Exception.accessFault address _ _)))) =
+    eqb (toNat address / 4096) guessed_page
+faults_there _ = false
+
+record Guesses (first : Machine) : Type 0 where
+  was_free : place_in (before_grant first) ≡ none
+  was_inside : is_in_kernel (Threads-get (before_grant first).threads main_thread) ≡ true
+  is_own : (advance main_thread (before_grant first).machine).0 ≡ Activity.progress main_thread
+  lasts :
+      all_below
+        (suc (steps_to_store (granted first) 60))
+        (λ n. has_window (child_steps (granted first) n))
+      ≡ true
+  translates : translates_there (Threads-get (at_store first).threads child) ≡ true
+  still_lasts : has_window (faulted (at_store first)) ≡ true
+  faults : faults_there (Threads-get (faulted (at_store first)).threads child) ≡ true
+
+does_guess : WhenLoaded (loaded guesses) Guesses
+unfolding x86_user-specs-Proofs-Unfold-all
+    X86.Std.BitVec.toNat
+    X86.Base.Bits.ofBytes
+    X86.Base.Bits.ofList
+    X86.Std.BitVec.ofNat
+    X86.Base.Bits.bit
+    X86.Std.BitVec.getLsbD
+    X86.Std.BitVec.◌>>>◌
+    X86User.Proofs.ValidHost.plainHost
+    X86.Isa.a64Isa
+    Rattle.a64_linux_chip.specs.Base.Bits.ofFlags
+    Rattle.a64_linux_chip.specs.Base.Bits.setBit
+    Rattle.a64_linux_chip.specs.Base.Bits.splice
+    Rattle.a64_linux_chip.specs.Std.BitVec.◌&&&◌
+    Rattle.a64_linux_chip.specs.Std.BitVec.◌^^^◌
+    Rattle.a64_linux_chip.specs.Std.BitVec.~~~◌
+    Rattle.a64_linux_user.specs.Linux.Signal.Fault.undefinedInstruction
+    Rattle.a64_linux_chip.specs.Base.Bits.ofBool
+    Rattle.a64_linux_chip.specs.Base.Bits.slt
+    Rattle.a64_linux_chip.specs.Base.Bits.toInt
+    Rattle.a64_linux_chip.specs.Machine.Memory.fetched
+    Rattle.a64_linux_chip.specs.Std.BitVec.◌<<<◌
+    Rattle.a64_linux_chip.specs.Std.BitVec.neg
+    Rattle.a64_linux_chip.specs.Std.BitVec.toInt
+    Rattle.a64_linux_chip.specs.Exec.Paging.guardThen
+    Rattle.a64_linux_chip.specs.Machine.Memory.initial
+    Rattle.a64_linux_chip.specs.Machine.Memory.pending
+    Rattle.a64_linux_chip.specs.Machine.Memory.stale
+    Rattle.a64_linux_chip.specs.Machine.Memory.view
+    Rattle.a64_linux_chip.specs.State.Mode.Regs-inUserMode
+    Rattle.a64_linux_chip.specs.Exec.Interp.serveFetch
+    Rattle.a64_linux_chip.specs.Machine.Memory.fenced
+    Rattle.a64_linux_chip.specs.Machine.Memory.setPrefetched
+    Rattle.a64_linux_chip.specs.State.Regs.Gpr-number
+    Rattle.a64_linux_chip.specs.State.Regs.Gpr-ofNumber
+    Rattle.a64_linux_chip.specs.Std.BitVec.setWidth
+    X86.Base.Table.ofFn
+    X86.Machine.Prog.bind
+    X86.Machine.Prog.mapM
+    X86.Machine.Prog.request
+    X86.Machine.Prog.anyUpTo
+    X86.Machine.Prog.anyBool
+    X86.Machine.Prog.shows
+    X86.Machine.Prog.forM
+    X86.Machine.Prog.attempt
+    X86.Machine.Prog.toOption
+    X86.Base.Table.const
+    X86.Base.Table.get
+    X86.Base.Table.set
+    X86.Base.Table.map
+    X86.Base.Table.cover
+    X86.Base.Address.Contents-write
+    X86.Base.Address.Contents-read
+    X86.Base.Address.Loc-place
+    X86.Base.Address.Loc-change
+    X86.Base.Address.Bytes-loc
+    X86.Base.Address.oldBytes
+    X86.Base.Address.newBytes
+    X86.Base.Address.byteAfter
+    X86.Base.Address.Contents-holds
+    X86.Base.Address.overlap
+    X86.Base.Bits.toBytes
+    X86.Base.Bits.field
+    X86.Base.Bits.zext
+    X86.Base.Bits.lane
+    X86.Base.Bits.slice
+    X86.Base.Bits.sext
+    X86.Isa.UserRegs-toState
+    X86.Isa.UserRegs-ofState
+    X86.Isa.fault
+    X86.Isa.unknown
+    X86.Isa.userAccess
+    X86.Isa.translated
+    X86.Isa.locate
+    X86.Isa.bytesAt
+    X86.Isa.bytesOf
+    X86.Isa.finish
+    X86.Isa.written
+    X86.Isa.store
+    X86.Isa.updated
+    X86.Isa.perform
+    X86.Isa.execute
+    X86.Isa.fetched
+    X86.Isa.instruction
+    Rattle.a64_model.specs.Base.shift_right_signed
+    Rattle.a64_model.specs.Base.load
+    Rattle.a64_model.specs.Base.stored
+    Rattle.a64_model.specs.Insn.Atomic.first
+    Rattle.a64_model.specs.Insn.Vector.ones
+    Rattle.a64_model.specs.Insn.Vector.count_each
+    Rattle.a64_model.specs.Insn.Vector.sum_each
+    Rattle.a64_linux_chip.specs.Machine.Memory.Agent-isProcessor
+    Rattle.a64_linux_chip.specs.Machine.Memory.DeviceAccess-event
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-bytes
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-isFence
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-isWrite
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-snooped
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-unordered
+    Rattle.a64_linux_chip.specs.Machine.Memory.BufferEntry-passes
+    Rattle.a64_linux_chip.specs.Machine.Memory.forwardsWhole
+    Rattle.a64_linux_chip.specs.Machine.Memory.overwrite
+    Rattle.a64_linux_chip.specs.Machine.Memory.setBuffer
+    Rattle.a64_linux_chip.specs.Machine.Memory.enqueue
+    Rattle.a64_linux_chip.specs.Machine.Memory.drained
+    Rattle.a64_linux_chip.specs.Machine.Memory.avoids
+    Rattle.a64_linux_chip.specs.Machine.Memory.canLoad
+    Rattle.a64_linux_chip.specs.Machine.Memory.canRmw
+    Rattle.a64_linux_chip.specs.Machine.Memory.canWalkUpdate
+    Rattle.a64_linux_chip.specs.Machine.Memory.skipChoice
+    Rattle.a64_linux_chip.specs.Machine.Memory.Prefetched-bytes
+    Rattle.a64_linux_chip.specs.Machine.Memory.Prefetched-note
+    Rattle.a64_linux_chip.specs.Machine.Memory.Prefetched-miss
+    Rattle.a64_linux_chip.specs.Machine.Memory.RmwKind-noticed
+    Rattle.a64_linux_chip.specs.Machine.Memory.codeView
+    Rattle.a64_linux_chip.specs.Machine.Memory.unsettled
+    Rattle.a64_linux_chip.specs.Machine.Memory.addPrefetched
+    Rattle.a64_linux_chip.specs.Machine.Memory.noteWrites
+    Rattle.a64_linux_chip.specs.Machine.Memory.markMissed
+    Rattle.a64_linux_chip.specs.Machine.Memory.land
+    Rattle.a64_linux_chip.specs.Std.BitVec.◌|||◌
+    Rattle.a64_linux_chip.specs.Std.BitVec.sub
+    Rattle.a64_linux_chip.specs.Exec.Interp.serveMemory
+    proceed advance
+does_guess = record {
+  was_free = refl;
+  was_inside = refl;
+  is_own = refl;
+  lasts = refl;
+  translates = refl;
+  still_lasts = refl;
+  faults = refl;
+}
+
+inside : (thread : Thread interface State) → is_in_kernel thread ≡ true → IsInKernel thread
+inside (Thread.inKernel _ _) _ = tt
+inside _ never = absurd (false≢true never)
+
+found_at : (it : Option ℕ) → is_some it ≡ true → (place : ℕ) × (it ≡ some place)
+found_at (some place) _ = (place, refl)
+found_at none never = absurd (false≢true never)
+
+may_fault : (now : Process) (thread : Thread interface State)
+    → Threads-get now.threads child ≡ thread
+    → translates_there thread ≡ true
+    → (label : Label) × Closed.Step a64Isa host linux
+        (outside never_hangs)
+        now label
+        (record now { machine = setThread now.machine child (after_fault thread) })
+unfolding setThread seenBy
+may_fault _ (Thread.running _ _ (Prog.ask (Req.translate _ _) _)) same _ =
+    (_, ofMachine (Step.user same (UserStep.pageFault PageFaultCause.notPresent)))
+may_fault _ _ _ never = absurd (false≢true never)
+
+does_not_avoid : (space : AddressSpace) (thread : Thread interface State)
+    → faults_there thread ≡ true
+    → ¬ Avoids space guessed_page thread
+does_not_avoid _ (Thread.running _ _ (Prog.exit (Exit.raise (Exception.accessFault _ _ _)))) there
+      avoids =
+    avoids (grind_qf only there)
+does_not_avoid _ _ never _ = false≢true never
+
+translates_into : (space : AddressSpace) (thread : Thread interface State)
+    → translates_there thread ≡ true
+    → ¬ Avoids space guessed_page thread
+translates_into _ (Thread.running _ _ (Prog.ask (Req.translate _ _) _)) there avoids =
+    avoids (grind_qf only there)
+translates_into _ _ never _ = false≢true never
+
+mod _ (first : Machine) (it : Guesses first) where
+  abbrev IsStillNew : Process → Type 0
+  IsStillNew = IsNew host linux (outside never_hangs) (in_world first) main_thread guessed_page
+
+  stays_new : {before now : Process} {label : Label}
+      → IsStillNew before
+      → Closed.Step a64Isa host linux (outside never_hangs) before label now
+      → has_window now ≡ true
+      → IsStillNew now
+  stays_new was step window = stays was step (inside _ (grind_qf only window))
+
+  is_new : (n : ℕ)
+      → n < suc (steps_to_store (granted first) 60)
+      → IsStillNew (child_steps (granted first) n)
+  is_new zero within =
+      let window =
+        of_all_below _ (λ n. has_window (child_steps (granted first) n)) it.lasts 0 within in
+      let (place, found) = found_at (place_in (granted first)) (grind_qf only window) in
+      opens
+        (turns_are_reached true main_thread never_hangs (in_world first) (in_world first)
+          Reachable.start _)
+        (ofMachine (advance_steps main_thread (before_grant first).machine)) it.is_own
+        (inside _ it.was_inside) (AccessKind.write, guessed_page * 4096, place, refl, found,
+          λ had. cc only (had, it.was_free))
+        (inside _ (grind_qf only window))
+  is_new (suc n) within =
+      stays_new (is_new n (omega within))
+        (ofMachine (advance_steps child (child_steps (granted first) n).machine))
+        (of_all_below _ (λ n. has_window (child_steps (granted first) n)) it.lasts (suc n) within)
+
+  does_not_wait : ¬ WaitsForReturn host linux (outside never_hangs) (in_world first)
+  does_not_wait waits = does_not_avoid _ _ it.faults (
+      waits (faulted (at_store first)) child main_thread guessed_page (λ same. omega same)
+        (stays_new (is_new _ omega) (may_fault (at_store first) _ refl it.translates).1
+          it.still_lasts))
+
+  translates_too_soon : ¬ WaitsForReturn host linux (outside never_hangs) (in_world first)
+  translates_too_soon waits =
+      translates_into _ _ it.translates (
+        waits (at_store first) child main_thread guessed_page (λ same. omega same) (is_new _ omega))
+
+guessing_is_wrong : (call : HarmlessCall) → ¬ IsExecutableOf (compiled call) guesses
+guessing_is_wrong call claim =
+    let (first, found, it) = when_loaded (loaded guesses) Guesses does_guess in
+    does_not_wait first it (runs_as call guesses first found claim).waits_for_return

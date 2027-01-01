@@ -1,0 +1,785 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Both models take the same step from the same state, for each instruction of the map. `Safe` is what
+-- has to be known for it, which is where the two differ.
+
+use A64.Base as Numbers
+from A64.Base use load, stored, wrap, wrap32
+from A64.Conditions use holds
+from A64.Insn.Branch use branch_if, distance_of, page_target_of, target_of
+from A64.Insn.IntOps use complement, insert_field, sum_flags
+from A64.Insn.Mem use load_into, stack_ok
+from A64.Registers use
+    effective, read_sp, read_zr, register_of, word_of_int, write_sp, write_zr, zero_register_of
+use A64.State as Ours
+from A64.State use Nzcv, Outcome, faulted, stepped, trapped
+from A64.Step use exec, orelse
+from Arm64.Base use
+    add64, and64, bits, eor64, msb64, mul64, orr64, page_base_4k, sign_extend, slice, sub64, u5,
+    u64, u8
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Semantics use step_insn, sub_flags
+use Arm64.State as Darwin
+from Arm64.State use Cond, Flags, eval_cond, read_gpr, read_gpr_sp
+from DarwinSubset.Map use at, condition, ours, pair_offset
+from DarwinSubset.Words use sp, zr
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_assembler.specs.Encoding use number
+from Rattle.a64_assembler.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, BranchIf, Condition, Equal, Greater, GreaterOrEqual,
+    Less, LessOrEqual, Negative, NotEqual, NotNegative, Ordered, Relative, Unordered
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub flags : Flags → Nzcv
+flags f = record { negative = f.n; zero = f.z; carry = f.c; overflow = f.v }
+
+-- The state of `A64` that a Darwin state is. What the Darwin model has no name for, the vector
+-- registers and the system registers, comes from `rest`.
+abbrev pub lift : Ours.State → Darwin.State → Ours.State
+lift rest s = record rest {
+  x = s.regs.gpr;
+  sp = s.regs.sp;
+  pc = s.regs.pc;
+  nzcv = flags s.regs.flags;
+  bytes = s.mem;
+}
+
+-- The numbers of a state are words.
+pub record Words (s : Darwin.State) : Type 0 where
+  pub gpr : (r : ℕ) → s.regs.gpr r < 2 ^ 64
+  pub sp : s.regs.sp < 2 ^ 64
+  pub pc : s.regs.pc < 2 ^ 64
+
+-- A state of `A64` and one of the Darwin model are the same, but for bytes from 2 ^ 64 on, which are
+-- not at addresses, and which the Darwin model writes together with those that they wrap to.
+pub record Same (rest a : Ours.State) (s : Darwin.State) : Type 0 where
+  pub x : (r : ℕ) → a.x r ≡ s.regs.gpr r
+  pub sp : a.sp ≡ s.regs.sp
+  pub pc : a.pc ≡ s.regs.pc
+  pub nzcv : a.nzcv ≡ flags s.regs.flags
+  pub bytes : (at : ℕ) → at < 2 ^ 64 → a.bytes at ≡ s.mem at
+  pub vec : a.vec ≡ rest.vec
+  pub tpidr : a.tpidr ≡ rest.tpidr
+  pub fpcr : a.fpcr ≡ rest.fpcr
+  pub fpsr : a.fpsr ≡ rest.fpsr
+
+abbrev pub Reaches : (rest : Ours.State) → Outcome → Darwin.State → Type 0
+Reaches rest (stepped a) s = Same rest a s
+Reaches _ (trapped _ _) _ = ⊥
+Reaches _ (faulted _) _ = ⊥
+
+-- An access of `size` bytes: its last byte is an address too, and a stack pointer that is its base is
+-- a multiple of 16.
+pub record Access (s : Darwin.State) (base offset size : ℕ) : Type 0 where
+  pub inside : (read_gpr_sp s.regs base + offset) % 2 ^ 64 + size ≤ 2 ^ 64
+  pub aligned : base ≡ 31 → s.regs.sp % 16 ≡ 0
+
+abbrev pub Safe : Insn → Darwin.State → Type 0
+Safe (Insn.Ldr64 _ rn imm12) s = Access s rn (imm12 * 8) 8
+Safe (Insn.Str64 _ rn imm12) s = Access s rn (imm12 * 8) 8
+Safe (Insn.Ldrb _ rn imm12) s = Access s rn imm12 1
+Safe (Insn.Strb _ rn imm12) s = Access s rn imm12 1
+Safe (Insn.Stp64 _ _ rn imm7) s = Access s rn (sign_extend 7 imm7 * 8) 16
+Safe (Insn.Ldp64 rt1 rt2 rn imm7) s = (rt1 ≢ rt2) × Access s rn (sign_extend 7 imm7 * 8) 16
+Safe _ _ = Unit
+
+abbrev pub SameStep : Ours.State → Insn → Darwin.State → Type 0
+SameStep rest i s = elim (ours i) [
+  | some j ↦ Reaches rest (exec j (lift rest s)) (step_insn i s)
+  | none ↦ Unit
+]
+
+-- ## What keeps two states the same
+
+pub same_lift : (rest : Ours.State) (s : Darwin.State) → Same rest (lift rest s) s
+same_lift rest s = record {
+  x = λ _. refl;
+  sp = refl;
+  pc = refl;
+  nzcv = refl;
+  bytes = λ _ _. refl;
+  vec = refl;
+  tpidr = refl;
+  fpcr = refl;
+  fpsr = refl;
+}
+
+at_31 : (n : ℕ) → n < 32 → (n ≡ 31) ⊎ (n < 31)
+at_31 n h = omega
+
+pc_kept : (r : Darwin.Regs) (n v : ℕ) → (Darwin.write_gpr r n v).pc ≡ r.pc
+unfolding Darwin.write_gpr
+pc_kept r n v = grind
+
+pc_kept_sp : (r : Darwin.Regs) (n v : ℕ) → (Darwin.write_gpr_sp r n v).pc ≡ r.pc
+unfolding Darwin.write_gpr_sp Darwin.write_gpr
+pc_kept_sp r n v = grind
+
+-- A write of the flags and then of a register, where 31 is the zero register.
+same_write_flags : (rest a : Ours.State) (t : Darwin.State) (n v v' : ℕ) (g : Nzcv) (f : Flags)
+    → Same rest a t
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → g ≡ flags f
+    → Same rest
+        (write_zr (zero_register_of n) v (Ours.set_nzcv g a))
+        (record t { regs = record (Darwin.write_gpr t.regs n v') { flags = f } })
+unfolding Darwin.write_gpr u5 u64
+same_write_flags rest a t n v v' g f same h e k = rw (zr n h).0 (elim (at_31 n h) [
+  | inl is ↦ rw is record {
+    x = same.x;
+    sp = same.sp;
+    pc = same.pc;
+    nzcv = k;
+    bytes = same.bytes;
+    vec = same.vec;
+    tpidr = same.tpidr;
+    fpcr = same.fpcr;
+    fpsr = same.fpsr;
+  }
+  | inr below ↦
+      let no : eqb n 31 ≡ false = grind in
+      let small : n % 2 ^ 5 ≡ n = omega in
+      let yes : ltb n 31 ≡ true = grind in
+      rw (no, small, yes)
+        record {
+          x = λ r. grind (same.x r);
+          sp = same.sp;
+          pc = same.pc;
+          nzcv = k;
+          bytes = same.bytes;
+          vec = same.vec;
+          tpidr = same.tpidr;
+          fpcr = same.fpcr;
+          fpsr = same.fpsr;
+        }
+])
+
+-- A write of a register, where 31 is the zero register.
+same_write : (rest a : Ours.State) (t : Darwin.State) (n v v' : ℕ)
+    → Same rest a t
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → Same rest
+        (write_zr (zero_register_of n) v a)
+        (record t { regs = Darwin.write_gpr t.regs n v' })
+unfolding Darwin.write_gpr u5 u64
+same_write rest a t n v v' same h e = rw (zr n h).0 (elim (at_31 n h) [
+  | inl is ↦ rw is same
+  | inr below ↦
+      let no : eqb n 31 ≡ false = grind in
+      let small : n % 2 ^ 5 ≡ n = omega in
+      let yes : ltb n 31 ≡ true = grind in
+      rw (no, small, yes)
+        record {
+          x = λ r. grind (same.x r);
+          sp = same.sp;
+          pc = same.pc;
+          nzcv = same.nzcv;
+          bytes = same.bytes;
+          vec = same.vec;
+          tpidr = same.tpidr;
+          fpcr = same.fpcr;
+          fpsr = same.fpsr;
+        }
+])
+
+-- A write of a register, where 31 is the stack pointer.
+same_write_sp : (rest a : Ours.State) (t : Darwin.State) (n v v' : ℕ)
+    → Same rest a t
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → Same rest (write_sp (register_of n) v a) (record t { regs = Darwin.write_gpr_sp t.regs n v' })
+unfolding Darwin.write_gpr_sp Darwin.write_gpr u5 u64
+same_write_sp rest a t n v v' same h e = rw (sp n h).0 (elim (at_31 n h) [
+  | inl is ↦ rw is record {
+    x = same.x;
+    sp = e;
+    pc = same.pc;
+    nzcv = same.nzcv;
+    bytes = same.bytes;
+    vec = same.vec;
+    tpidr = same.tpidr;
+    fpcr = same.fpcr;
+    fpsr = same.fpsr;
+  }
+  | inr below ↦
+      let small : n % 2 ^ 5 ≡ n = omega in
+      let no : eqb n 31 ≡ false = grind in
+      let yes : ltb n 31 ≡ true = grind in
+      rw (small, no, yes)
+        record {
+          x = λ r. grind (same.x r);
+          sp = same.sp;
+          pc = same.pc;
+          nzcv = same.nzcv;
+          bytes = same.bytes;
+          vec = same.vec;
+          tpidr = same.tpidr;
+          fpcr = same.fpcr;
+          fpsr = same.fpsr;
+        }
+])
+
+-- The next instruction, or a jump.
+same_pc : (rest a : Ours.State) (t : Darwin.State) (p p' : ℕ)
+    → Same rest a t
+    → p ≡ p'
+    → Same rest (record a { pc = p }) (record t { regs = record t.regs { pc = p' } })
+same_pc rest a t p p' same e = record {
+  x = same.x;
+  sp = same.sp;
+  pc = e;
+  nzcv = same.nzcv;
+  bytes = same.bytes;
+  vec = same.vec;
+  tpidr = same.tpidr;
+  fpcr = same.fpcr;
+  fpsr = same.fpsr;
+}
+
+-- ## Reads
+
+read_zero : (rest : Ours.State) (s : Darwin.State)
+    → Words s
+    → (n : ℕ) → n < 32
+    → read_zr (zero_register_of n) (lift rest s) ≡ read_gpr s.regs n
+unfolding read_gpr u5 u64
+read_zero rest s w n h = rw (zr n h).0 (grind (w.gpr n))
+
+read_stack : (rest : Ours.State) (s : Darwin.State)
+    → Words s
+    → (n : ℕ) → n < 32
+    → read_sp (register_of n) (lift rest s) ≡ read_gpr_sp s.regs n
+unfolding read_gpr_sp read_gpr u5 u64
+read_stack rest s w n h = rw (sp n h).0 (grind (w.gpr n, w.sp))
+
+gpr_word : (r : Darwin.Regs) (n : ℕ) → read_gpr r n < 2 ^ 64
+unfolding read_gpr u64
+gpr_word r n = grind
+
+-- ## Values
+
+nzcv_eq : (f g : Nzcv)
+    → f.negative ≡ g.negative
+    → f.zero ≡ g.zero
+    → f.carry ≡ g.carry
+    → f.overflow ≡ g.overflow
+    → f ≡ g
+nzcv_eq f g n z c v = rw (n, z, c, v) refl
+
+small_12 : (k : ℕ) → k < 2 ^ 12 → bits 12 k ≡ k
+unfolding bits
+small_12 k h = omega
+
+low_is : (a : ℕ) → a < 2 ^ 64 → u64 a ≡ a
+unfolding u64
+low_is a h = omega
+
+movz_value : (n hw : ℕ)
+    → n < 2 ^ 16
+    → hw < 4
+    → n * 2 ^ (16 * hw) % 2 ^ 64 ≡ u64 (bits 16 n * 2 ^ (bits 2 hw * 16)) % 2 ^ 64
+unfolding bits u64
+movz_value n hw h k = grind
+
+movk_value : (old n hw : ℕ)
+    → n < 2 ^ 16
+    → hw < 4
+    → insert_field old n (16 * hw) 16 % 2 ^ 64
+      ≡ u64 (
+          old % 2 ^ (bits 2 hw * 16)
+          + bits 16 n * 2 ^ (bits 2 hw * 16)
+          + old / 2 ^ (bits 2 hw * 16 + 16) * 2 ^ (bits 2 hw * 16 + 16))
+        % 2 ^ 64
+unfolding bits u64
+movk_value old n hw h k = grind
+
+sub_value : (a b : ℕ) → (a + (2 ^ 64 - b % 2 ^ 64)) % 2 ^ 64 ≡ sub64 a b
+unfolding sub64 u64
+sub_value a b = omega
+
+add_value : (a b : ℕ) → (a + b) % 2 ^ 64 ≡ add64 a b
+unfolding add64
+add_value a b = refl
+
+wrap_word : (a : ℕ) → a < 2 ^ 64 → a % 2 ^ 64 ≡ a
+wrap_word a h = omega
+
+-- `subs`: the four flags of the two models are the same function of the operands.
+subs_total :
+    (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → a + (2 ^ 64 - 1 - b) % 2 ^ 64 + 1 ≡ a + (2 ^ 64 - b)
+subs_total a b h k = omega
+
+subs_flags : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → sum_flags 64 a (complement 64 b) 1 ≡ flags (sub_flags a b (sub64 a b))
+unfolding sub_flags sub64 u64 msb64
+subs_flags a b h k =
+    rw (wrap_word a h, wrap_word b k, subs_total a b h k) (nzcv_eq _ _ grind grind grind grind)
+
+and_value : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → bit_and a b ≡ and64 a b
+unfolding and64
+and_value a b h k = rw (low_is a h, low_is b k) refl
+
+or_value : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → bit_or a b ≡ orr64 a b
+unfolding orr64
+or_value a b h k = rw (low_is a h, low_is b k) refl
+
+xor_value : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → bit_xor a b ≡ eor64 a b
+unfolding eor64
+xor_value a b h k = rw (low_is a h, low_is b k) refl
+
+mul_value_is : (a b : ℕ) → a * b % 2 ^ 64 ≡ mul64 a b
+unfolding mul64
+mul_value_is a b = refl
+
+next_pc : (p : ℕ) → wrap (p + 4) ≡ add64 p 4
+unfolding add64
+next_pc p = refl
+
+link : (p : ℕ) → wrap (p + 4) % 2 ^ 64 ≡ add64 p 4 % 2 ^ 64
+unfolding add64
+link p = refl
+
+-- ## Jumps
+
+jump_26 : (p k : ℕ)
+    → k < 2 ^ 26
+    → wrap (target_of (distance_of 26 k) (record Ours.blank { pc = p }))
+      ≡ add64 p (u64 (sign_extend 26 k * 4))
+unfolding add64 u64 sign_extend
+jump_26 p k h = grind
+
+jump_19 : (p k : ℕ)
+    → k < 2 ^ 19
+    → wrap (target_of (distance_of 19 k) (record Ours.blank { pc = p }))
+      ≡ add64 p (u64 (sign_extend 19 k * 4))
+unfolding add64 u64 sign_extend
+jump_19 p k h = grind
+
+page : (p k : ℕ)
+    → k < 2 ^ 21
+    → p < 2 ^ 64
+    → page_target_of (wrap32 (Numbers.sign_extend 21 k)) (record Ours.blank { pc = p }) % 2 ^ 64
+      ≡ add64 (page_base_4k p) (u64 (sign_extend 21 k * 4096)) % 2 ^ 64
+unfolding add64 u64 sign_extend page_base_4k
+page p k h w = grind
+
+return_to : (r : Darwin.Regs) → wrap (r.gpr 30) ≡ read_gpr r 30
+unfolding read_gpr u5 u64
+return_to r = refl
+
+-- A branch that is taken if the test holds.
+branches : (rest : Ours.State) (s : Darwin.State) (taken : Bool) (k : ℕ)
+    → k < 2 ^ 19
+    → Reaches rest
+        (elim (orelse (branch_if taken (distance_of 19 k) (lift rest s)) none) [
+          | some outcome ↦ outcome
+          | none ↦ faulted Ours.unmodelled
+        ])
+        (record s {
+          regs = record s.regs {
+            pc = cond taken (add64 s.regs.pc (u64 (sign_extend 19 k * 4))) (add64 s.regs.pc 4);
+          };
+        })
+branches rest s true k h = same_pc rest _ _ _ _ (same_lift rest s) (jump_19 s.regs.pc k h)
+branches rest s false k h = same_pc rest _ _ _ _ (same_lift rest s) (next_pc s.regs.pc)
+
+-- A branch that is taken if the test does not hold.
+branches_not : (rest : Ours.State) (s : Darwin.State) (test : Bool) (k : ℕ)
+    → k < 2 ^ 19
+    → Reaches rest
+        (elim (orelse (branch_if (cond test false true) (distance_of 19 k) (lift rest s)) none) [
+          | some outcome ↦ outcome
+          | none ↦ faulted Ours.unmodelled
+        ])
+        (record s {
+          regs = record s.regs {
+            pc = cond test (add64 s.regs.pc 4) (add64 s.regs.pc (u64 (sign_extend 19 k * 4)));
+          };
+        })
+branches_not rest s true k h = same_pc rest _ _ _ _ (same_lift rest s) (next_pc s.regs.pc)
+branches_not rest s false k h = same_pc rest _ _ _ _ (same_lift rest s) (jump_19 s.regs.pc k h)
+
+-- A condition holds of the same flags in both models.
+same_condition :
+    (c : Cond) (f : Flags)
+    → elim (condition c) [ some it ↦ holds it (flags f) ≡ eval_cond c f | none ↦ Unit ]
+unfolding eval_cond
+same_condition Cond.EQ f = refl
+same_condition Cond.NE f = refl
+same_condition Cond.CS f = refl
+same_condition Cond.CC f = refl
+same_condition Cond.MI f = refl
+same_condition Cond.PL f = refl
+same_condition Cond.VS f = refl
+same_condition Cond.VC f = refl
+same_condition Cond.HI f = grind
+same_condition Cond.LS f = grind
+same_condition Cond.GE f = grind
+same_condition Cond.LT f = grind
+same_condition Cond.GT f = grind
+same_condition Cond.LE f = grind
+same_condition Cond.AL f = tt
+
+branches_if : (rest : Ours.State) (s : Darwin.State) (it : Condition) (c : Cond) (k : ℕ)
+    → holds it (flags s.regs.flags) ≡ eval_cond c s.regs.flags
+    → k < 2 ^ 19
+    → Reaches rest
+        (exec (Relative (BranchIf it) (distance_of 19 k)) (lift rest s))
+        (step_insn (Insn.BCond c k) s)
+unfolding step_insn
+branches_if rest s it c k same h = rw same (branches rest s (eval_cond c s.regs.flags) k h)
+
+-- ## Memory
+
+address : (rest : Ours.State) (s : Darwin.State)
+    → Words s
+    → (n : ℕ) (offset : ℤ) (k : ℕ) → n < 32
+    → word_of_int offset ≡ k
+    → effective (at n offset) (lift rest s) ≡ add64 (read_gpr_sp s.regs n) k
+unfolding add64
+address rest s w n offset k h e = rw (read_stack rest s w n h, e) refl
+
+offset_8 : (k : ℕ) → k < 2 ^ 12 → word_of_int (pos (k * 8)) ≡ bits 12 k * 8
+unfolding bits
+offset_8 k h = omega
+
+offset_1 : (k : ℕ) → k < 2 ^ 12 → word_of_int (pos k) ≡ bits 12 k
+unfolding bits
+offset_1 k h = omega
+
+offset_pair : (k : ℕ) → k < 2 ^ 7 → word_of_int (pair_offset k) ≡ u64 (sign_extend 7 k * 8)
+unfolding u64 sign_extend
+offset_pair k h = grind
+
+stack_number : (n : ℕ) → n < 32 → number (register_of n) ≡ n
+stack_number n h = grind_qf
+
+stack_fine : (rest : Ours.State) (s : Darwin.State) (n : ℕ)
+    → n < 32
+    → (n ≡ 31 → s.regs.sp % 16 ≡ 0)
+    → stack_ok (register_of n) (lift rest s) ≡ true
+stack_fine rest s n h aligned =
+    rw (stack_number n h) (elim (at_31 n h) [ inl is ↦ grind (aligned is) | inr below ↦ grind ])
+
+same_load : (m : ℕ → ℕ) (a : ℕ) → a + 8 ≤ 2 ^ 64 → load 8 a m ≡ Darwin.read_u64 m a
+unfolding load Darwin.read_u64 Darwin.read_byte add64 u64 u8
+same_load m a h =
+    let r0 : a % 2 ^ 64 ≡ a = omega in
+    let r1 : (a + 1) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 = omega in
+    let r2 : (a + 2) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 = omega in
+    let r3 : (a + 3) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 + 1 = omega in
+    let r4 : (a + 4) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 + 1 + 1 = omega in
+    let r5 : (a + 5) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 + 1 + 1 + 1 = omega in
+    let r6 : (a + 6) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 + 1 + 1 + 1 + 1 = omega in
+    let r7 : (a + 7) % 2 ^ 64 % 2 ^ 64 ≡ a + 1 + 1 + 1 + 1 + 1 + 1 + 1 = omega in
+    rw (r0, r1, r2, r3, r4, r5, r6, r7) omega
+
+same_load_byte : (m : ℕ → ℕ) (a : ℕ) → a < 2 ^ 64 → load 1 a m ≡ Darwin.read_byte m a
+unfolding load Darwin.read_byte u64 u8
+same_load_byte m a h = let r : a % 2 ^ 64 ≡ a = omega in rw r omega
+
+same_store : (m m' : ℕ → ℕ) (a v : ℕ)
+    → a + 8 ≤ 2 ^ 64
+    → ((at : ℕ) → at < 2 ^ 64 → m at ≡ m' at)
+    → (at : ℕ) → at < 2 ^ 64
+    → stored 8 a v m at ≡ Darwin.write_u64 m' a v at
+unfolding stored Darwin.write_u64 Darwin.write_byte add64 u64 u8 slice
+same_store m m' a v h same at k =
+    let r0 : a % 2 ^ 64 ≡ a = omega in
+    let r1 : (a + 1) % 2 ^ 64 ≡ a + 1 = omega in
+    let r2 : (a + 2) % 2 ^ 64 ≡ a + 2 = omega in
+    let r3 : (a + 3) % 2 ^ 64 ≡ a + 3 = omega in
+    let r4 : (a + 4) % 2 ^ 64 ≡ a + 4 = omega in
+    let r5 : (a + 5) % 2 ^ 64 ≡ a + 5 = omega in
+    let r6 : (a + 6) % 2 ^ 64 ≡ a + 6 = omega in
+    let r7 : (a + 7) % 2 ^ 64 ≡ a + 7 = omega in
+    let r : at % 2 ^ 64 ≡ at = omega in rw (r0, r1, r2, r3, r4, r5, r6, r7, r) (grind (same at k))
+
+same_store_byte : (m m' : ℕ → ℕ) (a v : ℕ)
+    → a < 2 ^ 64
+    → ((at : ℕ) → at < 2 ^ 64 → m at ≡ m' at)
+    → (at : ℕ) → at < 2 ^ 64
+    → stored 1 a v m at ≡ Darwin.write_byte m' a (u8 v) at
+unfolding stored Darwin.write_byte u64 u8
+same_store_byte m m' a v h same at k =
+    let r0 : a % 2 ^ 64 ≡ a = omega in
+    let r : at % 2 ^ 64 ≡ at = omega in rw (r0, r) (grind (same at k))
+
+add_word : (a b : ℕ) → add64 a b < 2 ^ 64
+unfolding add64
+add_word a b = grind
+
+within : {s : Darwin.State} {base offset size : ℕ}
+    → Access s base offset size
+    → add64 (read_gpr_sp s.regs base) offset + size ≤ 2 ^ 64
+unfolding add64
+within access = access.inside
+
+within_pair : {s : Darwin.State} {base offset size : ℕ}
+    → Access s base offset size
+    → add64 (read_gpr_sp s.regs base) (u64 offset) + size ≤ 2 ^ 64
+unfolding add64 u64
+within_pair access = let inside = access.inside in omega
+
+second : (a : ℕ) → a + 16 ≤ 2 ^ 64 → add64 a 8 ≡ a + 8
+unfolding add64
+second a h = omega
+
+-- A write of a register leaves the memory.
+bytes_kept : (n v : ℕ) (a : Ours.State) → (write_zr (zero_register_of n) v a).bytes ≡ a.bytes
+bytes_kept n v a = grind
+
+zero_number : (n : ℕ) → n < 32 → number (zero_register_of n) ≡ cond (eqb n 31) 32 n
+zero_number n h = grind_qf
+
+-- Two registers of a pair that are not one.
+apart : (n m : ℕ)
+    → n < 32
+    → m < 32
+    → n ≢ m
+    → eqb (number (zero_register_of n)) (number (zero_register_of m)) ≡ false
+apart n m h k other = rw (zero_number n h, zero_number m k) (grind other)
+
+-- ## Steps
+
+-- An instruction that writes memory and goes on.
+stores : (rest : Ours.State) (s : Darwin.State) (m m' : ℕ → ℕ)
+    → ((at : ℕ) → at < 2 ^ 64 → m at ≡ m' at)
+    → Same rest
+        (Ours.advance (record (lift rest s) { bytes = m }))
+        (record s { regs = record s.regs { pc = add64 s.regs.pc 4 }; mem = m' })
+stores rest s m m' same = record {
+  x = λ _. refl;
+  sp = refl;
+  pc = next_pc s.regs.pc;
+  nzcv = refl;
+  bytes = same;
+  vec = refl;
+  tpidr = refl;
+  fpcr = refl;
+  fpsr = refl;
+}
+
+-- An instruction that writes a register and goes on.
+writes : (rest : Ours.State) (s : Darwin.State) (n v v' : ℕ)
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → Same rest
+        (Ours.advance (write_zr (zero_register_of n) v (lift rest s)))
+        (record s { regs = record (Darwin.write_gpr s.regs n v') { pc = add64 s.regs.pc 4 } })
+unfolding add64
+writes rest s n v v' h e =
+    let same = same_write rest _ s n v v' (same_lift rest s) h e in
+    same_pc rest _ _ _ _ same (ap (λ p. wrap (p + 4)) (same.pc ∙ pc_kept s.regs n v'))
+
+writes_flags : (rest : Ours.State) (s : Darwin.State) (n v v' : ℕ) (g : Nzcv) (f : Flags)
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → g ≡ flags f
+    → Same rest
+        (Ours.advance (write_zr (zero_register_of n) v (Ours.set_nzcv g (lift rest s))))
+        (record s {
+          regs = record (Darwin.write_gpr s.regs n v') { flags = f; pc = add64 s.regs.pc 4 };
+        })
+unfolding add64
+writes_flags rest s n v v' g f h e k =
+    let same = same_write_flags rest _ s n v v' g f (same_lift rest s) h e k in
+    same_pc rest _ _ _ _ same (ap (λ p. wrap (p + 4)) (same.pc ∙ pc_kept s.regs n v'))
+
+writes_sp : (rest : Ours.State) (s : Darwin.State) (n v v' : ℕ)
+    → n < 32
+    → v % 2 ^ 64 ≡ v' % 2 ^ 64
+    → Same rest
+        (Ours.advance (write_sp (register_of n) v (lift rest s)))
+        (record s { regs = record (Darwin.write_gpr_sp s.regs n v') { pc = add64 s.regs.pc 4 } })
+unfolding add64
+writes_sp rest s n v v' h e =
+    let same = same_write_sp rest _ s n v v' (same_lift rest s) h e in
+    same_pc rest _ _ _ _ same (ap (λ p. wrap (p + 4)) (same.pc ∙ pc_kept_sp s.regs n v'))
+
+-- An instruction that loads two registers, which the second load does not see.
+loads_pair : (rest : Ours.State) (s : Darwin.State) (n m a : ℕ)
+    → n < 32
+    → m < 32
+    → a + 16 ≤ 2 ^ 64
+    → Same rest
+        (Ours.advance (
+          load_into
+            (zero_register_of m)
+            8
+            (a + 8)
+            (load_into (zero_register_of n) 8 a (lift rest s))))
+        (record s {
+          regs =
+              record (Darwin.write_gpr
+                (Darwin.write_gpr s.regs n (Darwin.read_u64 s.mem a))
+                m
+                (Darwin.read_u64 s.mem (a + 8))) { pc = add64 s.regs.pc 4 };
+        })
+unfolding add64
+loads_pair rest s n m a h k inside =
+    let low = load 8 a s.mem in
+    let one = ap (λ v. v % 2 ^ 64) (same_load s.mem a omega) in
+    let two : load 8 (a + 8) (write_zr (zero_register_of n) low (lift rest s)).bytes % 2 ^ 64
+        ≡ Darwin.read_u64 s.mem (a + 8) % 2 ^ 64 =
+      rw (bytes_kept n low (lift rest s)) (ap (λ v. v % 2 ^ 64) (same_load s.mem (a + 8) omega)) in
+    let first = same_write rest _ s n _ _ (same_lift rest s) h one in
+    let both = same_write rest _ _ m _ _ first k two in
+    same_pc rest _ _ _ _ both
+      (ap (λ p. wrap (p + 4)) (both.pc ∙ pc_kept _ m _ ∙ pc_kept s.regs n _))
+
+-- From the same state, both models come to the same state.
+pub same_step : (rest : Ours.State) (i : Insn) (s : Darwin.State)
+    → InsnWf i
+    → Words s
+    → Safe i s
+    → SameStep rest i s
+unfolding step_insn
+same_step rest (Insn.Movz rd n hw) s h w safe =
+    let ok : ltb n 65536 && ltb hw 4 ≡ true = grind_qf in
+    rw ok (writes rest s rd _ _ h.0 (movz_value n hw h.1 h.2))
+same_step rest (Insn.Movk rd n hw) s h w safe =
+    let ok : ltb n 65536 && ltb hw 4 ≡ true = grind_qf in
+    rw (ok, read_zero rest s w rd h.0) (writes rest s rd _ _ h.0 (movk_value _ n hw h.1 h.2))
+same_step rest (Insn.AddImm rd rn k true) s h w safe =
+    let ok : ltb k 4096 ≡ true = grind_qf in
+    rw
+      (ok, read_stack rest s w rn h.1, small_12 k h.2, add_value (read_gpr_sp s.regs rn) (k * 4096))
+      (writes_sp rest s rd _ _ h.0 refl)
+same_step rest (Insn.AddImm rd rn k false) s h w safe =
+    let ok : ltb k 4096 ≡ true = grind_qf in
+    rw (ok, read_stack rest s w rn h.1, small_12 k h.2, add_value (read_gpr_sp s.regs rn) k)
+      (writes_sp rest s rd _ _ h.0 refl)
+same_step rest (Insn.SubImm rd rn k true) s h w safe =
+    let ok : ltb k 4096 ≡ true = grind_qf in
+    rw
+      (ok, read_stack rest s w rn h.1, small_12 k h.2, sub_value (read_gpr_sp s.regs rn) (k * 4096))
+      (writes_sp rest s rd _ _ h.0 refl)
+same_step rest (Insn.SubImm rd rn k false) s h w safe =
+    let ok : ltb k 4096 ≡ true = grind_qf in
+    rw (ok, read_stack rest s w rn h.1, small_12 k h.2, sub_value (read_gpr_sp s.regs rn) k)
+      (writes_sp rest s rd _ _ h.0 refl)
+same_step rest (Insn.AddReg rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        add_value (read_gpr s.regs rn) (read_gpr s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.SubReg rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        sub_value (read_gpr s.regs rn) (read_gpr s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.Mul rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        mul_value_is (read_gpr s.regs rn) (read_gpr s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.AndReg rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        and_value (read_gpr s.regs rn) (read_gpr s.regs rm) (gpr_word s.regs rn)
+          (gpr_word s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.OrrReg rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        or_value (read_gpr s.regs rn) (read_gpr s.regs rm) (gpr_word s.regs rn)
+          (gpr_word s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.EorReg rd rn rm) s h w safe =
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2,
+        xor_value (read_gpr s.regs rn) (read_gpr s.regs rm) (gpr_word s.regs rn)
+          (gpr_word s.regs rm))
+      (writes rest s rd _ _ h.0 refl)
+same_step rest (Insn.SubsReg rd rn rm) s h w safe =
+    let a = read_gpr s.regs rn in
+    let b = read_gpr s.regs rm in
+    let same = subs_flags a b (gpr_word s.regs rn) (gpr_word s.regs rm) in
+    rw (read_zero rest s w rn h.1, read_zero rest s w rm h.2, sub_value a b)
+      (writes_flags rest s rd _ _ _ _ h.0 refl same)
+same_step rest (Insn.Ldr64 rt rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (bits 12 k * 8) in
+    let inside : a + 8 ≤ 2 ^ 64 = rw (small_12 k h.2) (within safe) in
+    rw (stack_fine rest s rn h.1 safe.aligned, address rest s w rn _ _ h.1 (offset_8 k h.2))
+      (writes rest s rt _ _ h.0 (ap (λ v. v % 2 ^ 64) (same_load s.mem a inside)))
+same_step rest (Insn.Str64 rt rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (bits 12 k * 8) in
+    let inside : a + 8 ≤ 2 ^ 64 = rw (small_12 k h.2) (within safe) in
+    rw (stack_fine rest s rn h.1 safe.aligned, address rest s w rn _ _ h.1 (offset_8 k h.2),
+        read_zero rest s w rt h.0)
+      (stores rest s _ _ (same_store s.mem s.mem a (read_gpr s.regs rt) inside λ _ _. refl))
+same_step rest (Insn.Ldrb rt rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (bits 12 k) in
+    rw (stack_fine rest s rn h.1 safe.aligned, address rest s w rn _ _ h.1 (offset_1 k h.2))
+      (writes rest s rt _ _ h.0 (
+        ap (λ v. v % 2 ^ 64)
+          (same_load_byte s.mem a (add_word (read_gpr_sp s.regs rn) (bits 12 k)))))
+same_step rest (Insn.Strb rt rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (bits 12 k) in
+    rw (stack_fine rest s rn h.1 safe.aligned, address rest s w rn _ _ h.1 (offset_1 k h.2),
+        read_zero rest s w rt h.0)
+      (stores rest s _ _ (
+        same_store_byte s.mem s.mem a (read_gpr s.regs rt)
+          (add_word (read_gpr_sp s.regs rn) (bits 12 k)) λ _ _. refl))
+same_step rest (Insn.Stp64 rt1 rt2 rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (u64 (sign_extend 7 k * 8)) in
+    let inside : a + 16 ≤ 2 ^ 64 = within_pair safe in
+    rw (stack_fine rest s rn h.2 safe.aligned, address rest s w rn _ _ h.2 (offset_pair k h.3),
+        read_zero rest s w rt1 h.0, read_zero rest s w rt2 h.1, second a inside)
+      (stores rest s _ _ (
+        same_store _ _ (a + 8) (read_gpr s.regs rt2) omega
+          (same_store s.mem s.mem a (read_gpr s.regs rt1) omega λ _ _. refl)))
+same_step rest (Insn.Ldp64 rt1 rt2 rn k) s h w safe =
+    let a = add64 (read_gpr_sp s.regs rn) (u64 (sign_extend 7 k * 8)) in
+    let inside : a + 16 ≤ 2 ^ 64 = within_pair safe.1 in
+    rw (apart rt1 rt2 h.0 h.1 safe.0, stack_fine rest s rn h.2 safe.1.aligned,
+        address rest s w rn _ _ h.2 (offset_pair k h.3), second a inside)
+      (loads_pair rest s rt1 rt2 a h.0 h.1 inside)
+same_step rest (Insn.Adrp rd k) s h w safe = writes rest s rd _ _ h.0 (page s.regs.pc k h.1 w.pc)
+same_step rest (Insn.B k) s h w safe =
+    same_pc rest _ _ _ _ (same_lift rest s) (jump_26 s.regs.pc k h)
+same_step rest (Insn.BCond Cond.EQ k) s h w safe =
+    branches_if rest s Equal Cond.EQ k (same_condition Cond.EQ s.regs.flags) h
+same_step rest (Insn.BCond Cond.NE k) s h w safe =
+    branches_if rest s NotEqual Cond.NE k (same_condition Cond.NE s.regs.flags) h
+same_step rest (Insn.BCond Cond.CS k) s h w safe =
+    branches_if rest s AboveOrEqual Cond.CS k (same_condition Cond.CS s.regs.flags) h
+same_step rest (Insn.BCond Cond.CC k) s h w safe =
+    branches_if rest s Below Cond.CC k (same_condition Cond.CC s.regs.flags) h
+same_step rest (Insn.BCond Cond.MI k) s h w safe =
+    branches_if rest s Negative Cond.MI k (same_condition Cond.MI s.regs.flags) h
+same_step rest (Insn.BCond Cond.PL k) s h w safe =
+    branches_if rest s NotNegative Cond.PL k (same_condition Cond.PL s.regs.flags) h
+same_step rest (Insn.BCond Cond.VS k) s h w safe =
+    branches_if rest s Unordered Cond.VS k (same_condition Cond.VS s.regs.flags) h
+same_step rest (Insn.BCond Cond.VC k) s h w safe =
+    branches_if rest s Ordered Cond.VC k (same_condition Cond.VC s.regs.flags) h
+same_step rest (Insn.BCond Cond.HI k) s h w safe =
+    branches_if rest s Above Cond.HI k (same_condition Cond.HI s.regs.flags) h
+same_step rest (Insn.BCond Cond.LS k) s h w safe =
+    branches_if rest s BelowOrEqual Cond.LS k (same_condition Cond.LS s.regs.flags) h
+same_step rest (Insn.BCond Cond.GE k) s h w safe =
+    branches_if rest s GreaterOrEqual Cond.GE k (same_condition Cond.GE s.regs.flags) h
+same_step rest (Insn.BCond Cond.LT k) s h w safe =
+    branches_if rest s Less Cond.LT k (same_condition Cond.LT s.regs.flags) h
+same_step rest (Insn.BCond Cond.GT k) s h w safe =
+    branches_if rest s Greater Cond.GT k (same_condition Cond.GT s.regs.flags) h
+same_step rest (Insn.BCond Cond.LE k) s h w safe =
+    branches_if rest s LessOrEqual Cond.LE k (same_condition Cond.LE s.regs.flags) h
+same_step rest (Insn.BCond Cond.AL k) s h w safe = tt
+same_step rest (Insn.Cbz rt k) s h w safe =
+    rw (read_zero rest s w rt h.0) (branches rest s (eqb (read_gpr s.regs rt) 0) k h.1)
+same_step rest (Insn.Cbnz rt k) s h w safe =
+    rw (read_zero rest s w rt h.0) (branches_not rest s (eqb (read_gpr s.regs rt) 0) k h.1)
+same_step rest (Insn.Bl k) s h w safe =
+    same_pc rest _ _ _ _ (same_write rest _ s 30 _ _ (same_lift rest s) omega (link s.regs.pc))
+      (jump_26 s.regs.pc k h)
+same_step rest (Insn.Blr rn) s h w safe = rw (read_zero rest s w rn h) (
+    same_pc rest _ _ _ _ (same_write rest _ s 30 _ _ (same_lift rest s) omega (link s.regs.pc))
+      (wrap_word _ (gpr_word s.regs rn)))
+same_step rest Insn.Ret s h w safe = same_pc rest _ _ _ _ (same_lift rest s) (return_to s.regs)
+same_step rest Insn.Nop s h w safe = same_pc rest _ _ _ _ (same_lift rest s) (next_pc s.regs.pc)

@@ -1,0 +1,662 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Linearises`: `ob` of an allowed execution is decided, since the events are finitely many, and an
+-- effect's place is how many effects are before it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.apart.specs.Order use Linearises, Ranking
+from Rattle.apart.specs.Suffices use
+    Among, At, Before, Directly, Effect, Execution, Exists, InOrder, IsAllowed, IsBefore, Op,
+    ReadsFrom, a_fence, a_read, a_write, acquired, at_once, barrier, both, by_memory, by_need,
+    by_own_store, fence, halt, here, is_acquire, is_full, is_release, is_write_of_swap, load,
+    loads_before, needs_of, number, of_fence, of_swap, read, reads, released, store, swap, swapped,
+    there, through, to_fence, write, written
+from native.List use length
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Deciding
+
+abbrev Dec : Type 0 → Type 0
+Dec A = A ⊎ (¬ A)
+
+dec_both : {A B : Type 0} → Dec A → Dec B → Dec (A × B)
+dec_both (inl a) (inl b) = inl (a, b)
+dec_both (inr nope) _ = inr (λ it. nope it.0)
+dec_both _ (inr nope) = inr (λ it. nope it.1)
+
+dec_either : {A B : Type 0} → Dec A → Dec B → Dec (A ⊎ B)
+dec_either (inl a) _ = inl (inl a)
+dec_either (inr _) (inl b) = inl (inr b)
+dec_either (inr first) (inr second) = inr (λ it. neither first second it)
+  where
+  neither : {A B : Type 0} → ¬ A → ¬ B → A ⊎ B → ⊥
+  neither nope _ (inl a) = nope a
+  neither _ nope (inr b) = nope b
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+dec_true : (b : Bool) → Dec (b ≡ true)
+dec_true true = inl refl
+dec_true false = inr (λ h. absurd (cc only (h)))
+
+dec_same : (m n : ℕ) → Dec (m ≡ n)
+dec_same m n = by (bool_cases (eqb m n))
+  where
+  by : (eqb m n ≡ true) ⊎ (eqb m n ≡ false) → Dec (m ≡ n)
+  by (inl h) = inl ((eqb-eq-true_iff m n).0 h)
+  by (inr h) = inr ((eqb-eq-false_iff m n).0 h)
+
+dec_not : {A : Type 0} → Dec A → Dec (¬ A)
+dec_not (inl a) = inr (λ nope. nope a)
+dec_not (inr nope) = inl nope
+
+raise_lt : (m n : ℕ) → Dec (m < n) → Dec (suc m < suc n)
+raise_lt m n (inl h) = inl (omega only (h))
+raise_lt m n (inr nope) = inr (λ h. nope (omega only (h)))
+
+dec_lt : (m n : ℕ) → Dec (m < n)
+dec_lt _ zero = inr (λ h. absurd (omega only (h)))
+dec_lt zero (suc _) = inl (grind_qf)
+dec_lt (suc m) (suc n) = raise_lt m n (dec_lt m n)
+
+dec_among_at : {k other : ℕ} {rest : List ℕ} → Dec (k ≡ other) → Dec (Among k rest)
+    → Dec (Among k (other ∷ rest))
+dec_among_at (inl same) _ = inl (subst (λ n. Among _ (n ∷ _)) same here)
+dec_among_at (inr _) (inl later) = inl (there later)
+dec_among_at (inr differs) (inr not_later) = inr (λ it. neither differs not_later it)
+  where
+  neither : {k other : ℕ} {rest : List ℕ} → ¬ (k ≡ other) → ¬ (Among k rest)
+      → Among k (other ∷ rest) → ⊥
+  neither differs _ here = differs refl
+  neither _ not_later (there later) = not_later later
+
+dec_among : (k : ℕ) (needs : List ℕ) → Dec (Among k needs)
+dec_among k [] = inr (λ it. none_in it)
+  where
+  none_in : {k : ℕ} → Among k [] → ⊥
+  none_in it = elim it [ ]
+dec_among k (other ∷ rest) = dec_among_at (dec_same k other) (dec_among k rest)
+
+dec_source : (source : Option ℕ) (w : ℕ) → Dec (source ≡ some w)
+dec_source none _ = inr (λ h. absurd (cc only (h)))
+dec_source (some v) w = by (dec_same v w)
+  where
+  by : Dec (v ≡ w) → Dec (some v ≡ some w)
+  by (inl h) = inl (ap some h)
+  by (inr nope) = inr (λ h. nope (cc only (h)))
+
+-- ## Paths
+
+data In (e : Effect) : List Effect → Type 0 where
+  found : {rest : List Effect} → In e (e ∷ rest)
+  later : {other : Effect} {rest : List Effect} → In e rest → In e (other ∷ rest)
+
+mod _ (Edge : Effect → Effect → Type 0) where
+
+  -- a path whose stops on the way are all in `stops`
+  data Via (stops : List Effect) : Effect → Effect → Type 0 where
+    step : {a b : Effect} → Edge a b → Via stops a b
+    hop : {a b : Effect} → (c : Effect) → Edge a c → In c stops → Via stops c b → Via stops a b
+
+  wider : {stops : List Effect} {a b k : Effect} → Via stops a b → Via (k ∷ stops) a b
+  wider (step e) = step e
+  wider (hop c e inside rest) = hop c e (later inside) (wider rest)
+
+  join : {stops : List Effect} {a b k : Effect} → Via stops a k → Via stops k b
+      → Via (k ∷ stops) a b
+  join (step e) second = hop _ e found (wider second)
+  join (hop c e inside rest) second = hop c e (later inside) (join rest second)
+
+  cut : {stops : List Effect} {k a b : Effect} → Via (k ∷ stops) a b
+      → Via stops a b ⊎ (Via stops a k × Via stops k b)
+  cut (step e) = inl (step e)
+  cut (hop c e found rest) = at_k e (cut rest)
+    where
+    at_k : {stops : List Effect} {a b k : Effect} → Edge a k
+        → Via stops k b ⊎ (Via stops k k × Via stops k b)
+        → Via stops a b ⊎ (Via stops a k × Via stops k b)
+    at_k e (inl after) = inr (step e, after)
+    at_k e (inr two) = inr (step e, two.1)
+  cut (hop c e (later inside) rest) = past e inside (cut rest)
+    where
+    past : {stops : List Effect} {a b k c : Effect} → Edge a c → In c stops
+        → Via stops c b ⊎ (Via stops c k × Via stops k b)
+        → Via stops a b ⊎ (Via stops a k × Via stops k b)
+    past e inside (inl after) = inl (hop _ e inside after)
+    past e inside (inr two) = inr (hop _ e inside two.0, two.1)
+
+  direct : {a b : Effect} → Via [] a b → Edge a b
+  direct (step e) = e
+  direct (hop c _ inside _) = elim inside [ ]
+
+  snoc : {stops : List Effect} {a b c : Effect} → Via stops a b → In b stops → Edge b c
+      → Via stops a c
+  snoc (step e) inside last = hop _ e inside (step last)
+  snoc (hop d e there_in rest) inside last = hop d e there_in (snoc rest inside last)
+
+mod _ (Edge : Effect → Effect → Type 0) (decide : (a b : Effect) → Dec (Edge a b)) where
+
+  around : {stops : List Effect} {a b k : Effect}
+      → Dec (Via Edge stops a b) → Dec (Via Edge stops a k × Via Edge stops k b)
+      → (Via Edge (k ∷ stops) a b → Via Edge stops a b ⊎ (Via Edge stops a k × Via Edge stops k b))
+      → Dec (Via Edge (k ∷ stops) a b)
+  around (inl short) _ _ = inl (wider Edge short)
+  around (inr _) (inl two) _ = inl (join Edge two.0 two.1)
+  around (inr no_short) (inr no_two) split = inr (λ path. neither no_short no_two (split path))
+    where
+    neither : {A B : Type 0} → ¬ A → ¬ B → A ⊎ B → ⊥
+    neither nope _ (inl a) = nope a
+    neither _ nope (inr b) = nope b
+
+  decide_via : (stops : List Effect) (a b : Effect) → Dec (Via Edge stops a b)
+  decide_via [] a b = of_edge (decide a b)
+    where
+    of_edge : Dec (Edge a b) → Dec (Via Edge [] a b)
+    of_edge (inl e) = inl (step e)
+    of_edge (inr nope) = inr (λ path. nope (direct Edge path))
+  decide_via (k ∷ stops) a b =
+      around (decide_via stops a b) (dec_both (decide_via stops a k) (decide_via stops k b)) (cut Edge)
+
+  -- how many of the list are before `e`
+  one_more : {P : Type 0} → Dec P → ℕ → ℕ
+  one_more (inl _) n = suc n
+  one_more (inr _) n = n
+
+  before_count : (stops list : List Effect) (e : Effect) → ℕ
+  before_count stops [] _ = zero
+  before_count stops (f ∷ rest) e =
+      one_more (decide_via stops f e) (before_count stops rest e)
+
+  grows_at : {P Q : Type 0} (p : Dec P) (q : Dec Q) (m n : ℕ) → (P → Q) → m ≤ n
+      → one_more p m ≤ one_more q n
+  unfolding one_more
+  grows_at (inl _) (inl _) _ _ _ le = omega only (le)
+  grows_at (inl p) (inr nope) _ _ to _ = absurd (nope (to p))
+  grows_at (inr _) (inl _) _ _ _ le = omega only (le)
+  grows_at (inr _) (inr _) _ _ _ le = le
+
+  grows : (stops list : List Effect) (a b : Effect)
+      → ((f : Effect) → Via Edge stops f a → Via Edge stops f b)
+      → before_count stops list a ≤ before_count stops list b
+  unfolding before_count
+  grows stops [] a b _ = grind_qf
+  grows stops (f ∷ rest) a b to =
+      grows_at (decide_via stops f a) (decide_via stops f b) _ _ (to f) (grows stops rest a b to)
+
+  gains : {P Q : Type 0} (p : Dec P) (q : Dec Q) (m n : ℕ) → ¬ P → Q → m ≤ n
+      → one_more p m < one_more q n
+  unfolding one_more
+  gains (inl p) _ _ _ nope _ _ = absurd (nope p)
+  gains (inr _) (inl _) _ _ _ _ le = omega only (le)
+  gains (inr _) (inr nope) _ _ _ q _ = absurd (nope q)
+
+  gains_later : {P Q : Type 0} (p : Dec P) (q : Dec Q) (m n : ℕ) → (P → Q) → m < n
+      → one_more p m < one_more q n
+  unfolding one_more
+  gains_later (inl _) (inl _) _ _ _ lt = omega only (lt)
+  gains_later (inl p) (inr nope) _ _ to _ = absurd (nope (to p))
+  gains_later (inr _) (inl _) _ _ _ lt = omega only (lt)
+  gains_later (inr _) (inr _) _ _ _ lt = lt
+
+  strictly : (stops list : List Effect) (a b : Effect) → In a list
+      → ((f : Effect) → Via Edge stops f a → Via Edge stops f b)
+      → ¬ (Via Edge stops a a) → Via Edge stops a b
+      → before_count stops list a < before_count stops list b
+  unfolding before_count one_more
+  strictly stops [] a b inside to irreflexive ahead = elim inside [ ]
+  strictly stops (_ ∷ rest) a b found to irreflexive ahead =
+      gains (decide_via stops a a) (decide_via stops a b) _ _ irreflexive ahead
+        (grows stops rest a b to)
+  strictly stops (f ∷ rest) a b (later inside) to irreflexive ahead =
+      gains_later (decide_via stops f a) (decide_via stops f b) _ _ (to f)
+        (strictly stops rest a b inside to irreflexive ahead)
+
+-- ## Numbers in two parts
+
+scaled : (size count : ℕ) → ℕ
+scaled _ zero = zero
+scaled size (suc count) = size + scaled size count
+
+part_up : (size m n low high : ℕ) → m < n → low < size
+    → scaled size m + low < scaled size n + high
+unfolding scaled
+part_up size m zero low high lt _ = absurd (omega only (lt))
+part_up size zero (suc n) low high _ small = omega only (small)
+part_up size (suc m) (suc n) low high lt small =
+    let ih = part_up size m n low high (omega only (lt)) small in
+    omega only (ih)
+
+part_same : (size m n low high : ℕ) → low < size → high < size
+    → scaled size m + low ≡ scaled size n + high → low ≡ high
+unfolding scaled
+part_same size zero zero low high _ _ same = omega only (same)
+part_same size zero (suc n) low high small _ same = absurd (omega only (small, same))
+part_same size (suc m) zero low high _ small same = absurd (omega only (small, same))
+part_same size (suc m) (suc n) low high first second same =
+    part_same size m n low high first second (omega only (same))
+
+code : Effect → ℕ
+code (read n) = n + n + n
+code (write n) = suc (n + n + n)
+code (fence n) = suc (suc (n + n + n))
+
+code_one : (a b : Effect) → code a ≡ code b → a ≡ b
+unfolding code
+code_one (read m) (read n) h = ap read (omega only (h))
+code_one (write m) (write n) h = ap write (omega only (h))
+code_one (fence m) (fence n) h = ap fence (omega only (h))
+code_one (read m) (write n) h = absurd (omega only (h))
+code_one (read m) (fence n) h = absurd (omega only (h))
+code_one (write m) (read n) h = absurd (omega only (h))
+code_one (write m) (fence n) h = absurd (omega only (h))
+code_one (fence m) (read n) h = absurd (omega only (h))
+code_one (fence m) (write n) h = absurd (omega only (h))
+
+effects : ℕ → List Effect
+effects zero = []
+effects (suc n) = read n ∷ write n ∷ fence n ∷ effects n
+
+here_at : (e : Effect) (k : ℕ) → number e ≡ k → In e (effects (suc k))
+unfolding effects
+here_at (read n) k same = subst (λ m. In (read n) (effects (suc m))) same found
+here_at (write n) k same = subst (λ m. In (write n) (effects (suc m))) same (later found)
+here_at (fence n) k same =
+    subst (λ m. In (fence n) (effects (suc m))) same (later (later found))
+listed : (e : Effect) (k : ℕ) → number e < k → In e (effects k)
+unfolding effects
+listed e zero lt = absurd (omega only (lt))
+listed e (suc k) lt = by (listed e k) (dec_lt (number e) k)
+  where
+  by : (number e < k → In e (effects k)) → Dec (number e < k) → In e (effects (suc k))
+  by ih (inl low) = later (later (later (ih low)))
+  by _ (inr not_low) = here_at e k (omega only (lt, not_low))
+
+code_small : (e : Effect) (k : ℕ) → number e < k → code e < k + k + k
+unfolding code
+code_small (read n) k lt = omega only (lt)
+code_small (write n) k lt = omega only (lt)
+code_small (fence n) k lt = omega only (lt)
+
+-- ## Arm's `ob`
+
+mod _ (start : ℕ → ℕ) (x : Execution) where
+
+  below : (e : Effect) → Exists start x e → number e < x.count
+  below _ (a_read n _ lt _) = lt
+  below _ (a_write n _ _ lt _) = lt
+  below _ (a_fence n lt _) = lt
+
+  dec_reads : (o : Op) → Dec ((at : ℕ) × (reads o ≡ some at))
+  dec_reads (load at _) = inl (at, refl)
+  dec_reads (swap at _ _) = inl (at, refl)
+  dec_reads (store _ _ _ _) = inr (λ it. absurd (cc only (it.1)))
+  dec_reads barrier = inr (λ it. absurd (cc only (it.1)))
+  dec_reads halt = inr (λ it. absurd (cc only (it.1)))
+
+  dec_wrote : (result : Option (ℕ × ℕ))
+      → Dec ((at : ℕ) × ((value : ℕ) × (result ≡ some (at, value))))
+  dec_wrote none = inr (λ it. absurd (cc only (it.1.1)))
+  dec_wrote (some pair) = inl (pair.0, (pair.1, refl))
+
+  dec_stored : (result : Option (ℕ × ℕ)) → Dec (result ≡ none)
+  dec_stored none = inl refl
+  dec_stored (some _) = inr (λ h. absurd (cc only (h)))
+
+  dec_barrier : (o : Op) → Dec (o ≡ barrier)
+  dec_barrier barrier = inl refl
+  dec_barrier (load _ _) = inr (λ h. absurd (cc only (h)))
+  dec_barrier (store _ _ _ _) = inr (λ h. absurd (cc only (h)))
+  dec_barrier (swap _ _ _) = inr (λ h. absurd (cc only (h)))
+  dec_barrier halt = inr (λ h. absurd (cc only (h)))
+
+  -- ### Which effects are there
+
+  read_there : (n : ℕ) → Dec (n < x.count) → Dec ((at : ℕ) × (reads (x.does n) ≡ some at))
+      → Dec (Exists start x (read n))
+  read_there n (inl lt) (inl it) = inl (a_read n it.0 lt it.1)
+  read_there n (inr nope) _ = inr (λ e. nope (below (read n) e))
+  read_there n _ (inr nope) = inr (λ e. unread n nope e)
+    where
+    unread : (n : ℕ) → ¬ ((at : ℕ) × (reads (x.does n) ≡ some at)) → Exists start x (read n) → ⊥
+    unread _ nope (a_read _ at _ h) = nope (at, h)
+
+  write_there : (n : ℕ) → Dec (n < x.count)
+      → Dec ((at : ℕ) × ((value : ℕ) × (written x n ≡ some (at, value))))
+      → Dec (Exists start x (write n))
+  write_there n (inl lt) (inl (at, (value, h))) = inl (a_write n at value lt h)
+  write_there n (inr nope) _ = inr (λ e. nope (below (write n) e))
+  write_there n _ (inr nope) = inr (λ e. unwritten n nope e)
+    where
+    unwritten : (n : ℕ) → ¬ ((at : ℕ) × ((value : ℕ) × (written x n ≡ some (at, value))))
+        → Exists start x (write n) → ⊥
+    unwritten _ nope (a_write _ at value _ h) = nope (at, (value, h))
+
+  fence_there : (n : ℕ) → Dec (n < x.count) → Dec (x.does n ≡ barrier)
+      → Dec (Exists start x (fence n))
+  fence_there n (inl lt) (inl h) = inl (a_fence n lt h)
+  fence_there n (inr nope) _ = inr (λ e. nope (below (fence n) e))
+  fence_there n _ (inr nope) = inr (λ e. unfenced n nope e)
+    where
+    unfenced : (n : ℕ) → ¬ (x.does n ≡ barrier) → Exists start x (fence n) → ⊥
+    unfenced _ nope (a_fence _ _ h) = nope h
+
+  dec_exists : (e : Effect) → Dec (Exists start x e)
+  dec_exists (read n) = read_there n (dec_lt n x.count) (dec_reads (x.does n))
+  dec_exists (write n) = write_there n (dec_lt n x.count) (dec_wrote (written x n))
+  dec_exists (fence n) = fence_there n (dec_lt n x.count) (dec_barrier (x.does n))
+
+  -- ### The parts of `Directly`
+
+  dec_order : (a b : Effect) → Dec (InOrder start x a b)
+  dec_order a b =
+      dec_both (dec_same (x.thread (number a)) (x.thread (number b)))
+        (dec_lt (number a) (number b))
+
+  data NeedCase : Effect → Effect → Type 0 where
+    needed : (m n : ℕ) → InOrder start x (read m) (write n)
+        → Among (length (loads_before x (x.thread m) m)) (needs_of (x.does n))
+        → NeedCase (read m) (write n)
+
+  need_at : (m n : ℕ) → Dec (InOrder start x (read m) (write n))
+      → Dec (Among (length (loads_before x (x.thread m) m)) (needs_of (x.does n)))
+      → Dec (NeedCase (read m) (write n))
+  need_at m n (inl po) (inl among) = inl (needed m n po among)
+  need_at m n (inr nope) _ = inr (λ it. unordered m n nope it)
+    where
+    unordered : (m n : ℕ) → ¬ (InOrder start x (read m) (write n))
+        → NeedCase (read m) (write n) → ⊥
+    unordered _ _ nope (needed _ _ po _) = nope po
+  need_at m n _ (inr nope) = inr (λ it. unneeded m n nope it)
+    where
+    unneeded : (m n : ℕ)
+        → ¬ (Among (length (loads_before x (x.thread m) m)) (needs_of (x.does n)))
+        → NeedCase (read m) (write n) → ⊥
+    unneeded _ _ nope (needed _ _ _ among) = nope among
+
+  dec_need : (a b : Effect) → Dec (NeedCase a b)
+  dec_need (read m) (write n) =
+      need_at m n (dec_order (read m) (write n))
+        (dec_among (length (loads_before x (x.thread m) m)) (needs_of (x.does n)))
+  dec_need (read _) (read _) = inr (λ it. elim it [ ])
+  dec_need (read _) (fence _) = inr (λ it. elim it [ ])
+  dec_need (write _) _ = inr (λ it. elim it [ ])
+  dec_need (fence _) _ = inr (λ it. elim it [ ])
+
+  data OwnCase : Effect → Effect → Type 0 where
+    forwarded : (m n r : ℕ) → x.source r ≡ some n → InOrder start x (read m) (write n)
+        → x.thread n ≡ x.thread r
+        → Among (length (loads_before x (x.thread m) m)) (needs_of (x.does n))
+        → OwnCase (read m) (read r)
+
+  own_from : (m r v : ℕ) → x.source r ≡ some v
+      → Dec (InOrder start x (read m) (write v)) → Dec (x.thread v ≡ x.thread r)
+      → Dec (Among (length (loads_before x (x.thread m) m)) (needs_of (x.does v)))
+      → Dec (OwnCase (read m) (read r))
+  own_from m r v from (inl po) (inl same) (inl among) =
+      inl (forwarded m v r from po same among)
+  own_from m r v from (inr nope) _ _ = inr (λ it. unordered m r v from nope it)
+    where
+    unordered : (m r v : ℕ) → x.source r ≡ some v → ¬ (InOrder start x (read m) (write v))
+        → OwnCase (read m) (read r) → ⊥
+    unordered m r v from nope (forwarded _ n _ src po _ _) =
+        nope (subst (λ k. InOrder start x (read m) (write k)) (cc only (src, from)) po)
+  own_from m r v from _ (inr nope) _ = inr (λ it. apart_threads m r v from nope it)
+    where
+    apart_threads : (m r v : ℕ) → x.source r ≡ some v → ¬ (x.thread v ≡ x.thread r)
+        → OwnCase (read m) (read r) → ⊥
+    apart_threads m r v from nope (forwarded _ n _ src _ same _) =
+        nope (subst (λ k. x.thread k ≡ x.thread r) (cc only (src, from)) same)
+  own_from m r v from _ _ (inr nope) = inr (λ it. unneeded m r v from nope it)
+    where
+    unneeded : (m r v : ℕ) → x.source r ≡ some v
+        → ¬ (Among (length (loads_before x (x.thread m) m)) (needs_of (x.does v)))
+        → OwnCase (read m) (read r) → ⊥
+    unneeded m r v from nope (forwarded _ n _ src _ _ among) =
+        nope (subst (λ k. Among (length (loads_before x (x.thread m) m)) (needs_of (x.does k)))
+              (cc only (src, from)) among)
+
+  own_source : (m r : ℕ) (s : Option ℕ) → x.source r ≡ s → Dec (OwnCase (read m) (read r))
+  own_source m r none from = inr (λ it. sourceless m r from it)
+    where
+    sourceless : (m r : ℕ) → x.source r ≡ none → OwnCase (read m) (read r) → ⊥
+    sourceless m r from (forwarded _ n _ src _ _ _) = absurd (cc only (src, from))
+  own_source m r (some v) from =
+      own_from m r v from (dec_order (read m) (write v)) (dec_same (x.thread v) (x.thread r))
+        (dec_among (length (loads_before x (x.thread m) m)) (needs_of (x.does v)))
+
+  dec_own : (a b : Effect) → Dec (OwnCase a b)
+  dec_own (read m) (read r) = own_source m r (x.source r) refl
+  dec_own (read _) (write _) = inr (λ it. elim it [ ])
+  dec_own (read _) (fence _) = inr (λ it. elim it [ ])
+  dec_own (write _) _ = inr (λ it. elim it [ ])
+  dec_own (fence _) _ = inr (λ it. elim it [ ])
+
+  data SwapCase : Effect → Effect → Type 0 where
+    swapping : (n : ℕ) → SwapCase (read n) (write n)
+
+  swap_at : (m n : ℕ) → Dec (m ≡ n) → Dec (SwapCase (read m) (write n))
+  swap_at m n (inl same) = inl (subst (λ k. SwapCase (read m) (write k)) same (swapping m))
+  swap_at m n (inr nope) = inr (λ it. other m n nope it)
+    where
+    other : (m n : ℕ) → ¬ (m ≡ n) → SwapCase (read m) (write n) → ⊥
+    other _ _ nope (swapping _) = nope refl
+
+  dec_swap : (a b : Effect) → Dec (SwapCase a b)
+  dec_swap (read m) (write n) = swap_at m n (dec_same m n)
+  dec_swap (read _) (read _) = inr (λ it. elim it [ ])
+  dec_swap (read _) (fence _) = inr (λ it. elim it [ ])
+  dec_swap (write _) _ = inr (λ it. elim it [ ])
+  dec_swap (fence _) _ = inr (λ it. elim it [ ])
+
+  dec_from : (a b : Effect) → Dec (ReadsFrom start x a b)
+  dec_from (write w) (read r) = dec_source (x.source r) w
+  dec_from (write _) (write _) = inr (λ it. it)
+  dec_from (write _) (fence _) = inr (λ it. it)
+  dec_from (read _) (write _) = inr (λ it. it)
+  dec_from (read _) (read _) = inr (λ it. it)
+  dec_from (read _) (fence _) = inr (λ it. it)
+  dec_from (fence _) (write _) = inr (λ it. it)
+  dec_from (fence _) (read _) = inr (λ it. it)
+  dec_from (fence _) (fence _) = inr (λ it. it)
+
+  -- ### co and fr
+
+  dec_stored_at : (n at : ℕ) → Dec ((value : ℕ) × (written x n ≡ some (at, value)))
+  dec_stored_at n at = by n at (written x n) refl
+    where
+    by : (n at : ℕ) (result : Option (ℕ × ℕ)) → written x n ≡ result
+        → Dec ((value : ℕ) × (written x n ≡ some (at, value)))
+    by n at none is = inr (λ it. absurd (cc only (it.1, is)))
+    by n at (some (at2, value)) is = same n at at2 value is (dec_same at2 at)
+      where
+      same : (n at at2 value : ℕ) → written x n ≡ some (at2, value) → Dec (at2 ≡ at)
+          → Dec ((v : ℕ) × (written x n ≡ some (at, v)))
+      same n at at2 value is (inl h) = inl (value, is ∙ ap (λ a. some (a, value)) h)
+      same n at at2 value is (inr nope) = inr (λ it. nope (cc only (it.1, is)))
+
+  writes_after : (v w at value : ℕ) → written x v ≡ some (at, value)
+      → Dec ((u : ℕ) × (written x w ≡ some (at, u))) → Dec (x.place v < x.place w)
+      → Dec (IsBefore start x (write v) (write w))
+  writes_after v w at value first (inl second) (inl low) =
+      inl (at, (value, first), second, low)
+  writes_after v w at value first (inr nope) _ =
+      inr (λ it. nope (subst (λ a. (u : ℕ) × (written x w ≡ some (a, u)))
+                      (cc only (it.1.1, first)) it.2))
+  writes_after v w at value first _ (inr nope) = inr (λ it. nope it.3)
+
+  writes_first : (v w : ℕ) → Dec ((at : ℕ) × ((value : ℕ) × (written x v ≡ some (at, value))))
+      → Dec (IsBefore start x (write v) (write w))
+  writes_first v w (inr nope) = inr (λ it. nope (it.0, it.1))
+  writes_first v w (inl (at, (value, first))) =
+      writes_after v w at value first (dec_stored_at w at) (dec_lt (x.place v) (x.place w))
+
+  older_than : (source : Option ℕ) (w : ℕ)
+      → Dec (elim source [ none ↦ Unit | some v ↦ x.place v < x.place w ])
+  older_than none _ = inl tt
+  older_than (some v) w = dec_lt (x.place v) (x.place w)
+
+  read_after : (r w at : ℕ) → reads (x.does r) ≡ some at
+      → Dec ((u : ℕ) × (written x w ≡ some (at, u)))
+      → Dec (elim (x.source r) [ none ↦ Unit | some v ↦ x.place v < x.place w ])
+      → Dec (IsBefore start x (read r) (write w))
+  read_after r w at is (inl second) (inl older) = inl (at, is, second, older)
+  read_after r w at is (inr nope) _ =
+      inr (λ it. nope (subst (λ a. (u : ℕ) × (written x w ≡ some (a, u))) (cc only (it.1, is)) it.2))
+  read_after r w at is _ (inr nope) = inr (λ it. nope it.3)
+
+  read_first : (r w : ℕ) → Dec ((at : ℕ) × (reads (x.does r) ≡ some at))
+      → Dec (IsBefore start x (read r) (write w))
+  read_first r w (inr nope) = inr (λ it. nope (it.0, it.1))
+  read_first r w (inl (at, is)) =
+      read_after r w at is (dec_stored_at w at) (older_than (x.source r) w)
+
+  dec_older : (a b : Effect) → Dec (IsBefore start x a b)
+  dec_older (write v) (write w) = writes_first v w (dec_wrote (written x v))
+  dec_older (read r) (write w) = read_first r w (dec_reads (x.does r))
+  dec_older (write _) (read _) = inr (λ it. it)
+  dec_older (write _) (fence _) = inr (λ it. it)
+  dec_older (read _) (read _) = inr (λ it. it)
+  dec_older (read _) (fence _) = inr (λ it. it)
+  dec_older (fence _) (write _) = inr (λ it. it)
+  dec_older (fence _) (read _) = inr (λ it. it)
+  dec_older (fence _) (fence _) = inr (λ it. it)
+
+  -- ### `Directly`
+
+  abbrev Across : Effect → Effect → Type 0
+  Across a b =
+      (¬ (x.thread (number a) ≡ x.thread (number b)))
+      × (ReadsFrom start x a b ⊎ IsBefore start x a b)
+
+  -- take the first part that holds, or go on knowing that it doesn't
+  or_else : {Part Goal : Type 0} → Dec Part → (Part → Goal) → ((¬ Part) → Dec Goal) → Dec Goal
+  or_else (inl p) take _ = inl (take p)
+  or_else (inr nope) _ rest = rest nope
+
+  abbrev Ordered : Effect → Effect → Type 0
+  Ordered a b = InOrder start x a b
+
+  nothing_else : (a b : Effect)
+      → ¬ (Ordered a b × (is_full start x a ≡ true))
+      → ¬ (Ordered a b × (is_full start x b ≡ true))
+      → ¬ (Ordered a b × (is_acquire start x a ≡ true))
+      → ¬ (Ordered a b × (is_release start x b ≡ true))
+      → ¬ (Ordered a b × ((is_release start x a ≡ true) × (is_acquire start x b ≡ true)))
+      → ¬ (Ordered a b × (is_write_of_swap start x a ≡ true))
+      → ¬ NeedCase a b → ¬ OwnCase a b → ¬ SwapCase a b → ¬ Across a b
+      → Directly start x a b → ⊥
+  nothing_else a b n1 _ _ _ _ _ _ _ _ _ (of_fence po h) = n1 (po, h)
+  nothing_else a b _ n2 _ _ _ _ _ _ _ _ (to_fence po h) = n2 (po, h)
+  nothing_else a b _ _ n3 _ _ _ _ _ _ _ (acquired po h) = n3 (po, h)
+  nothing_else a b _ _ _ n4 _ _ _ _ _ _ (released po h) = n4 (po, h)
+  nothing_else a b _ _ _ _ n5 _ _ _ _ _ (both po h k) = n5 (po, (h, k))
+  nothing_else a b _ _ _ _ _ n6 _ _ _ _ (swapped po h) = n6 (po, h)
+  nothing_else a b _ _ _ _ _ _ n7 _ _ _ (by_need m n k is_read is_write po len among) =
+      n7 (subst (λ e. NeedCase e b) (sym is_read)
+            (subst (λ e. NeedCase (read m) e) (sym is_write)
+              (needed m n
+                (subst (λ e. Ordered (read m) e) is_write (subst (λ e. Ordered e b) is_read po))
+                (subst (λ j. Among j (needs_of (x.does n))) (sym len) among))))
+  nothing_else a b _ _ _ _ _ _ _ n8 _ _ (by_own_store m n r is_read is_other from po same among) =
+      n8 (subst (λ e. OwnCase e b) (sym is_read)
+            (subst (λ e. OwnCase (read m) e) (sym is_other) (forwarded m n r from po same among)))
+  nothing_else a b _ _ _ _ _ _ _ _ n9 _ (of_swap n is_read is_write) =
+      n9 (subst (λ e. SwapCase e b) (sym is_read)
+            (subst (λ e. SwapCase (read n) e) (sym is_write) (swapping n)))
+  nothing_else a b _ _ _ _ _ _ _ _ _ n10 (by_memory differ related) = n10 (differ, related)
+
+  from_need : {a b : Effect} → NeedCase a b → Directly start x a b
+  from_need (needed m n po among) =
+      by_need m n (length (loads_before x (x.thread m) m)) refl refl po refl among
+
+  from_own : {a b : Effect} → OwnCase a b → Directly start x a b
+  from_own (forwarded m n r from po same among) =
+      by_own_store m n r refl refl from po same among
+
+  from_swap : {a b : Effect} → SwapCase a b → Directly start x a b
+  from_swap (swapping n) = of_swap n refl refl
+
+  dec_directly : (a b : Effect) → Dec (Directly start x a b)
+  dec_directly a b =
+      or_else (dec_both (dec_order a b) (dec_true (is_full start x a)))
+        (λ c. of_fence c.0 c.1) (λ n1.
+      or_else (dec_both (dec_order a b) (dec_true (is_full start x b)))
+        (λ c. to_fence c.0 c.1) (λ n2.
+      or_else (dec_both (dec_order a b) (dec_true (is_acquire start x a)))
+        (λ c. acquired c.0 c.1) (λ n3.
+      or_else (dec_both (dec_order a b) (dec_true (is_release start x b)))
+        (λ c. released c.0 c.1) (λ n4.
+      or_else (dec_both (dec_order a b)
+                 (dec_both (dec_true (is_release start x a)) (dec_true (is_acquire start x b))))
+        (λ c. both c.0 c.1.0 c.1.1) (λ n5.
+      or_else (dec_both (dec_order a b) (dec_true (is_write_of_swap start x a)))
+        (λ c. swapped c.0 c.1) (λ n6.
+      or_else (dec_need a b) from_need (λ n7.
+      or_else (dec_own a b) from_own (λ n8.
+      or_else (dec_swap a b) from_swap (λ n9.
+      or_else (dec_both (dec_not (dec_same (x.thread (number a)) (x.thread (number b))))
+                 (dec_either (dec_from a b) (dec_older a b)))
+        (λ c. by_memory c.0 c.1) (λ n10.
+      inr (λ d. nothing_else a b n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 d)))))))))))
+
+  -- ### The order
+
+  abbrev Edge : Effect → Effect → Type 0
+  Edge a b = (Exists start x a) × ((Exists start x b) × (Directly start x a b))
+
+  dec_edge : (a b : Effect) → Dec (Edge a b)
+  dec_edge a b = dec_both (dec_exists a) (dec_both (dec_exists b) (dec_directly a b))
+
+  via_before : {stops : List Effect} {a b : Effect} → Via Edge stops a b → Before start x a b
+  via_before (step e) = at_once e.0 e.1.0 e.1.1
+  via_before (hop c e _ rest) = through e.0 e.1.1 (via_before rest)
+
+  there_of : (e : Effect) → Exists start x e → In e (effects x.count)
+  there_of e is = listed e x.count (below e is)
+
+  earlier : (e : Effect) → ℕ
+  earlier e =
+      before_count Edge dec_edge (effects x.count) (effects x.count) e
+
+  place_of : (e : Effect) → ℕ
+  place_of e = scaled (x.count + x.count + x.count) (earlier e) + code e
+
+  goes_up : (allowed : IsAllowed start x) (a b : Effect)
+      → Exists start x a → Exists start x b → Directly start x a b → place_of a < place_of b
+  unfolding earlier before_count place_of scaled
+  goes_up allowed a b first second ahead =
+      part_up (x.count + x.count + x.count) (earlier a) (earlier b) (code a) (code b) fewer
+        (code_small a x.count (below a first))
+    where
+    fewer : earlier a < earlier b
+    fewer =
+        strictly Edge dec_edge (effects x.count) (effects x.count) a b (there_of a first)
+          (λ f path. snoc Edge path (there_of a first) (first, (second, ahead)))
+          (λ cycle. allowed.external a (via_before cycle))
+          (step (first, (second, ahead)))
+
+  distinct : (a b : Effect) → Exists start x a → Exists start x b → place_of a ≡ place_of b
+      → a ≡ b
+  unfolding scaled place_of
+  distinct a b first second same =
+      code_one a b
+        (part_same (x.count + x.count + x.count) (earlier a) (earlier b) (code a) (code b)
+          (code_small a x.count (below a first)) (code_small b x.count (below b second)) same)
+
+  ordered : IsAllowed start x → Ranking start x
+  ordered allowed = record {
+    rank = λ e. place_of e;
+    respects = λ a b first second ahead. goes_up allowed a b first second ahead;
+    apart = λ a b first second same. distinct a b first second same;
+  }
+
+pub linearises : Linearises
+linearises start x allowed = ordered start x allowed

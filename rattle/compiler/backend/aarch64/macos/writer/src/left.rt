@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Refuses an image with a system call inside a function that the list of calls doesn't have: what
+//! `specs.MacFile.LeavesNoCall` says. Each range is taken in halves, so the stack stays small.
+
+use crate::{get, Failure};
+
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use get_elem? };
+ghost { from Rattle.macho_writer.specs.MacFile use Program };
+ghost { from Rattle.macho_writer.specs.MacFile use Call };
+ghost { from Rattle.macho_writer.specs.MacFile use LeavesNoCall };
+ghost { from Rattle.macho_writer.specs.Left use Listed };
+ghost { from Rattle.macho_writer.specs.Left use WordsSeen };
+ghost { from Rattle.macho_writer.specs.Left use SymbolsSeen };
+ghost { from Rattle.macho_writer.specs.Left use SectionsSeen };
+ghost { from Rattle.macho_writer.specs.Left use HasTable };
+ghost { from Rattle.macho_writer.specs.Left use Covers };
+
+const LEFT: Failure = "a system call of the image is not replaced";
+
+/// What the walk looks at: the image, the listed calls, and the code segment's address and place.
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    image: &'a [u8],
+    sites: &'a [u64],
+    address: u64,
+    offset: u64,
+}
+
+fn add(one: u64, other: u64) -> Result<u64, Failure>
+    ensures { IfOk result (λ total. total ≡ one + other) }
+{
+    one.checked_add(other).ok_or(LEFT)
+}
+
+fn times(one: u64, other: u64) -> Result<u64, Failure>
+    ensures { IfOk result (λ total. total ≡ one * other) }
+{
+    one.checked_mul(other).ok_or(LEFT)
+}
+
+/// Finds `site` in the ascending list, from `low` to `high`.
+fn find(sites: &[u64], site: u64, low: usize, high: usize) -> Result<(), Failure>
+    ensures listed { IfOk result (λ _. Listed sites.now site) }
+{
+    if low >= high {
+        return Err(LEFT);
+    }
+    let middle = low + (high - low) / 2;
+    let found = sites.get(middle).copied().ok_or(LEFT)?;
+    if found == site {
+        Ok(())
+    } else if found < site {
+        find(sites, site, middle + 1, high)
+    } else {
+        find(sites, site, low, middle)
+    }
+}
+
+/// Words `low` to `high` of the function at `start`: each `svc` of them is listed.
+fn words(walk: Walk<'_>, start: u64, low: u64, high: u64) -> Result<(), Failure>
+    ensures { IfOk result (λ _. WordsSeen walk.image.now walk.sites.now walk.address walk.offset start low high) }
+{
+    if low >= high {
+        return Ok(());
+    }
+    if high - low > 1 {
+        let middle = low + (high - low) / 2;
+        words(walk, start, low, middle)?;
+        return words(walk, start, middle, high);
+    }
+    let at = add(start, times(4, low)?)?;
+    if at < walk.address {
+        return Ok(());
+    }
+    let site = at - walk.address;
+    let word = get(walk.image, add(walk.offset, site)?, 4)?;
+    if word / 0x20_0000 == 0x6A0 && word % 32 == 1 {
+        find(walk.sites, site, 0, walk.sites.len())
+    } else {
+        Ok(())
+    }
+}
+
+/// Symbols `low` to `high` of the table at `table`.
+fn symbols(walk: Walk<'_>, table: u64, low: u64, high: u64) -> Result<(), Failure>
+    ensures { IfOk result (λ _. SymbolsSeen walk.image.now walk.sites.now walk.address walk.offset table low high) }
+{
+    if low >= high {
+        return Ok(());
+    }
+    if high - low > 1 {
+        let middle = low + (high - low) / 2;
+        symbols(walk, table, low, middle)?;
+        return symbols(walk, table, middle, high);
+    }
+    let at = add(table, times(24, low)?)?;
+    if get(walk.image, add(at, 4)?, 1)? % 16 != 2 {
+        return Ok(());
+    }
+    let number = get(walk.image, add(at, 6)?, 2)?;
+    let header = add(get(walk.image, 40, 8)?, times(64, number)?)?;
+    // A section of no code, or elsewhere, isn't the code section.
+    if get(walk.image, add(header, 4)?, 4)? != 1 || get(walk.image, add(header, 16)?, 8)? != walk.address {
+        return Ok(());
+    }
+    let start = get(walk.image, add(at, 8)?, 8)?;
+    let size = get(walk.image, add(at, 16)?, 8)?;
+    words(walk, start, 0, add(size, 3)? / 4)
+}
+
+/// Sections `low` to `high`: every symbol table among them. True if one of them has a symbol.
+fn sections(walk: Walk<'_>, low: u64, high: u64, count: u64) -> Result<bool, Failure>
+    requires { 0 < low }
+    requires { high ≤ count }
+    ensures {
+        IfOk result (λ found. SectionsSeen walk.image.now walk.sites.now walk.address walk.offset low high
+            × (found ≡ true → HasTable walk.image.now count))
+    }
+{
+    if low >= high {
+        return Ok(false);
+    }
+    if high - low > 1 {
+        let middle = low + (high - low) / 2;
+        let first = sections(walk, low, middle, count)?;
+        let second = sections(walk, middle, high, count)?;
+        return Ok(first || second);
+    }
+    let header = add(get(walk.image, 40, 8)?, times(64, low)?)?;
+    if get(walk.image, add(header, 4)?, 4)? != 2 {
+        return Ok(false);
+    }
+    let table = get(walk.image, add(header, 24)?, 8)?;
+    let size = get(walk.image, add(header, 32)?, 8)?;
+    symbols(walk, table, 0, size / 24)?;
+    Ok(size >= 24)
+}
+
+/// Ok only if every `svc` inside a function of the code section is at one of `sites`, and there is a
+/// symbol table with a symbol. `address` and `offset` are the executable segment's.
+pub(crate) fn check(image: &[u8], address: u64, offset: u64, sites: &[u64]) -> Result<(), Failure>
+    ensures listed {
+        IfOk result (λ _. (p : Program) → p.execute.address ≡ address → p.execute.offset ≡ offset
+            → (calls : List Call) → Covers sites.now calls → LeavesNoCall p image.now calls)
+    }
+{
+    let walk = Walk { image, sites, address, offset };
+    let count = get(image, 60, 2)?;
+    if sections(walk, 1, count, count)? {
+        Ok(())
+    } else {
+        Err(LEFT)
+    }
+}

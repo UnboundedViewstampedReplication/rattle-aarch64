@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An Arm run of one thread, instruction by instruction, over the request trees of
+-- `chip/Isa.antt`, and what is assumed of the processor. Proved in `ArmProof.antt`.
+--
+-- What this does not say: nothing yet defines the kernel's turn or ties an in-order run to a step
+-- of the model of Linux. Left as premises: page-table walks are not among the byte events, the
+-- kernel's accesses count as this thread's, in order, also when the thread moves to another core,
+-- and all memory is Normal cacheable, with one attribute per byte.
+--
+-- LOADS ARE PROVED, FETCHES ASSUMED: what a fetch reads comes from the two premises on fetches
+-- (`code_first` and `FilledCodeSeen`), not from Arm's axioms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌+◌
+from Rattle.a64_linux_chip.specs.Base.Address use Bytes, Loc, Loc-Value, Loc-place
+from Rattle.a64_linux_chip.specs.Base.Bits use Bits, Byte, ofBytes, ofNat, toNat
+from Rattle.a64_linux_chip.specs.Isa use UserRegs-toState, instruction, userAccess
+from Rattle.a64_linux_chip.specs.Machine.Memory use Fence, RmwKind, StoreKind
+from Rattle.a64_linux_chip.specs.Machine.Prog use Exit, Prog
+from Rattle.a64_linux_chip.specs.Machine.Request use Req
+from Rattle.a64_linux_chip.specs.State.Regs use Regs
+from Rattle.a64_linux_chip.specs.State.Translation use Access, AccessKind, Translation
+from Rattle.a64_model.specs.State use Access as Touched
+from Rattle.a64_model.specs.Step use access_of, decode
+from Rattle.apart.specs.Apart use weak
+from Rattle.apart.specs.Suffices use
+    Execution, IsAllowed, IsBytes, Op, Program, Follows, barrier, halt, load, store
+from Rattle.apart.specs.OneThread use OnlyThread
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## An instruction as byte operations
+
+-- What the thread does to memory, one byte at a time, at physical addresses.
+pub data Touch : Type 0 where
+  fetched : (at : ℕ) → (value : Byte) → Touch  -- a byte of the instruction
+  loaded : (at : ℕ) → (value : Byte) → Touch
+  stored : (at : ℕ) → (value : Byte) → Touch
+  fenced : Touch
+
+pub data Ending : Type 0 where
+  next : (r : Regs) → Ending  -- the instruction ran whole
+  stopped : (x : Exit) → Ending  -- a fault, or an encoding outside the model
+
+abbrev pub fetched_bytes : (loc : Loc) → List Byte → List Touch
+fetched_bytes [] _ = []
+fetched_bytes (_ ∷ _) [] = []
+fetched_bytes (at ∷ loc) (b ∷ code) = fetched at b ∷ fetched_bytes loc code
+
+abbrev pub loaded_bytes : (loc : Loc) → Loc-Value loc → List Touch
+loaded_bytes loc v = map (λ x. loaded x.0 x.1) (Loc-place loc v)
+
+abbrev pub stored_bytes : (loc : Loc) → Loc-Value loc → List Touch
+stored_bytes loc v = map (λ x. stored x.0 x.1) (Loc-place loc v)
+
+-- A failed `cas` and a misaligned atomic record a store that hardware does not do; no value changes.
+-- A path through a tree. What a load answers is free here. No constructor for any other request:
+-- the tree of an AArch64 instruction asks none.
+pub data Walks (tr : Bits 64 → Access → Translation)
+    : Prog Regs → List Touch → Ending → Type 0 where
+  ends : (r : Regs) → Walks tr (Prog.ret r) [] (next r)
+  stops : (x : Exit) → Walks tr (Prog.exit x) [] (stopped x)
+  translates : (la : Bits 64) (acc : Access) (k : Translation → Prog Regs) (ts : List Touch)
+      (e : Ending) → Walks tr (k (tr la acc)) ts e → Walks tr (Prog.ask (Req.translate la acc) k) ts e
+  fetches : (loc : Loc) (code : List Byte) (k : Option (List Byte) → Prog Regs) (ts : List Touch) (e : Ending)
+      → length code ≡ length loc → Walks tr (k (some code)) ts e
+      → Walks tr (Prog.ask (Req.fetch loc) k) (fetched_bytes loc code ++ ts) e
+  loads : (loc : Loc) (v : Loc-Value loc) (k : Loc-Value loc → Prog Regs) (ts : List Touch) (e : Ending)
+      → Walks tr (k v) ts e → Walks tr (Prog.ask (Req.load loc) k) (loaded_bytes loc v ++ ts) e
+  stores : (kind : StoreKind) (b : Bytes) (k : Unit → Prog Regs) (ts : List Touch) (e : Ending)
+      → Walks tr (k tt) ts e
+      → Walks tr (Prog.ask (Req.store kind b) k) (map (λ x. stored x.0 x.1) b ++ ts) e
+  -- The fetch found code that had changed: the tree ends.
+  stale : (loc : Loc) (k : Option (List Byte) → Prog Regs) (ts : List Touch) (e : Ending) → Walks tr (k none) ts e
+      → Walks tr (Prog.ask (Req.fetch loc) k) ts e
+  -- A multi-byte atomic is byte loads, then byte stores. Never a byte swap.
+  updates : (who : RmwKind) (loc : Loc) (f : Loc-Value loc → Loc-Value loc) (k : Loc-Value loc → Prog Regs)
+      (old : Loc-Value loc) (ts : List Touch) (e : Ending) → Walks tr (k old) ts e
+      → Walks tr (Prog.ask (Req.rmw who loc f) k)
+          (loaded_bytes loc old ++ (stored_bytes loc (f old) ++ ts)) e
+  fences : (f : Fence) (k : Unit → Prog Regs) (ts : List Touch) (e : Ending) → Walks tr (k tt) ts e
+      → Walks tr (Prog.ask (Req.fence f) k) (fenced ∷ ts) e
+
+-- ## As an `apart` program
+
+-- The events that Arm's rules speak of, each with what it read (0 if it reads nothing). A fetch is
+-- none of them. Every access is weak and depends on nothing, so Arm is given fewer edges than it has.
+abbrev pub events : List Touch → List (Op × ℕ)
+events [] = []
+events (fetched _ _ ∷ ts) = events ts
+events (loaded at v ∷ ts) = (load at weak, toNat v) ∷ events ts
+events (stored at v ∷ ts) = (store at (toNat v) weak [], 0) ∷ events ts
+events (fenced ∷ ts) = (barrier, 0) ∷ events ts
+
+abbrev pub op_at : List (Op × ℕ) → ℕ → Op
+op_at [] _ = halt
+op_at (e ∷ _) zero = e.0
+op_at (_ ∷ es) (suc n) = op_at es n
+
+abbrev pub program : List Touch → Program
+program ts t done _ = cond (eqb t 0) (op_at (events ts) done) halt
+
+abbrev pub read_value : Op → ℕ → ℕ
+read_value (load _ _) v = v
+read_value _ _ = 0
+
+pub record Shows (ts : List Touch) (x : Execution) : Type 0 where
+  pub count : x.count ≡ length (events ts)
+  pub one : (n : ℕ) → n < x.count → x.thread n ≡ 0
+  pub does : (n : ℕ) → n < x.count
+      → get_elem? (events ts) n ≡ some (x.does n, read_value (x.does n) (x.got n))
+
+-- A walk's touches are a program of one thread that `apart`'s lemmas take.
+abbrev pub bytes_at : (ℕ → Byte) → ℕ → ℕ
+bytes_at start at = toNat (start at)
+
+abbrev pub TreeIsProgram : Type 0
+TreeIsProgram =
+    (ts : List Touch) (start : ℕ → Byte)
+    → OnlyThread 0 (program ts) × IsBytes (program ts) (bytes_at start)
+      × ((x : Execution) → Shows ts x → Follows (program ts) x)
+
+-- ## The tree asks nothing else
+
+-- Under every answer, each request of the tree is one that `Walks` has a step for.
+pub data Covered {α : Type 0} : Prog α → Type 0 where
+  done : (a : α) → Covered (Prog.ret a)
+  out : (x : Exit) → Covered (Prog.exit x)
+  translate : (la : Bits 64) (acc : Access) (k : Translation → Prog α)
+      → ((a : Translation) → Covered (k a)) → Covered (Prog.ask (Req.translate la acc) k)
+  fetch : (loc : Loc) (k : Option (List Byte) → Prog α)
+      → ((c : Option (List Byte)) → Covered (k c)) → Covered (Prog.ask (Req.fetch loc) k)
+  load : (loc : Loc) (k : Loc-Value loc → Prog α) → ((v : Loc-Value loc) → Covered (k v))
+      → Covered (Prog.ask (Req.load loc) k)
+  store : (kind : StoreKind) (b : Bytes) (k : Unit → Prog α) → Covered (k tt)
+      → Covered (Prog.ask (Req.store kind b) k)
+  rmw : (who : RmwKind) (loc : Loc) (f : Loc-Value loc → Loc-Value loc) (k : Loc-Value loc → Prog α)
+      → ((old : Loc-Value loc) → Covered (k old)) → Covered (Prog.ask (Req.rmw who loc f) k)
+  fence : (f : Fence) (k : Unit → Prog α) → Covered (k tt) → Covered (Prog.ask (Req.fence f) k)
+
+abbrev pub TreeIsCovered : Type 0
+TreeIsCovered = (r : Regs) → Covered (instruction r)
+
+-- ## A store that faults
+
+pub data Among (t : Touch) : List Touch → Type 0 where
+  here : {rest : List Touch} → Among t (t ∷ rest)
+  there : {other : Touch} {rest : List Touch} → Among t rest → Among t (other ∷ rest)
+
+abbrev pub code_of : List Touch → List Byte
+code_of [] = []
+code_of (fetched _ b ∷ ts) = b ∷ code_of ts
+code_of (loaded _ _ ∷ ts) = code_of ts
+code_of (stored _ _ ∷ ts) = code_of ts
+code_of (fenced ∷ ts) = code_of ts
+
+abbrev pub store_range : Option Touched → Option (ℕ × ℕ)
+store_range none = none
+store_range (some Touched.fence) = none
+store_range (some (Touched.reads _ _ _)) = none
+store_range (some (Touched.writes _ a n)) = some (a, n)
+store_range (some (Touched.updates _ a n)) = some (a, n)
+
+-- The address and size of what the instruction `word` stores, if it stores.
+abbrev pub stores_of : Regs → ℕ → Option (ℕ × ℕ)
+stores_of r word =
+    elim (decode word) [
+      | some i ↦ store_range (access_of i (UserRegs-toState r.user (λ _. 0)))
+      | none ↦ none
+    ]
+
+-- `p` is where one of the bytes of the instruction's own store is, on a page that translates.
+pub record StoreAt (tr : Bits 64 → Access → Translation) (r : Regs) (code : List Byte) (p : ℕ)
+    : Type 0 where
+  pub address : ℕ
+  pub size : ℕ
+  pub byte : ℕ
+  pub range : stores_of r (toNat (ofBytes 32 code)) ≡ some (address, size)
+  pub inside : byte < size
+  pub there : tr (ofNat 64 (address + byte)) (userAccess AccessKind.write) ≡ Translation.ok p
+
+-- A store that takes a Data Abort may still change bytes that did not abort. After the walk, any
+-- of them may be stored, with any value.
+abbrev pub Torn : (Bits 64 → Access → Translation) → Regs → List Touch → List Touch → Type 0
+Torn tr r walked torn =
+    (t : Touch) → Among t torn
+    → (p : ℕ) × ((b : Byte) × ((t ≡ stored p b) × StoreAt tr r (code_of walked) p))
+
+-- ## An Arm run
+
+abbrev pub level : Regs → ℕ
+level r = toNat r.system.el
+
+abbrev pub Tables : Type 0
+Tables = Bits 64 → Access → Translation
+
+-- A turn of the kernel: from the tables and registers, with the exit if the instruction raised one,
+-- to what it touched, new tables and new registers.
+abbrev pub Kernel : Type 1
+Kernel = Tables → Regs → Option Exit → List Touch → Tables → Regs → Type 0
+
+-- Whole instructions one after another, and turns of the kernel, which alone change translation. A
+-- turn may come between any two instructions (`svc`, an interrupt), or after one that raised an exit
+-- (a page to fill: the same instruction then runs again). A run may also end at such an exit.
+pub data ArmRun (kernel : Kernel) : Tables → Regs → List Touch → Type 0 where
+  nothing : (tr : Tables) (r : Regs) → ArmRun kernel tr r []
+  user : (tr : Tables) (r r' : Regs) (ts us : List Touch) → level r ≡ 0
+      → Walks tr (instruction r) ts (next r') → ArmRun kernel tr r' us
+      → ArmRun kernel tr r (ts ++ us)
+  turn : (tr tr' : Tables) (r r' : Regs) (ts us : List Touch) → kernel tr r none ts tr' r'
+      → ArmRun kernel tr' r' us → ArmRun kernel tr r (ts ++ us)
+  trapped : (tr tr' : Tables) (r r' : Regs) (x : Exit) (ts torn ks us : List Touch) → level r ≡ 0
+      → Walks tr (instruction r) ts (stopped x) → Torn tr r ts torn
+      → kernel tr r (some x) ks tr' r'
+      → ArmRun kernel tr' r' us → ArmRun kernel tr r (ts ++ (torn ++ (ks ++ us)))
+  faults : (tr : Tables) (r : Regs) (ts torn : List Touch) (x : Exit) → level r ≡ 0
+      → Walks tr (instruction r) ts (stopped x) → Torn tr r ts torn → ArmRun kernel tr r (ts ++ torn)
+
+-- THE HARDWARE ASSUMPTION: only what the processor does. What it did for this one thread is some
+-- Arm run, and an execution of its byte accesses that Arm's axioms at each byte allow. A byte that
+-- no earlier store touched is fetched as memory had it at first.
+pub record HardwareRun (kernel : Kernel) (start : ℕ → Byte) (tr : Tables) (r : Regs)
+    (ts : List Touch) : Type 0 where
+  pub run : ArmRun kernel tr r ts
+  pub x : Execution
+  pub shows : Shows ts x
+  pub allowed : IsAllowed (bytes_at start) x
+  pub code_first : (before after : List Touch) (at : ℕ) (v : Byte)
+      → ts ≡ before ++ fetched at v ∷ after
+      → ((w : Byte) → ¬ Among (stored at w) before) → v ≡ start at
+
+-- THE KERNEL'S PART, not the processor's: a byte that was stored to and is fetched after that is
+-- fetched as the last store left it. A page that is filled, copied or reused for code owes this to
+-- Linux's cache maintenance. A program that rewrites its own code without cache maintenance breaks
+-- it on real hardware, so the theorem says nothing about such a run. Nothing here proves it. `hit`
+-- says which bytes have been stored to.
+abbrev pub FilledCodeSeen : (ℕ → ℕ) → (ℕ → Bool) → List Touch → Type 0
+FilledCodeSeen _ _ [] = Unit
+FilledCodeSeen m hit (fetched at v ∷ ts) =
+    (hit at ≡ true → toNat v ≡ m at) × FilledCodeSeen m hit ts
+FilledCodeSeen m hit (loaded _ _ ∷ ts) = FilledCodeSeen m hit ts
+FilledCodeSeen m hit (stored at v ∷ ts) =
+    FilledCodeSeen (λ a. cond (eqb a at) (toNat v) (m a)) (λ a. cond (eqb a at) true (hit a)) ts
+FilledCodeSeen m hit (fenced ∷ ts) = FilledCodeSeen m hit ts
+
+-- A program that never stores to a byte that it fetches. It gives `FilledCodeSeen`.
+abbrev pub NoStoreToCode : List Touch → Type 0
+NoStoreToCode ts = (at : ℕ) (v w : Byte) → Among (fetched at v) ts → ¬ Among (stored at w) ts
+
+abbrev pub updated : (ℕ → ℕ) → (at v : ℕ) → ℕ → ℕ
+updated m at v a = cond (eqb a at) v (m a)
+
+-- Memory read in program order: each load gives what the last store before it wrote.
+abbrev pub InOrderMemory : (ℕ → ℕ) → List Touch → Type 0
+InOrderMemory _ [] = Unit
+InOrderMemory m (fetched at v ∷ ts) = (toNat v ≡ m at) × InOrderMemory m ts
+InOrderMemory m (loaded at v ∷ ts) = (toNat v ≡ m at) × InOrderMemory m ts
+InOrderMemory m (stored at v ∷ ts) = InOrderMemory (updated m at (toNat v)) ts
+InOrderMemory m (fenced ∷ ts) = InOrderMemory m ts
+
+-- The direction is from an Arm run to a run on one memory in program order.
+abbrev pub ArmRunIsInOrder : Type 1
+ArmRunIsInOrder =
+    (kernel : Kernel) (start : ℕ → Byte) (tr : Tables) (r : Regs) (ts : List Touch)
+    → HardwareRun kernel start tr r ts → FilledCodeSeen (bytes_at start) (λ _. false) ts
+    → InOrderMemory (bytes_at start) ts

@@ -1,0 +1,221 @@
+// A mixed workload that checks every answer: allocations and maps, files, loopback sockets and
+// threads, round after round until its time is over or something is wrong.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WORKERS: u64 = 4;
+
+#[unconfined]
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+    *state >> 17
+}
+
+#[unconfined]
+fn bytes(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut all = Vec::with_capacity(length);
+    while all.len() < length {
+        all.push((next(&mut state) & 0xff) as u8);
+    }
+    all
+}
+
+#[unconfined]
+fn sum(all: &[u8]) -> u64 {
+    let mut total = 0xcbf29ce484222325u64;
+    for byte in all {
+        total = (total ^ *byte as u64).wrapping_mul(0x100000001b3u64);
+    }
+    total
+}
+
+/// Buffers of many sizes in two maps, half of them dropped again, each checked as it leaves.
+#[unconfined]
+fn memory(seed: u64) -> bool {
+    let mut state = seed;
+    let mut hashed: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
+    let mut ordered: BTreeMap<u64, Box<u64>> = BTreeMap::new();
+    let mut key = 0u64;
+    while key < 200 {
+        let length = if key % 50 == 0 { 1 << (16 + next(&mut state) % 6) } else { next(&mut state) as usize % 512 };
+        let content = bytes(seed ^ key, length);
+        hashed.insert(key, (sum(&content), content));
+        ordered.insert(next(&mut state), Box::new(key));
+        if key % 2 == 1 {
+            match hashed.remove(&(key / 2)) {
+                Some((expected, content)) => {
+                    if sum(&content) != expected {
+                        return false;
+                    }
+                }
+                None => {}
+            }
+        }
+        key += 1;
+    }
+    for (name, (expected, content)) in &hashed {
+        if sum(content) != *expected || *content != bytes(seed ^ *name, content.len()) {
+            return false;
+        }
+    }
+    let mut last = 0u64;
+    let mut total = 0u64;
+    for (name, value) in &ordered {
+        if *name < last {
+            return false;
+        }
+        last = *name;
+        total += **value;
+    }
+    ordered.len() == 200 && total == 199 * 200 / 2
+}
+
+/// A file written, read, renamed, listed and removed.
+#[unconfined]
+fn files(worker: u64, seed: u64) -> bool {
+    let first = format!("work{worker}/new");
+    let second = format!("work{worker}/kept");
+    let content = bytes(seed, (seed % 70_000) as usize);
+    if fs::write(first.as_str(), &content[..]).is_err() || fs::rename(first.as_str(), second.as_str()).is_err() {
+        return false;
+    }
+    let read = match fs::read(second.as_str()) {
+        Ok(read) => read,
+        Err(_) => return false,
+    };
+    read == content && fs::remove_file(second.as_str()).is_ok() && fs::read(second.as_str()).is_err()
+}
+
+/// One connection: a length and that many bytes, answered with their sum. The server spoils the
+/// answer of one round if asked to, which the client has to notice.
+#[unconfined]
+fn serve(listener: &TcpListener, spoil: u64) {
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => return,
+        };
+        let mut head = [0u8; 16];
+        if stream.read_exact(&mut head).is_err() {
+            return;
+        }
+        let mut length = 0u64;
+        let mut round = 0u64;
+        let mut i = 0;
+        while i < 8 {
+            length |= (head[i] as u64) << (8 * i);
+            round |= (head[8 + i] as u64) << (8 * i);
+            i += 1;
+        }
+        // A length of zero ends the server.
+        if length == 0 {
+            return;
+        }
+        let mut body = vec![0u8; length as usize];
+        if stream.read_exact(&mut body).is_err() {
+            return;
+        }
+        let mut answer = sum(&body);
+        if round == spoil {
+            answer ^= 1;
+        }
+        let _ = stream.write_all(&answer.to_le_bytes()[..]);
+    }
+}
+
+#[unconfined]
+fn ask(port: u16, seed: u64, round: u64) -> bool {
+    let body = bytes(seed, 1 + (seed % 20_000) as usize);
+    let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let length = body.len() as u64;
+    let mut answer = [0u8; 8];
+    stream.write_all(&length.to_le_bytes()[..]).is_ok()
+        && stream.write_all(&round.to_le_bytes()[..]).is_ok()
+        && stream.write_all(&body[..]).is_ok()
+        && stream.read_exact(&mut answer).is_ok()
+        && u64::from_le_bytes(answer) == sum(&body)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let arguments: Vec<String> = std::env::args().collect();
+    let seconds = arguments[1].parse::<u64>().unwrap_or(10);
+    // The round whose answer the server spoils, for the control. Rounds start at 1.
+    let spoil = arguments[2].parse::<u64>().unwrap_or(0);
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(_) => return 3,
+    };
+    let port = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(_) => return 3,
+    };
+    let server = thread::spawn(move || serve(&listener, spoil));
+    let mut worker = 0;
+    while worker < WORKERS {
+        if fs::create_dir(format!("work{worker}").as_str()).is_err() {
+            return 3;
+        }
+        worker += 1;
+    }
+
+    let start = Instant::now();
+    let answered = Arc::new(Mutex::new(0u64));
+    let mut round = 0u64;
+    let mut reported = 0u64;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        round += 1;
+        let workers = [0u64, 1, 2, 3].map(|w| {
+            let answered = answered.clone();
+            thread::spawn(move || {
+                let seed = round.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(w);
+                let mut failed = 0u8;
+                if !memory(seed) {
+                    failed = 1;
+                } else if !files(w, seed) {
+                    failed = 2;
+                } else if !ask(port, seed, round) {
+                    failed = 3;
+                } else {
+                    *answered.lock() += 1;
+                }
+                failed
+            })
+        });
+        let mut w = 0;
+        for handle in workers {
+            let failed = handle.join();
+            if failed != 0 {
+                let what = if failed == 1 { "memory" } else if failed == 2 { "files" } else { "socket" };
+                println!("first failure: round {round}, worker {w}, {what}");
+                return 1;
+            }
+            w += 1;
+        }
+        if start.elapsed().as_secs() >= reported + 60 {
+            reported = start.elapsed().as_secs();
+            println!("at {reported} s: {round} rounds, {} checked answers", *answered.lock());
+        }
+    }
+    let total = *answered.lock();
+    if total != round * WORKERS {
+        println!("first failure: {total} answers in {round} rounds");
+        return 1;
+    }
+    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+        let _ = stream.write_all(&[0u8; 16]);
+    }
+    server.join();
+    println!("done: {round} rounds, {total} checked answers, no failure");
+    0
+}

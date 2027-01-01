@@ -1,0 +1,667 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The floats with an operand in memory: the operand is loaded to `v16`, or to `x16` for an integer, and
+-- the instruction then runs as the one with registers does.
+
+use A64Small.Core64 as C
+from A64.Base use load as base_load
+use A64Small.Machine64 as M
+use RattleFunction.Processor as P
+from RattleFunction.Processor use plain, reads
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use from_bits
+use Rattle.a64_assembler.specs.Instructions as A
+use Rattle.a64_assembler.specs.Assembler as N
+use Rattle.assembler.specs.Follows as F
+use Rattle.assembler.specs.Instructions as V-I
+use Rattle.assembler.specs.Lowering as L
+use Rattle.assembler.specs.Machine as V
+use A64Small.Flags64 as Flags64
+use RattleIeee.Arithmetic as Arithmetic
+use RattleIeee.Float as Ieee
+from RattleLemmas.Floats use convert
+use A64.Insn.FloatLib as FL
+from A64Small.Core64 use Core64, read_zr, set_flags, set_register, set_vector
+from A64Small.Machine64 use MayGive64, execute64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_assembler.specs.Encoding use fp_number, number, reg_field
+from Rattle.assembler.specs.Encoding use InRange
+from Rattle.assembler.specs.Instructions use
+    Bits8, Bits16, Bits32, Bits64, FloatFrom, FloatOp, FloatToFloatFrom, FloatToIntFrom, IntToFloatFrom,
+    MulAddFrom, Precision, Register, Source, UcomisFrom, Width, Xmm
+from Rattle.assembler.specs.Lowering use float, is_sp, precision_of, real, width_of
+from VirtualTheory.Addressing use
+    Keeps, on_bool, real_field, real_is_not_scratch, real_is_ordinary, reach_code_plain,
+    reach_code_runs, reach_code_straight, run_cons, run_nil, straight_append
+from VirtualTheory.Alu use mod_lt_word, sum_runs, field_of_real, read_zr_of
+from VirtualTheory.Atomics use load_bounded
+from VirtualTheory.Control use real_is_not_link
+from VirtualTheory.FloatRuns use
+    agrees_floats, chooses_runs, float_sizes, named_register, represents_gives, straight_load_fp,
+    straight_load_fp_indexed, float_form_address
+from VirtualTheory.Floats use
+    Chooses, Takes, exact_agrees, float_in_agrees, float_part_agrees, format_agrees, fused_same,
+    float_to_int_of_lowered, float_to_int32_of_lowered, int_to_float_takes, float_to_float_takes,
+    mul_add_takes, straight_move_wide, straight_float_compare, straight_select, straight_sub_immediate,
+    straight_truncate, straight_truncate32, straight_to_fp
+from VirtualTheory.FromRuns use memory_in
+from VirtualTheory.Floats use Gives
+from VirtualTheory.Loads use and_left, and_right
+from VirtualTheory.FloatRuns use int32_signed_agrees
+from Rattle.assembler.specs.Encoding use SourceInRange
+from A64Native.Chip64 use Allows
+from RattleFunction.Processor use Access, Rights
+from VirtualTheory.MovesRuns use base_ok, base_ok_of, nonempty_access, nonempty_snoc, placed_split, small_of_i32
+from VirtualTheory.Moves use
+    address_agrees, load_agrees, outside_of_keeps, plain_none, ready_after_plain, real_is_free,
+    straight_one, words_read
+from VirtualTheory.MovesIndexed use at_sum, index_not_sp
+from VirtualTheory.PlacesRuns use value_leaves, value_ready, value_straight, PlaceStack
+from VirtualTheory.ArithmeticRuns use small_source
+from VirtualTheory.Runs use Nonempty, matches_of, represents_after, run_nonempty, words_of
+from VirtualTheory.Skeleton use AllStraight, Ready, Straight, run_append, run_code
+from VirtualTheory.Steps use Runs, sum_plain, sum_straight, runs_append
+from VirtualTheory.Straight use straight_alu
+from VirtualTheory.Addressing use touch
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The float at a place, in `v16`
+
+-- `v16` is no virtual register, so a write of it keeps what is represented.
+represents_v16 : {s : V.Core} {n : Core64} (word : ℕ) → F.Represents s n
+    → F.Represents s (set_vector A.V16 word n)
+represents_v16 {s} {n} word rep = record {
+  registers = rep.registers;
+  xmm = λ x. rw (not_v16 x) (rep.xmm x);
+  uppers = λ x. rw (not_v16 x) (rep.uppers x);
+  link = rep.link;
+  flags = rep.flags;
+  bytes = rep.bytes;
+}
+  where
+    not_v16 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V16) ≡ false
+    not_v16 x = grind_qf
+
+word_bounded : (p : Precision) (address : ℕ) (bytes : ℕ → ℕ)
+    → V.load (V.byte_count (V.float_bits p)) address bytes < 2 ^ 64
+word_bounded Precision.Single address bytes =
+    let h = load_bounded 4 address bytes in grind_qf
+word_bounded Precision.Double address bytes =
+    let h = load_bounded 8 address bytes in grind_qf
+
+float_width_size : (p : Precision) → V.byte_count (V.float_bits p) ≡ V.float_size p
+float_width_size Precision.Single = refl
+float_width_size Precision.Double = refl
+
+operand32_small : (from : Source) (s : V.Core) → L.is_memory from ≡ true
+    → V.operand_word Bits32 from s < 2 ^ 64
+operand32_small (V-I.Reg r) s h = absurd (false≢true h)
+operand32_small (V-I.Imm d) s h = absurd (false≢true h)
+operand32_small (V-I.Mem a) s h = word_bounded Precision.Single _ _
+operand32_small (V-I.Indexed ix) s h = word_bounded Precision.Single _ _
+
+record Loaded (code : List A.Instruction) (word : ℕ) (s : V.Core) (virtual : P.Rights) (n : Core64)
+    : Type 0 where
+  nonempty : Nonempty code
+  straight : AllStraight code
+  ready : Runs virtual code n
+  rep : F.Represents s (run_code code n)
+  held : (run_code code n).vector A.V16 ≡ word
+  small : word < 2 ^ 64
+
+abbrev operand_of : Precision → Source → V.Core → ℕ
+operand_of p from s = V.combine_operand (V.float_bits p) from s
+
+loaded : (readable writable : (address : ℕ) → Bool) (p : Precision) (from : Source) (s : V.Core)
+    (n : Core64) → F.Starts s n → L.is_memory from ≡ true → SourceInRange from
+    → Allows (plain readable writable) (V.read_of (V.float_bits p) from s)
+    → Loaded (L.float_source_code (precision_of p) from) (operand_of p from s) s
+        (plain readable writable) n
+unfolding Ready
+loaded readable writable p (V-I.Reg r) s n starts memory in_range allows = absurd (false≢true memory)
+loaded readable writable p (V-I.Imm d) s n starts memory in_range allows = absurd (false≢true memory)
+loaded readable writable p (V-I.Mem a) s n starts memory in_range allows =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let small = small_of_i32 a.offset in_range in
+    let ws = words_of starts in
+    let ap' = precision_of p in
+    let w = L.float_width ap' in
+    let r = reach_code_runs w (L.place a) n (real_is_not_scratch a.base) (real_is_ordinary a.base)
+              (words_read {n = n} ws a.base) in
+    let n1 = run_code (L.reach_code w (L.place a)) n in
+    let rep1 : F.Represents s n1 =
+          represents_after {touched = touch A.X17} rep
+            (record {
+              matches = record {
+                registers = λ q. r.keeps.registers (real q) (real_is_free q) ∙ m.registers q;
+                bytes = r.keeps.bytes ∙ m.bytes;
+              };
+              outside = outside_of_keeps r.keeps
+            })
+            refl refl refl refl in
+    let va = V.effective a s in
+    let na = C.effective (L.reach w (L.place a)) n1 in
+    let same : na ≡ va = r.same_address ∙ address_agrees a m small in
+    let word = V.load (V.float_size p) va s.bytes in
+    let read : base_load (C.float_bytes ap') na n1.bytes ≡ word =
+          rw ((float_sizes p).0, same, rep1.bytes, sym (load_agrees (V.float_size p) va s.bytes)) refl in
+    let named : operand_of p (V-I.Mem a) s ≡ word = rw (float_width_size p) refl in
+    let n2 = set_vector A.V16 word n1 in
+    let ran : run_code (L.float_source_code ap' (V-I.Mem a)) n ≡ n2 =
+          rw (run_append _ _ n, run_cons _ _ _, run_nil) (ap (λ (v : ℕ). set_vector A.V16 v n1) read) in
+    let here : Allows (plain readable writable) (some (reads (range na (C.float_bytes ap')))) =
+          rw (same, (float_sizes p).0, ← float_width_size p) allows in
+    record {
+      nonempty = nonempty_access _ false A.Ret A.Ret _;
+      straight = straight_append _ (reach_code_straight _ _) (straight_one _ (straight_load_fp _ _ _));
+      ready = λ start. ready_after_plain _ _ (reach_code_plain _ _) start n
+                (λ later. (r.stack_ok (base_ok_of a.base rep starts.stack), here, tt, tt));
+      rep = subst⁻¹ (λ (c : Core64). F.Represents s c) ran (represents_v16 word rep1);
+      held = ap (λ (c : Core64). c.vector A.V16) ran ∙ sym named;
+      small = word_bounded p va s.bytes;
+    }
+loaded readable writable p (V-I.Indexed ix) s n starts memory in_range allows =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let ws = words_of starts in
+    let small = small_of_i32 ix.offset in_range.0 in
+    let not_sp = index_not_sp ix.index in_range.2 in
+    let ap' = precision_of p in
+    let va = V.indexed_effective ix s in
+    let word = V.load (V.float_size p) va s.bytes in
+    let named : operand_of p (V-I.Indexed ix) s ≡ word = rw (float_width_size p) refl in
+    let bounded : operand_of p (V-I.Indexed ix) s < 2 ^ 64 = word_bounded p _ _ in
+    elim (on_bool (L.is_form (L.float_width ap') ix)) [
+      | inl e ↦
+          let na = C.index_address (C.float_bytes ap') (L.form ix) n in
+          let same : na ≡ va = float_form_address p ix s n m e not_sp in
+          let read : base_load (C.float_bytes ap') na n.bytes ≡ word =
+                rw (same, (float_sizes p).0, rep.bytes,
+                    sym (load_agrees (V.float_size p) va s.bytes)) refl in
+          let n2 = set_vector A.V16 word n in
+          let code = [ A.LoadFpIndexed ap' A.V16 (L.form ix) ] in
+          let shape : L.float_source_code ap' (V-I.Indexed ix) ≡ code = rw e refl in
+          let ran : run_code code n ≡ n2 =
+                rw (run_cons _ _ _, run_nil) (ap (λ (v : ℕ). set_vector A.V16 v n) read) in
+          let here : Allows (plain readable writable)
+                       (some (reads (range na (C.float_bytes ap')))) =
+                rw (same, (float_sizes p).0, ← float_width_size p) allows in
+          let done : Loaded code (operand_of p (V-I.Indexed ix) s) s (plain readable writable) n =
+                record {
+                  nonempty = tt;
+                  straight = straight_one _ (straight_load_fp_indexed _ _ _);
+                  ready = λ start. (base_ok_of ix.base rep starts.stack, here, tt, tt);
+                  rep = subst⁻¹ (λ (c : Core64). F.Represents s c) ran (represents_v16 word rep);
+                  held = ap (λ (c : Core64). c.vector A.V16) ran ∙ sym named;
+                  small = bounded;
+                } in
+          subst⁻¹ (λ (c : List A.Instruction).
+                     Loaded c (operand_of p (V-I.Indexed ix) s) s (plain readable writable) n) shape done
+      | inr e ↦
+          let sum = sum_runs ix s n m ws small not_sp in
+          let n1 = run_code (L.sum_code ix) n in
+          let rep1 : F.Represents s n1 =
+                represents_after {touched = touch A.X17} rep
+                  (record {
+                    matches = record {
+                      registers = λ q. sum.keeps.registers (real q) (real_is_free q) ∙ m.registers q;
+                      bytes = sum.keeps.bytes ∙ m.bytes;
+                    };
+                    outside = outside_of_keeps sum.keeps
+                  })
+                  refl refl refl refl in
+          let na = C.effective L.at_address n1 in
+          let same : na ≡ va = at_sum n1 va sum.has_value (mod_lt_word _) in
+          let read : base_load (C.float_bytes ap') na n1.bytes ≡ word =
+                rw ((float_sizes p).0, same, rep1.bytes,
+                    sym (load_agrees (V.float_size p) va s.bytes)) refl in
+          let n2 = set_vector A.V16 word n1 in
+          let code = L.sum_code ix ++ [ A.LoadFp ap' A.V16 L.at_address ] in
+          let shape : L.float_source_code ap' (V-I.Indexed ix) ≡ code = rw e refl in
+          let ran : run_code code n ≡ n2 =
+                rw (run_append _ _ n, run_cons _ _ _, run_nil)
+                  (ap (λ (v : ℕ). set_vector A.V16 v n1) read) in
+          let here : Allows (plain readable writable)
+                       (some (reads (range na (C.float_bytes ap')))) =
+                rw (same, (float_sizes p).0, ← float_width_size p) allows in
+          let done : Loaded code (operand_of p (V-I.Indexed ix) s) s (plain readable writable) n =
+                record {
+                  nonempty = nonempty_snoc _ _;
+                  straight = straight_append _ (sum_straight ix) (straight_one _ (straight_load_fp _ _ _));
+                  ready = λ start. ready_after_plain _ _ (sum_plain ix) start n (λ later. (tt, here, tt, tt));
+                  rep = subst⁻¹ (λ (c : Core64). F.Represents s c) ran (represents_v16 word rep1);
+                  held = ap (λ (c : Core64). c.vector A.V16) ran ∙ sym named;
+                  small = bounded;
+                } in
+          subst⁻¹ (λ (c : List A.Instruction).
+                     Loaded c (operand_of p (V-I.Indexed ix) s) s (plain readable writable) n) shape done
+    ]
+
+-- ## One instruction after the operand is in `v16`
+
+then_one : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (i : V-I.Instruction)
+    (code : List A.Instruction) (j : A.Instruction) (x : Xmm) (word : ℕ) (start end : ℕ)
+    (s : V.Core) (n : Core64) → Loaded code word s (plain readable writable) n
+    → F.Placed at (code ++ (j ∷ [])) start end → Takes j
+    → Chooses j x s (run_code code n) (V.MayGive i s)
+    → ((next result : ℕ) → V.execute i next result s ≡ V.set_xmm x result s)
+    → ((next : ℕ) → V.destination i next s ≡ next)
+    → F.Runs at (plain readable writable) (F.After i end s) true start n
+then_one at readable writable i code j x word start end s n l placed takes chooses executes goes =
+    let parts = placed_split at code start end placed in
+    run_nonempty at readable writable code l.nonempty start parts.0 n parts.1 l.straight
+      (l.ready start)
+      (chooses_runs at readable writable i j x parts.0 end s (run_code code n) parts.2 l.rep takes
+        chooses (executes end) (goes end))
+
+on_chooses : (o : FloatOp) (p : Precision) (to x : Xmm) (from : Source) (s : V.Core) (n : Core64)
+    → F.Represents s n → ((y : Xmm) → s.xmm y < 2 ^ 64) → n.vector A.V16 ≡ operand_of p from s
+    → operand_of p from s < 2 ^ 64
+    → Chooses (L.float_on o (precision_of p) (float to) (float x)) to s n
+        (V.MayGive (FloatFrom o p to x from) s)
+on_chooses FloatOp.Add p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h. exact_agrees A.FAdd p result (ws x) small (rep.xmm x) held h;
+}
+on_chooses FloatOp.Sub p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h. exact_agrees A.FSub p result (ws x) small (rep.xmm x) held h;
+}
+on_chooses FloatOp.Mul p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h. exact_agrees A.FMul p result (ws x) small (rep.xmm x) held h;
+}
+on_chooses FloatOp.Div p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h. exact_agrees A.FDiv p result (ws x) small (rep.xmm x) held h;
+}
+on_chooses FloatOp.Sqrt p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h. exact_agrees A.FSqrt p result small small held held h;
+}
+on_chooses (FloatOp.Round way) p to x from s n rep ws held small = record {
+  writes = λ next result. refl;
+  allowed = λ result h.
+    exact_agrees (A.FRound (L.rounding_of way)) p result small small held held h;
+}
+
+on_takes : (o : FloatOp) (q : A.Precision) (d n : A.Fp) → Takes (L.float_on o q d n)
+on_takes FloatOp.Add q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+on_takes FloatOp.Sub q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+on_takes FloatOp.Mul q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+on_takes FloatOp.Div q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+on_takes FloatOp.Sqrt q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+on_takes (FloatOp.Round w) q d n = record { no_access = λ s. refl; can = λ next s. tt; goes_on = λ next s. refl; keeps_bytes = λ next result s. refl }
+
+xmm_small : {s : V.Core} {n : Core64} → F.Starts s n → (y : Xmm) → s.xmm y < 2 ^ 64
+xmm_small starts y = rw (← starts.represents.xmm y) (starts.vector (float y))
+
+pub float_from_lowers : (o : FloatOp) (p : Precision) (to x : Xmm) (from : Source)
+    → F.Lowers (FloatFrom o p to x from)
+unfolding L.lower_spec
+float_from_lowers o p to x from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      let l = loaded readable writable p from s n starts in_range.0 in_range.1 allows in
+      then_one at readable writable (FloatFrom o p to x from)
+        (L.float_source_code (precision_of p) from)
+        (L.float_on o (precision_of p) (float to) (float x)) to (operand_of p from s) start end s n l
+        placed (on_takes o _ _ _)
+        (on_chooses o p to x from s _ l.rep (xmm_small starts) l.held l.small)
+        (λ next result. refl) (λ next. refl);
+}
+
+fused_from : (p : Precision) (a b : Xmm) (word : ℕ) (s : V.Core) (n : Core64) → F.Represents s n
+    → ((y : Xmm) → s.xmm y < 2 ^ 64) → n.vector A.V16 ≡ word → word < 2 ^ 64
+    → (FL.fused (precision_of p) (M.float_part (precision_of p) (n.vector (float a)))
+          (M.float_part (precision_of p) (n.vector (float b)))
+          (M.float_part (precision_of p) (n.vector A.V16))).bits
+      ≡ V.arm64_fused p (s.xmm a) (s.xmm b) word
+fused_from Precision.Single a b word s n rep ws held small =
+    fused_same (A.Single)
+      (ap (M.float_part (A.Single)) (rep.xmm a) ∙ float_part_agrees Precision.Single (s.xmm a) (ws a))
+      (ap (M.float_part (A.Single)) (rep.xmm b) ∙ float_part_agrees Precision.Single (s.xmm b) (ws b))
+      (ap (M.float_part (A.Single)) held ∙ float_part_agrees Precision.Single word small)
+fused_from Precision.Double a b word s n rep ws held small =
+    fused_same (A.Double)
+      (ap (M.float_part (A.Double)) (rep.xmm a) ∙ float_part_agrees Precision.Double (s.xmm a) (ws a))
+      (ap (M.float_part (A.Double)) (rep.xmm b) ∙ float_part_agrees Precision.Double (s.xmm b) (ws b))
+      (ap (M.float_part (A.Double)) held ∙ float_part_agrees Precision.Double word small)
+
+pub mul_add_from_lowers : (p : Precision) (a b : Xmm) (from : Source) → F.Lowers (MulAddFrom p a b from)
+unfolding L.lower_spec
+mul_add_from_lowers p a b from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      let l = loaded readable writable p from s n starts in_range.0 in_range.1 allows in
+      then_one at readable writable (MulAddFrom p a b from)
+        (L.float_source_code (precision_of p) from)
+        (A.FloatMulAdd (precision_of p) (float a) (float b) A.V16 (float a)) a (operand_of p from s)
+        start end s n l placed (mul_add_takes _ _ _ _ _)
+        (record {
+          writes = λ next result. refl;
+          allowed = λ result h.
+            h ∙ fused_from p a b (operand_of p from s) s _ l.rep (xmm_small starts) l.held l.small;
+        })
+        (λ next result. refl) (λ next. refl);
+}
+
+source_shape : (p : Precision) → L.source_precision (precision_of p) ≡ precision_of (V.other_precision p)
+source_shape Precision.Single = refl
+source_shape Precision.Double = refl
+
+converted_from : (p : Precision) (word held : ℕ) → held ≡ word → word < 2 ^ 64
+    → convert (M.format_of (precision_of p))
+        (M.float_part (M.other_precision (precision_of p)) held)
+      ≡ convert (V.format_of p) (V.float_part (V.other_precision p) word)
+converted_from Precision.Single word held e small =
+    rw (e, float_part_agrees Precision.Double word small) refl
+converted_from Precision.Double word held e small =
+    rw (e, float_part_agrees Precision.Single word small) refl
+
+pub float_to_float_from_lowers : (p : Precision) (x : Xmm) (from : Source)
+    → F.Lowers (FloatToFloatFrom p x from)
+unfolding L.lower_spec
+float_to_float_from_lowers p x from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      let q = V.other_precision p in
+      let l = loaded readable writable q from s n starts in_range.0 in_range.1 allows in
+      let moved = subst⁻¹ (λ (r : A.Precision).
+                    Loaded (L.float_source_code r from) (operand_of q from s) s
+                      (plain readable writable) n) (source_shape p) l in
+      then_one at readable writable (FloatToFloatFrom p x from)
+        (L.float_source_code (L.source_precision (precision_of p)) from)
+        (A.FloatToFloat (precision_of p) (float x) A.V16) x (operand_of q from s) start end s n moved
+        placed (float_to_float_takes _ _ _)
+        (record {
+          writes = λ next result. refl;
+          allowed = λ result h.
+            h ∙ converted_from p (operand_of q from s) _ moved.held moved.small;
+        })
+        (λ next result. refl) (λ next. refl);
+}
+
+pub ucomis_from_lowers : (p : Precision) (a : Xmm) (from : Source) → F.Lowers (UcomisFrom p a from)
+unfolding L.lower_spec F.Placed
+ucomis_from_lowers p a from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      let l = loaded readable writable p from s n starts in_range.0 in_range.1 allows in
+      let code = L.float_source_code (precision_of p) from in
+      let n1 = run_code code n in
+      let j = A.FloatCompare (precision_of p) (float a) A.V16 in
+      let parts = placed_split at code start end placed in
+      let x = V.float_in p (s.xmm a) in
+      let y = V.float_in p (operand_of p from s) in
+      run_nonempty at readable writable code l.nonempty start parts.0 n parts.1 l.straight
+        (l.ready start)
+        (F.step j parts.2.0 tt tt tt
+          (λ result given.
+            let step : execute64 j (parts.0 + 4) result n1 ≡ set_flags (Flags64.compared_floats x y) n1 =
+                rw (← float_in_agrees p (s.xmm a) (xmm_small starts a),
+                    ← float_in_agrees p (operand_of p from s) l.small,
+                    ← l.rep.xmm a, ← l.held) refl in
+            F.arrived
+              (0, tt, sym parts.2.1,
+               rw step
+                 (record {
+                   registers = l.rep.registers;
+                   xmm = l.rep.xmm;
+                   uppers = l.rep.uppers;
+                   link = l.rep.link;
+                   flags = agrees_floats x y;
+                   bytes = l.rep.bytes;
+                 }))));
+}
+
+-- ## An integer at a place, to a float
+
+memory_read_of : (w : Width) (from : Source) (s : V.Core) → L.is_memory from ≡ true
+    → V.read_of w from s ≡ some (reads (range (V.place_address from s) (V.byte_count w)))
+memory_read_of w (V-I.Reg r) s h = absurd (false≢true h)
+memory_read_of w (V-I.Imm d) s h = absurd (false≢true h)
+memory_read_of w (V-I.Mem a) s h = refl
+memory_read_of w (V-I.Indexed ix) s h = refl
+
+memory_stack_of : (from : Source) {s : V.Core} {n : Core64} → F.Represents s n
+    → s.register V-I.Rsp % 16 ≡ 0 → L.is_memory from ≡ true → PlaceStack from n
+memory_stack_of (V-I.Reg r) rep stack h = absurd (false≢true h)
+memory_stack_of (V-I.Imm d) rep stack h = absurd (false≢true h)
+memory_stack_of (V-I.Mem a) rep stack h = base_ok_of a.base rep stack
+memory_stack_of (V-I.Indexed ix) rep stack h = base_ok_of ix.base rep stack
+
+record Held (w : Width) (from : Source) (s : V.Core) (virtual : P.Rights) (n : Core64) : Type 0 where
+  straight : AllStraight (L.value_code (width_of w) from A.X16)
+  ready : Runs virtual (L.value_code (width_of w) from A.X16) n
+  rep : F.Represents s (run_code (L.value_code (width_of w) from A.X16) n)
+  held : (run_code (L.value_code (width_of w) from A.X16) n).register A.X16 ≡ V.operand_word w from s
+  nonempty : Nonempty (L.value_code (width_of w) from A.X16)
+
+loaded_word : (readable writable : (address : ℕ) → Bool) (w : Width) (from : Source) (s : V.Core)
+    (n : Core64) → F.Starts s n → L.is_memory from ≡ true → SourceInRange from
+    → Allows (plain readable writable) (V.read_of w from s)
+    → Held w from s (plain readable writable) n
+loaded_word readable writable w from s n starts memory in_range allows =
+    let rep = starts.represents in
+    let m = matches_of rep in
+    let small = small_source from in_range in
+    let l = value_leaves w from A.X16 s n m (words_of starts) small memory refl in
+    let may : Allows (plain readable writable)
+                (some (reads (range (V.place_address from s) (V.byte_count w)))) =
+          subst (λ (a : Option Access). Allows (plain readable writable) a)
+            (memory_read_of w from s memory) allows in
+    let rep1 : F.Represents s (run_code (L.value_code (width_of w) from A.X16) n) =
+          represents_after {touched = touch A.X16} rep
+            (record {
+              matches = record {
+                registers = λ q. l.keeps.registers (real q) (real_is_free_16 q) ∙ m.registers q;
+                bytes = l.keeps.bytes ∙ m.bytes;
+              };
+              outside = outside_of_keeps l.keeps
+            })
+            refl refl refl refl in
+    record {
+      straight = value_straight (L.width_of w) from A.X16 memory;
+      ready = value_ready readable writable w from A.X16 s n m (words_of starts) small memory
+                (memory_stack_of from rep starts.stack memory) may;
+      rep = rep1;
+      held = l.has_value ∙ sym (word_of_memory w from s memory);
+      nonempty = some_value w from memory;
+    }
+  where
+    real_is_free_16 : (q : Register) → touch A.X16 (number (real q)) ≡ false
+    real_is_free_16 q = grind_qf (real_is_not_scratch q)
+
+    word_of_memory : (w : Width) (from : Source) (s : V.Core) → L.is_memory from ≡ true
+        → V.operand_word w from s ≡ V.load (V.byte_count w) (V.place_address from s) s.bytes
+    word_of_memory w (V-I.Reg r) s h = absurd (false≢true h)
+    word_of_memory w (V-I.Imm d) s h = absurd (false≢true h)
+    word_of_memory w (V-I.Mem a) s h = refl
+    word_of_memory w (V-I.Indexed ix) s h = refl
+
+    some_value : (w : Width) (from : Source) → L.is_memory from ≡ true
+        → Nonempty (L.value_code (width_of w) from A.X16)
+    some_value w (V-I.Reg r) h = absurd (false≢true h)
+    some_value w (V-I.Imm d) h = absurd (false≢true h)
+    some_value w (V-I.Mem a) h = nonempty_snoc _ _
+    some_value w (V-I.Indexed ix) h = nonempty_snoc _ _
+
+int_to_float_from_runs : (at : N.Placement) (readable writable : (address : ℕ) → Bool)
+    (p : Precision) (w : Width) (x : Xmm) (from : Source) (start end : ℕ) (s : V.Core)
+    (n : Core64) → F.Starts s n → L.is_memory from ≡ true → L.is_wide w ≡ true
+    → SourceInRange from → F.Placed at (L.lower_spec (IntToFloatFrom p w x from)) start end
+    → Allows (plain readable writable) (V.read_of w from s)
+    → F.Runs at (plain readable writable) (F.After (IntToFloatFrom p w x from) end s) true start n
+unfolding L.lower_spec L.int_from
+int_to_float_from_runs at readable writable p Bits8 x from start end s n starts memory wide
+    in_range placed allows = absurd (false≢true wide)
+int_to_float_from_runs at readable writable p Bits16 x from start end s n starts memory wide
+    in_range placed allows = absurd (false≢true wide)
+int_to_float_from_runs at readable writable p Bits32 x from start end s n starts memory wide
+    in_range placed allows =
+    let h = loaded_word readable writable Bits32 from s n starts memory in_range allows in
+    let code = L.value_code (width_of Bits32) from A.X16 in
+    let n1 = run_code code n in
+    let named : L.value_in from A.X16 ≡ A.X16 = memory_in from A.X16 memory in
+    let j = A.IntToFloat32 (precision_of p) (float x) A.X16 in
+    let put : F.Placed at (code ++ (j ∷ [])) start end =
+          subst (λ (r : A.Register).
+                   F.Placed at (code ++ (A.IntToFloat32 (precision_of p) (float x) r ∷ [])) start end)
+            named placed in
+    let parts = placed_split at code start end put in
+    run_nonempty at readable writable code h.nonempty start parts.0 n parts.1 h.straight
+      (h.ready start)
+      (chooses_runs at readable writable (IntToFloatFrom p Bits32 x from) j x parts.0 end s n1
+        parts.2 h.rep
+        (record {
+          no_access = λ t. refl;
+          can = λ next t. tt;
+          goes_on = λ next t. refl;
+          keeps_bytes = λ next result t. refl;
+        })
+        (record {
+          writes = λ next result. refl;
+          allowed = λ result given.
+            given ∙ rw (read_zr_of A.X16 n1 refl, h.held, format_agrees p) refl;
+        })
+        (λ result. refl) refl)
+int_to_float_from_runs at readable writable p Bits64 x from start end s n starts memory wide
+    in_range placed allows =
+    let h = loaded_word readable writable Bits64 from s n starts memory in_range allows in
+    let code = L.value_code (width_of Bits64) from A.X16 in
+    let n1 = run_code code n in
+    let named : L.value_in from A.X16 ≡ A.X16 = memory_in from A.X16 memory in
+    let j = A.IntToFloat (precision_of p) (float x) A.X16 in
+    let put : F.Placed at (code ++ (j ∷ [])) start end =
+          subst (λ (r : A.Register).
+                   F.Placed at (code ++ (A.IntToFloat (precision_of p) (float x) r ∷ [])) start end)
+            named placed in
+    let parts = placed_split at code start end put in
+    run_nonempty at readable writable code h.nonempty start parts.0 n parts.1 h.straight
+      (h.ready start)
+      (chooses_runs at readable writable (IntToFloatFrom p Bits64 x from) j x parts.0 end s n1
+        parts.2 h.rep (int_to_float_takes _ _ _)
+        (record {
+          writes = λ next result. refl;
+          allowed = λ result given.
+            given ∙ rw (read_zr_of A.X16 n1 refl, h.held, format_agrees p) refl;
+        })
+        (λ result. refl) refl)
+
+pub int_to_float_from_lowers : (p : Precision) (w : Width) (x : Xmm) (from : Source)
+    → F.Lowers (IntToFloatFrom p w x from)
+unfolding L.lower_spec
+int_to_float_from_lowers p w x from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      int_to_float_from_runs at readable writable p w x from start end s n starts
+        (and_left in_range.0) (and_right in_range.0) in_range.1 placed allows;
+}
+
+-- ## A float at a place, to an integer
+
+int_of_straight : (q : A.Precision) (d : A.Register) (v : A.Fp) → AllStraight (L.float_to_int_of q d v)
+unfolding AllStraight
+int_of_straight q d v =
+    (straight_truncate _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_sub_immediate _ _ _ _, (straight_alu _ _ _ _, (straight_select _ _ _ _, tt)))))))
+
+int32_of_straight : (p : Precision) (d : A.Register) (v lim : A.Fp)
+    → AllStraight (L.float_to_int32_of (precision_of p) d v lim)
+unfolding AllStraight
+int32_of_straight Precision.Single d v lim =
+    (straight_truncate32 _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_move_wide _ _ _, (straight_to_fp _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, tt))))))))
+int32_of_straight Precision.Double d v lim =
+    (straight_truncate32 _ _ _, (straight_move_wide _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, (straight_move_wide _ _ _, (straight_to_fp _ _ _, (straight_float_compare _ _ _, (straight_select _ _ _ _, tt))))))))
+
+int_of_ready : (virtual : Rights) (p : Precision) (r : Register) (v : A.Fp) (from : ℕ) (n : Core64)
+    → is_sp (real r) ≡ false
+    → Ready virtual (L.float_to_int_of (precision_of p) (real r) v) from n
+unfolding Ready
+int_of_ready virtual p r v from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt)))))))
+
+int32_of_ready : (virtual : Rights) (p : Precision) (r : Register) (v lim : A.Fp) (from : ℕ)
+    (n : Core64) → is_sp (real r) ≡ false
+    → Ready virtual (L.float_to_int32_of (precision_of p) (real r) v lim) from n
+unfolding Ready
+int32_of_ready virtual Precision.Single r v lim from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt))))))))
+int32_of_ready virtual Precision.Double r v lim from n e =
+    (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, (tt, tt, tt, (tt, tt, tt, (tt, tt, tt, (refl, tt, tt, tt))))))))
+
+not_v17 : (x : Xmm) → eqb (fp_number (float x)) (fp_number A.V17) ≡ false
+not_v17 x = grind_qf
+
+to_int_after : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (p : Precision)
+    (w : Width) (r : Register) (from : Source) (tail : List A.Instruction) (start end : ℕ)
+    (s : V.Core) (n : Core64)
+    → (l : Loaded (L.float_source_code (precision_of p) from) (operand_of p from s) s
+             (plain readable writable) n)
+    → F.Placed at (L.float_source_code (precision_of p) from ++ tail) start end → AllStraight tail
+    → Runs (plain readable writable) tail (run_code (L.float_source_code (precision_of p) from) n)
+    → Gives (touch (real r))
+        (V.set_register r (V.truncated_to w (V.float_in p (operand_of p from s))) s)
+        (run_code (L.float_source_code (precision_of p) from) n)
+        (run_code tail (run_code (L.float_source_code (precision_of p) from) n))
+    → F.Runs at (plain readable writable) (F.After (FloatToIntFrom p w r from) end s) true start n
+to_int_after at readable writable p w r from tail start end s n l placed straight ready gives =
+    let code = L.float_source_code (precision_of p) from in
+    let done : F.Represents
+                 (V.set_flags V.unknown_flags
+                    (V.set_register r (V.truncated_to w (V.float_in p (operand_of p from s))) s))
+                 (run_code (code ++ tail) n) =
+          rw (run_append code tail n)
+            (represents_gives l.rep gives (grind_qf (real_is_not_link r)) refl) in
+    run_nonempty at readable writable (code ++ tail) (nonempty_first code tail l.nonempty) start end n
+      placed (straight_append _ l.straight straight)
+      (runs_append (plain readable writable) code tail n l.ready ready start)
+      (F.arrived (0, tt, refl, done))
+  where
+    nonempty_first : (xs ys : List A.Instruction) → Nonempty xs → Nonempty (xs ++ ys)
+    nonempty_first [] ys h = elim h [ ]
+    nonempty_first (x ∷ xs) ys h = tt
+
+to_int : (at : N.Placement) (readable writable : (address : ℕ) → Bool) (p : Precision)
+    (w : Width) (r : Register) (from : Source) (start end : ℕ) (s : V.Core) (n : Core64)
+    → (l : Loaded (L.float_source_code (precision_of p) from) (operand_of p from s) s
+             (plain readable writable) n)
+    → L.is_wide w ≡ true → is_sp (real r) ≡ false → ((y : Xmm) → s.xmm y < 2 ^ 64)
+    → F.Placed at (L.lower_spec (FloatToIntFrom p w r from)) start end
+    → F.Runs at (plain readable writable) (F.After (FloatToIntFrom p w r from) end s) true start n
+unfolding L.lower_spec L.float_to_int_from
+to_int at readable writable p Bits8 r from start end s n l wide e ws placed =
+    absurd (false≢true wide)
+to_int at readable writable p Bits16 r from start end s n l wide e ws placed =
+    absurd (false≢true wide)
+to_int at readable writable p Bits32 r from start end s n l wide e ws placed =
+    let n1 = run_code (L.float_source_code (precision_of p) from) n in
+    to_int_after at readable writable p Bits32 r from
+      (L.float_to_int32_of (precision_of p) (real r) A.V16 A.V17) start end s n l placed
+      (int32_of_straight p _ _ _)
+      (λ start'. int32_of_ready _ p r A.V16 A.V17 start' n1 e)
+      (float_to_int32_of_lowered p r A.V16 A.V17 (operand_of p from s) s n1 (matches_of l.rep)
+        (record { xmm = l.rep.xmm; uppers = l.rep.uppers }) l.held l.small refl not_v17 e)
+to_int at readable writable p Bits64 r from start end s n l wide e ws placed =
+    let n1 = run_code (L.float_source_code (precision_of p) from) n in
+    to_int_after at readable writable p Bits64 r from
+      (L.float_to_int_of (precision_of p) (real r) A.V16) start end s n l placed
+      (int_of_straight _ _ _)
+      (λ start'. int_of_ready _ p r A.V16 start' n1 e)
+      (float_to_int_of_lowered p r A.V16 (operand_of p from s) s n1 (matches_of l.rep)
+        (record { xmm = l.rep.xmm; uppers = l.rep.uppers }) l.held l.small e)
+
+pub float_to_int_from_lowers : (p : Precision) (w : Width) (r : Register) (from : Source)
+    → F.Lowers (FloatToIntFrom p w r from)
+unfolding L.lower_spec
+float_to_int_from_lowers p w r from = record {
+  runs = λ at start end readable writable s n in_range placed user starts can allows.
+      let e = named_register r (and_left in_range.0) in
+      let rest = and_right in_range.0 in
+      let l = loaded readable writable p from s n starts (and_left rest) in_range.1 allows in
+      to_int at readable writable p w r from start end s n l (and_right rest) e
+        (xmm_small starts) placed;
+}

@@ -1,0 +1,166 @@
+name: Foundation server comparison
+on:
+  workflow_dispatch:
+    inputs:
+      thread_name:
+        description: Check Linux thread naming alone
+        type: boolean
+        default: false
+      named_workers:
+        description: Experiment with Linux names in the 2000 connection test only
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: 3e22653e6810e6b75ae012f654f33dd083a10882
+  TOOLS: ${{ github.workspace }}/community/foundation/server
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: community/foundation/server
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rattle-foundation/rattle
+          ref: ${{ env.SOURCE }}
+          path: foundation
+          persist-credentials: false
+      - name: Inventory the server and bootstrap the pinned compiler
+        working-directory: foundation
+        run: |
+          if [ "${{ inputs.thread_name && inputs.named_workers }}" = true ]; then
+            echo "Select only one thread experiment." >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir ../binaries
+          python3 -B "$TOOLS/inventory.py" ../binaries
+          bash "$TOOLS/bootstrap.sh"
+      - name: Compile the same source for both targets
+        working-directory: foundation
+        run: |
+          args=()
+          if [ "${{ inputs.thread_name }}" = true ]; then
+            args+=(--thread-name)
+          else
+            if [ "${{ inputs.named_workers }}" = true ]; then
+              git apply "$TOOLS/publish-names.patch"
+              trap 'git -C "$GITHUB_WORKSPACE/foundation" apply -R "$TOOLS/publish-names.patch"' EXIT
+              git diff --stat
+            fi
+            python3 -B "$TOOLS/build.py" stage
+          fi
+          python3 -B "$TOOLS/build.py" x86_64-linux ../binaries/x86_64-linux "${args[@]}" &
+          pid=$!
+          arm=0
+          x86=0
+          python3 -B "$TOOLS/build.py" aarch64-linux ../binaries/aarch64-linux "${args[@]}" || arm=$?
+          wait "$pid" || x86=$?
+          echo "Compiler exits: x86=$x86 ARM64=$arm"
+          test "$x86" = 0
+          test "$arm" = 0
+          cd ../binaries
+          if [ "${{ inputs.thread_name }}" = true ]; then
+            sha256sum ./*/thread-name > SHA256SUMS
+          else
+            sha256sum ./*/server-tests inventory.json ./*/exported.json > SHA256SUMS
+          fi
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-executables
+          path: binaries/
+          retention-days: 1
+          if-no-files-found: error
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            target: aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: community/foundation/server
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rattle-foundation/rattle
+          ref: ${{ env.SOURCE }}
+          sparse-checkout: stack
+          path: foundation
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: server-executables
+          path: binaries
+      - name: Check architecture and hashes
+        run: |
+          test "$(uname -m)-linux" = "$TARGET"
+          (cd binaries && sha256sum -c SHA256SUMS)
+      - name: Read back the Linux thread name
+        if: inputs.thread_name
+        run: |
+          chmod +x "binaries/$TARGET/thread-name"
+          timeout 20 "binaries/$TARGET/thread-name"
+      - name: Build the unwind reference
+        if: ${{ !inputs.thread_name }}
+        run: |
+          cp binaries/inventory.json "binaries/$TARGET/"
+          chmod +x "binaries/$TARGET/server-tests"
+          cd foundation
+          bash "$TOOLS/reference.sh" "$GITHUB_WORKSPACE/binaries/$TARGET"
+      - name: Run each case on native Linux with only loopback networking
+        if: ${{ !inputs.thread_name }}
+        run: |
+          ulimit -c 0
+          args=()
+          if [ "${{ inputs.named_workers }}" = true ]; then
+            args+=(--named-workers)
+          fi
+          sudo unshare --net bash -ec '
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin python3 -Bu "$3/run.py" "${@:4}"
+          ' -- "$(id -u)" "$(id -g)" "$TOOLS" "$TARGET" "$GITHUB_WORKSPACE/binaries/$TARGET" "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && !inputs.thread_name
+        with:
+          name: results-${{ matrix.target }}
+          path: |
+            binaries/${{ matrix.target }}/results.json
+            binaries/${{ matrix.target }}/controls.json
+            binaries/${{ matrix.target }}/rust-tests.txt
+            binaries/${{ matrix.target }}/exported.json
+          if-no-files-found: error
+  compare:
+    if: ${{ !inputs.thread_name && !inputs.named_workers }}
+    needs: run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: community/foundation/server
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: results-*
+      - name: Compare raw output, exit codes and signals
+        run: python3 -B "$TOOLS/compare.py" results-x86_64-linux/results.json results-aarch64-linux/results.json

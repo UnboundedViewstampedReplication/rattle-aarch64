@@ -1,0 +1,926 @@
+name: Run the waiting checks on ARM64 Linux
+
+# Builds the compiler from a pinned revision, without proofs, and runs the checks of linux-arm64/ and
+# macos/mir-inventory/ from this checkout with it, and the proof checks of linux-arm64/ci/proofs.txt with its antt.
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Which jobs to run beside the build
+        type: choice
+        options: [all, checks, proofs, soak, seeded, intel, inventory, checker, pages, cost, mir, clamp, release, musl, images]
+        default: all
+      base:
+        description: For intel, the commit to compare with (default is the parent of the checkout)
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: 7114c55084afe0d55b4663c2658c347ab14217e5
+  MAC_PIN: 8ecf1f652812267470e56d44f899cc4215a90d749f5021ec6c942de37f5d9f65
+  SEED_PIN: c8e36cc6c6a029b21cea074ce3f28c44b7308739b9361db87b27f62b51b341e1
+
+jobs:
+  build:
+    if: inputs.jobs != 'intel' && inputs.jobs != 'inventory' && inputs.jobs != 'checker' && inputs.jobs != 'mir' && inputs.jobs != 'release' && inputs.jobs != 'images'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      CARGO_BUILD_JOBS: '2'
+    outputs:
+      proofs: ${{ steps.list.outputs.proofs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: linux-arm64/ci
+      - id: list
+        name: Read the list of proof checks
+        run: |
+          python3 -c 'import json
+          rows = [l.split() for l in open("linux-arm64/ci/proofs.txt") if l.strip() and l[0] != "#"]
+          print("proofs=" + json.dumps([dict(name=n, script=s) for n, s in rows]))' >> "$GITHUB_OUTPUT"
+      - id: built
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+          path: source
+      - name: Build the compiler and its library
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          command -v gawk
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+          nproc
+          free -h
+          df -h .
+          bash linux-arm64/ci/build.sh source "$RUNNER_TEMP/compiler"
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: ${{ steps.built.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-arm64-generated
+          path: ${{ runner.temp }}/compiler/generated/
+          retention-days: 30
+
+  # The Mac's half of JI08: the saved MIR, written by the Mac compiler that Homebrew installs.
+  seed:
+    needs: build
+    if: inputs.jobs == 'all' || inputs.jobs == 'seeded' || inputs.jobs == 'cost'
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      KIT: https://raw.githubusercontent.com/parasxos/rattle-arm64/394e513e02d7b049615cc5d08c476687fab1ae51
+      KIT_SHA256: e863ed2e134082201cedd34afbf2f37982ce35cc2dc483ae134a1ad412c6fcfe
+      HOST_SHA256: 0a416750014e169ecde5270f6138c363ff739d710b13c27dc1f6beba2c0e5236
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-arm64-generated
+          path: ${{ runner.temp }}/generated
+      - name: Fetch the published Mac compiler
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/kit"
+          cd "$RUNNER_TEMP/kit"
+          for part in a b c d; do
+            curl -fsSL --retry 3 -o "host.$part" "$KIT/rattle-host-0.3.0.tar.xz.$part"
+          done
+          cat host.a host.b host.c host.d > host.tar.xz
+          echo "$KIT_SHA256  host.tar.xz" | shasum -a 256 -c -
+          tar -xJf host.tar.xz
+          echo "$HOST_SHA256  rattle/bin/rattle-host" | shasum -a 256 -c -
+      - name: Write the saved MIR of the pinned revision
+        run: |
+          set -euo pipefail
+          echo "$SEED_PIN  macos/mir-inventory/seed.json" | shasum -a 256 -c -
+          python3 -B macos/mir-inventory/seed.py export --compiler "$RUNNER_TEMP/kit/rattle/bin/rattle-host" \
+            --generated "$RUNNER_TEMP/generated" --commit "$SOURCE" --out "$RUNNER_TEMP/seed/mac" \
+            --expect macos/mir-inventory/seed.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-mac-seed
+          path: ${{ runner.temp }}/seed/
+          retention-days: 30
+
+  checks:
+    needs: build
+    if: inputs.jobs == 'all' || inputs.jobs == 'checks'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Put the library's sources of the pinned revision beside the compiler
+        run: |
+          set -eu
+          git archive "$SOURCE" rattle/library | tar -xf - -C "$RUNNER_TEMP"
+          ln -s "$RUNNER_TEMP/rattle/library" "$RUNNER_TEMP/compiler/library"
+          { uname -srm; getconf PAGESIZE; nproc; free -h; gcc --version | head -1; node --version; } | tee "$RUNNER_TEMP/report.txt"
+      - name: JI07 and JI08, write the inventory on Linux from the pinned revision
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh inventory python3 -B macos/mir-inventory/export.py
+          --compiler "$RUNNER_TEMP/compiler/rattle" --generated "$RUNNER_TEMP/compiler/generated"
+          --commit "$SOURCE" --out "$RUNNER_TEMP/inventory" --tree "$RUNNER_TEMP/tree"
+      - name: JI07 and JI08, compare it with the Mac's pinned manifest
+        if: "!cancelled()"
+        run: |
+          pin=$(grep '^pin ' "$RUNNER_TEMP/logs/inventory.log" | cut -d' ' -f2) || pin=none
+          bash linux-arm64/ci/step.sh against-mac python3 -B macos/mir-inventory/compare.py against \
+            macos/mir-inventory/pinned.json "$RUNNER_TEMP/inventory" --pin-manifest "$MAC_PIN" --pin "$pin"
+      - name: JI08, changed copies and changed sources are refused
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh refusals python3 -B macos/mir-inventory/check.py
+          "$RUNNER_TEMP/inventory" --tree "$RUNNER_TEMP/tree/rattle"
+      - name: JI11, Linux calls against native output
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh calls python3 -B linux-arm64/calls/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --library "$RUNNER_TEMP/compiler/built"
+      - name: QU23, generated C signatures at baseline and O3
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh c-signatures python3 -B linux-arm64/c-signatures/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --library "$RUNNER_TEMP/compiler/built"
+      - name: XY22, a shared library for C
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh c-libraries python3 -B linux-arm64/c-libraries/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --library "$RUNNER_TEMP/compiler/built"
+      - name: XY24, the C calling convention
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh c-abi python3 -B linux-arm64/c-abi/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --library "$RUNNER_TEMP/compiler/built"
+      - name: Shared code that holds a generic array on the stack
+        if: "!cancelled()"
+        run: >
+          bash linux-arm64/ci/step.sh held python3 -B macos/held/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle"
+      - name: Publish the outcomes
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-checks
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/inventory/
+          retention-days: 30
+
+  # JI08: a compiler from the Mac's saved MIR, compared with the one that `build` made.
+  seeded:
+    needs: [build, seed]
+    if: inputs.jobs == 'all' || inputs.jobs == 'seeded'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            linux-arm64/ci
+            macos
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-arm64-mac-seed
+          path: ${{ runner.temp }}/mac-seed
+      - name: JI08, a compiler seeded from the Mac's saved MIR
+        run: bash linux-arm64/ci/step.sh seeded bash linux-arm64/ci/seeded.sh "$RUNNER_TEMP/mac-seed/mac"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/logs/seeded.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-seeded
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  proofs:
+    needs: build
+    if: inputs.jobs == 'all' || inputs.jobs == 'proofs'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.proofs) }}
+    name: proof ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Compose the AArch64 view of this checkout
+        run: bash linux-arm64/ci/view.sh "$RUNNER_TEMP/view"
+      - name: Check
+        env:
+          NAME: ${{ matrix.name }}
+          SCRIPT: ${{ matrix.script }}
+        run: |
+          export ANTT="$RUNNER_TEMP/compiler/antt"
+          check=$GITHUB_WORKSPACE/linux-arm64/ci/step.sh
+          cd "$RUNNER_TEMP/view/rattle"
+          bash "$check" "$NAME" bash "../$SCRIPT"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-proof-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  soak:
+    needs: build
+    if: inputs.jobs == 'all' || inputs.jobs == 'soak'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: linux-arm64
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: QU24, an hour of mixed work
+        run: >
+          bash linux-arm64/ci/step.sh soak python3 -B linux-arm64/soak/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --library "$RUNNER_TEMP/compiler/built"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/logs/soak.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-soak
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  # JI09: the clean build and the seeded one, one after the other on one runner, each measured.
+  cost:
+    needs: seed
+    if: inputs.jobs == 'cost'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            linux-arm64/ci
+            macos
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+          path: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-arm64-mac-seed
+          path: ${{ runner.temp }}/mac-seed
+      - name: JI09, both builds
+        run: |
+          set -eu
+          command -v gawk
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t aarch64-unknown-linux-musl
+          bash linux-arm64/ci/step.sh cost bash linux-arm64/ci/cost.sh source "$RUNNER_TEMP/mac-seed/mac" "$RUNNER_TEMP/cost"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/cost/clean.json" "$RUNNER_TEMP/cost/seeded.json"; grep -E 'equal|compiler' "$RUNNER_TEMP/logs/cost.log" | tail -8; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-cost
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/cost/*.json
+          retention-days: 30
+
+  # ME03, the Linux half of macos/clamp. It keeps no proof cache, so each build proves the standard library.
+  clamp:
+    needs: build
+    if: inputs.jobs == 'all' || inputs.jobs == 'clamp'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Stage the logic and library sources of the pinned revision
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$SOURCE" rattle antt x86-model | tar -xf - -C "$RUNNER_TEMP/source"
+          python3 -B linux-arm64/clamp/share.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/compiler/generated" "$RUNNER_TEMP/share"
+      - name: ME03, prove, run and refuse the clamp program
+        run: >
+          bash linux-arm64/ci/step.sh clamp python3 -B linux-arm64/clamp/check.py
+          --rattle "$RUNNER_TEMP/compiler/rattle" --share "$RUNNER_TEMP/share"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/logs/clamp.log" | grep -E '^(proved|refused|PASS|clamp:)'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-clamp
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  # XY17: a program that musl's loader starts, on Alpine. The image is the arm64 manifest of alpine 3.25.1.
+  # Not part of `all`.
+  musl:
+    needs: build
+    if: inputs.jobs == 'musl'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      ALPINE: docker.io/library/alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: XY17, run and refuse the dynamic program under musl
+        run: |
+          set -euo pipefail
+          git archive "$SOURCE" rattle/library | tar -xf - -C "$RUNNER_TEMP"
+          ln -s "$RUNNER_TEMP/rattle/library" "$RUNNER_TEMP/compiler/library"
+          bash linux-arm64/ci/step.sh musl docker run --rm -v "$RUNNER_TEMP:$RUNNER_TEMP:ro" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$ALPINE" sh -euc '
+              test "$(uname -m)" = aarch64
+              test "$(cat /etc/alpine-release)" = 3.25.1
+              apk add --no-cache gcc musl-dev binutils python3 > /dev/null
+              echo "installed, not pinned:"
+              apk info -v | sort
+              exec python3 -B linux-arm64/musl/check.py --rattle "$1"' musl "$RUNNER_TEMP/compiler/rattle"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/logs/musl.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-musl
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  # QU04 and JI12: the same files under kernels with 4, 16 and 64 KiB pages.
+  pages:
+    needs: build
+    if: inputs.jobs == 'pages'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Run the programs on this kernel and on the pinned ones
+        run: |
+          set -eu
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-system-arm cpio
+          qemu-system-aarch64 --version | head -1
+          git archive "$SOURCE" rattle/library | tar -xf - -C "$RUNNER_TEMP"
+          bash linux-arm64/ci/step.sh pages python3 -B linux-arm64/pages/check.py \
+            --rattle "$RUNNER_TEMP/compiler/rattle" --sources "$RUNNER_TEMP/rattle/library" --out "$RUNNER_TEMP/pages"
+      - name: Publish the outcome
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; cat "$RUNNER_TEMP/logs/pages.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-pages
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/pages/record.json
+            ${{ runner.temp }}/pages/files/
+            ${{ runner.temp }}/pages/qemu*/*.log
+          retention-days: 30
+
+  # The x86-64 compiler of the checkout and of the base, stages 0 to 3 of bootstrap.sh with no proofs, in two
+  # jobs: stage 1 alone takes about four hours. For `inventory` it is the compiler of the pinned revision alone.
+  intel-first:
+    if: inputs.jobs == 'intel' || inputs.jobs == 'inventory' || inputs.jobs == 'mir'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(inputs.jobs == 'inventory' && '["pinned"]' || inputs.jobs == 'mir' && '["pinned"]' || '["checkout", "base"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: source
+        env:
+          WANTED: ${{ matrix.side == 'pinned' && env.SOURCE || matrix.side == 'checkout' && github.sha || inputs.base || format('{0}^', github.sha) }}
+        run: echo "sha=$(git rev-parse --verify "$WANTED^{commit}")" >> "$GITHUB_OUTPUT"
+      - id: built
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/intel
+          key: intel-${{ steps.source.outputs.sha }}-${{ hashFiles('arm64-evidence/assuming-x86/build.sh') }}
+          lookup-only: true
+      - id: started
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/first.tar.zst
+          key: intel-first-${{ steps.source.outputs.sha }}-${{ hashFiles('arm64-evidence/assuming-x86/build.sh') }}
+          lookup-only: true
+      - name: Stages 0 and 1
+        if: steps.built.outputs.cache-hit != 'true' && steps.started.outputs.cache-hit != 'true'
+        env:
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -eu
+          command -v gawk || sudo apt-get install -y gawk
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t x86_64-unknown-linux-musl
+          git worktree add --detach "$RUNNER_TEMP/source" "$SHA"
+          bash arm64-evidence/assuming-x86/build.sh "$RUNNER_TEMP/source" "$RUNNER_TEMP/intel/rattle" first
+          tar -C "$RUNNER_TEMP/source/rattle" --exclude=build/stage1/antt-cache --exclude=build/stage1/bootstrap.work \
+            --zstd -cf "$RUNNER_TEMP/first.tar.zst" build
+          ls -l "$RUNNER_TEMP/first.tar.zst"
+      - if: steps.built.outputs.cache-hit != 'true' && steps.started.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/first.tar.zst
+          key: intel-first-${{ steps.source.outputs.sha }}-${{ hashFiles('arm64-evidence/assuming-x86/build.sh') }}
+
+  intel-build:
+    needs: intel-first
+    if: inputs.jobs == 'intel' || inputs.jobs == 'inventory' || inputs.jobs == 'mir'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(inputs.jobs == 'inventory' && '["pinned"]' || inputs.jobs == 'mir' && '["pinned"]' || '["checkout", "base"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: source
+        env:
+          WANTED: ${{ matrix.side == 'pinned' && env.SOURCE || matrix.side == 'checkout' && github.sha || inputs.base || format('{0}^', github.sha) }}
+        run: echo "sha=$(git rev-parse --verify "$WANTED^{commit}")" >> "$GITHUB_OUTPUT"
+      - id: built
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/intel
+          key: intel-${{ steps.source.outputs.sha }}-${{ hashFiles('arm64-evidence/assuming-x86/build.sh') }}
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/first.tar.zst
+          key: intel-first-${{ steps.source.outputs.sha }}-${{ hashFiles('arm64-evidence/assuming-x86/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Stages 2 and 3
+        if: steps.built.outputs.cache-hit != 'true'
+        env:
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -eu
+          command -v gawk || sudo apt-get install -y gawk
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt -t x86_64-unknown-linux-musl
+          git worktree add --detach "$RUNNER_TEMP/source" "$SHA"
+          tar -C "$RUNNER_TEMP/source/rattle" --zstd -xf "$RUNNER_TEMP/first.tar.zst"
+          (cd "$RUNNER_TEMP/source/antt" && cargo fetch --locked --target x86_64-unknown-linux-musl)
+          bash arm64-evidence/assuming-x86/build.sh "$RUNNER_TEMP/source" "$RUNNER_TEMP/intel/rattle" rest
+          cp "$RUNNER_TEMP/source/rattle/build/compiler/cli/source-hash/src/lib.rt" "$RUNNER_TEMP/intel/source-hash.rt"
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/intel
+          key: ${{ steps.built.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: intel-${{ matrix.side }}
+          path: ${{ runner.temp }}/intel/
+          retention-days: 30
+
+  intel:
+    if: inputs.jobs == 'intel'
+    needs: intel-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: intel-checkout
+          path: ${{ runner.temp }}/checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: intel-base
+          path: ${{ runner.temp }}/base
+      - name: Three programs from the checkout's compiler and from the base's
+        run: |
+          cd "$RUNNER_TEMP"
+          chmod +x checkout/rattle base/rattle
+          hash() { sed -n 's/.*b"\([0-9a-f]*\)".*/\1/p' "$1/source-hash.rt"; }
+          bash "$GITHUB_WORKSPACE/linux-arm64/ci/step.sh" programs bash "$GITHUB_WORKSPACE/linux-arm64/ci/intel-programs.sh" \
+            checkout/rattle "$(hash checkout)" base/rattle "$(hash base)"
+      - name: The command line's tests that need no proof
+        if: "!cancelled()"
+        run: |
+          install -D "$RUNNER_TEMP/checkout/rattle" rattle/build/rattle
+          cd rattle
+          grep -v '^#' ../linux-arm64/ci/intel-tests.txt | while read -r target; do
+            bash ../linux-arm64/ci/step.sh "$(echo "$target" | tr -c 'a-z0-9_\n' '-')" bazel test "$target" < /dev/null || echo "$target" >> "$RUNNER_TEMP/failed"
+          done
+          test ! -e "$RUNNER_TEMP/failed"
+      - name: Publish the outcomes
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: intel-outcomes
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 30
+
+  # What the programs of the common set do on x86-64 Linux, to set beside the same on a Mac.
+  inventory:
+    if: inputs.jobs == 'inventory'
+    needs: intel-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: intel-pinned
+          path: ${{ runner.temp }}/pinned
+      - name: Build and run the common set at baseline and O3
+        run: |
+          set -eu
+          chmod +x "$RUNNER_TEMP/pinned/rattle"
+          python3 -B arm64-evidence/common/corpus.py check rattle
+          python3 -B macos/levels/levels.py build "$RUNNER_TEMP/pinned/rattle" "$RUNNER_TEMP/common" --jobs 4 --disk 3
+          python3 -B macos/levels/levels.py run "$RUNNER_TEMP/common" --disk 3
+          python3 -B macos/levels/levels.py collect "$RUNNER_TEMP/common" "$RUNNER_TEMP/results"
+          uname -srm | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: intel-inventory
+          path: ${{ runner.temp }}/results/
+          retention-days: 30
+
+  # JI26, the Linux half: AnTT's unit tests of the checkout.
+  checker:
+    if: inputs.jobs == 'checker'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: AnTT's unit tests
+        run: |
+          set -eu
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt
+          free -h
+          export TMPDIR="$RUNNER_TEMP"
+          bash linux-arm64/ci/step.sh checker-tests python3 -B linux-arm64/checker-tests/check.py
+      - name: Publish the outcomes
+        if: "!cancelled()"
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; grep '^failed' "$RUNNER_TEMP/logs/checker-tests.log" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-checker-tests
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/antt-unit-*/log
+          retention-days: 30
+
+  # The verdict's MIR of five programs, from the compilers of SOURCE that the other jobs built, to compare with
+  # a Mac's (arm64-evidence/verdict-mir).
+  mir:
+    if: inputs.jobs == 'mir'
+    needs: intel-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+          path: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: intel-pinned
+          path: ${{ runner.temp }}/compiler
+      - name: Prove the programs and keep their MIR
+        run: |
+          set -eu
+          chmod +x "$RUNNER_TEMP/compiler/rattle"
+          python3 -B arm64-evidence/verdict-mir/mir.py logic source "$RUNNER_TEMP/logic"
+          python3 -B arm64-evidence/verdict-mir/mir.py run source "$RUNNER_TEMP/compiler/rattle" "$RUNNER_TEMP/logic" "$RUNNER_TEMP/mir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: mir-x86-64
+          path: |
+            ${{ runner.temp }}/mir/*.mir
+            ${{ runner.temp }}/mir/record.json
+          retention-days: 30
+
+  mir-arm:
+    if: inputs.jobs == 'mir'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE }}
+          path: source
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/compiler
+          key: linux-arm64-${{ env.SOURCE }}-${{ hashFiles('linux-arm64/ci/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Prove the programs and keep their MIR
+        run: |
+          set -eu
+          python3 -B arm64-evidence/verdict-mir/mir.py logic source "$RUNNER_TEMP/logic"
+          python3 -B arm64-evidence/verdict-mir/mir.py run source "$RUNNER_TEMP/compiler/rattle" "$RUNNER_TEMP/logic" "$RUNNER_TEMP/mir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: mir-arm64
+          path: |
+            ${{ runner.temp }}/mir/*.mir
+            ${{ runner.temp }}/mir/record.json
+          retention-days: 30
+
+  # XY36: programs made on a Mac reach ARM64 Linux by digest. Each job checks the receipt that the one before
+  # it names, and every target that is not built is listed.
+  release-objects:
+    if: inputs.jobs == 'all' || inputs.jobs == 'release'
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.stage.outputs.receipt }}
+    env:
+      KIT: https://raw.githubusercontent.com/parasxos/rattle-arm64/394e513e02d7b049615cc5d08c476687fab1ae51
+      KIT_SHA256: e863ed2e134082201cedd34afbf2f37982ce35cc2dc483ae134a1ad412c6fcfe
+      HOST_SHA256: 0a416750014e169ecde5270f6138c363ff739d710b13c27dc1f6beba2c0e5236
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the published Mac compiler
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/kit"
+          cd "$RUNNER_TEMP/kit"
+          for part in a b c d; do
+            curl -fsSL --retry 3 -o "host.$part" "$KIT/rattle-host-0.3.0.tar.xz.$part"
+          done
+          cat host.a host.b host.c host.d > host.tar.xz
+          echo "$KIT_SHA256  host.tar.xz" | shasum -a 256 -c -
+          tar -xJf host.tar.xz
+          echo "$HOST_SHA256  rattle/bin/rattle-host" | shasum -a 256 -c -
+      - id: stage
+        run: python3 -B linux-arm64/mac-release/release.py objects "$RUNNER_TEMP/kit/rattle" "$RUNNER_TEMP/objects"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-objects
+          path: ${{ runner.temp }}/objects/
+          retention-days: 30
+
+  release-image:
+    needs: release-objects
+    if: inputs.jobs == 'all' || inputs.jobs == 'release'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.stage.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-objects
+          path: ${{ runner.temp }}/objects
+      - id: stage
+        env:
+          DIGEST: ${{ needs.release-objects.outputs.receipt }}
+        run: python3 -B linux-arm64/mac-release/release.py image "$RUNNER_TEMP/objects" "$DIGEST" "$RUNNER_TEMP/images"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-images
+          path: ${{ runner.temp }}/images/
+          retention-days: 30
+
+  release-link:
+    needs: release-image
+    if: inputs.jobs == 'all' || inputs.jobs == 'release'
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.stage.outputs.receipt }}
+    env:
+      KIT: https://raw.githubusercontent.com/parasxos/rattle-arm64/394e513e02d7b049615cc5d08c476687fab1ae51
+      KIT_SHA256: e863ed2e134082201cedd34afbf2f37982ce35cc2dc483ae134a1ad412c6fcfe
+      HOST_SHA256: 0a416750014e169ecde5270f6138c363ff739d710b13c27dc1f6beba2c0e5236
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the published Mac compiler
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/kit"
+          cd "$RUNNER_TEMP/kit"
+          for part in a b c d; do
+            curl -fsSL --retry 3 -o "host.$part" "$KIT/rattle-host-0.3.0.tar.xz.$part"
+          done
+          cat host.a host.b host.c host.d > host.tar.xz
+          echo "$KIT_SHA256  host.tar.xz" | shasum -a 256 -c -
+          tar -xJf host.tar.xz
+          echo "$HOST_SHA256  rattle/bin/rattle-host" | shasum -a 256 -c -
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-images
+          path: ${{ runner.temp }}/images
+      - id: stage
+        env:
+          DIGEST: ${{ needs.release-image.outputs.receipt }}
+        run: python3 -B linux-arm64/mac-release/release.py link "$RUNNER_TEMP/kit/rattle" "$RUNNER_TEMP/images" "$DIGEST" "$RUNNER_TEMP/linked"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-linked
+          path: ${{ runner.temp }}/linked/
+          retention-days: 30
+
+  release-run:
+    needs: release-link
+    if: inputs.jobs == 'all' || inputs.jobs == 'release'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.stage.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-linked
+          path: ${{ runner.temp }}/linked
+      - id: stage
+        env:
+          DIGEST: ${{ needs.release-link.outputs.receipt }}
+        run: python3 -B linux-arm64/mac-release/release.py run "$RUNNER_TEMP/linked" "$DIGEST"
+
+  # DR11: each of the twelve images on its own machine, built from its source, checked from an empty cache by both
+  # kernels, and then run. antt and antt-core are built from this checkout. Not part of `all`.
+  images:
+    if: inputs.jobs == 'images'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [literal, branch, helper, product, comparison, local, gcd_252_105, gcd_119_34, sum_to_10, sum_to_7, then, else]
+    name: image ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build antt and antt-core from this checkout
+        run: |
+          set -euo pipefail
+          command -v gawk
+          rustup toolchain install nightly-2026-08-15 --profile minimal -c clippy -c rustfmt
+          (cd antt && cargo build --release --locked -p antt -p antt-core)
+          for file in antt/target/release/antt antt/target/release/antt-core; do
+            sha256sum "$file"
+            readelf -n "$file" | grep 'Build ID'
+          done
+      - name: Build, check and run one image
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          export ANTT=$GITHUB_WORKSPACE/antt/target/release/antt ANTT_CORE=$GITHUB_WORKSPACE/antt/target/release/antt-core
+          controls=; [ "$CASE" != literal ] || controls=--controls
+          bash linux-arm64/ci/step.sh "$CASE" python3 -B arm64-evidence/dr/kernels.py "$RUNNER_TEMP/image" "$CASE" $controls
+      - name: Publish the outcome
+        if: "!cancelled()"
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/report.txt"; grep -E '^(PASS|FAIL|antt|[0-9a-f]{64}|Linux|Architecture|CPU|Vendor|Model|Mem)' "$RUNNER_TEMP/logs/$CASE.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled()"
+        with:
+          name: linux-arm64-image-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/image/*.log
+          retention-days: 30

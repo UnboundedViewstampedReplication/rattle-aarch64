@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Accesses of different widths to the same bytes. The source's rule is that an access that overlaps
+-- another thread's, at another address or width, comes from two loads. From that rule, words that
+-- are stored to have no byte in any other word, which is all that `Words.antt` asks: there is no
+-- premise that the atomics of a program have one width.
+
+from Prim use absurd, omega, ⊥
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.apart.specs.Apart use strong
+from Rattle.apart.specs.Cells use CellFits, IsWords, SameCells
+from Rattle.apart.specs.Strong use AllStrong, strong_cell_runs
+from Rattle.apart.specs.Suffices use
+    Before, Coherent, Coherent1, Config, Directly, Effect, Execution, Exists, Follows, InOrder,
+    IsAllowed, IsBefore, Op, Program, ReadsFrom, a_fence, a_read, a_write, acquired, at_once, both,
+    by_memory, by_need, by_own_store, fence, halt, load, more, number, of_fence, of_swap, older, one,
+    own, read, reads, released, seen_by, swapped, through, to_fence, write, written
+from Rattle.apart.specs.Words use Places, word_cells, zero_fits, zeros_spell
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the source says of a program's accesses
+
+-- A cell is one address and width that some thread accesses.
+pub record Accesses : Type 0 where
+  pub address : (at : ℕ) → ℕ
+  pub width : (at : ℕ) → ℕ
+  pub one_of : (at : ℕ)
+      → (width at ≡ 1) ⊎ ((width at ≡ 2) ⊎ ((width at ≡ 4) ⊎ (width at ≡ 8)))
+  pub aligned : (at : ℕ) → address at % width at ≡ 0
+  pub uses : (t at : ℕ) → Bool
+  pub writes : (t at : ℕ) → Bool
+  pub written_to : (at : ℕ) → Bool
+  pub writer : (at : ℕ) → written_to at ≡ true → (t : ℕ) × (writes t at ≡ true)
+  pub writer_uses : (t at : ℕ) → writes t at ≡ true → uses t at ≡ true
+  pub user : (at : ℕ) → (t : ℕ) × (uses t at ≡ true)
+  -- The source's rule, for two threads.
+  pub rule : (t u at b : ℕ) → ¬ (t ≡ u) → ¬ (b ≡ at)
+      → address at < address b + width b → address b < address at + width at
+      → writes t at ≡ true → uses u b ≡ true → ⊥
+  -- Not from the source, which allows it: a thread does not overlap its own stores at another width.
+  pub own_width : (t at b : ℕ) → ¬ (b ≡ at)
+      → address at < address b + width b → address b < address at + width at
+      → writes t at ≡ true → uses t b ≡ true → ⊥
+
+-- Two threads' overlapping accesses of different cells are both loads.
+pub both_load : (x : Accesses) (t u at b : ℕ) → ¬ (t ≡ u) → ¬ (b ≡ at)
+    → x.address at < x.address b + x.width b → x.address b < x.address at + x.width at
+    → x.uses t at ≡ true → x.uses u b ≡ true
+    → ¬ (x.writes t at ≡ true) × ¬ (x.writes u b ≡ true)
+both_load x t u at b threads cells first second used other =
+    (λ w. x.rule t u at b threads cells first second w other,
+     λ w. x.rule u t b at (λ h. threads (sym h)) (λ h. cells (sym h)) second first w used)
+
+order : (m n : ℕ) → (m < n) ⊎ (n ≤ m)
+order m zero = inr (omega)
+order zero (suc _) = inl (omega)
+order (suc m) (suc n) = raised m n (order m n)
+  where
+  raised : (m n : ℕ) → (m < n) ⊎ (n ≤ m) → (suc m < suc n) ⊎ (suc n ≤ suc m)
+  raised _ _ (inl h) = inl (omega only (h))
+  raised _ _ (inr h) = inr (omega only (h))
+
+same_or_not : (m n : ℕ) → (m ≡ n) ⊎ (¬ (m ≡ n))
+same_or_not m n = by_two (order m n) (order n m)
+  where
+  by_two : (m < n) ⊎ (n ≤ m) → (n < m) ⊎ (m ≤ n) → (m ≡ n) ⊎ (¬ (m ≡ n))
+  by_two (inl low) _ = inr (λ h. absurd (omega only (low, h)))
+  by_two (inr _) (inl low) = inr (λ h. absurd (omega only (low, h)))
+  by_two (inr first) (inr second) = inl (omega only (first, second))
+
+pub separated : (x : Accesses) (at b : ℕ) → x.written_to at ≡ true → ¬ (b ≡ at)
+    → (x.address at + x.width at ≤ x.address b) ⊎ (x.address b + x.width b ≤ x.address at)
+separated x at b stored cells =
+    by_order (order (x.address b) (x.address at + x.width at))
+      (order (x.address at) (x.address b + x.width b))
+  where
+  overlap : x.address at < x.address b + x.width b → x.address b < x.address at + x.width at → ⊥
+  overlap first second =
+      let w = x.writer at stored in
+      let u = x.user b in
+      by_thread (same_or_not w.0 u.0)
+    where
+    by_thread : ((x.writer at stored).0 ≡ (x.user b).0) ⊎ (¬ ((x.writer at stored).0 ≡ (x.user b).0))
+        → ⊥
+    by_thread (inl same) =
+        x.own_width (x.writer at stored).0 at b cells first second (x.writer at stored).1
+          (subst (λ t. x.uses t b ≡ true) (sym same) (x.user b).1)
+    by_thread (inr differ) =
+        x.rule (x.writer at stored).0 (x.user b).0 at b differ cells first second
+          (x.writer at stored).1 (x.user b).1
+  by_order : (x.address b < x.address at + x.width at) ⊎ (x.address at + x.width at ≤ x.address b)
+      → (x.address at < x.address b + x.width b) ⊎ (x.address b + x.width b ≤ x.address at)
+      → (x.address at + x.width at ≤ x.address b) ⊎ (x.address b + x.width b ≤ x.address at)
+  by_order (inr before) _ = inl before
+  by_order (inl _) (inr after) = inr after
+  by_order (inl second) (inl first) = absurd (overlap first second)
+
+-- So the words of a program that keeps the rule are cells of the machine, whatever their widths.
+abbrev pub places_of : Accesses → Places
+places_of x = record {
+  address = x.address;
+  width = x.width;
+  one_of = x.one_of;
+  aligned = x.aligned;
+  writable = x.written_to;
+  separate = separated x;
+}
+
+-- A store of 4 bytes and another thread's load of 8 at the same address don't keep the rule.
+pub conflicting_write_refused : (x : Accesses)
+    → x.address 0 ≡ 0 → x.width 0 ≡ 4 → x.address 1 ≡ 0 → x.width 1 ≡ 8
+    → x.writes 0 0 ≡ true → x.uses 1 1 ≡ true → ⊥
+conflicting_write_refused x a w b v stores loads =
+    x.rule 0 1 0 1 (λ h. absurd (omega only (h))) (λ h. absurd (omega only (h)))
+      (omega only (a, b, v)) (omega only (a, b, w)) stores loads
+
+-- ## Two loads of the same bytes at two widths
+
+-- Thread 0 loads 8 bytes at 0 and thread 1 loads 4 bytes there, both with an acquire.
+abbrev pub two_loads : Program
+two_loads zero zero _ = load 0 strong
+two_loads (suc zero) zero _ = load 1 strong
+two_loads _ _ _ = halt
+
+abbrev pub wide_first : ℕ → ℕ
+wide_first zero = 8
+wide_first (suc _) = 4
+
+pub both_read : Accesses
+both_read = record {
+  address = λ _. 0;
+  width = wide_first;
+  one_of = widths;
+  aligned = λ at. zeroed at;
+  uses = λ t at. eqb t at;
+  writes = λ _ _. false;
+  written_to = λ _. false;
+  writer = λ at h. absurd (cc only (h));
+  writer_uses = λ t at h. absurd (cc only (h));
+  user = λ at. (at, (eqb-eq-true_iff at at).1 refl);
+  rule = λ t u at b _ _ _ _ h _. absurd (cc only (h));
+  own_width = λ t at b _ _ _ h _. absurd (cc only (h));
+}
+  where
+  widths : (at : ℕ) → (wide_first at ≡ 1) ⊎ ((wide_first at ≡ 2)
+      ⊎ ((wide_first at ≡ 4) ⊎ (wide_first at ≡ 8)))
+  widths zero = inr (inr (inr refl))
+  widths (suc _) = inr (inr (inl refl))
+  zeroed : (at : ℕ) → 0 % wide_first at ≡ 0
+  zeroed zero = refl
+  zeroed (suc _) = refl
+
+abbrev pub load_of : ℕ → Op
+load_of zero = load 0 strong
+load_of (suc _) = load 1 strong
+
+abbrev pub both_seen : Execution
+both_seen = record {
+  count = 2;
+  thread = λ n. n;
+  does = load_of;
+  got = λ _. 0;
+  source = λ _. none;
+  place = λ _. 0;
+}
+
+abbrev pub nothing : ℕ → ℕ
+nothing _ = 0
+
+no_store : (n b v : ℕ) → ¬ (written both_seen n ≡ some (b, v))
+no_store zero _ _ h = absurd (cc only (h))
+no_store (suc _) _ _ h = absurd (cc only (h))
+
+no_write_effect : (n : ℕ) → ¬ Exists nothing both_seen (write n)
+no_write_effect n (a_write _ at v _ w) = no_store n at v w
+
+-- No two events are of one thread, and none stores, so no two effects are ordered.
+no_order : (a b : Effect) → ¬ InOrder nothing both_seen a b
+no_order a b it = absurd (omega only (it.0, it.1))
+
+no_edge : (a b : Effect) → Exists nothing both_seen a → Exists nothing both_seen b
+    → ¬ Directly nothing both_seen a b
+no_edge a b _ _ (of_fence po _) = no_order a b po
+no_edge a b _ _ (to_fence po _) = no_order a b po
+no_edge a b _ _ (acquired po _) = no_order a b po
+no_edge a b _ _ (released po _) = no_order a b po
+no_edge a b _ _ (both po _ _) = no_order a b po
+no_edge a b _ _ (swapped po _) = no_order a b po
+no_edge a b _ _ (by_need _ _ _ _ _ po _ _) = no_order a b po
+no_edge a b _ _ (by_own_store m n _ _ _ _ po _ _) = no_order (read m) (write n) po
+no_edge a b _ y (of_swap n _ is_write) =
+    no_write_effect n (subst (Exists nothing both_seen) is_write y)
+no_edge a b x y (by_memory _ way) = by_way a b x y way
+  where
+  by_way : (a b : Effect) → Exists nothing both_seen a → Exists nothing both_seen b
+      → ReadsFrom nothing both_seen a b ⊎ IsBefore nothing both_seen a b → ⊥
+  by_way (write n) _ x _ _ = no_write_effect n x
+  by_way _ (write n) _ y _ = no_write_effect n y
+  by_way (read _) (read _) _ _ (inl h) = absurd h
+  by_way (read _) (read _) _ _ (inr h) = absurd h
+  by_way (read _) (fence _) _ _ (inl h) = absurd h
+  by_way (read _) (fence _) _ _ (inr h) = absurd h
+  by_way (fence _) (read _) _ _ (inl h) = absurd h
+  by_way (fence _) (read _) _ _ (inr h) = absurd h
+  by_way (fence _) (fence _) _ _ (inl h) = absurd h
+  by_way (fence _) (fence _) _ _ (inr h) = absurd h
+
+no_before : (a b : Effect) → ¬ Before nothing both_seen a b
+no_before a b (at_once x y step) = no_edge a b x y step
+no_before a c (through {b = b} x step rest) = no_edge a b x (first_exists b c rest) step
+  where
+  first_exists : (b c : Effect) → Before nothing both_seen b c → Exists nothing both_seen b
+  first_exists _ _ (at_once x _ _) = x
+  first_exists _ _ (through x _ _) = x
+
+no_coherent : (a b : Effect) → Exists nothing both_seen a → Exists nothing both_seen b
+    → ¬ Coherent1 nothing both_seen a b
+no_coherent a b _ _ (own _ po _ _) = no_order a b po
+no_coherent a b x y (seen_by from) =
+    no_edge a b x y (by_memory (differ a b from) (inl from))
+  where
+  differ : (a b : Effect) → ReadsFrom nothing both_seen a b
+      → ¬ (both_seen.thread (number a) ≡ both_seen.thread (number b))
+  differ (write _) (read _) h = absurd (cc only (h))
+  differ (write _) (write _) h = absurd h
+  differ (write _) (fence _) h = absurd h
+  differ (read _) _ h = absurd h
+  differ (fence _) _ h = absurd h
+no_coherent a b x y (older before) = stale a b x y before
+  where
+  stale : (a b : Effect) → Exists nothing both_seen a → Exists nothing both_seen b
+      → IsBefore nothing both_seen a b → ⊥
+  stale a (write n) _ y _ = no_write_effect n y
+  stale (write n) _ x _ _ = no_write_effect n x
+  stale (read _) (read _) _ _ h = absurd h
+  stale (read _) (fence _) _ _ h = absurd h
+  stale (fence _) (read _) _ _ h = absurd h
+  stale (fence _) (fence _) _ _ h = absurd h
+
+no_cycle : (a b : Effect) → ¬ Coherent nothing both_seen a b
+no_cycle a b (one x y step) = no_coherent a b x y step
+no_cycle a c (more {b = b} x step rest) = no_coherent a b x (first_exists b c rest) step
+  where
+  first_exists : (b c : Effect) → Coherent nothing both_seen b c → Exists nothing both_seen b
+  first_exists _ _ (one x _ _) = x
+  first_exists _ _ (more x _ _) = x
+
+pub both_allowed : IsAllowed nothing both_seen
+both_allowed = record {
+  gives = λ n at _ _. refl;
+  one_by_one = λ m n at u v _ _ first _ _. absurd (no_store m at u first);
+  not_self = λ n h. absurd (cc only (h));
+  internal = λ e h. no_cycle e e h;
+  external = λ e h. no_before e e h;
+  atomic = λ n w first _ _. no_stored n w first;
+}
+  where
+  no_stored : (n w : ℕ) → IsBefore nothing both_seen (read n) (write w) → ⊥
+  no_stored n w it = no_store w it.0 it.2.0 it.2.1
+
+pub both_follow : Follows two_loads both_seen
+both_follow zero _ = (refl, λ h. absurd (cc only (h)))
+both_follow (suc zero) _ = (refl, λ h. absurd (cc only (h)))
+both_follow (suc (suc _)) h = absurd (omega only (h))
+
+pub both_words : IsWords (word_cells (places_of both_read)) two_loads nothing
+both_words = record {
+  memory = λ _. 0;
+  spells = λ at. zeros_spell (places_of both_read) at;
+  at_first = λ at. zero_fits (both_read.width at);
+  stored = λ t done seen. fits t done seen;
+}
+  where
+  fits : (t done : ℕ) (seen : List ℕ)
+      → CellFits (word_cells (places_of both_read)) (two_loads t done seen)
+  fits zero zero _ = tt
+  fits zero (suc _) _ = tt
+  fits (suc zero) zero _ = tt
+  fits (suc zero) (suc _) _ = tt
+  fits (suc (suc _)) _ _ = tt
+
+pub both_strong : AllStrong two_loads
+both_strong zero zero _ = tt
+both_strong zero (suc _) _ = tt
+both_strong (suc zero) zero _ = tt
+both_strong (suc zero) (suc _) _ = tt
+both_strong (suc (suc _)) _ _ = tt
+
+pub both_run : (c : Config)
+    × SameCells (word_cells (places_of both_read)) two_loads nothing both_words.memory both_seen c
+both_run =
+    strong_cell_runs (word_cells (places_of both_read)) two_loads nothing both_words both_strong
+      both_seen both_follow both_allowed
