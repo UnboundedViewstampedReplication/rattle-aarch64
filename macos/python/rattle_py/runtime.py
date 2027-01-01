@@ -205,7 +205,7 @@ def annotation(kind, records, handles={}):
         return None
     form, _, inner = kind.partition(":")
     if form in ("slice", "mutslice"):
-        return memoryview
+        return list[records[inner][0]] if inner in records else memoryview
     if form == "mut":
         return records[inner][0]
     if kind.startswith("opt:"):
@@ -431,6 +431,15 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
     """One checked call. Nothing of the caller's is written unless the whole
     reply is well formed."""
     words, data, mutable, slices, written, moved = [name], b"", [], [], [], []
+    borrows = {}
+    output_fields = 0
+
+    def borrow(item, key, exclusive):
+        # Shared inputs can repeat, but a mutable record must be unique.
+        if id(item) in borrows and (exclusive or borrows[id(item)]):
+            raise ValueError(f"argument {key} overlaps a mutable argument")
+        borrows[id(item)] = exclusive
+
     for (key, kind), value in zip(params, values):
         form, _, inner = kind.partition(":")
         if form in ("ref", "mutref", "own"):
@@ -446,6 +455,21 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
             words.append(str(value._slot))
             if form == "own":
                 moved.append(value)
+        elif form in ("slice", "mutslice") and inner in records:
+            if type(value) not in (list, tuple):
+                raise TypeError(f"expected a list or tuple of {inner}")
+            width = len(records[inner][1])
+            if len(value) * width > MOST_ELEMENTS:
+                raise OverflowError(f"a record slice of over {MOST_ELEMENTS} fields")
+            items = tuple(value)
+            fields = []
+            for item in items:
+                fields.extend(words_of(item, inner, records))
+                borrow(item, key, form == "mutslice")
+            data += _line(fields)
+            if form == "mutslice":
+                output_fields += len(fields)
+                mutable.append((items, inner))
         elif form in ("slice", "mutslice"):
             buffer = Slice(value, inner, form == "mutslice")
             if any(buffer.overlaps(other) and (buffer.mutable or other.mutable) for other in slices):
@@ -455,9 +479,7 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
             if buffer.mutable:
                 mutable.append((buffer, inner))
         elif form == "mut":
-            if any(value is other for other in written):
-                raise ValueError(f"argument {key} overlaps a mutable argument")
-            written.append(value)
+            borrow(value, key, True)
             words += words_of(value, inner, records)
             mutable.append((value, inner))
         else:
@@ -466,7 +488,8 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
     for left, test, right in requires:
         if not COMPARE[test](given.get(left, left), given.get(right, right)):
             raise PreconditionError(f"{name} requires {left} {test} {right}")
-    room = 65536 + 22 * sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
+    output_fields += sum(buffer.length // SIZES[buffer.kind] for buffer in slices if buffer.mutable)
+    room = 65536 + 22 * output_fields
     guard = options.pop("panic", None)
     if library is None:
         def once():
@@ -493,14 +516,23 @@ def call(program, name, params, result, timeout, records, values, *, library=Non
             if len(found) * SIZES[inner] != target.length:
                 raise ProtocolError("a buffer came back with another length")
             replies.append([value_of(word, inner) for word in found])
+        elif isinstance(target, tuple):
+            made, fields = records[inner]
+            if len(found) != len(target) * len(fields):
+                raise ProtocolError("a record slice came back with another length")
+            parts = iter(found)
+            replies.append([made(*(value_of(next(parts), kind) for _, kind in fields)) for _ in target])
         else:
             replies.append(decode(line + b"\n", inner, records))
     for (target, inner), reply in zip(mutable, replies):
         if isinstance(target, Slice):
             target.write(reply)
         else:
-            for field, _ in records[inner][1]:
-                setattr(target, field, getattr(reply, field))
+            if not isinstance(target, tuple):
+                target, reply = (target,), (reply,)
+            for item, updated in zip(target, reply):
+                for field, _ in records[inner][1]:
+                    setattr(item, field, getattr(updated, field))
     return answer
 
 

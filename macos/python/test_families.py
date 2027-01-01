@@ -28,6 +28,11 @@ class Families(unittest.TestCase):
         for function, values in [
             (m.echo_bool, [False, True]),
             (m.echo_i8, [-128, 0, 127]),
+            (m.echo_u8, [0, 255]),
+            (m.echo_i16, [-2**15, 2**15 - 1]),
+            (m.echo_u16, [0, 2**16 - 1]),
+            (m.echo_i32, [-2**31, 2**31 - 1]),
+            (m.echo_u32, [0, 2**32 - 1]),
             (m.echo_u64, [0, 2**64 - 1]),
             (m.echo_i64, [-2**63, 2**63 - 1]),
             (m.echo_f64, [0.0, -0.0, 1.5, -1e308, 5e-324, math.inf, -math.inf]),

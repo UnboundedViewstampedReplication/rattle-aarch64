@@ -47,6 +47,41 @@ class Buffers(unittest.TestCase):
         m.scale(large, 0.5)
         self.assertEqual(sum(large), 10000.0)
 
+    def test_record_slices(self):
+        m = self.m
+        first = m.Sample("π", True, 1.25)
+        samples = [first, m.Sample("🌜", False, -2.0)]
+        self.assertEqual(m.sum_valid(tuple(samples)), 1.25)
+        m.calibrate(samples, 4.0)
+        self.assertIs(samples[0], first)
+        self.assertEqual(samples, [m.Sample("π", True, 5.0), m.Sample("🌜", False, -2.0)])
+        self.assertEqual(m.sum_valid([first, first]), 10.0)
+        self.assertEqual(m.sum_valid([]), 0.0)
+        self.assertIsNone(m.calibrate([], 2.0))
+        with patch.object(runtime, "execute", side_effect=AssertionError("guest entered")):
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                m.calibrate([first, first], 4.0)
+            with self.assertRaisesRegex(TypeError, "Sample"):
+                m.calibrate([first, m.Summary(1, 2.0, 3)], 4.0)
+            with self.assertRaises(TypeError):
+                m.sum_valid([m.Sample("a", 1, 0.5)])
+        for response in (b"()\n97 true 0\n", b"()\n97 true 0 98 true bad\n"):
+            with patch.object(runtime, "execute", return_value=response):
+                with self.assertRaises(runtime.ProtocolError):
+                    m.calibrate(samples, 0.0)
+            self.assertEqual(first.value, 5.0)
+
+    def test_numpy_if_available(self):
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("NumPy is optional")
+        a = np.array([3.5, -0.5], dtype=np.float64)
+        self.m.scale(a, 2.0)
+        np.testing.assert_array_equal(a, [7.0, -1.0])
+        with self.assertRaises(TypeError):
+            self.m.scale(a.astype(np.float32), 2.0)
+
     def test_nothing_is_written_when_the_call_fails(self):
         values = bytearray(b"\x01\x02\x03")
         with self.assertRaises(rattle_py.RattlePanic):

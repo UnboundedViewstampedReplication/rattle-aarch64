@@ -122,7 +122,7 @@ def _exports(source, requires=None):
                 take()
             if tokens[i:i+1] == ["["]:
                 take()
-                kind = scalar()
+                kind = named()
                 take("]")
                 if kind == "char":
                     raise SignatureError("a buffer of char has no Python format")
@@ -369,6 +369,8 @@ def _entrypoint(api):
 
     def parsed(kind, word):
         """An expression for one element from the string `word`."""
+        if kind == "char":
+            return f"char::from_u32({word}.parse::<u32>().unwrap()).unwrap()"
         if kind == "bool":
             return f'{word} == "true"'
         if kind in ("f32", "f64"):
@@ -390,11 +392,20 @@ def _entrypoint(api):
         for i, (_, kind) in enumerate(params):
             form, _, element = kind.partition(":")
             if form in ("slice", "mutslice"):
-                lines.extend([f"            let mut arg{i}: Vec<{element}> = Vec::new();",
-                              f"            let row{i} = {row};",
-                              f"            for item in row{i}.split_whitespace() {{",
-                              f"                arg{i}.push({parsed(element, 'item')});",
-                              "            }"])
+                lines.extend([f"            let mut arg{i}: Vec<{typed(element)}> = Vec::new();",
+                              f"            let row{i} = {row};"])
+                if element in records:
+                    lines.extend([f"            let mut fields{i} = row{i}.split_whitespace();",
+                                  f"            while let Some(first) = fields{i}.next() {{",
+                                  f"                arg{i}.push(bindings::{element} {{"])
+                    for n, (key, one) in enumerate(records[element]):
+                        text = "first" if not n else f"fields{i}.next().unwrap()"
+                        lines.append(f"                    {key}: {parsed(one, text)},")
+                    lines.extend(["                });", "            }"])
+                else:
+                    lines.extend([f"            for item in row{i}.split_whitespace() {{",
+                                  f"                arg{i}.push({parsed(element, 'item')});",
+                                  "            }"])
                 args.append(f"&mut arg{i}[..]" if form == "mutslice" else f"&arg{i}[..]")
                 if form == "mutslice":
                     back.append((i, element, True))
@@ -433,9 +444,10 @@ def _entrypoint(api):
         for i, element in held:
             lines.append(f"            live_{element}[slot{i}] = Some(arg{i});")
 
-        def show(kind, value):
+        def show(kind, value, newline=True):
             parts = [shown(one, f"{value}.{key}") for key, one in records[kind]] if kind in records else [shown(kind, value)]
-            lines.append(f'            println!("{" ".join(["{}"] * len(parts))}", {", ".join(parts)});')
+            command = "println" if newline else "    print"
+            lines.append(f'            {command}!("{" ".join(["{}"] * len(parts))}", {", ".join(parts)});')
 
         if result == "()":
             lines.append('            println!("()");')
@@ -449,10 +461,9 @@ def _entrypoint(api):
                 lines.extend([f"            for (index, item) in arg{i}.iter().enumerate() {{",
                               "                if index > 0 {",
                               '                    print!(" ");',
-                              "                }",
-                              f'                print!("{{}}", {shown(element, "(*item)")});',
-                              "            }",
-                              '            println!("");'])
+                              "                }"])
+                show(element, "(*item)", newline=False)
+                lines.extend(["            }", '            println!("");'])
             else:
                 show(element, f"arg{i}")
         clauses = api.get("requires", {}).get(name)

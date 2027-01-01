@@ -326,15 +326,37 @@ that lays a record out otherwise is refused when it is loaded.
 RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_families.py
 ```
 
-Nested records and record arrays aren't in this mode's signatures.
+Nested records and fixed size record arrays are unsupported. For a batch of records use a slice.
 
 ### Buffers and output records
 
 | Rattle parameter | Python argument |
 | --- | --- |
-| `&[T]` | a contiguous one-dimensional buffer of exactly `T`, such as `array.array`, a ctypes array or a `memoryview` |
+| `&[T]` for a number or boolean | a contiguous one-dimensional buffer of exactly `T`, such as `array.array`, a ctypes array or a `memoryview` |
 | `&mut [T]` | the same, writable; its elements are replaced in place |
-| `&mut S` for a record `S` | the module's `S` object; its fields are replaced in place |
+| `&mut S` for a record `S` | the module's `S` object, updated in place |
+| `&[S]`, `&mut [S]` for a record `S` | a list or tuple of the module's records. Mutable calls update their fields in place. |
+
+Try the isolated bridge with [buffers.rt](buffers.rt) in this directory.
+
+```python
+import rattle_py
+
+m = rattle_py.load("buffers.rt")
+batch = [m.Sample("π", True, 1.25), m.Sample("α", False, 8.0)]
+m.calibrate(batch, 4.0)
+assert [s.value for s in batch] == [5.0, 8.0]
+assert m.sum_valid(batch) == 5.0
+```
+
+A mutable slice needs distinct record objects. Reusing an object in a
+read only slice is fine. A record slice can hold up to 1,048,576 scalar
+fields. A wrong record type raises `TypeError`, and overlapping mutable
+records raise `ValueError`. A malformed reply leaves the batch unchanged.
+These calls use the ordinary unproved bootstrap compiler.
+
+NumPy is optional. With NumPy installed, `m.scale(a, 2.0)` updates
+`a = numpy.array([3.5, -0.5], dtype=numpy.float64)` to `[7.0, -1.0]`.
 
 A function may return nothing. Before the program starts, the bridge refuses
 another element format or size, a read-only destination, a misaligned or
@@ -347,8 +369,8 @@ call that succeeded with a complete reply.
 RATTLE_PY_NATIVE="$HOME/rattle-native" python3 -B macos/python/test_buffers.py
 ```
 
-The child must print exactly one result line. The bridge caps combined
-output at 64 KiB. Invalid output raises `ProtocolError`. A timeout stops the
+The child prints a result line and one line per mutable argument.
+The bridge allows 64 KiB plus space for the returned slice values. Invalid output raises `ProtocolError`. A timeout stops the
 child process group and raises `CallTimeout`, also a `TimeoutError`. The
 default is 5 seconds per call. The build has a separate 30-minute limit.
 The ARM64 runtime uses SIGILL for panic, so the bridge reports SIGILL as
