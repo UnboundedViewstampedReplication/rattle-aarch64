@@ -50,6 +50,20 @@ and confirm you used a physical board. The script sends nothing. It cannot
 distinguish a real board from a guest that presents the same model.
 This only checks the hardware requirements for the joint experiment.
 
+### Optional check for Open Rattle’s hardware recorder
+
+The two memory ordering tests below need no fixed addresses. Open Rattle’s separate [instruction recorder](https://github.com/openrattleorg/rattle/discussions/9029#discussioncomment-20960147)
+maps memory at addresses that need at least 46 bits. To see the kernel’s
+configured width, run
+
+```sh
+sh community/flags/va.sh
+```
+
+The [script](va.sh) reads a local kernel configuration file if available.
+A result of `unknown` says nothing about the board. A wide enough range
+alone does not guarantee that the mappings will succeed.
+
 ### Other Linux boards
 
 On AArch64 Linux with recent kernel headers, [linux.c](linux.c) reads

@@ -9,7 +9,7 @@ The default run matched all 162,000 rows of the
 byte for byte on an ARM64 Mac. That is 38,485,922 bytes, with 1,000 cases for
 each of 162 forms. This port addresses the generator in
 [openrattleorg/rattle#2551](https://github.com/openrattleorg/rattle/issues/2551).
-Replacing the script and updating its callers belong in that repository.
+[Our proposed change](https://github.com/openrattleorg/rattle/pull/8990) updates its callers there.
 
 ## Run on a Mac
 
@@ -29,8 +29,12 @@ uses Rattle's Rust dialect with proofs disabled. There is no proof of the
 generator or of any processor's behavior.
 
 [check.sh](check.sh) compares SHA256 digests of stdout against the pinned
-script's outputs for counts `-1`, `0`, `1`, `2`, `17` and the default. It runs
-offline with Bash and either `shasum` or `sha256sum`.
+script's outputs for counts `-1`, `0`, `1`, `2`, `17`, the default and `2000`.
+It runs offline with Bash and either `shasum` or `sha256sum`.
+
+The proposed hardware comparison uses 2,000 cases per form. At that count the two generators matched byte for
+byte across 324,000 rows (77,157,888 bytes). To repeat that comparison, pass
+`2000` to both generators in the commands below.
 
 ## Repeat the byte comparison
 
